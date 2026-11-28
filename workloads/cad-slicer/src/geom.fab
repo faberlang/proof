@@ -1,0 +1,174 @@
++++ toml
+locale = "en"
+
++++ faber
+# Plane-triangle intersection: mesh plus a horizontal plane -> oriented 2D
+# segments on the integer grid.
+#
+# Orientation law: walking a chained contour, material stays on the LEFT, so
+# outer loops come out counter-clockwise (signed area > 0) and holes clockwise.
+# For a triangle with outward normal n, the in-plane cut direction is
+# z-axis x n (horizontal part), which is rot90 of the outward normal.
+#
+# Crossing points are computed in f64 from exact integers and snapped to the
+# grid with half-even rounding. Coincident endpoints from neighbouring
+# triangles derive from identical integers (shared edge, same plane), so they
+# land on identical cells; no epsilon comparison exists anywhere.
+
+import from "./settings"
+
+import from "./stl"
+
+@ public
+@ public
+class Segment {
+    let i64 x1
+    let i64 y1
+    let i64 x2
+    let i64 y2
+    # provenance of each endpoint's crossing: "" when the point is an exact
+    # mesh xy (vertical edge or vertex on the plane), otherwise the identity
+    # of the slanted mesh edge that was cut (its quantized endpoint pair)
+    let string e1
+    let string e2
+}
+
+class CutPoint {
+    let i64 x
+    let i64 y
+    let string edge
+}
+
+@ public
+fn snap(f64 v) → i64 {
+    do {
+        return v ↦ i64 via half_even
+    }
+    catch err {
+        panic "slicer: coordinate outside the integer grid"
+    }
+}
+
+fn signum(i64 v) → int {
+    if v ≻ 0 then return 1
+
+    if v ≺ 0 then return -1
+
+    return 0
+}
+
+fn cross_point(i64 ax, i64 ay, i64 az, i64 bx, i64 by, i64 bz, i64 z, string edge) → CutPoint {
+    let f64 t ← ((z - az) ↦ f64) / ((bz - az) ↦ f64)
+    let f64 x ← (ax ↦ f64) + ((bx - ax) ↦ f64) * t
+    let f64 y ← (ay ↦ f64) + ((by - ay) ↦ f64) * t
+    return CutPoint { x = snap(x), y = snap(y), edge = edge }
+}
+
+fn edge_key(i64 ax, i64 ay, i64 az, i64 bx, i64 by, i64 bz) → string {
+    # "" for an exact mesh xy (vertical edge), else the edge identity from its
+    # quantized endpoints - STL is triangle soup, so coordinates are the only
+    # shared identity an edge has across its two triangles. Scalars only: a
+    # container parameter clones the whole container per call on the Rust
+    # target (GAPS finding).
+    if ax ≡ bx and ay ≡ by then return ""
+
+    let string ea ← "§,§,§"(ax, ay, az)
+    let string eb ← "§,§,§"(bx, by, bz)
+
+    if ea ≺ eb then return "§|§"(ea, eb)
+
+    return "§|§"(eb, ea)
+}
+
+@ public
+fn layer_planes(stl.Mesh m) → list<i64> {
+    mut list<i64> zs ← empty
+    mut i64 z ← m.min_z + settings.LAYER_UM / 2
+
+    while z ≺ m.max_z {
+        zs.append(z)
+        z ← z + settings.LAYER_UM
+    }
+
+    return zs
+}
+
+@ public
+fn slice_all(stl.Mesh m, list<i64> planes) → list<list<Segment>> {
+    # One call for the whole mesh: the mesh crosses a call boundary once
+    # (per-layer calls cloned it), and the triangle-plane test is inlined in
+    # the loop because passing the mesh list per triangle cloned it too -
+    # both runner/Rust divergences are recorded in GAPS.
+    mut list<list<Segment>> all ← empty
+    let list<i64> v ← m.v
+    let int triangles ← m.triangles
+
+    for from planes let z {
+        mut list<Segment> segs ← empty
+
+        for exclusive triangles let t {
+            let int o ← t * 9
+            let i64 ax ← v[o]
+            let i64 ay ← v[o + 1]
+            let i64 az ← v[o + 2]
+            let i64 bx ← v[o + 3]
+            let i64 by ← v[o + 4]
+            let i64 bz ← v[o + 5]
+            let i64 cx ← v[o + 6]
+            let i64 cy ← v[o + 7]
+            let i64 cz ← v[o + 8]
+            let int s0 ← signum(az - z)
+            let int s1 ← signum(bz - z)
+            let int s2 ← signum(cz - z)
+            mut list<CutPoint> pts ← empty
+
+            if s0 * s1 ≺ 0 {
+                pts.append(cross_point(ax, ay, az, bx, by, bz, z, edge_key(ax, ay, az, bx, by, bz)))
+            }
+
+            if s1 * s2 ≺ 0 {
+                pts.append(cross_point(bx, by, bz, cx, cy, cz, z, edge_key(bx, by, bz, cx, cy, cz)))
+            }
+
+            if s2 * s0 ≺ 0 {
+                pts.append(cross_point(cx, cy, cz, ax, ay, az, z, edge_key(cx, cy, cz, ax, ay, az)))
+            }
+
+            # a vertex exactly on the plane counts only when the other two
+            # vertices sit strictly on opposite sides (a tangent triangle has
+            # no interior crossing)
+            if s0 ≡ 0 and s1 * s2 ≺ 0 {
+                pts.append(CutPoint { x = ax, y = ay, edge = "" })
+            }
+
+            if s1 ≡ 0 and s2 * s0 ≺ 0 {
+                pts.append(CutPoint { x = bx, y = by, edge = "" })
+            }
+
+            if s2 ≡ 0 and s0 * s1 ≺ 0 {
+                pts.append(CutPoint { x = cx, y = cy, edge = "" })
+            }
+
+            if pts.length() ≡ 2 {
+                let CutPoint p ← pts[0]
+                let CutPoint q ← pts[1]
+                # outward normal n = (B - A) x (C - A); material-left in-plane
+                # direction is (-ny, nx)
+                let i64 ny ← (bz - az) * (cx - ax) - (bx - ax) * (cz - az)
+                let i64 nx ← (by - ay) * (cz - az) - (bz - az) * (cy - ay)
+                let i64 dot ← (q.x - p.x) * (0 - ny) + (q.y - p.y) * nx
+
+                if dot ≺ 0 {
+                    segs.append(Segment { x1 = q.x, y1 = q.y, x2 = p.x, y2 = p.y, e1 = q.edge, e2 = p.edge })
+                }
+                else {
+                    segs.append(Segment { x1 = p.x, y1 = p.y, x2 = q.x, y2 = q.y, e1 = p.edge, e2 = q.edge })
+                }
+            }
+        }
+
+        all.append(segs)
+    }
+
+    return all
+}

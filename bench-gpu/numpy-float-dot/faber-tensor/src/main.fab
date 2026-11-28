@@ -1,0 +1,85 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+# Float-dot, tensor library-operations variant (scenario: numpy-float-dot).
+#
+# Same inputs, same output, same timing boundary as the primary `../faber/`
+# package; the reduction is expressed as two whole-tensor operations
+# (PATTERNS.md P10): the elementwise product `a ⊙ b` (Hadamard glyph) and the
+# library `.sum()` fold. The two list→tensor conversions happen once per
+# process, untimed, like every competitor's input construction. Exactness is
+# identical to the primary (dyadic sixteenth domain; any summation order is
+# exact in f64). See the primary package and the scenario README for the
+# contract; this variant exists to measure the library-op route beside the
+# fused host loop.
+fn input_a(int n) → list<f64> {
+    mut list<f64> values ← empty
+
+    for exclusive n let i {
+        values.append((((i * 1103515245 + 12345) % 16 - 8) ↦ f64) / 4.0)
+    }
+
+    return values
+}
+
+fn input_b(int n) → list<f64> {
+    mut list<f64> values ← empty
+
+    for exclusive n let i {
+        values.append((((i * 2654435761 + 987654321) % 16 - 8) ↦ f64) / 4.0)
+    }
+
+    return values
+}
+
+fn solve<size n>(tensor<f64, [n]> a, tensor<f64, [n]> b) → f64 {
+    let tensor<f64, [n]> product ← a ⊙ b
+    return product.sum()
+}
+
+main args argv {
+    if argv.length() ≺ 1 {
+        panic "expected n [samples]"
+    }
+
+    if argv.length() ≻ 2 {
+        panic "too many arguments"
+    }
+
+    let int n ← argv[0] ↦ int ⊥ 0
+    let int samples ← argv.get(1) coalesce "0" ↦ int ⊥ (-1)
+
+    if n ≺ 1 {
+        panic "n must be at least 1"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    let tensor<f64, [size n]> a ← input_a(n) ↦ tensor<f64, [size n]>
+    let tensor<f64, [size n]> b ← input_b(n) ↦ tensor<f64, [size n]>
+
+    if samples ≡ 0 {
+        print solve(a, b)
+    }
+    else {
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            let f64 value ← solve(a, b)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+            print value
+        }
+    }
+}

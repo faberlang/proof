@@ -1,0 +1,179 @@
+{
+  "schema_version": 1,
+  "workload_id": "span-probe",
+  "route": "source",
+  "summary": "The cheap span check, about 11 pod-minutes, bounded so it cannot run away: on a 2-GPU pod, cluster-measure's cases (each on every GPU against its oracle (the stored verdict for the two a2-stencil cases; a CPU run made on the operator's machine, none on the pod, for the others), then as ONE process over N = 1 and N = 2 physical GPUs, route agreement across N) plus the A2 flood probe only: simulations/a2-flood with STEPS rewritten to 2000, as one process over N = 1 and N = 2 (faber run --device cuda --partitions N --stats-file, no GPU pin), with the oracle.sh crosscheck at each N. Then the data-parallel training probe corpus/device/span-train-probe at 2048-wide (batch 4096, 2048 inputs, hidden and outputs, 2 chunks, 101 steps, learning rate 0.002; every fill, checksum and sample is a device kernel, so the host does no per-element work), as one process over N = 1 and N = 2 (faber run --device cuda --partitions N --stats-file, no oracle run, no per-GPU run, 120 s each): the N = 2 program output must agree by route with N = 1, and the step time at each N (device execution time over the steps), the speedup and the span tables are recorded. No full 109,185-step solve and no per-GPU solve (probe-only mode: the spanned section sets full: false, hard caps 5000 steps and 120 s per run; at N = 2 the full solve took 947 s on 2 x RTX 4090). The a2-stencil cases judge themselves against an independent f64 reference and compare their verdict exactly; exact domains and ordered operations remain byte for byte; unordered f32 reductions use input sum-absolute bounds. Spanned gates default to route agreement; deterministic=true additionally requests byte identity with N=1. Receipts name the checks.",
+  "gpu_count": {
+    "min": 2,
+    "max": 2,
+    "default": 2
+  },
+  "expected_runtime_minutes": 11,
+  "max_runtime_minutes": 15,
+  "proof_timeout_s": 780,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the cloud GPU playbook proved with SSH (Ubuntu 24.04, CUDA 12.8.1); its CUDA toolkit supplies nvvm/libdevice/libdevice.10.bc, which the A2 f32 math needs",
+  "cloud_type": "SECURE",
+  "container_disk_gb": 80,
+  "driver_floor_major": 570,
+  "toolchain": {
+    "rustup_version": "1.28.2",
+    "rust_toolchain": "1.99.1",
+    "apt_packages": [
+      "build-essential",
+      "ca-certificates",
+      "curl",
+      "pkg-config",
+      "clang-18",
+      "llvm-18",
+      "nodejs"
+    ],
+    "clang_version": "18.1.3",
+    "llvm_bindir": "/usr/lib/llvm-18/bin",
+    "note": "same pins as cluster-measure; nodejs runs the oracle's independent f64 port (crosscheck/ref.js), build-essential builds the cutime.c shim"
+  },
+  "build_argv": [
+    "cargo",
+    "build",
+    "-p",
+    "faber",
+    "--locked",
+    "--release"
+  ],
+  "subject_device": "cuda",
+  "case_timeout_s": 120,
+  "record_stats": true,
+  "link_probe": true,
+  "spanned": {
+    "partitions": [
+      1,
+      2
+    ]
+  },
+  "cases": [
+    {
+      "id": "a2-stencil",
+      "package": "corpus/device/a2-flood-stencil",
+      "args": [],
+      "compare": "exact",
+      "oracle": "expected"
+    },
+    {
+      "id": "a2-stencil-loop",
+      "package": "corpus/device/a2-flood-stencil",
+      "args": [
+        "loop"
+      ],
+      "compare": "exact",
+      "oracle": "expected"
+    },
+    {
+      "id": "rank1-copy-262144",
+      "package": "corpus/device/c4-rank1-lane",
+      "args": [
+        "262144"
+      ],
+      "compare": "exact"
+    },
+    {
+      "id": "grid-reduce-600x500",
+      "package": "corpus/device/c4-grid-reduce",
+      "args": [
+        "600",
+        "500"
+      ],
+      "compare": "route",
+      "route_f32": {
+        "3": [
+          1799995
+        ]
+      }
+    },
+    {
+      "id": "grouped-reduce",
+      "package": "corpus/device/c4-grouped-reduce",
+      "args": [],
+      "compare": "route",
+      "oracle": "expected",
+      "route_f32": {
+        "0": [
+          3,
+          12,
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": "scan-device",
+      "package": "corpus/device/c4-scan-device",
+      "args": [],
+      "compare": "exact"
+    },
+    {
+      "id": "scan-reverse-span",
+      "package": "corpus/device/c4-scan-reverse-span",
+      "args": [],
+      "compare": "exact"
+    }
+  ],
+  "trains": [
+    {
+      "id": "span-train-2048",
+      "package": "corpus/device/span-train-probe",
+      "args": [
+        "4096",
+        "2048",
+        "2048",
+        "2048",
+        "2",
+        "101",
+        "2000"
+      ],
+      "steps": 101,
+      "partitions": [
+        1,
+        2
+      ],
+      "timeout_s": 120
+    }
+  ],
+  "solves": [
+    {
+      "id": "a2-full",
+      "package": "simulations/a2-flood",
+      "inputs": "simulations/a2-flood/reference/inputs",
+      "output_name": "depth.f32",
+      "expect_output_bytes": 5555856,
+      "reference": "simulations/a2-flood/reference/depth.f32",
+      "compare_script": "simulations/a2-flood/compare.py",
+      "timeout_s": 120,
+      "oracle": {
+        "script": "simulations/a2-flood/crosscheck/oracle.sh",
+        "args": [
+          "8",
+          "20",
+          "1.5",
+          "0.5"
+        ],
+        "timeout_s": 120
+      },
+      "spanned": {
+        "partitions": [
+          1,
+          2
+        ],
+        "full": false,
+        "steps": 109185,
+        "oracle_timeout_s": 120,
+        "probe": {
+          "steps": 2000,
+          "timeout_s": 120
+        }
+      },
+      "per_gpu": false
+    }
+  ],
+  "later": [],
+  "deterministic": false
+}

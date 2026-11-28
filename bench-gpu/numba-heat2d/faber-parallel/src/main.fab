@@ -1,0 +1,135 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+@ kernel
+@ public
+fn initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
+    for from field at [r, c] thread lane let current {
+        if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
+            field[[r, c]] ← 0
+        }
+        else {
+            field[[r, c]] ← (17 * r + 31 * c + 7 * r * c + 19) % 256 ↦ i32
+        }
+    }
+}
+
+@ kernel
+@ public
+fn advance<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i32, [R, C]> destination) → void {
+    for from source at [r, c] thread lane let center {
+        if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
+            destination[[r, c]] ← 0
+        }
+        else {
+            destination[[r, c]] ← (source[[r - 1, c]] + source[[r + 1, c]] + source[[r, c - 1]] + source[[r, c + 1]]) / 4
+        }
+    }
+}
+
+@ kernel
+@ public
+fn total<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i64, [1]> result) → void {
+    result[[0]] ← reduce via sum from source at [r, c] thread lane let value {
+        return value ↦ i64
+    }
+}
+
+fn solve(int rows, int cols, int steps, mut list<i64> output) → void {
+    let int height ← rows
+    let int width ← cols
+    mut tensor<i32, [size height, size width]> a ← ti32[size height, size width] {}
+    mut tensor<i32, [size height, size width]> b ← ti32[size height, size width] {}
+    mut tensor<i64, [1]> result ← ti64[1] {}
+    initialize(mut a)
+
+    mut int step ← 0
+
+    while step ≺ steps {
+        if step % 2 ≡ 0 {
+            advance(a, mut b)
+            total(b, mut result)
+        }
+        else {
+            advance(b, mut a)
+            total(a, mut result)
+        }
+
+        output.append(result[[0]])
+        step ← step + 1
+    }
+
+    if steps % 2 ≡ 0 {
+        for from a at [r, c] let value {
+            output.append(value ↦ i64)
+        }
+    }
+    else {
+        for from b at [r, c] let value {
+            output.append(value ↦ i64)
+        }
+    }
+}
+
+main args argv {
+    if argv.length() ≺ 3 {
+        panic "expected rows cols steps [samples]"
+    }
+
+    if argv.length() ≻ 4 {
+        panic "too many arguments"
+    }
+
+    let int rows ← argv[0] ↦ int ⊥ 0
+    let int cols ← argv[1] ↦ int ⊥ 0
+    let int steps ← argv[2] ↦ int ⊥ (-1)
+    let int samples ← argv.get(3) coalesce "0" ↦ int ⊥ (-1)
+
+    if rows ≺ 3 {
+        panic "rows must be at least 3"
+    }
+
+    if cols ≺ 3 {
+        panic "cols must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    if samples ≡ 0 {
+        mut list<i64> output ← []
+        solve(rows, cols, steps, mut output)
+
+        for from output let value {
+            print value
+        }
+    }
+    else {
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            mut list<i64> output ← []
+            solve(rows, cols, steps, mut output)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+
+            for from output let value {
+                print value
+            }
+        }
+    }
+}

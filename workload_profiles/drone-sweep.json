@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "workload_id": "drone-sweep",
+  "route": "python",
+  "summary": "The drone mission sweep on one CUDA GPU, about 8 pod-minutes, bounded so it cannot run away (15 max). It needs Python 3 and PyTorch with CUDA, so it runs on the cloud GPU PyTorch image and installs nothing: simulations/drone-mission/reference (sweep_torch.py) plus simulations/drone-mission/reference (the scalar oracle, tests and golden files) shipped from one commit. Three steps in float64: the moved scalar reference tests (unittest discovery in simulations/drone-mission/reference); the batched grid sweep (sweep_torch.py --device cuda), whose grid maxima must equal the scalar bisection with 0 differences, with 0 pass/fail flips, 0 mission-error-code differences and a max relative difference of at most 1e-9 on each statistic against the float64 cpu run (the script's own cuda comparison; the per-scenario scalar check runs on cpu only; the bound is the kernel tolerance policy: host math exact, device kernels within a stated tolerance); and the batched bisection (sweep_torch.py --device cuda --mode bisect), which must match the scalar searches with 0 differences. Numbers are read from the output, never wording beyond the fixed line labels.",
+  "gpu_count": 1,
+  "expected_runtime_minutes": 8,
+  "max_runtime_minutes": 15,
+  "proof_timeout_s": 420,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the cloud GPU playbook proved with SSH (Ubuntu 24.04, CUDA 12.8.1, torch 2.8.0); the profile checks at boot that the image's Python has a PyTorch that sees CUDA, and the run is NOT ATTEMPTED if not",
+  "cloud_type": "SECURE",
+  "container_disk_gb": 40,
+  "driver_floor_major": 570,
+  "source_paths": [
+    "simulations/drone-mission/reference",
+    "simulations/drone-mission"
+  ],
+  "workdir": "simulations/drone-mission/reference",
+  "python": "python3",
+  "steps": [
+    {
+      "id": "scalar-unittest",
+      "argv": ["-m", "unittest", "discover", "-s", "../../../simulations/drone-mission/reference", "-p", "test_drone.py"],
+      "timeout_s": 45,
+      "checks": [
+        {"id": "tests-ran", "stream": "stderr", "pattern": "^Ran (\\d+) tests? in ", "count": 1},
+        {"id": "tests-ok", "stream": "stderr", "pattern": "^OK$", "count": 1}
+      ]
+    },
+    {
+      "id": "sweep-grid",
+      "argv": ["sweep_torch.py", "--device", "cuda"],
+      "timeout_s": 150,
+      "checks": [
+        {"id": "cuda-float64", "pattern": "^device cuda dtype torch\\.float64 torch ", "count": 1},
+        {"id": "grid-maxima-vs-scalar", "pattern": "^grid maxima vs scalar bisection: (\\d+) searches, (\\d+) differences$", "count": 1, "groups": {"1": 12, "2": 0}},
+        {"id": "pass-fail-flips", "pattern": "^float32 vs float64 cpu: pass/fail flips (\\d+) of (\\d+) scenarios$", "count": 1, "groups": {"1": 0, "2": 972}},
+        {"id": "error-code-differences", "pattern": "^  lanes whose mission error code differs: nominal (\\d+), motor-out (\\d+)$", "count": 1, "groups": {"1": 0, "2": 0}},
+        {"id": "stat-max-rel-diff", "note": "kernel tolerance policy: host math is exact, device kernels stay within a stated tolerance; float64 CUDA statistics within 1e-9 relative of the float64 cpu run (measured 1.9e-13 on an RTX 4090, ulp-level drift, operator ruling 2026-10-28)", "pattern": "^  \\S+\\s+max rel diff (\\S+) over (\\d+) completed flights \\(tol \\S+\\) ok$", "count": 4, "groups_max": {"1": 1e-9}}
+      ],
+      "forbid": ["^  DIFF", "OVER$"]
+    },
+    {
+      "id": "sweep-bisect",
+      "argv": ["sweep_torch.py", "--device", "cuda", "--mode", "bisect"],
+      "timeout_s": 150,
+      "checks": [
+        {"id": "cuda-float64", "pattern": "^device cuda dtype torch\\.float64 torch ", "count": 1},
+        {"id": "searches-vs-scalar", "pattern": "^searches: (\\d+), differences vs scalar: (\\d+)$", "count": 1, "groups": {"1": 12, "2": 0}}
+      ],
+      "forbid": ["^  DIFF"]
+    }
+  ]
+}

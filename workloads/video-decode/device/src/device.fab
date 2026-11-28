@@ -1,0 +1,109 @@
++++ toml
+locale = "en"
+
++++ faber
+# Fused component gather, upsampling and colour conversion.
+
+@ kernel
+fn component_pixel_index(i32 x, i32 y, i32 h, i32 v, i32 hmax, i32 vmax, i32 offset, i32 block_width) → i32 {
+    # The host admits only dimensions through 8192 and JPEG sampling factors through
+    # 4. These envelopes are identities for valid frames and keep this helper's
+    # arithmetic bounded even though kernel calls do not carry parameter ranges.
+    let i32 px ← x.maximum(0).minimum(8191)
+    let i32 py ← y.maximum(0).minimum(8191)
+    let i32 ph ← h.maximum(1).minimum(4)
+    let i32 pv ← v.maximum(1).minimum(4)
+    let i32 phmax ← hmax.maximum(1).minimum(4)
+    let i32 pvmax ← vmax.maximum(1).minimum(4)
+    let i32 poffset ← offset.maximum(0).minimum(250000000)
+    let i32 pbw ← block_width.maximum(1).minimum(1026)
+    # Plain replication: floor(x*h/hmax), floor(y*v/vmax), then block-major 8x8 addressing.
+    let i32 sx ← px * ph / phmax
+    let i32 sy ← py * pv / pvmax
+    let i32 block_x ← sx / 8
+    let i32 block_y ← sy / 8
+    let i32 local_x ← sx % 8
+    let i32 local_y ← sy % 8
+    return poffset + (block_y * pbw + block_x) * 64 + local_y * 8 + local_x
+}
+
+@ kernel
+@ public
+fn color_convert<size S, size P>(tensor<i32, [S]> samples, tensor<i32, [P]> domain, mut tensor<i32, [P]> pixels, i32 width, i32 ncomp, i32 hmax, i32 vmax, i32 mode, i32 off0, i32 h0, i32 v0, i32 bw0, i32 off1, i32 h1, i32 v1, i32 bw1, i32 off2, i32 h2, i32 v2, i32 bw2) → void {
+    for from domain at [i] thread lane let value {
+        # Inputs come from the host decoder, which rejects frames wider or taller than
+        # 8192 while parsing the SOF. These envelopes are identities for such frames;
+        # they bound the i32 address arithmetic without altering a passed value. The
+        # block stride passes through unclamped: the host derives it from the same SOF,
+        # and an hmax=3 frame up to 8192 wide needs a stride of 1026 blocks, which the
+        # former 1024 clamp silently redirected to the wrong blocks.
+        let i32 w ← width.maximum(1).minimum(8192)
+        let i32 nc ← ncomp.maximum(1).minimum(3)
+        let i32 hm ← hmax.maximum(1).minimum(4)
+        let i32 vm ← vmax.maximum(1).minimum(4)
+        let i32 md ← mode
+        let i32 so0 ← off0.maximum(0).minimum(250000000)
+        let i32 sh0 ← h0.maximum(1).minimum(4)
+        let i32 sv0 ← v0.maximum(1).minimum(4)
+        let i32 sb0 ← bw0
+        let i32 so1 ← off1.maximum(0).minimum(250000000)
+        let i32 sh1 ← h1.maximum(1).minimum(4)
+        let i32 sv1 ← v1.maximum(1).minimum(4)
+        let i32 sb1 ← bw1
+        let i32 so2 ← off2.maximum(0).minimum(250000000)
+        let i32 sh2 ← h2.maximum(1).minimum(4)
+        let i32 sv2 ← v2.maximum(1).minimum(4)
+        let i32 sb2 ← bw2
+        let i32 ix ← i
+        let i32 channel ← ix % nc
+        let i32 pixel ← ix / nc
+        let i32 x ← pixel % w
+        let i32 y ← pixel / w
+        let i32 yindex ← component_pixel_index(x, y, sh0, sv0, hm, vm, so0, sb0)
+        let i32 yy ← samples[[yindex]].maximum(0).minimum(255)
+
+        if nc ≡ 1 {
+            pixels[[i]] ← yy
+        }
+        else {
+            let i32 cbindex ← component_pixel_index(x, y, sh1, sv1, hm, vm, so1, sb1)
+            let i32 crindex ← component_pixel_index(x, y, sh2, sv2, hm, vm, so2, sb2)
+            let i32 cb ← samples[[cbindex]].maximum(0).minimum(255)
+            let i32 cr ← samples[[crindex]].maximum(0).minimum(255)
+
+            if md ≡ 2 {
+                if channel ≡ 0 {
+                    pixels[[i]] ← yy
+                }
+
+                if channel ≡ 1 {
+                    pixels[[i]] ← cb
+                }
+
+                if channel ≡ 2 {
+                    pixels[[i]] ← cr
+                }
+            }
+            else {
+                let i32 red ← yy + (91881 * (cr - 128) + 32768 ⇒ 16)
+                let i32 green_cb ← 0 - 22554 * (cb - 128)
+                let i32 green_cr ← 0 - 46802 * (cr - 128)
+                let i32 green_sum ← green_cb + green_cr + 32768
+                let i32 green ← yy + (green_sum ⇒ 16)
+                let i32 blue ← yy + (116130 * (cb - 128) + 32768 ⇒ 16)
+
+                if channel ≡ 0 {
+                    pixels[[i]] ← red.maximum(0).minimum(255)
+                }
+
+                if channel ≡ 1 {
+                    pixels[[i]] ← green.maximum(0).minimum(255)
+                }
+
+                if channel ≡ 2 {
+                    pixels[[i]] ← blue.maximum(0).minimum(255)
+                }
+            }
+        }
+    }
+}

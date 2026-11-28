@@ -15,6 +15,9 @@ Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com
 - `bench/` — Cross-target fixed-work benchmarks (`faber perf bench`)
 - `training/` — Autograd and training throughput rungs
 - `stencil/` — Finite-volume shallow-water stencil throughput rungs
+- `bench-gpu/` — GPU and external-baseline (Numba, NumPy, SciPy, MLX, PyTorch) performance scenarios
+- `workloads/` — Curated end-to-end showcase workloads (`cad-slicer`, `bio-align`, `bio-md`, `qr-static`, `video-decode`, `fuse-filesystem`, `numpy-bench`, `db-hardening`)
+- `workload_profiles/` — Cloud GPU workload profile definitions
 
 ## Running Suites & Drivers
 

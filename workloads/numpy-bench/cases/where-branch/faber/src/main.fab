@@ -1,0 +1,105 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case where-branch: o = where(x > 0, sin(x) * exp(-x), cos(x) * x * x) over 10^7 f32.
+#
+#   main <data-dir> <reps> <mode>      mode: glyph (one whole-tensor select) | lane (one lane loop, one branch per element)
+#
+# Reads <data-dir>/where-branch-x.f32 (raw little-endian f32) and prints marked lines:
+#   IO,<seconds>   TIME,<rep>,<seconds>   S,<index>,<value>
+# The extent 10000000 is a literal because the bulk byte decode takes literal extents only
+# (the harness rewrites it for the short runner sanity run).
+import from "norma:fs"
+
+import from "norma:time"
+
+import from "norma:process"
+
+const int NN = 10000000
+
+@ public
+kernel wb_glyph(tensor<f32, [10000000]> x, mut tensor<f32, [10000000]> o) → void {
+    o ⇇ (x ≻ 0.0 ✓ x.sin() ⊙ (-x).exp() ✗ x.cos() ⊙ x ⊙ x)
+}
+
+@ public
+kernel wb_lane(tensor<f32, [10000000]> x, mut tensor<f32, [10000000]> o) → void {
+    for from x at [i] thread lane let v {
+        o[[i]] ← v ≻ 0.0 ✓ v.sin() * (-v).exp() ✗ v.cos() * v * v
+    }
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn emit_sample(tensor<f32, [10000000]> o, int i) → void {
+    print "S," + "§"(i) + "," + "§"(o[[i]])
+}
+
+fn emit_samples(tensor<f32, [10000000]> o) → void {
+    for exclusive 8 let k {
+        emit_sample(o, k)
+        emit_sample(o, NN - 8 + k)
+    }
+
+    for range 1 ‥ 64 let k {
+        emit_sample(o, k * (NN / 64))
+    }
+
+    for exclusive 64 let k {
+        emit_sample(o, hash32(k + 12345) % NN)
+    }
+}
+
+main {
+    let list<string> argv ← process.argv()
+    let string dir ← argv.get(0) coalesce "."
+    let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
+    let string mode ← argv.get(2) coalesce "glyph"
+    let int i0 ← time.monotonic()
+    let list<b8> raw ← fs.read_bytes(dir + "/where-branch-x.f32")
+    let tensor<f32, [10000000]> x ← raw ↦ tensor<f32, [10000000]> via le
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut tensor<f32, [10000000]> o ← tf32[10000000] {}
+    mut f32 touch ← 0.0
+
+    for exclusive reps let r {
+        let int t0 ← time.monotonic()
+
+        if mode ≡ "lane" {
+            wb_lane(x, mut o)
+        }
+        else {
+            wb_glyph(x, mut o)
+        }
+
+        # one host read inside the timed region, so an asynchronous device launch is complete
+        touch ← o[[0]]
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    print "TOUCH," + "§"(touch)
+    emit_samples(o)
+}

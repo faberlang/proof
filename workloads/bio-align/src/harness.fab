@@ -1,0 +1,95 @@
++++ toml
+locale = "en"
+
++++ faber
+# The timed drivers shared by the entry files (bench_a, bench_b, smoke).
+#
+# Output: `HIT a <score> <qend> <rend>` for (a); `SCORE <k> <score>` per query for (b);
+# `TIME <rep> <seconds>` per repeat. The timed region is the alignment only; the input
+# generation is before it.
+import from "norma:time"
+
+import from "./gen"
+
+import from "./blosum"
+
+import from "./sw"
+
+fn seconds(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# (a): one pair of n x n residues, `reps` timed repeats.
+@ public
+fn run_a(int n, int reps) → void {
+    let list<int> sub ← blosum.blosum62()
+    let gen.Pair p ← gen.workload_a(n)
+    mut sw.Hit hit ← sw.Hit { score = 0, qend = 0, rend = 0 }
+
+    for exclusive reps let r {
+        let int t0 ← time.monotonic()
+        hit ← sw.sw_affine(p.a, 0, n, p.b, n, sub)
+        let int t1 ← time.monotonic()
+        print "TIME §  §"(r, seconds(t0, t1))
+    }
+
+    print "HIT a §  §  §"(hit.score, hit.qend, hit.rend)
+}
+
+# (b): `count` queries of 300 against one reference of 300, `reps` timed repeats.
+@ public
+fn run_b(int count, int reps) → void {
+    let list<int> sub ← blosum.blosum62()
+    let gen.Pair p ← gen.workload_b(count)
+    mut list<int> scores ← empty
+
+    for exclusive reps let r {
+        scores ← empty
+        let int t0 ← time.monotonic()
+
+        for exclusive count let k {
+            let sw.Hit hit ← sw.sw_affine(p.a, k * 300, 300, p.b, 300, sub)
+            scores.append(hit.score)
+        }
+
+        let int t1 ← time.monotonic()
+        print "TIME §  §"(r, seconds(t0, t1))
+    }
+
+    for exclusive count let k {
+        print "SCORE §  §"(k, scores[k])
+    }
+}
+
+# (b) again, with each query as its own 300-element list (built before the timer): the form
+# that does not copy the 3-million-residue flat list on every call (see README, rust target).
+@ public
+fn run_bs(int count, int reps) → void {
+    let list<int> sub ← blosum.blosum62()
+    let gen.Pair p ← gen.workload_b(count)
+    let list<int> flat ← p.a
+    mut list<list<int>> qs ← empty
+
+    for exclusive count let k {
+        qs.append(flat[k * 300 ‥ (k + 1) * 300])
+    }
+
+    mut list<int> scores ← empty
+
+    for exclusive reps let r {
+        scores ← empty
+        let int t0 ← time.monotonic()
+
+        for exclusive count let k {
+            let sw.Hit hit ← sw.sw_affine(qs[k], 0, 300, p.b, 300, sub)
+            scores.append(hit.score)
+        }
+
+        let int t1 ← time.monotonic()
+        print "TIME §  §"(r, seconds(t0, t1))
+    }
+
+    for exclusive count let k {
+        print "SCORE §  §"(k, scores[k])
+    }
+}

@@ -1,0 +1,51 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs" let fs
+import from "./tile_types" let tile_types
+import from "./tiled" let tiled
+import from "./video_wire" let wire
+
+# Repeats the production encode path inside one optimized process so the
+# sampling profiler has enough samples for the small one-window fixture.
+@ cli "qr-static-profile"
+@ operand int repetitions
+@ operand string input
+@ operand string key
+@ operand string output
+main args args {
+    if args.repetitions ≺ 1 or args.repetitions ≻ 32 then panic "profile repetitions must be 1..32"
+
+    let tile_types.Config config ← tile_types.profile()
+    let int capacity ← tiled.capacity(config)
+
+    if capacity ≢ 284 then panic "unexpected tiled capacity"
+
+    let int sample_count ← wire.samples(config)
+    let fs.FileStatus status ← fs.stat(args.input)
+
+    if not fs.is_regular(args.input) or status.is_directory or status.is_symlink then panic "input must be a regular file"
+
+    let list<b8> original ← fs.read_bytes(args.input)
+
+    if original.length() ≢ status.byte_length then panic "input changed during read"
+
+    let list<b8> payload ← wire.manifest(original)
+    let int count ← (payload.length() + capacity - 1) / capacity
+
+    for exclusive args.repetitions let repetition {
+        mut list<b8> raw ← wire.header(config, count)
+
+        for exclusive count let index {
+            let int start ← index * capacity
+            let int end ← start + capacity ≺ payload.length() ✓ start + capacity ✗ payload.length()
+            mut list<b8> chunk ← copy payload[start ‥ end]
+            let tile_types.Block block ← tile_types.Block { session_id = 1, index = index, count = count, payload = chunk }
+            let list<f32> frames ← tiled.encode(config, args.key, block)
+            wire.pack_samples(mut raw, frames, sample_count)
+        }
+
+        fs.write_bytes(args.output, raw)
+    }
+}

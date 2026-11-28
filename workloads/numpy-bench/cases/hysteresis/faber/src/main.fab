@@ -1,0 +1,114 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case hysteresis: an event detector with hysteresis over 10^7 f32 samples.  Off at the
+# start; turns on when x > 0.9, off when x < -0.9; each turn-on is an event whose start index is
+# recorded.  Sequential state machine, so host code (no kernel form).
+#
+#   main <data-dir> <reps>
+#
+# Reads <data-dir>/hysteresis-x.f32 and prints marked lines:
+#   IO,<s>  TIME,<rep>,<s>  C,0,<event count>  SUM,0,<sum of start indices>  ST,<k>,<k-th start index> (sampled k)
+# The extent 10000000 is a literal because the bulk byte decode takes literal extents only
+# (the harness rewrites it for the short runner sanity run).
+import from "norma:fs"
+
+import from "norma:time"
+
+import from "norma:process"
+
+const int NN = 10000000
+
+fn detect(tensor<f32, [10000000]> x, f32 hi, f32 lo) → list<int> {
+    mut list<int> starts ← []
+    mut bool on ← false
+
+    for exclusive NN let i {
+        let f32 xi ← x[[i]]
+
+        if on {
+            if xi ≺ lo {
+                on ← false
+            }
+        }
+        elif xi ≻ hi {
+            on ← true
+            starts.append(i)
+        }
+    }
+
+    return starts
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn emit_start(list<int> st, int k) → void {
+    print "ST," + "§"(k) + "," + "§"(st[k])
+}
+
+fn emit_result(list<int> st) → void {
+    let int c ← st.length()
+    mut int total ← 0
+
+    for from st let s {
+        total ← total + s
+    }
+
+    print "C,0," + "§"(c)
+    print "SUM,0," + "§"(total)
+
+    for exclusive 8 let k {
+        emit_start(st, k)
+        emit_start(st, c - 8 + k)
+    }
+
+    for range 1 ‥ 64 let k {
+        emit_start(st, k * (c / 64))
+    }
+
+    for exclusive 64 let k {
+        emit_start(st, hash32(k + 12345) % c)
+    }
+}
+
+main {
+    let list<string> argv ← process.argv()
+    let string dir ← argv.get(0) coalesce "."
+    let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
+    let int i0 ← time.monotonic()
+    let list<b8> raw ← fs.read_bytes(dir + "/hysteresis-x.f32")
+    let tensor<f32, [10000000]> x ← raw ↦ tensor<f32, [10000000]> via le
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut list<int> starts ← []
+
+    for exclusive reps let r {
+        let int t0 ← time.monotonic()
+        starts ← detect(x, 0.9, -0.9)
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    emit_result(starts)
+}

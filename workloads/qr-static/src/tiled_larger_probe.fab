@@ -1,0 +1,87 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs" let fs
+
+import from "./tile_types" let tile_types
+
+import from "./tiled" let tiled
+
+import from "./video_wire" let wire
+
+fn expected_payload(int capacity) → list<b8> {
+    mut list<b8> payload ← empty
+
+    for exclusive capacity let i {
+        payload.append(((i * 149 + 37) % 256 ↦ u8) ↦ b8)
+    }
+
+    return payload
+}
+
+# Test-only probe: one 200x167, QR-v4, 64-frame, D3/P2 stream at full capacity.
+# The 2-pixel dead-zone borders stay outside every complete tile, so the
+# dead-zone noise fill survives in the emitted buffer. This is a library
+# probe of the existing tiled APIs, not a supported production profile.
+@ cli "tiled-larger-probe"
+@ operand string mode
+@ operand string key
+@ operand string input
+@ operand string output
+main args args {
+    let tile_types.Config config ← tile_types.Config { width = 200, height = 167, qr_version = 4, nframes = 64, data_shards = 3, parity_shards = 2, noise = 0.42, amplitude = 0.22, threshold = 6.0 }
+    let int capacity ← tiled.capacity(config)
+
+    if capacity ≢ 476 then panic "unexpected larger tiled capacity"
+
+    let int side ← 17 + 4 * config.qr_version
+    let int tiles ← config.width / side * (config.height / side)
+    let int groups ← tiles / (config.data_shards + config.parity_shards)
+
+    if side ≢ 33 or tiles ≢ 30 or groups ≢ 6 then panic "unexpected larger tile layout"
+
+    if config.width * config.height - tiles * side * side ≢ 730 then panic "unexpected larger dead-zone border"
+
+    let list<b8> payload ← expected_payload(capacity)
+    let int samples ← wire.samples(config)
+
+    if samples * 4 ≢ 8550400 then panic "unexpected larger sample buffer"
+
+    if args.mode ≡ "encode" {
+        let tile_types.Block block ← tile_types.Block { session_id = 1, index = 2, count = 4, payload = payload }
+        let list<f32> frames ← tiled.encode(config, args.key, block)
+
+        if frames.length() ≢ samples then panic "unexpected larger sample count"
+
+        mut list<b8> raw ← empty
+        wire.pack_samples(mut raw, frames, samples)
+        fs.write_bytes(args.output, raw)
+    }
+    elif args.mode ≡ "decode" {
+        let fs.FileStatus status ← fs.stat(args.input)
+
+        if status.byte_length ≢ samples * 4 then panic "larger probe sample byte count"
+
+        let list<b8> raw ← fs.read_range(args.input, 0, samples * 4)
+        let list<f32> frames ← wire.unpack_samples(raw, samples)
+        let tile_types.Block ∪ none recovered ← tiled.decode(config, args.key, frames)
+
+        if recovered ≡ null then panic "larger tiled decode failed"
+
+        let tile_types.Block block ← recovered
+
+        if block.session_id ≢ 1 or block.index ≢ 2 or block.count ≢ 4 then panic "larger block metadata mismatch"
+
+        if block.payload.length() ≢ capacity then panic "larger payload length mismatch"
+
+        if block.payload ≢ payload then panic "larger payload bytes differ"
+
+        fs.write_bytes(args.output, block.payload)
+    }
+    else {
+        panic "mode must be encode or decode"
+    }
+
+    print "tiled_larger_pass"
+}

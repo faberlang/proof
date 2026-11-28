@@ -1,0 +1,109 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./prng"
+
+# A flat frame-major schedule: balanced chips are shuffled independently per cell.
+@ public
+fn schedule(string key, int width, int height, int nframes) → list<f32> {
+    let int cells ← width * height
+    mut list<f32> result ← empty
+
+    for exclusive cells * nframes let i {
+        result.append(0.0)
+    }
+
+    for exclusive cells let cell {
+        mut list<f32> chips ← empty
+
+        for exclusive nframes let frame {
+            chips.append(frame ≺ nframes / 2 ✓ 1.0 ✗ -1.0)
+        }
+
+        mut list<b64> rng ← prng.seed("qrstatic:temporal:v1:l1:§:cell:§"(key, cell))
+        mut int i ← nframes - 1
+
+        while i ≻ 0 {
+            let u64 raw ← prng.next(mut rng)
+            let u64 modulus ← i + 1
+            let int j ← raw % modulus
+            let f32 old ← chips[i]
+            chips[i] ← chips[j]
+            chips[j] ← old
+            i ← i - 1
+        }
+
+        for exclusive nframes let frame {
+            result[frame * cells + cell] ← chips[frame]
+        }
+    }
+
+    return result
+}
+
+@ public
+fn permutation(string key, int frame_index, int width, int height) → list<int> {
+    let int cells ← width * height
+    mut list<int> result ← empty
+
+    for exclusive cells let i {
+        result.append(i)
+    }
+
+    mut list<b64> rng ← prng.seed("qrstatic:temporal:v1:spatial:§:frame:§"(key, frame_index))
+    mut int i ← cells - 1
+
+    while i ≻ 0 {
+        let u64 raw ← prng.next(mut rng)
+        let u64 modulus ← i + 1
+        let int j ← raw % modulus
+        let int old ← result[i]
+        result[i] ← result[j]
+        result[j] ← old
+        i ← i - 1
+    }
+
+    return result
+}
+
+@ public
+fn encode(list<int> qr, int qr_size, string key, int width, int height, int nframes, f32 noise, f32 amplitude) → list<f32> {
+    let int cells ← width * height
+    let int row_offset ← (height - qr_size) / 2
+    let int col_offset ← (width - qr_size) / 2
+    mut list<f32> signal ← empty
+
+    for exclusive cells let i {
+        signal.append(0.0)
+    }
+
+    for exclusive qr_size let row {
+        for exclusive qr_size let col {
+            signal[(row + row_offset) * width + col + col_offset] ← qr[row * qr_size + col] ≡ 0 ✓ 1.0 ✗ -1.0
+        }
+    }
+
+    let list<f32> chips ← schedule(key, width, height, nframes)
+    mut list<f32> result ← empty
+
+    for exclusive nframes let frame {
+        mut list<b64> rng ← prng.seed("qrstatic:temporal:v1:noise:§:frame:§"(key, frame))
+
+        for exclusive cells let i {
+            result.append(prng.range(mut rng, -noise, noise))
+        }
+
+        let list<int> perm ← permutation(key, frame, width, height)
+
+        for exclusive cells let logical {
+            let int physical ← frame * cells + perm[logical]
+            # Rust evaluates left-associative f32 products with these stores.
+            let f32 scaled ← amplitude * signal[logical]
+            let f32 value ← scaled * chips[frame * cells + logical]
+            result[physical] ← result[physical] + value
+        }
+    }
+
+    return result
+}

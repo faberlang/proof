@@ -1,0 +1,131 @@
++++ toml
+locale = "en"
+
++++ faber
+# Integer inverse DCT, bit for bit libjpeg's jpeg_idct_islow (jidctint.c).
+# All arithmetic is exact `int` math; every descale is `(x + half) ⇒ n`, a flooring
+# shift, and `<<` is a multiply. The only width limit is the store into a saturating
+# byte plane, which is libjpeg's range limiter (equal to it for valid streams).
+
+import from "./util"
+
+const int CONST_BITS = 13
+
+const int PASS1_BITS = 2
+# Rounding halves for the three descales (2^10, 2^4, 2^17).
+const int HALF_PASS1 = 1024
+
+const int HALF_DC = 16
+
+const int HALF_PASS2 = 131072
+
+const int FIX_0_298631336 = 2446
+
+const int FIX_0_390180644 = 3196
+
+const int FIX_0_541196100 = 4433
+
+const int FIX_0_765366865 = 6270
+
+const int FIX_0_899976223 = 7373
+
+const int FIX_1_175875602 = 9633
+
+const int FIX_1_501321110 = 12299
+
+const int FIX_1_847759065 = 15137
+
+const int FIX_1_961570560 = 16069
+
+const int FIX_2_053119869 = 16819
+
+const int FIX_2_562915447 = 20995
+
+const int FIX_3_072711026 = 25172
+
+# One 8-point pass over src[off], src[off + step], ... returned as eight values
+# scaled by 2^13. (A fresh list, not a `mut` out parameter: the Rust backend cannot
+# read an element of a bare `mut list` parameter, GAPS.md G01.)
+fn idct_1d(list<int> src, int off, int step) → list<int> {
+    let int i0 ← src[off]
+    let int i1 ← src[off + step]
+    let int i2 ← src[off + 2 * step]
+    let int i3 ← src[off + 3 * step]
+    let int i4 ← src[off + 4 * step]
+    let int i5 ← src[off + 5 * step]
+    let int i6 ← src[off + 6 * step]
+    let int i7 ← src[off + 7 * step]
+    # even part
+    let int z1 ← (i2 + i6) * FIX_0_541196100
+    let int t2 ← z1 + i6 * (0 - FIX_1_847759065)
+    let int t3 ← z1 + i2 * FIX_0_765366865
+    let int e0 ← i0 + i4 ⇐ CONST_BITS
+    let int e1 ← i0 - i4 ⇐ CONST_BITS
+    let int t10 ← e0 + t3
+    let int t13 ← e0 - t3
+    let int t11 ← e1 + t2
+    let int t12 ← e1 - t2
+    # odd part: a0..a3 are i7, i5, i3, i1
+    let int p1 ← i7 + i1
+    let int p2 ← i5 + i3
+    let int p3 ← i7 + i3
+    let int p4 ← i5 + i1
+    let int p5 ← (p3 + p4) * FIX_1_175875602
+    let int m0 ← i7 * FIX_0_298631336
+    let int m1 ← i5 * FIX_2_053119869
+    let int m2 ← i3 * FIX_3_072711026
+    let int m3 ← i1 * FIX_1_501321110
+    let int q1 ← p1 * (0 - FIX_0_899976223)
+    let int q2 ← p2 * (0 - FIX_2_562915447)
+    let int q3 ← p3 * (0 - FIX_1_961570560) + p5
+    let int q4 ← p4 * (0 - FIX_0_390180644) + p5
+    let int o0 ← m0 + q1 + q3
+    let int o1 ← m1 + q2 + q4
+    let int o2 ← m2 + q2 + q3
+    let int o3 ← m3 + q1 + q4
+    return [t10 + o3, t11 + o2, t12 + o1, t13 + o0, t13 - o0, t12 - o1, t11 - o2, t10 - o3]
+}
+
+# The dequantized block `blk` (64 ints, natural order) to eight rows of the byte
+# plane (row stride `pw`) at block column bx, block row by.
+@ public
+fn idct_block(list<int> blk, mut list<saturating<u8>> plane, int pw, int bx, int by) → void {
+    mut list<int> ws ← util.zeros_int(64)
+
+    for exclusive 8 let c {
+        if blk[c + 8] ∨ blk[c + 16] ∨ blk[c + 24] ∨ blk[c + 32] ∨ blk[c + 40] ∨ blk[c + 48] ∨ blk[c + 56] ≡ 0 {
+            let int dc ← blk[c] ⇐ PASS1_BITS
+
+            for exclusive 8 let r {
+                ws[c + 8 * r] ← dc
+            }
+        }
+        else {
+            let list<int> col ← idct_1d(blk, c, 8)
+
+            for exclusive 8 let r {
+                ws[c + 8 * r] ← col[r] + HALF_PASS1 ⇒ CONST_BITS - PASS1_BITS
+            }
+        }
+    }
+
+    for exclusive 8 let r {
+        let int base ← 8 * r
+        let int at ← (by * 8 + r) * pw + bx * 8
+
+        if ws[base + 1] ∨ ws[base + 2] ∨ ws[base + 3] ∨ ws[base + 4] ∨ ws[base + 5] ∨ ws[base + 6] ∨ ws[base + 7] ≡ 0 {
+            let int v ← (ws[base] + HALF_DC ⇒ PASS1_BITS + 3) + 128
+
+            for exclusive 8 let k {
+                plane[at + k] ↤ v
+            }
+        }
+        else {
+            let list<int> row ← idct_1d(ws, base, 1)
+
+            for exclusive 8 let k {
+                plane[at + k] ↤ (row[k] + HALF_PASS2 ⇒ CONST_BITS + PASS1_BITS + 3) + 128
+            }
+        }
+    }
+}

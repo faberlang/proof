@@ -1,0 +1,89 @@
++++ toml
+locale = "en"
+
++++ faber
+# Seeded synthetic inputs, shared bit for bit with common.py. A 31-bit LCG; a
+# residue is bits 16..30 of the state modulo 20 (index into ARNDCQEGHILKMFPSTWYV).
+const int LCG_A = 1103515245
+
+const int LCG_C = 12345
+
+const int LCG_M = 2147483648
+
+@ public
+fn lcg(int s) → int {
+    return (s * LCG_A + LCG_C) % LCG_M
+}
+
+@ public
+fn residue(int s) → int {
+    return s / 65536 % 20
+}
+
+@ public
+fn random_seq(int seed, int n) → list<int> {
+    mut int s ← seed
+    mut list<int> out ← empty
+
+    for exclusive n let k {
+        s ← lcg(s)
+        out.append(residue(s))
+    }
+
+    return out
+}
+
+@ public
+class Pair {
+    let list<int> a
+    let list<int> b
+}
+
+# Workload (a): two random sequences of length n; a segment of a, n / 25 residues (400 at
+# n = 10000), taken at n * 3 / 10 is planted in b (at n * 6 / 10) with every 10th residue replaced, so the
+# best local alignment is unique.
+@ public
+fn workload_a(int n) → Pair {
+    let list<int> a ← random_seq(1, n)
+    mut list<int> b ← random_seq(2, n)
+    mut int s ← 7
+    let int from ← n * 3 / 10
+    let int to ← n * 6 / 10
+
+    for exclusive n / 25 let k {
+        s ← lcg(s)
+        b[to + k] ← k % 10 ≡ 9 ✓ residue(s) ✗ a[from + k]
+    }
+
+    return Pair { a = a, b = b }
+}
+
+# Workload (b): one reference of 300 and `count` queries of 300 as one flat list. Even
+# queries copy the reference with 25% of the positions replaced; odd queries are random.
+@ public
+fn workload_b(int count) → Pair {
+    let list<int> rfs ← random_seq(3, 300)
+    mut list<int> q ← empty
+    mut int s ← 4
+
+    for exclusive count let k {
+        for exclusive 300 let j {
+            s ← lcg(s)
+            let int r ← residue(s)
+            s ← lcg(s)
+            let int u ← s / 65536 % 100
+
+            if k % 2 ≡ 0 and u ≺ 25 {
+                q.append(r)
+            }
+            elif k % 2 ≡ 0 {
+                q.append(rfs[j])
+            }
+            else {
+                q.append(r)
+            }
+        }
+    }
+
+    return Pair { a = q, b = rfs }
+}

@@ -1,0 +1,97 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case big-add: o = a + b over 10^8 f32.
+#
+#   main <data-dir> <reps>
+#
+# Reads <data-dir>/big-add-a.f32 and big-add-b.f32 (raw little-endian f32), adds them `reps`
+# times, and prints marked lines:
+#   IO,<seconds>              read and decode of both inputs
+#   TIME,<rep>,<seconds>      the add alone, one line per repeat
+#   S,<index>,<value>         sampled outputs of the last repeat (indices from nbsample)
+# The extent 100000000 is a literal because the bulk byte decode takes literal extents only
+# (the harness rewrites it for the short runner sanity run).
+import from "norma:fs"
+
+import from "norma:time"
+
+import from "norma:process"
+
+const int NN = 100000000
+
+@ public
+kernel add(tensor<f32, [100000000]> a, tensor<f32, [100000000]> b, mut tensor<f32, [100000000]> o) → void {
+    o ⇇ a + b
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+# The sample index set of nbcommon.sample_indices: 0..7, n-8..n-1, k*(n/64) for k in 1..63,
+# and 64 hashed positions hash32(k + 12345) % n.
+fn emit_sample(tensor<f32, [100000000]> o, int i) → void {
+    print "S," + "§"(i) + "," + "§"(o[[i]])
+}
+
+fn emit_samples(tensor<f32, [100000000]> o) → void {
+    for exclusive 8 let k {
+        emit_sample(o, k)
+        emit_sample(o, NN - 8 + k)
+    }
+
+    for range 1 ‥ 64 let k {
+        emit_sample(o, k * (NN / 64))
+    }
+
+    for exclusive 64 let k {
+        emit_sample(o, hash32(k + 12345) % NN)
+    }
+}
+
+main {
+    let list<string> argv ← process.argv()
+    let string dir ← argv.get(0) coalesce "."
+    let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
+    let int i0 ← time.monotonic()
+    let list<b8> raw_a ← fs.read_bytes(dir + "/big-add-a.f32")
+    let list<b8> raw_b ← fs.read_bytes(dir + "/big-add-b.f32")
+    let tensor<f32, [100000000]> a ← raw_a ↦ tensor<f32, [100000000]> via le
+    let tensor<f32, [100000000]> b ← raw_b ↦ tensor<f32, [100000000]> via le
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut tensor<f32, [100000000]> o ← tf32[100000000] {}
+    mut f32 touch ← 0.0
+
+    for exclusive reps let r {
+        let int t0 ← time.monotonic()
+        add(a, b, mut o)
+        # one host read inside the timed region, so an asynchronous device launch is complete
+        touch ← o[[0]]
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    print "TOUCH," + "§"(touch)
+    emit_samples(o)
+}

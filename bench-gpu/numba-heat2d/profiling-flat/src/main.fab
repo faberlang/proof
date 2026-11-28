@@ -1,0 +1,141 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+fn initialize(int rows, int cols, mut list<i32> a, mut list<i32> b) → void {
+    for exclusive rows let r {
+        for exclusive cols let c {
+            if r ≡ 0 or c ≡ 0 or r ≡ rows - 1 or c ≡ cols - 1 {
+                a.append(0 ↦ i32)
+            }
+            else {
+                let i32 value ← (17 * r + 31 * c + 7 * r * c + 19) % 256
+                a.append(value)
+            }
+
+            b.append(0 ↦ i32)
+        }
+    }
+}
+
+fn advance_sum(int rows, int cols, list<i32> source, mut list<i32> destination) → int {
+    mut int total ← 0
+
+    for range 1 ‥ rows - 1 let r {
+        for range 1 ‥ cols - 1 let c {
+            let int index ← r * cols + c
+            let i64 neighbors ← source[index - cols] + source[index + cols] + source[index - 1] + source[index + 1]
+            let i32 value ← neighbors ⇒ 2
+            destination[index] ← value
+            total ← total + (value ↦ int)
+        }
+    }
+
+    return total
+}
+
+main args argv {
+    if argv.length() ≢ 4 {
+        panic "expected rows cols steps repeats"
+    }
+
+    let int rows ← argv[0] ↦ int ⊥ 0
+    let int cols ← argv[1] ↦ int ⊥ 0
+    let int steps ← argv[2] ↦ int ⊥ (-1)
+    let int repeats ← argv[3] ↦ int ⊥ 0
+
+    if rows ≺ 3 {
+        panic "rows must be at least 3"
+    }
+
+    if cols ≺ 3 {
+        panic "cols must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if repeats ≺ 1 {
+        panic "repeats must be positive"
+    }
+
+    if repeats ≻ 1000 {
+        panic "repeats must be at most 1000"
+    }
+
+    mut int init_ns ← 0
+    mut int advance_sum_ns ← 0
+    mut int materialize_ns ← 0
+    mut int checksum ← 0
+    mut int repeat ← 0
+    mut list<int> final_output ← []
+
+    while repeat ≺ repeats {
+        let int init_started ← time.monotonic()
+        mut list<i32> a ← empty
+        mut list<i32> b ← empty
+        initialize(rows, cols, mut a, mut b)
+        init_ns ← init_ns + time.monotonic() - init_started
+
+        mut list<int> step_sums ← []
+        mut int step ← 0
+        let int advance_started ← time.monotonic()
+
+        while step ≺ steps {
+            if step % 2 ≡ 0 {
+                step_sums.append(advance_sum(rows, cols, a, mut b))
+            }
+            else {
+                step_sums.append(advance_sum(rows, cols, b, mut a))
+            }
+
+            step ← step + 1
+        }
+
+        advance_sum_ns ← advance_sum_ns + time.monotonic() - advance_started
+
+        let int materialize_started ← time.monotonic()
+        mut list<int> output ← []
+
+        for from step_sums let total {
+            output.append(total)
+        }
+
+        if steps % 2 ≡ 0 {
+            for exclusive rows * cols let index {
+                output.append(a[index] ↦ int)
+            }
+        }
+        else {
+            for exclusive rows * cols let index {
+                output.append(b[index] ↦ int)
+            }
+        }
+
+        materialize_ns ← materialize_ns + time.monotonic() - materialize_started
+
+        for from output let value {
+            checksum ← checksum + value
+        }
+
+        if repeat ≡ repeats - 1 {
+            final_output ← output
+        }
+
+        repeat ← repeat + 1
+    }
+
+    print "PROFILE_PHASE_NS init fused_advance_sum reduction materialize checksum"
+    print init_ns
+    print advance_sum_ns
+    print 0
+    print materialize_ns
+    print checksum
+
+    for from final_output let value {
+        print value
+    }
+}

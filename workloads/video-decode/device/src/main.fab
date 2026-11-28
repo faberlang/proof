@@ -1,0 +1,107 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs" let fs
+import from "./jpeg" let jpeg
+import from "./device" let device
+import from "./idct_device" let idct_device
+
+main args args {
+    if args.length() ≢ 2 {
+        panic "usage: jpeg-device IMAGE.jpg OUT.pnm"
+    }
+
+    let list<b8> data ← fs.read_bytes(args[0])
+    mut list<int> meta ← empty
+    mut list<int> coefs ← empty
+    let list<saturating<u8>> unused ← jpeg.decode_core(data, true, mut meta, mut coefs)
+
+    if unused.length() ≢ 0 then panic "coefficient mode unexpectedly rendered pixels"
+
+    let int width ← meta[0]
+    let int height ← meta[1]
+    let int ncomp ← meta[2]
+    let int hmax ← meta[3]
+    let int vmax ← meta[4]
+    let int mode ← meta[5]
+    let int groups ← 6
+    let int off0 ← 0
+    let int h0 ← meta[groups]
+    let int v0 ← meta[groups + 1]
+    let int bw0 ← meta[groups + 2]
+    let int bh0 ← meta[groups + 3]
+    mut int off1 ← 0
+    mut int h1 ← 1
+    mut int v1 ← 1
+    mut int bw1 ← 1
+    mut int bh1 ← 1
+    mut int off2 ← 0
+    mut int h2 ← 1
+    mut int v2 ← 1
+    mut int bw2 ← 1
+    mut int bh2 ← 1
+
+    if ncomp ≡ 3 {
+        off1 ← bw0 * bh0 * 64
+        h1 ← meta[groups + 4]
+        v1 ← meta[groups + 5]
+        bw1 ← meta[groups + 6]
+        bh1 ← meta[groups + 7]
+        off2 ← off1 + bw1 * bh1 * 64
+        h2 ← meta[groups + 8]
+        v2 ← meta[groups + 9]
+        bw2 ← meta[groups + 10]
+        bh2 ← meta[groups + 11]
+    }
+
+    let size NCOEF ← coefs.length()
+    let size NPIX ← width * height * ncomp
+    mut list<i32> coefs32 ← empty
+
+    for exclusive NCOEF let i {
+        coefs32.append(coefs[i] ↦ i32)
+    }
+
+    let tensor<i32, [NCOEF]> input ← coefs32 ↦ tensor<i32, [NCOEF]>
+    mut tensor<i64, [NCOEF]> cols ← ti64[NCOEF] {}
+    mut tensor<i32, [NCOEF]> transformed ← ti32[NCOEF] {}
+    idct_device.idct_cols(input, mut cols)
+    idct_device.idct_rows(cols, mut transformed)
+
+    let tensor<i32, [NPIX]> domain ← ti32[NPIX] {}
+    mut tensor<i32, [NPIX]> output ← ti32[NPIX] {}
+    let i32 fw ← width
+    let i32 nc ← ncomp
+    let i32 hm ← hmax
+    let i32 vm ← vmax
+    let i32 md ← mode
+    let i32 a0 ← off0
+    let i32 ah0 ← h0
+    let i32 av0 ← v0
+    let i32 ab0 ← bw0
+    let i32 a1 ← off1
+    let i32 ah1 ← h1
+    let i32 av1 ← v1
+    let i32 ab1 ← bw1
+    let i32 a2 ← off2
+    let i32 ah2 ← h2
+    let i32 av2 ← v2
+    let i32 ab2 ← bw2
+    device.color_convert(transformed, domain, mut output, fw, nc, hm, vm, md,
+        a0, ah0, av0, ab0, a1, ah1, av1, ab1, a2, ah2, av2, ab2)
+
+    let list<i32> samples ← output.flatten()
+    let list<int> header ← jpeg.header(ncomp, width, height)
+    mut list<b8> pnm ← empty
+
+    for exclusive header.length() let i {
+        pnm.append((header[i] ↦ u8 ⊥ 0) ↦ b8)
+    }
+
+    for exclusive samples.length() let i {
+        pnm.append((samples[i] ↦ u8 ⊥ 0) ↦ b8)
+    }
+
+    fs.write_bytes(args[1], pnm)
+}

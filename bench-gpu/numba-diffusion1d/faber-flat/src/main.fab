@@ -1,0 +1,128 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+# Diffusion1d, flat-list variant (scenario: numba-diffusion1d).
+#
+# Same recurrence, inputs, outputs and timing boundary as the primary
+# `../faber/` package (see its header for the contract), expressed in the
+# numba-heat2d flat-list champion shape: two flat `list<i32>` ping-pong
+# buffers, fused update/sum in one pass per step, boundary cells written
+# zero every step, no tensor machinery on the hot path. The neighbor sum of
+# two cells in [0, 255] is at most 510, so i32 never overflows and the floor
+# division by two is exact; the per-step total accumulates in i64.
+#
+# This variant exists to answer the scenario's question — whether heat2d's
+# flat-host lessons generalize to one dimension — against the primary's
+# shift-view lane shape. Both are measured; neither is quoted from the MIR
+# runner (correctness oracle only, A2).
+fn solve(int cells, int steps, mut list<i64> output) → void {
+    mut list<i32> a ← []
+    mut list<i32> b ← []
+
+    for exclusive cells let i {
+        a.append(0)
+        b.append(0)
+    }
+
+    for range 1 ‥ cells - 1 let i {
+        a[i] ← (31 * i + 7 * i * i + 19) % 256
+    }
+
+    mut int step ← 0
+
+    while step ≺ steps {
+        mut i64 total ← 0
+
+        if step % 2 ≡ 0 {
+            for range 1 ‥ cells - 1 let i {
+                let i32 value ← (a[i - 1] + a[i + 1]) / 2
+                b[i] ← value
+                total ← total + (value ↦ i64)
+            }
+
+            b[0] ← 0
+            b[cells - 1] ← 0
+        }
+        else {
+            for range 1 ‥ cells - 1 let i {
+                let i32 value ← (b[i - 1] + b[i + 1]) / 2
+                a[i] ← value
+                total ← total + (value ↦ i64)
+            }
+
+            a[0] ← 0
+            a[cells - 1] ← 0
+        }
+
+        output.append(total)
+        step ← step + 1
+    }
+
+    mut list<i32> final ← a
+
+    if steps % 2 ≡ 1 {
+        final ← b
+    }
+
+    for exclusive cells let i {
+        output.append(final[i] ↦ i64)
+    }
+}
+
+main args argv {
+    if argv.length() ≺ 2 {
+        panic "expected cells steps [samples]"
+    }
+
+    if argv.length() ≻ 3 {
+        panic "too many arguments"
+    }
+
+    let int cells ← argv[0] ↦ int ⊥ 0
+    let int steps ← argv[1] ↦ int ⊥ (-1)
+    let int samples ← argv.get(2) coalesce "0" ↦ int ⊥ (-1)
+
+    if cells ≺ 3 {
+        panic "cells must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    if samples ≡ 0 {
+        mut list<i64> output ← []
+        solve(cells, steps, mut output)
+
+        for from output let value {
+            print value
+        }
+    }
+    else {
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            mut list<i64> output ← []
+            solve(cells, steps, mut output)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+
+            for from output let value {
+                print value
+            }
+        }
+    }
+}

@@ -1,0 +1,97 @@
++++ toml
+locale = "en"
+
++++ faber
+# Molecular-dynamics trajectory analysis on the device.
+#
+#   faber run --device metal src/device.fab -- <data-dir> <reps>
+#
+# Same output protocol as host.fab. Timed region: the kernel launch plus the readback of one
+# element (the launch is complete once a result is read), as in the drone bench; the first
+# repeat carries the one-time costs of the process (kernel compile, first launch).
+import from "norma:time"
+
+import from "norma:fs"
+
+import from "norma:process"
+
+import from "./kernels"
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+main {
+    let list<string> av ← process.argv()
+    let string data ← av[0]
+    let int reps_arg ← av[1] ↦ int ⊥ 1
+    let int t0 ← time.monotonic()
+    let list<b8> raw ← fs.read_bytes(data + "/traj.f32")
+    let tensor<f32, [2000, 5000, 3]> x ← raw ↦ tensor<f32, [2000, 5000, 3]> via le
+    let int t1 ← time.monotonic()
+    print "time,load,0," + secs(t0, t1)
+
+    # Setup (outside the timed regions): the centred reference frame in f32 and G1.
+    mut tensor<f32, [5000, 3]> ref ← tf32[5000, 3] {}
+    mut float cx ← 0.0
+    mut float cy ← 0.0
+    mut float cz ← 0.0
+
+    for exclusive 5000 let i {
+        cx ← cx + (x[[0, i, 0]] ↦ float)
+        cy ← cy + (x[[0, i, 1]] ↦ float)
+        cz ← cz + (x[[0, i, 2]] ↦ float)
+    }
+
+    cx ← cx / 5000.0
+    cy ← cy / 5000.0
+    cz ← cz / 5000.0
+    mut float g1 ← 0.0
+
+    for exclusive 5000 let i {
+        let float a ← (x[[0, i, 0]] ↦ float) - cx
+        let float b ← (x[[0, i, 1]] ↦ float) - cy
+        let float c ← (x[[0, i, 2]] ↦ float) - cz
+        ref[[i, 0]] ← a ↦ f32
+        ref[[i, 1]] ← b ↦ f32
+        ref[[i, 2]] ← c ↦ f32
+        g1 ← g1 + a * a + b * b + c * c
+    }
+
+    mut tensor<f32, [2]> gn ← tf32[2] {}
+    gn[[0]] ← g1 ↦ f32
+    gn[[1]] ← 5000.0 ↦ f32
+    mut tensor<i32, [2000]> frames ← ti32[2000] {}
+    mut tensor<i32, [500, 500]> grid ← ti32[500, 500] {}
+    mut tensor<f32, [2000]> rmsd ← tf32[2000] {}
+    mut tensor<f32, [2000]> rg ← tf32[2000] {}
+    mut tensor<f32, [500, 500]> counts ← tf32[500, 500] {}
+    let int reps ← reps_arg ≺ 1 ✓ 1 ✗ reps_arg
+
+    for exclusive reps let r {
+        let int a0 ← time.monotonic()
+        kernels.rmsd_lanes(frames, x, ref, gn, mut rmsd)
+        let f32 chk0 ← rmsd[[0]]
+        let int a1 ← time.monotonic()
+        kernels.rg_lanes(frames, x, gn, mut rg)
+        let f32 chk1 ← rg[[0]]
+        let int a2 ← time.monotonic()
+        kernels.contacts_lanes(grid, x, mut counts)
+        let f32 chk2 ← counts[[0, 1]]
+        let int a3 ← time.monotonic()
+        print "time,rmsd,§,"(r) + secs(a0, a1)
+        print "time,rg,§,"(r) + secs(a1, a2)
+        print "time,contacts,§,"(r) + secs(a2, a3)
+    }
+
+    for exclusive 2000 let t {
+        print "rmsd,§,§"(t, rmsd[[t]])
+        print "rg,§,§"(t, rg[[t]])
+    }
+
+    for exclusive 500 let i {
+        for range i + 1 ‥ 500 let j {
+            print "contact,§,§,§"(i, j, counts[[i, j]] ↦ int via trunc)
+        }
+    }
+}

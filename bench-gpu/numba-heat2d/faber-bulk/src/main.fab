@@ -1,0 +1,131 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+fn initialize(int rows, int cols, mut list<i32> a, mut list<i32> b) → void {
+    for exclusive rows let r {
+        for exclusive cols let c {
+            if r ≡ 0 or c ≡ 0 or r ≡ rows - 1 or c ≡ cols - 1 {
+                a.append(0 ↦ i32)
+            }
+            else {
+                let i32 value ← (17 * r + 31 * c + 7 * r * c + 19) % 256
+                a.append(value)
+            }
+
+            b.append(0 ↦ i32)
+        }
+    }
+}
+
+fn advance(int rows, int cols, list<i32> source, mut list<i32> destination) → int {
+    mut int total ← 0
+
+    for range 1 ‥ rows - 1 let r {
+        for range 1 ‥ cols - 1 let c {
+            let int index ← r * cols + c
+            let i64 neighbors ← source[index - cols] + source[index + cols] + source[index - 1] + source[index + 1]
+            let i32 value ← neighbors ⇒ 2
+            destination[index] ← value
+            total ← total + (value ↦ int)
+        }
+    }
+
+    return total
+}
+
+fn advance_steps(int rows, int cols, int steps, mut list<i32> a, mut list<i32> b, mut list<int> output) → void {
+    mut int step ← 0
+
+    while step ≺ steps {
+        if step % 2 ≡ 0 {
+            output.append(advance(rows, cols, a, mut b))
+        }
+        else {
+            output.append(advance(rows, cols, b, mut a))
+        }
+
+        step ← step + 1
+    }
+}
+
+fn append_field(list<i32> field, mut list<int> output) → void {
+    let list<int> widened ← field ↦ list<int>
+    output.extend(widened)
+}
+
+fn solve(int rows, int cols, int steps, mut list<int> output) → void {
+    mut list<i32> a ← empty
+    mut list<i32> b ← empty
+    initialize(rows, cols, mut a, mut b)
+    advance_steps(rows, cols, steps, mut a, mut b, mut output)
+
+    if steps % 2 ≡ 0 {
+        append_field(a, mut output)
+    }
+    else {
+        append_field(b, mut output)
+    }
+}
+
+main args argv {
+    if argv.length() ≺ 3 {
+        panic "expected rows cols steps [samples]"
+    }
+
+    if argv.length() ≻ 4 {
+        panic "too many arguments"
+    }
+
+    let int rows ← argv[0] ↦ int ⊥ 0
+    let int cols ← argv[1] ↦ int ⊥ 0
+    let int steps ← argv[2] ↦ int ⊥ (-1)
+    let int samples ← argv.get(3) coalesce "0" ↦ int ⊥ (-1)
+
+    if rows ≺ 3 {
+        panic "rows must be at least 3"
+    }
+
+    if cols ≺ 3 {
+        panic "cols must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    if samples ≡ 0 {
+        mut list<int> output ← []
+        solve(rows, cols, steps, mut output)
+
+        for from output let value {
+            print value
+        }
+    }
+    else {
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            mut list<int> output ← []
+            solve(rows, cols, steps, mut output)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+
+            for from output let value {
+                print value
+            }
+        }
+    }
+}

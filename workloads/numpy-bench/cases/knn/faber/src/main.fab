@@ -1,0 +1,209 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case knn: brute-force k = 8 nearest neighbours (squared distance, f32 sum over the 16
+# coordinates in order, the point itself excluded) of each of 20000 points in 16 dimensions.  A lane per
+# query scans all points and keeps its eight best in registers (an insertion cascade).
+#
+#   main <data-dir> <reps>
+#
+# Reads <data-dir>/knn-p.f32 (20000 x 16, row-major) and prints:
+#   IO,<s>  TIME,<rep>,<s>  Q,<q * 8 + t>,<t-th neighbour of query q>   (for q % 97 == 0 and the last query)
+# The extent 20000 is a literal (bulk byte decode); the harness rewrites it for the sanity run.
+import from "norma:fs"
+
+import from "norma:time"
+
+import from "norma:process"
+
+const int NQ = 20000
+
+@ public
+kernel knn(tensor<f32, [20000, 16]> p, tensor<f32, [20000]> dom, mut tensor<f32, [20000]> o0, mut tensor<f32, [20000]> o1, mut tensor<f32, [20000]> o2, mut tensor<f32, [20000]> o3, mut tensor<f32, [20000]> o4, mut tensor<f32, [20000]> o5, mut tensor<f32, [20000]> o6, mut tensor<f32, [20000]> o7) → void {
+    for from dom at [q] thread lane let z {
+        mut f32 b0 ← 1.0e30
+        mut f32 b1 ← 1.0e30
+        mut f32 b2 ← 1.0e30
+        mut f32 b3 ← 1.0e30
+        mut f32 b4 ← 1.0e30
+        mut f32 b5 ← 1.0e30
+        mut f32 b6 ← 1.0e30
+        mut f32 b7 ← 1.0e30
+        mut f32 i0 ← 0.0
+        mut f32 i1 ← 0.0
+        mut f32 i2 ← 0.0
+        mut f32 i3 ← 0.0
+        mut f32 i4 ← 0.0
+        mut f32 i5 ← 0.0
+        mut f32 i6 ← 0.0
+        mut f32 i7 ← 0.0
+
+        for exclusive 20000 let j {
+            if j ≇ q {
+                mut f32 s ← 0.0
+
+                for exclusive 16 let c {
+                    let f32 t ← p[[j, c]] - p[[q, c]]
+                    s ← s + t * t
+                }
+
+                if s ≺ b7 {
+                    mut f32 cd ← s
+                    mut f32 ci ← j ↦ f32
+
+                    if cd ≺ b0 {
+                        let f32 td ← b0
+                        let f32 ti ← i0
+                        b0 ← cd
+                        i0 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b1 {
+                        let f32 td ← b1
+                        let f32 ti ← i1
+                        b1 ← cd
+                        i1 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b2 {
+                        let f32 td ← b2
+                        let f32 ti ← i2
+                        b2 ← cd
+                        i2 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b3 {
+                        let f32 td ← b3
+                        let f32 ti ← i3
+                        b3 ← cd
+                        i3 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b4 {
+                        let f32 td ← b4
+                        let f32 ti ← i4
+                        b4 ← cd
+                        i4 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b5 {
+                        let f32 td ← b5
+                        let f32 ti ← i5
+                        b5 ← cd
+                        i5 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b6 {
+                        let f32 td ← b6
+                        let f32 ti ← i6
+                        b6 ← cd
+                        i6 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b7 {
+                        let f32 td ← b7
+                        let f32 ti ← i7
+                        b7 ← cd
+                        i7 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+                }
+            }
+        }
+
+        o0[[q]] ← i0
+        o1[[q]] ← i1
+        o2[[q]] ← i2
+        o3[[q]] ← i3
+        o4[[q]] ← i4
+        o5[[q]] ← i5
+        o6[[q]] ← i6
+        o7[[q]] ← i7
+    }
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn emit_row(tensor<f32, [20000]> o0, tensor<f32, [20000]> o1, tensor<f32, [20000]> o2, tensor<f32, [20000]> o3, tensor<f32, [20000]> o4, tensor<f32, [20000]> o5, tensor<f32, [20000]> o6, tensor<f32, [20000]> o7, int q) → void {
+    print "Q," + "§"(q * 8 + 0) + "," + "§"(o0[[q]])
+    print "Q," + "§"(q * 8 + 1) + "," + "§"(o1[[q]])
+    print "Q," + "§"(q * 8 + 2) + "," + "§"(o2[[q]])
+    print "Q," + "§"(q * 8 + 3) + "," + "§"(o3[[q]])
+    print "Q," + "§"(q * 8 + 4) + "," + "§"(o4[[q]])
+    print "Q," + "§"(q * 8 + 5) + "," + "§"(o5[[q]])
+    print "Q," + "§"(q * 8 + 6) + "," + "§"(o6[[q]])
+    print "Q," + "§"(q * 8 + 7) + "," + "§"(o7[[q]])
+}
+
+main {
+    let list<string> argv ← process.argv()
+    let string dir ← argv.get(0) coalesce "."
+    let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
+    let int i0 ← time.monotonic()
+    let list<b8> raw ← fs.read_bytes(dir + "/knn-p.f32")
+    let tensor<f32, [20000, 16]> p ← raw ↦ tensor<f32, [20000, 16]> via le
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    let tensor<f32, [20000]> dom ← tf32[20000] {}
+    mut tensor<f32, [20000]> o0 ← tf32[20000] {}
+    mut tensor<f32, [20000]> o1 ← tf32[20000] {}
+    mut tensor<f32, [20000]> o2 ← tf32[20000] {}
+    mut tensor<f32, [20000]> o3 ← tf32[20000] {}
+    mut tensor<f32, [20000]> o4 ← tf32[20000] {}
+    mut tensor<f32, [20000]> o5 ← tf32[20000] {}
+    mut tensor<f32, [20000]> o6 ← tf32[20000] {}
+    mut tensor<f32, [20000]> o7 ← tf32[20000] {}
+    mut f32 touch ← 0.0
+
+    for exclusive reps let r {
+        let int t0 ← time.monotonic()
+        knn(p, dom, mut o0, mut o1, mut o2, mut o3, mut o4, mut o5, mut o6, mut o7)
+        touch ← o0[[0]]
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    print "TOUCH," + "§"(touch)
+
+    for exclusive NQ let q {
+        if q % 97 ≡ 0 or q ≡ NQ - 1 {
+            emit_row(o0, o1, o2, o3, o4, o5, o6, o7, q)
+        }
+    }
+}

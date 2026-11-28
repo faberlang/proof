@@ -1,0 +1,74 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:value"
+
+import from "norma:process"
+
+fn execute(int session, string sql, list<value> parameters) → value ⇥ value {
+    let list<value> request ← [session ↦ value, sql ↦ value, parameters ↦ value]
+    return call 'db:execute' (request) ↦ value
+}
+
+fn query(int session, string sql, list<value> parameters) → value ⇥ value {
+    let list<value> request ← [session ↦ value, sql ↦ value, parameters ↦ value]
+    return call 'db:query' (request) ↦ value
+}
+
+fn cell(value row, int index) → value {
+    return value.get(value.get_index(row, index), "value")
+}
+
+fn close(int session) → void ⇥ value {
+    return call 'db:close' (session) ↦ void
+}
+
+@ cli { name = "db1-smoke" }
+@ operand { type = string, binding = database }
+main args args {
+    do {
+        let channel session_channel ← call 'db:open' (args.database)
+        let int session ← session_channel ↦ int
+        let list<value> empty_parameters ← []
+        execute(session, "CREATE TABLE sample (id INTEGER PRIMARY KEY, amount REAL, note TEXT, payload BLOB)", empty_parameters)
+        mut map<string, value> blob ← empty
+        blob["kind"] ← "Blob" ↦ value
+        let list<int> octets ← [0, 127, 255]
+        blob["value"] ← octets ↦ value
+        let list<value> insert_parameters ← [7 ↦ value, 1.25 ↦ value, null ↦ value, blob ↦ value]
+        let value inserted ← execute(session, "INSERT INTO sample VALUES (?1, ?2, ?3, ?4)", insert_parameters)
+        print value.get(inserted, "rows_changed") ↦ int ⊥ (-1)
+        let list<value> update_parameters ← [0.5 ↦ value, 7 ↦ value]
+        let value updated ← execute(session, "UPDATE sample SET amount = amount + ?1 WHERE id = ?2", update_parameters)
+        print value.get(updated, "rows_changed") ↦ int ⊥ (-1)
+        let list<value> select_parameters ← [7 ↦ value]
+        query(session, "SELECT id, amount, note, payload FROM sample WHERE id = ?1", select_parameters)
+        let value next ← call 'db:next' (session) ↦ value
+        let value row ← value.get(next, "row")
+        print cell(row, 0) ↦ int ⊥ (-1)
+        print cell(row, 1) ↦ float ⊥ (-1.0)
+        print cell(row, 2) is none
+        let list<b8> payload ← cell(row, 3) ↦ list<b8> ⊥ empty
+        print payload.length()
+        let u8 last_byte ← payload[2] ↦ u8
+        print last_byte
+        let value ended ← call 'db:next' (session) ↦ value
+        print value.get(ended, "done") ↦ bool ⊥ false
+
+        do {
+            execute(session, "INSERT INTO sample(id) VALUES (?1)", select_parameters)
+            print "missing-constraint"
+        }
+        catch fault {
+            print value.get(fault, "kind") ↦ string ⊥ "invalid"
+            print value.get(fault, "primary_code") ↦ int ⊥ (-1)
+        }
+
+        close(session)
+    }
+    catch unexpected {
+        print "unexpected database failure"
+        process.exit_process(1)
+    }
+}

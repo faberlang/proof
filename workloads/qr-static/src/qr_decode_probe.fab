@@ -1,0 +1,184 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./qr"
+
+import from "./qr_decode" let decoder
+
+import from "./qr_rs" let rs
+
+main {
+    let list<int> lengths ← [0, 7, 8, 14, 15, 24, 25, 34, 35, 44, 45, 58]
+
+    for from lengths let length {
+        mut list<b8> payload ← empty
+
+        for exclusive length let i {
+            payload.append((i * 73 % 256 ↦ u8) ↦ b8)
+        }
+
+        mut qr.Qr grid ← qr.encode(payload)
+        let list<b8> fallback ← empty
+        let list<b8> ∪ none clean ← decoder.decode(grid.cells, grid.size)
+        assert clean ≢ null
+        let list<b8> decoded ← clean coalesce fallback
+        assert decoded ≡ payload
+        let list<int> reserved ← qr.reserved_cells(grid.size)
+        mut int flips ← 0
+
+        for exclusive grid.cells.length() let i {
+            if reserved[i] ≡ 0 and flips ≺ 4 {
+                grid.cells[i] ← grid.cells[i] ⊻ 1
+                flips ← flips + 1
+            }
+        }
+
+        let list<b8> fallback2 ← empty
+        let list<b8> recovered ← decoder.decode(grid.cells, grid.size) coalesce fallback2
+        assert recovered ≡ payload
+        # Correct three errors in first format copy.
+        let list<int> positions ← qr.format_positions(grid.size)
+
+        for exclusive 3 let i {
+            grid.cells[positions[i]] ← grid.cells[positions[i]] ⊻ 1
+        }
+
+        let list<b8> fallback3 ← empty
+        let list<b8> checked ← decoder.decode(grid.cells, grid.size) coalesce fallback3
+        assert checked ≡ payload
+
+        # Break first copy beyond BCH, requiring intact second copy.
+        for range 3 ‥ 8 let i {
+            grid.cells[positions[i]] ← grid.cells[positions[i]] ⊻ 1
+        }
+
+        let list<b8> fallback4 ← empty
+        let list<b8> second ← decoder.decode(grid.cells, grid.size) coalesce fallback4
+        assert second ≡ payload
+        print length
+    }
+
+    let list<int> bad ← [0]
+    assert decoder.decode(bad, 21) ≡ null
+    assert decoder.decode(bad, 999999999) ≡ null
+    assert rs.decode(bad, 0) ≡ null
+    assert rs.decode(bad, 2) ≡ null
+    let list<int> invalid ← [300, 0, 0]
+    assert rs.decode(invalid, 1) ≡ null
+    mut list<int> white ← empty
+
+    for exclusive 441 let i {
+        white.append(0)
+    }
+
+    assert decoder.decode(white, 21) ≡ null
+    white[0] ← 2
+    assert decoder.decode(white, 21) ≡ null
+
+    {
+        let list<int> original ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17, 232, 142, 3, 104, 126, 169, 193, 45, 133, 193, 55, 109, 4, 170, 33, 77]
+        let list<int> expected ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17]
+
+        for exclusive original.length() let start {
+            mut list<int> damaged ← copy original
+
+            for exclusive 8 let i {
+                let int position ← (start + i) % original.length()
+                damaged[position] ← damaged[position] ⊻ i + 1
+            }
+
+            let list<int> fallback ← empty
+            let list<int> recovered ← rs.decode(damaged, 16) coalesce fallback
+            assert recovered ≡ expected
+        }
+
+        mut list<int> excessive ← copy original
+
+        for exclusive 9 let i {
+            excessive[i] ← excessive[i] ⊻ i * 19 % 255 + 1
+        }
+
+        assert rs.decode(excessive, 16) ≡ null
+    }
+
+    {
+        let list<int> original ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17, 111, 227, 238, 83, 146, 213, 48, 204, 201, 204, 234, 139, 102, 206, 135, 70, 109]
+        let list<int> expected ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17]
+
+        for exclusive original.length() let start {
+            mut list<int> damaged ← copy original
+
+            for exclusive 8 let i {
+                let int position ← (start + i) % original.length()
+                damaged[position] ← damaged[position] ⊻ i + 1
+            }
+
+            let list<int> fallback ← empty
+            let list<int> recovered ← rs.decode(damaged, 17) coalesce fallback
+            assert recovered ≡ expected
+        }
+
+        mut list<int> excessive ← copy original
+
+        for exclusive 9 let i {
+            excessive[i] ← excessive[i] ⊻ i * 19 % 255 + 1
+        }
+
+        assert rs.decode(excessive, 17) ≡ null
+    }
+
+    {
+        let list<int> original ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17, 29, 49, 253, 32, 159, 174, 173, 70, 123, 6, 125, 83, 76, 167, 91, 151, 47, 5, 54, 200, 59, 90]
+        let list<int> expected ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17]
+
+        for exclusive original.length() let start {
+            mut list<int> damaged ← copy original
+
+            for exclusive 11 let i {
+                let int position ← (start + i) % original.length()
+                damaged[position] ← damaged[position] ⊻ i + 1
+            }
+
+            let list<int> fallback ← empty
+            let list<int> recovered ← rs.decode(damaged, 22) coalesce fallback
+            assert recovered ≡ expected
+        }
+
+        mut list<int> excessive ← copy original
+
+        for exclusive 12 let i {
+            excessive[i] ← excessive[i] ⊻ i * 19 % 255 + 1
+        }
+
+        assert rs.decode(excessive, 22) ≡ null
+    }
+
+    {
+        let list<int> original ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17, 119, 40, 8, 39, 22, 33, 195, 43, 233, 36, 204, 167, 227, 192, 239, 25, 78, 130, 185, 52, 110, 206, 78, 252, 254, 83, 251, 51]
+        let list<int> expected ← [19, 92, 165, 238, 55, 128, 201, 18, 91, 164, 237, 54, 127, 200, 17]
+
+        for exclusive original.length() let start {
+            mut list<int> damaged ← copy original
+
+            for exclusive 14 let i {
+                let int position ← (start + i) % original.length()
+                damaged[position] ← damaged[position] ⊻ i + 1
+            }
+
+            let list<int> fallback ← empty
+            let list<int> recovered ← rs.decode(damaged, 28) coalesce fallback
+            assert recovered ≡ expected
+        }
+
+        mut list<int> excessive ← copy original
+
+        for exclusive 15 let i {
+            excessive[i] ← excessive[i] ⊻ i * 19 % 255 + 1
+        }
+
+        assert rs.decode(excessive, 28) ≡ null
+    }
+
+    print "qr_decode_pass"
+}

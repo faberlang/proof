@@ -1,0 +1,91 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case sum-reduce, Cranelift variant: list<f32>, input generated in the program (see
+# big-add/faber-clif for why): x = nbcommon.uniform(n, 51, 0) + 0.5.  TIME is a sequential f32
+# accumulator, TIMEN a sequential f64 accumulator.
+import from "norma:time"
+
+const int NN = 100000000
+
+const int REPS = 5
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn gen_x() → list<f32> {
+    let int salt1 ← 51 * 2654435761 ∧ 4294967295
+    mut list<f32> out ← []
+
+    for exclusive NN let i {
+        out.append((((hash32(i ⊻ salt1) ⇒ 8) - 8388608) ↦ f32) * 1.1920928955078125e-7 + 0.5)
+    }
+
+    return out
+}
+
+fn sum32(list<f32> x) → f32 {
+    mut f32 s ← 0.0
+
+    for exclusive NN let i {
+        s ← s + x[i]
+    }
+
+    return s
+}
+
+fn sum64(list<f32> x) → f64 {
+    mut f64 s ← 0.0
+
+    for exclusive NN let i {
+        s ← s + (x[i] ↦ f64)
+    }
+
+    return s
+}
+
+main {
+    let int i0 ← time.monotonic()
+    let list<f32> x ← gen_x()
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut f32 s ← 0.0
+    mut f64 sn ← 0.0
+
+    for exclusive REPS let r {
+        let int t0 ← time.monotonic()
+        s ← sum32(x)
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    for exclusive REPS let r {
+        let int t0 ← time.monotonic()
+        sn ← sum64(x)
+        let int t1 ← time.monotonic()
+        print "TIMEN," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    print "S,0," + "§"(s)
+    print "SN,0," + "§"(sn)
+}

@@ -1,0 +1,83 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./tiled"
+
+import from "./tile_types" let types
+
+import from "./tile_fec" let fec
+
+fn erase(types.Config config, string key, mut list<f32> frames, int erased) → void {
+    let list<int> assignments ← tiled.assignments(config, key)
+    let int side ← 17 + 4 * config.qr_version
+    let int tiles_x ← config.width / side
+    let int groups ← assignments.length() / (config.data_shards + config.parity_shards)
+
+    for exclusive assignments.length() let tile {
+        if assignments[tile] ≥ 0 and assignments[tile] / groups ≺ erased {
+            let int ox ← tile % tiles_x * side
+            let int oy ← tile / tiles_x * side
+
+            for exclusive config.nframes let frame {
+                for exclusive side let r {
+                    for exclusive side let c {
+                        frames[frame * config.width * config.height + (oy + r) * config.width + ox + c] ← 0.0
+                    }
+                }
+            }
+        }
+    }
+}
+
+main {
+    let types.Config config ← types.profile()
+    assert tiled.capacity(config) ≡ 284
+    assert tiled.crc32("123456789" ↦ list<b8>) ≡ 3421780262 ∷ u32
+    mut list<b8> payload ← empty
+
+    for exclusive 284 let i {
+        payload.append((i * 73 % 256 ↦ u8) ↦ b8)
+    }
+
+    let types.Block original ← types.Block { session_id = 1, index = 2, count = 4, payload = payload }
+    mut list<f32> frames ← tiled.encode(config, "tiled-probe", original)
+    let types.Block fallback ← types.Block { session_id = 0, index = 0, count = 0, payload = empty }
+    let types.Block repaired_fallback ← copy fallback
+    let types.Block decoded ← tiled.decode(config, "tiled-probe", frames) coalesce fallback
+    assert decoded.payload ≡ payload
+    assert decoded.session_id ≡ 1 ∷ u64
+    assert decoded.index ≡ 2
+    assert decoded.count ≡ 4
+    assert tiled.decode(config, "wrong-key", frames) ≡ null
+    let list<f32> short ← [0.0]
+    assert tiled.decode(config, "tiled-probe", short) ≡ null
+    erase(config, "tiled-probe", mut frames, 2)
+    let types.Block repaired ← tiled.decode(config, "tiled-probe", frames) coalesce repaired_fallback
+    assert repaired.payload ≡ payload
+    assert repaired.index ≡ 2
+    erase(config, "tiled-probe", mut frames, 3)
+    assert tiled.decode(config, "tiled-probe", frames) ≡ null
+    # Exhaust every 3-of-5 FEC selection, checking all binary byte values.
+    let list<b8> shards ← fec.encode(payload, 3, 2, 96)
+    mut list<b8> padded ← copy payload
+
+    for range 284 ‥ 288 let i {
+        padded.append(0 ∷ u8 ↦ b8)
+    }
+
+    for exclusive 5 let a {
+        for range a + 1 ‥ 5 let b {
+            mut list<int> presence ← fec.zeros(5)
+
+            for exclusive 5 let i {
+                presence[i] ← i ≢ a and i ≢ b ✓ 1 ✗ 0
+            }
+
+            let list<b8> empty_bytes ← empty
+            assert fec.recover(shards, presence, 3, 2, 96) coalesce empty_bytes ≡ padded
+        }
+    }
+
+    print "tiled_pass"
+}

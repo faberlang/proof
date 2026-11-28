@@ -1,0 +1,39 @@
++++ toml
+locale = "en"
+
++++ faber
+# Small parallel launch probe retained from the transfer-timing measurement.
+# Alternating buffers are resident until the final checked read; every lane stays independent.
+@ public
+kernel update<size N>(tensor<f32, [N]> source, mut tensor<f32, [N]> destination) → void {
+    for from source at [i] thread lane let value {
+        destination[[i]] ← 0.5 * value + 0.25
+    }
+}
+
+@ cli { name = "launch-fixed-cost" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = width }
+main args args {
+    let int n ← args.n
+    let size W ← args.width
+    mut tensor<f32, [size W]> a ← tensor<f32, [size W]> {}
+    mut tensor<f32, [size W]> b ← tensor<f32, [size W]> {}
+    a[[0]] ← 0.5
+
+    for exclusive n let turn {
+        if turn % 2 ≡ 0 {
+            update<size W>(a, mut b)
+        }
+        else {
+            update<size W>(b, mut a)
+        }
+    }
+
+    if n % 2 ≡ 0 {
+        print a[[0]]
+    }
+    else {
+        print b[[0]]
+    }
+}

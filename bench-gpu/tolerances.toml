@@ -1,0 +1,88 @@
+# Per-case numeric tolerances for gpu-perf (tracked). One explicit row per case.
+#
+# The comparison is |a - b| <= atol + rtol * |b| with b the independent NumPy f64
+# oracle (L28); NaN/Inf on either side fails; integer outputs are exact and need
+# no row. A case with no row has NO admitted tolerance and the run refuses it
+# (L23, L28); there is no default and no inheritance between cases.
+#
+# A row is one of:
+#   status = "repo-policy"  atol/rtol equal the named [policy.*] table below.
+#   status = "derived"      a per-case envelope derived by the L23 method (f64
+#                           reference on the same probes; delta = 10 * R rounded
+#                           up to a power of ten, with feasibility, margin and a
+#                           flip distance of at least 10x). It needs `derivation`
+#                           and an operator `approved_by`, or the loader refuses
+#                           it. Never widen a row after an observation (L21): a
+#                           derived row changes only by a new derivation.
+# Wave 1 adds its rows here as each case lands, each citing its source.
+schema = "gpu-perf-tolerances-v1"
+
+[policy.allclose-1e-6]
+form = "allclose"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance KERNEL_ATOL/KERNEL_RTOL in crates/radix-kir/src/semantics.rs: TreeReduction and TiledMatMul accumulate in a different order than numpy's pairwise/BLAS sums and carry atol 1e-6, rtol 1e-6 (numpy allclose)"
+
+[policy.exact]
+form = "allclose"
+atol = 0.0
+rtol = 0.0
+source = "case 09 placement contract: the stencil is exactly representable in f32 and requires exact agreement with the independent oracle"
+
+# --- wave 1 (cases 01-07 and 09): every row is an explicit repo-policy envelope; none is derived ---
+
+[case.01-saxpy]
+status = "repo-policy"
+policy = "allclose-1e-6"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance (allclose atol 1e-6 rtol 1e-6); o = 2 x + y on multiples of 1/4 and 1/2: every result is an exact f32, so the policy envelope holds with no slack consumed"
+
+[case.02-grid-reduce]
+status = "repo-policy"
+policy = "allclose-1e-6"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance (allclose atol 1e-6 rtol 1e-6); max and sum of whole-number cells with every partial sum below 2^24: exact in f32 in any association order"
+
+[case.03-scan]
+status = "repo-policy"
+policy = "allclose-1e-6"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance (allclose atol 1e-6 rtol 1e-6); inclusive prefix sum of 0/1/2 cells with every prefix below 2^24: exact in f32 in any association order"
+
+[case.04-gemm]
+status = "repo-policy"
+policy = "allclose-1e-6"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance (allclose atol 1e-6 rtol 1e-6); A, B multiples of 1/4 and 1/8 of magnitude below 2, K up to 2048: every product and partial sum is an exact f32, order-independent"
+
+[case.05-gemv]
+status = "repo-policy"
+policy = "allclose-1e-6"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance (allclose atol 1e-6 rtol 1e-6); W, x multiples of 1/4 and 1/8 of magnitude below 2, K up to 960: every product and partial sum is an exact f32, order-independent"
+
+[case.06-rows]
+status = "repo-policy"
+policy = "allclose-1e-6"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance (allclose atol 1e-6 rtol 1e-6); softmax and rmsnorm: exp, sqrt and a division per element, so a few f32 ulps; checked 2026-10-27 against Faber, MLX and torch-MPS at the verify size (37x130) and at D = 960 (T = 1, 64): every tier passes, worst max_abs 2.7e-7 (about one f32 ulp at the largest outputs)"
+
+[case.07-a2-microsim]
+status = "repo-policy"
+policy = "allclose-1e-6"
+atol = 1e-6
+rtol = 1e-6
+source = "repo kernel tolerance (allclose atol 1e-6 rtol 1e-6); heat-equation field after S steps: contractive, a few f32 ulps per cell at the verify size (20x36, S = 16); checked 2026-10-27 against Faber and both MLX tiers: every tier passes, worst max_abs 8.7e-8. The 1000-step perf sizes are NOT compared with the oracle: at 256x256 and S = 1000 every f32 tier (Faber, MLX eager, MLX compiled) sits at max_abs 2.4e-6 from the f64 reference, outside this envelope, so a perf-size vector check needs a derived row with operator approval (L23)"
+
+[case.09-placement]
+status = "repo-policy"
+policy = "exact"
+atol = 0.0
+rtol = 0.0
+source = "case 09 placement contract: stencil values are whole numbers below 64, exactly representable in f32; every partition count must match the independent oracle exactly"

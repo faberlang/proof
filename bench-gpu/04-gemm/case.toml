@@ -1,0 +1,44 @@
+version = 1
+id = "04-gemm"
+input = "faber/gemm"
+args = ["-", "1", "1", "0", "100", "70", "90"]
+
+[expect]
+check_only = true
+
+[perf]
+cases_dir = "."
+protocol = "window_ns"
+
+[perf.baseline]
+setup = "uv sync --frozen --project {root}/bench-gpu/env/metal"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/mlx_idiomatic.py {input} {output}"
+
+[[perf.variant]]
+name = "metal"
+directory = "faber/gemm"
+device = "metal"
+mode = "run-device"
+
+[[perf.twin]]
+name = "torch_mps"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/torch_mps.py {input} {output}"
+
+[perf.input]
+command = "printf '{output} %s\\n' {size} > {output}"
+
+[perf.sizes.smoke]
+parameters = "1 1 0 m=100 k=70 n=90"
+
+[perf.sizes.medium]
+parameters = "5000 5 2 m=256 k=256 n=256"
+
+[perf.sizes.large]
+parameters = "10 5 2 m=2048 k=2048 n=2048"
+
+[perf.check]
+command = "python3 {root}/bench-gpu/env/perf_twin_adapter.py check 04-gemm allclose twin/numpy_oracle.py {output} {input}"
+
+[perf.timing]
+warmups = 0
+repetitions = 3

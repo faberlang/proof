@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "route": "python",
+  "gpu_count": 1,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the drone-sweep receipt (receipts/cuda-2026-10-28) ran on: Ubuntu 24.04, CUDA 12.8.1, torch 2.8.0; no nvcc (the expert kernel is compiled by NVRTC through CuPy)",
+  "cloud_type": "SECURE",
+  "driver_floor_major": 570,
+  "python": "python3",
+  "workdir": "scripta/cloud-gpu/ladder",
+  "workload_id": "inference-ladder-cuda",
+  "summary": "The inference ladder on one CUDA GPU from one shipped commit: builds faber (release) on the pod, then runs prefill-layer at T = 1, 9, 64, 200, 512 in both product forms (0: a `⇇ ·` through a transposed view of [out, in] weights, read in place; 1: a plain product over [in, out] weights), each judged by its own f64 oracle, plus the launches per prefill unit (18 in both forms), decode-layer, decode-token with and without a host read per token, a transposed-view product against a naive kernel at run-time shapes, and the training cases that use transposed views against their expected stdout; then corpus-ramp unit times for prefill-layer (T = 64, 512, both forms) and decode-token (readback 0, 1), two alternating rounds. Every run is `faber run --device cuda`, which refuses any interpreter landing.",
+  "expected_runtime_minutes": 30,
+  "max_runtime_minutes": 60,
+  "proof_timeout_s": 3300,
+  "container_disk_gb": 60,
+  "source_paths": [
+    "."
+  ],
+  "steps": [
+    {
+      "id": "setup",
+      "argv": [
+        "../../../simulations/drone-mission/bench/pod_setup.py",
+        "../../..",
+        "/workspace/bench-tools",
+        "apt,rustup,faber"
+      ],
+      "timeout_s": 900,
+      "checks": [
+        {
+          "id": "faber-built",
+          "pattern": "^BOOTSTRAP_BUILD faber ",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "correctness",
+      "argv": [
+        "ladder_cuda.py",
+        "--faber",
+        "../../../target/release/faber",
+        "--repo",
+        "../../..",
+        "--step",
+        "correctness"
+      ],
+      "timeout_s": 900,
+      "checks": [
+        {
+          "id": "prefill-T1-f0",
+          "pattern": "^CASE id=prefill-T1-f0 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T1-f1",
+          "pattern": "^CASE id=prefill-T1-f1 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T9-f0",
+          "pattern": "^CASE id=prefill-T9-f0 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T9-f1",
+          "pattern": "^CASE id=prefill-T9-f1 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T64-f0",
+          "pattern": "^CASE id=prefill-T64-f0 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T64-f1",
+          "pattern": "^CASE id=prefill-T64-f1 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T200-f0",
+          "pattern": "^CASE id=prefill-T200-f0 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T200-f1",
+          "pattern": "^CASE id=prefill-T200-f1 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T512-f0",
+          "pattern": "^CASE id=prefill-T512-f0 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-T512-f1",
+          "pattern": "^CASE id=prefill-T512-f1 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-launches-f0",
+          "pattern": "^CASE id=prefill-launches-f0 status=ok",
+          "count": 1
+        },
+        {
+          "id": "prefill-launches-f1",
+          "pattern": "^CASE id=prefill-launches-f1 status=ok",
+          "count": 1
+        },
+        {
+          "id": "decode-layer",
+          "pattern": "^CASE id=decode-layer status=ok",
+          "count": 1
+        },
+        {
+          "id": "decode-token-readback0",
+          "pattern": "^CASE id=decode-token-readback0 status=ok",
+          "count": 1
+        },
+        {
+          "id": "decode-token-readback1",
+          "pattern": "^CASE id=decode-token-readback1 status=ok",
+          "count": 1
+        },
+        {
+          "id": "transposed-product-7x33x17",
+          "pattern": "^CASE id=transposed-product-7x33x17 status=ok",
+          "count": 1
+        },
+        {
+          "id": "transposed-product-64x960x2560",
+          "pattern": "^CASE id=transposed-product-64x960x2560 status=ok",
+          "count": 1
+        },
+        {
+          "id": "transposed-product-6x960x1600",
+          "pattern": "^CASE id=transposed-product-6x960x1600 status=ok",
+          "count": 1
+        },
+        {
+          "id": "transposed-product-512x960x1600",
+          "pattern": "^CASE id=transposed-product-512x960x1600 status=ok",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "training",
+      "argv": [
+        "ladder_cuda.py",
+        "--faber",
+        "../../../target/release/faber",
+        "--repo",
+        "../../..",
+        "--step",
+        "training"
+      ],
+      "timeout_s": 600,
+      "checks": [
+        {
+          "id": "training-gemm-layer-backward-hand",
+          "pattern": "^CASE id=training-gemm-layer-backward-hand status=ok",
+          "count": 1
+        },
+        {
+          "id": "training-attention-forward-expr",
+          "pattern": "^CASE id=training-attention-forward-expr status=ok",
+          "count": 1
+        },
+        {
+          "id": "training-embedding-backward-ad",
+          "pattern": "^CASE id=training-embedding-backward-ad status=ok",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "timing",
+      "argv": [
+        "ladder_cuda.py",
+        "--faber",
+        "../../../target/release/faber",
+        "--repo",
+        "../../..",
+        "--step",
+        "timing"
+      ],
+      "timeout_s": 900,
+      "checks": [
+        {
+          "id": "prefill-layer-64-0-r1",
+          "pattern": "^RESULT id=prefill-layer-64-0-r1 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "prefill-layer-64-1-r1",
+          "pattern": "^RESULT id=prefill-layer-64-1-r1 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "prefill-layer-512-0-r1",
+          "pattern": "^RESULT id=prefill-layer-512-0-r1 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "prefill-layer-512-1-r1",
+          "pattern": "^RESULT id=prefill-layer-512-1-r1 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "decode-token-64-0-r1",
+          "pattern": "^RESULT id=decode-token-64-0-r1 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "decode-token-64-1-r1",
+          "pattern": "^RESULT id=decode-token-64-1-r1 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "prefill-layer-64-0-r2",
+          "pattern": "^RESULT id=prefill-layer-64-0-r2 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "prefill-layer-64-1-r2",
+          "pattern": "^RESULT id=prefill-layer-64-1-r2 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "prefill-layer-512-0-r2",
+          "pattern": "^RESULT id=prefill-layer-512-0-r2 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "prefill-layer-512-1-r2",
+          "pattern": "^RESULT id=prefill-layer-512-1-r2 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "decode-token-64-0-r2",
+          "pattern": "^RESULT id=decode-token-64-0-r2 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        },
+        {
+          "id": "decode-token-64-1-r2",
+          "pattern": "^RESULT id=decode-token-64-1-r2 rc=0 unit_ms=[0-9.]+$",
+          "count": 1
+        }
+      ]
+    }
+  ]
+}

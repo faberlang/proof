@@ -1,7 +1,7 @@
 # PROVENANCE.md
 
 - **Package**: `simulations/schelling-nd` (the 2D proof).
-- **Branch**: `peer/schelling-nd`, cut from `peer/main` at `65fa3810c7`
+- **Branch**: `schelling-nd`, cut from `main` at `65fa3810c7`
   (2026-11-08).
 - **Authorship**: written for this lane by Ian Zepp (with ZCode as the
   authoring agent). The model is Schelling (1971), "Dynamic Models of

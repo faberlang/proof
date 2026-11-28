@@ -1,0 +1,140 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+fn initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
+    for from field at [r, c] thread lane let current {
+        if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
+            field[[r, c]] ← 0
+        }
+        else {
+            let i32 value ← (17 * r + 31 * c + 7 * r * c + 19) % 256
+            field[[r, c]] ← value
+        }
+    }
+}
+
+fn advance<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i32, [R, C]> destination) → void {
+    for from source at [r, c] thread lane let center {
+        if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
+            destination[[r, c]] ← 0
+        }
+        else {
+            destination[[r, c]] ← (source[[r - 1, c]] + source[[r + 1, c]] + source[[r, c - 1]] + source[[r, c + 1]]) / 4
+        }
+    }
+}
+
+main args argv {
+    if argv.length() ≢ 4 {
+        panic "expected rows cols steps repeats"
+    }
+
+    let int rows ← argv[0] ↦ int ⊥ 0
+    let int cols ← argv[1] ↦ int ⊥ 0
+    let int steps ← argv[2] ↦ int ⊥ (-1)
+    let int repeats ← argv[3] ↦ int ⊥ 0
+
+    if rows ≺ 3 {
+        panic "rows must be at least 3"
+    }
+
+    if cols ≺ 3 {
+        panic "cols must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if repeats ≺ 1 {
+        panic "repeats must be positive"
+    }
+
+    if repeats ≻ 1000 {
+        panic "repeats must be at most 1000"
+    }
+
+    let int height ← rows
+    let int width ← cols
+    mut int init_ns ← 0
+    mut int advance_ns ← 0
+    mut int reduction_ns ← 0
+    mut int materialize_ns ← 0
+    mut int checksum ← 0
+    mut int repeat ← 0
+    mut list<int> final_output ← []
+
+    while repeat ≺ repeats {
+        let int init_started ← time.monotonic()
+        mut tensor<i32, [size height, size width]> a ← ti32[size height, size width] {}
+        mut tensor<i32, [size height, size width]> b ← ti32[size height, size width] {}
+        initialize(mut a)
+        init_ns ← init_ns + time.monotonic() - init_started
+
+        mut list<int> step_sums ← []
+        mut int step ← 0
+
+        while step ≺ steps {
+            let int advance_started ← time.monotonic()
+
+            if step % 2 ≡ 0 {
+                advance(a, mut b)
+            }
+            else {
+                advance(b, mut a)
+            }
+
+            advance_ns ← advance_ns + time.monotonic() - advance_started
+
+            let int reduction_started ← time.monotonic()
+            let int step_sum ← step % 2 ≡ 0 ✓ (b.sum() ↦ int) ✗ (a.sum() ↦ int)
+            step_sums.append(step_sum)
+            reduction_ns ← reduction_ns + time.monotonic() - reduction_started
+            step ← step + 1
+        }
+
+        let int materialize_started ← time.monotonic()
+        mut list<int> output ← []
+
+        for from step_sums let total {
+            output.append(total)
+        }
+
+        if steps % 2 ≡ 0 {
+            for from a at [r, c] let value {
+                output.append(value ↦ int)
+            }
+        }
+        else {
+            for from b at [r, c] let value {
+                output.append(value ↦ int)
+            }
+        }
+
+        materialize_ns ← materialize_ns + time.monotonic() - materialize_started
+
+        for from output let value {
+            checksum ← checksum + value
+        }
+
+        if repeat ≡ repeats - 1 {
+            final_output ← output
+        }
+
+        repeat ← repeat + 1
+    }
+
+    print "PROFILE_PHASE_NS init advance reduction materialize checksum"
+    print init_ns
+    print advance_ns
+    print reduction_ns
+    print materialize_ns
+    print checksum
+
+    for from final_output let value {
+        print value
+    }
+}

@@ -1,0 +1,63 @@
++++ toml
+locale = "en"
+
++++ faber
+# Smith-Waterman local alignment, affine gap (Gotoh), integer scores. A gap of length k
+# costs GAP_OPEN + (k - 1) * GAP_EXT (the parasail and Biopython convention). Rolling
+# row: h holds H of the previous row, f the vertical gap state of each column.
+const int GAP_OPEN = 11
+
+const int GAP_EXT = 1
+
+@ public
+class Hit {
+    let int score
+    let int qend
+    let int rend
+}
+
+# Align n residues of a (from offset a0) against all m residues of b. The end cell is
+# the first cell of the row-major scan that reaches the maximum.
+@ public
+fn sw_affine(list<int> a, int a0, int n, list<int> b, int m, list<int> sub) → Hit {
+    mut list<int> h ← empty
+    mut list<int> f ← empty
+
+    for exclusive m + 1 let j {
+        h.append(0)
+        f.append(0)
+    }
+
+    mut int best ← 0
+    mut int bi ← 0
+    mut int bj ← 0
+
+    for range 1 ‥ n + 1 let i {
+        let int row ← a[a0 + i - 1] * 20
+        mut int diag ← 0
+        mut int left ← 0
+        mut int e ← 0
+
+        for range 1 ‥ m + 1 let j {
+            let int up ← h[j]
+            e ← (left - GAP_OPEN).maximum(e - GAP_EXT)
+            let int fv ← (up - GAP_OPEN).maximum(f[j] - GAP_EXT)
+            f[j] ← fv
+            mut int v ← diag + sub[row + b[j - 1]]
+            v ← v.maximum(e)
+            v ← v.maximum(fv)
+            v ← v.maximum(0)
+            h[j] ← v
+            diag ← up
+            left ← v
+
+            if v ≻ best {
+                best ← v
+                bi ← i
+                bj ← j
+            }
+        }
+    }
+
+    return Hit { score = best, qend = bi, rend = bj }
+}

@@ -1,0 +1,42 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./video_wire" let wire
+
+import from "./tile_types"
+
+main {
+    let tile_types.Config config ← tile_types.profile()
+    let list<b8> header ← wire.header(config, 2)
+
+    if header.length() ≢ 56 {
+        panic "header length"
+    }
+
+    if wire.block_count(header, config) ≢ 2 {
+        panic "header count"
+    }
+
+    let list<b8> input ← |00 80 ff 01 00|
+    let list<b8> protected ← wire.manifest(input)
+
+    if wire.original(protected, 284, 1) ≢ input {
+        panic "manifest round trip"
+    }
+
+    mut list<b8> raw ← empty
+    let list<f32> expected ← [-1.0, 0.0, 0.42, 1.0]
+    wire.pack_samples(mut raw, expected, 4)
+    let list<f32> decoded ← wire.unpack_samples(raw, 4)
+
+    if decoded ≢ expected {
+        panic "sample round trip"
+    }
+
+    print "video-wire-ok"
+
+    for from header let byte {
+        print byte ↦ u8
+    }
+}

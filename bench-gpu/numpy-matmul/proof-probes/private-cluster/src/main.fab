@@ -1,0 +1,33 @@
++++ toml
+locale = "en"
+
++++ faber
+@ kernel
+@ public
+fn matmul<size M, size K, size N>(tensor<f32, [M, K]> left, tensor<f32, [K, N]> right, mut tensor<f32, [M, N]> output) → void {
+    for from output at [i, j] thread lane let old {
+        mut f32 accumulator ← 0.0
+
+        for exclusive K let k {
+            accumulator ← accumulator + left[[i, k]] * right[[k, j]]
+        }
+
+        output[[i, j]] ← accumulator
+    }
+}
+
+main {
+    let int rows ← 2
+    let int inner ← 3
+    let int cols ← 4
+    let size M ← rows
+    let size K ← inner
+    let size N ← cols
+    let list<f32> left_flat ← [-0.8125, -0.3125, 0.6875, -0.8125, 0.8125, -0.75]
+    let list<f32> right_flat ← [0.625, 0.875, -0.6875, -0.8125, -0.125, 0.125, 0.5, 0.4375, -0.375, 0.5, 0.5625, 0.5625]
+    let tensor<f32, [size M, size K]> left ← left_flat ↦ tensor<f32, [size M, size K]>
+    let tensor<f32, [size K, size N]> right ← right_flat ↦ tensor<f32, [size K, size N]>
+    mut tensor<f32, [size M, size N]> output ← tf32[size M, size N] {}
+    matmul(left, right, mut output)
+    print output.flatten()
+}

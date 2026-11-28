@@ -1,0 +1,105 @@
++++ toml
+locale = "en"
+
++++ faber
+# Binary STL decode: bytes -> micrometre-grid triangle soup.
+#
+# The 80-byte header is ignored (fixture provenance only); the u32 count at
+# offset 80 must agree with the file length (84 + 50 per triangle). Each
+# 50-byte record carries a normal (ignored; winding is the truth), three
+# vertices, and an attribute count (ignored). Vertex coordinates quantize once
+# to the integer grid via half-even rounding.
+#
+# The byte assembly is inlined: on the Rust target a container argument
+# clones the whole container per call, so a helper taking the byte list cost
+# ~45 full-list clones per triangle (the runner shares instead; see GAPS).
+
+import from "norma:fault"
+
+import from "norma:fs"
+
+@ public
+class Mesh {
+    let int triangles
+    # 9 values per triangle: v0x v0y v0z v1x ... (grid units)
+    let list<i64> v
+    let i64 min_z
+    let i64 max_z
+}
+
+fn quantize(f64 mm) → i64 {
+    do {
+        return mm * 1000.0 ↦ i64 via half_even
+    }
+    catch err {
+        panic "stl: coordinate outside the integer grid"
+    }
+}
+
+@ public
+fn load(string path) → Mesh ⇥ fault.IoFault {
+    let list<b8> bs ← fs.read_bytes(path)
+
+    guard {
+        if bs.length() ≺ 84 {
+            panic "stl: file too short for header and triangle count"
+        }
+    }
+
+    # triangle count, little-endian at offset 80 (inlined byte assembly)
+    let u32 count_w ← ((bs[80] ↦ u8) ↦ u32) + (((bs[81] ↦ u8) ↦ u32) ⇐ 8) + (((bs[82] ↦ u8) ↦ u32) ⇐ 16) + (((bs[83] ↦ u8) ↦ u32) ⇐ 24)
+    let int triangles ← count_w ↦ int
+
+    guard {
+        if bs.length() ≢ 84 + triangles * 50 {
+            panic "stl: file length does not match the triangle count"
+        }
+    }
+
+    # capacity annotation: the native append is O(1) but the conversion back
+    # to the unsized list copies once; 9M values covers the 1M-triangle perf
+    # fixtures and reports on the error channel if a larger mesh arrives
+    mut list<i64, size 9000000> v ← empty
+    mut i64 min_z ← 0
+    mut i64 max_z ← 0
+
+    for exclusive triangles let t {
+        let int base ← 84 + t * 50
+
+        for exclusive 3 let k {
+            let int at ← base + 12 + k * 12
+            # three coordinates, each four little-endian bytes (inlined)
+            let u32 wx ← ((bs[at] ↦ u8) ↦ u32) + (((bs[at + 1] ↦ u8) ↦ u32) ⇐ 8) + (((bs[at + 2] ↦ u8) ↦ u32) ⇐ 16) + (((bs[at + 3] ↦ u8) ↦ u32) ⇐ 24)
+            let u32 wy ← ((bs[at + 4] ↦ u8) ↦ u32) + (((bs[at + 5] ↦ u8) ↦ u32) ⇐ 8) + (((bs[at + 6] ↦ u8) ↦ u32) ⇐ 16) + (((bs[at + 7] ↦ u8) ↦ u32) ⇐ 24)
+            let u32 wz ← ((bs[at + 8] ↦ u8) ↦ u32) + (((bs[at + 9] ↦ u8) ↦ u32) ⇐ 8) + (((bs[at + 10] ↦ u8) ↦ u32) ⇐ 16) + (((bs[at + 11] ↦ u8) ↦ u32) ⇐ 24)
+            let i64 x ← quantize(((wx ↦ b32) ↦ f32) ↦ f64)
+            let i64 y ← quantize(((wy ↦ b32) ↦ f32) ↦ f64)
+            let i64 z ← quantize(((wz ↦ b32) ↦ f32) ↦ f64)
+
+            do {
+                v.append(x)
+                v.append(y)
+                v.append(z)
+            }
+            catch err {
+                panic "stl: mesh exceeds the decode capacity"
+            }
+
+            if t ≡ 0 and k ≡ 0 {
+                min_z ← z
+                max_z ← z
+            }
+            else {
+                if z ≺ min_z {
+                    min_z ← z
+                }
+
+                if z ≻ max_z {
+                    max_z ← z
+                }
+            }
+        }
+    }
+
+    return Mesh { triangles = triangles, v = v ↦ list<i64>, min_z = min_z, max_z = max_z }
+}

@@ -1,0 +1,151 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case fft, list variant (Cranelift, and the same source built for the rust target): an
+# in-place iterative radix-2 FFT on list<f32> re and im, written in Faber (gradus has no FFT).  The
+# input is generated in the program (re = nbcommon.uniform(n, 81, 0), im = uniform(n, 82, 0)) and the
+# twiddle table (f64 cos and sin rounded to f32, plan data) is built in the program, both untimed (IO).
+import from "norma:time"
+
+const int NN = 1048576
+
+const int LG = 20
+
+const int REPS = 6
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn gen(int stream) → list<f32> {
+    let int salt ← stream * 2654435761 ∧ 4294967295
+    mut list<f32> out ← []
+
+    for exclusive NN let i {
+        out.append((((hash32(i ⊻ salt) ⇒ 8) - 8388608) ↦ f32) * 1.1920928955078125e-7)
+    }
+
+    return out
+}
+
+fn twiddles() → list<list<f32>> {
+    mut list<f32> c ← []
+    mut list<f32> s ← []
+
+    for exclusive NN / 2 let k {
+        let float ang ← 6.283185307179586 * (k ↦ float) / (NN ↦ float)
+        c.append(ang.cos() ↦ f32)
+        s.append(-ang.sin() ↦ f32)
+    }
+
+    return [c, s]
+}
+
+fn fft(mut list<f32> re, mut list<f32> im, list<f32> twr, list<f32> twi) → void {
+    mut int j ← 0
+
+    for range 1 ‥ NN let i {
+        mut int bit ← NN ⇒ 1
+
+        while j ∧ bit ≢ 0 {
+            j ← j ⊻ bit
+            bit ← bit ⇒ 1
+        }
+
+        j ← j ⊻ bit
+
+        if i ≺ j {
+            let f32 tr ← re[i]
+            let f32 ti ← im[i]
+            re[i] ← re[j]
+            im[i] ← im[j]
+            re[j] ← tr
+            im[j] ← ti
+        }
+    }
+
+    for exclusive LG let s {
+        let int half ← 1 ⇐ s
+        let int stride ← NN / 2 / half
+        mut int base ← 0
+
+        while base ≺ NN {
+            for exclusive half let pos {
+                let int i0 ← base + pos
+                let int i1 ← i0 + half
+                let f32 wr ← twr[pos * stride]
+                let f32 wi ← twi[pos * stride]
+                let f32 br ← re[i1]
+                let f32 bi ← im[i1]
+                let f32 tr ← br * wr - bi * wi
+                let f32 ti ← br * wi + bi * wr
+                let f32 ar ← re[i0]
+                let f32 ai ← im[i0]
+                re[i0] ← ar + tr
+                im[i0] ← ai + ti
+                re[i1] ← ar - tr
+                im[i1] ← ai - ti
+            }
+
+            base ← base + 2 * half
+        }
+    }
+}
+
+fn emit_samples(string tag, list<f32> o) → void {
+    for exclusive 8 let k {
+        print tag + "," + "§"(k) + "," + "§"(o[k])
+        print tag + "," + "§"(NN - 8 + k) + "," + "§"(o[NN - 8 + k])
+    }
+
+    for range 1 ‥ 64 let k {
+        print tag + "," + "§"(k * (NN / 64)) + "," + "§"(o[k * (NN / 64)])
+    }
+
+    for exclusive 64 let k {
+        let int i ← hash32(k + 12345) % NN
+        print tag + "," + "§"(i) + "," + "§"(o[i])
+    }
+}
+
+main {
+    let int i0 ← time.monotonic()
+    let list<f32> xr ← gen(81)
+    let list<f32> xi ← gen(82)
+    let list<list<f32>> tw ← twiddles()
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut list<f32> re ← copy xr
+    mut list<f32> im ← copy xi
+
+    for exclusive REPS let r {
+        re ← copy xr
+        im ← copy xi
+        let int t0 ← time.monotonic()
+        fft(mut re, mut im, tw[0], tw[1])
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    emit_samples("SR", re)
+    emit_samples("SI", im)
+}

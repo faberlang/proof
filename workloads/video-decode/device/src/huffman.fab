@@ -1,0 +1,76 @@
++++ toml
+locale = "en"
+
++++ faber
+# Canonical Huffman tables from a DHT (T.81 Annex C) and the DECODE procedure of
+# F.2.2.3: maxcode[l] is the largest code of length l (-1 when there is none).
+#
+# All eight tables (DC 0..3 are table ids 0..3, AC 0..3 are 4..7) live in one flat
+# int list, STRIDE entries each: mincode[0..16], maxcode[0..16], valptr[0..16] and
+# values[0..255]. A list of table records would be the natural shape, but a record
+# built in a callee and stored into a list reads back as garbage on llvm-host
+# (GAPS.md, G08).
+
+import from "./util"
+
+import from "./bits"
+
+const int STRIDE = 307
+
+const int MAXCODE_AT = 17
+
+const int VALPTR_AT = 34
+
+const int VALUES_AT = 51
+
+# Eight empty tables.
+@ public
+fn huff_tables() → list<int> {
+    mut list<int> hf ← empty
+
+    for exclusive 8 * STRIDE let i {
+        hf.append(0 - 1)
+    }
+
+    return hf
+}
+
+# Load table `t` from a DHT: `counts` has 16 entries (codes of length 1..16),
+# `symbols` the values in code order.
+@ public
+fn huff_load(mut list<int> hf, int t, list<int> counts, list<int> symbols) → void {
+    let int base ← t * STRIDE
+    mut int code ← 0
+    mut int k ← 0
+
+    for range 1 … 16 let l {
+        let int n ← counts[l - 1]
+        hf[base + VALPTR_AT + l] ← k
+        hf[base + l] ← code
+        hf[base + MAXCODE_AT + l] ← n ≻ 0 ✓ code + n - 1 ✗ 0 - 1
+        code ← code + n ⇐ 1
+        k ← k + n
+    }
+
+    for exclusive symbols.length() let j {
+        hf[base + VALUES_AT + j] ← symbols[j]
+    }
+}
+
+@ public
+fn huff_decode(mut util.Tables tb, int t, mut bits.BitReader br) → int {
+    let int base ← t * STRIDE
+    mut int code ← bits.next_bit(mut br)
+    mut int l ← 1
+
+    while code ≻ tb.hf[base + MAXCODE_AT + l] {
+        code ← code * 2 + bits.next_bit(mut br)
+        l ← l + 1
+
+        if l ≻ 16 {
+            panic "bad Huffman code"
+        }
+    }
+
+    return tb.hf[base + VALUES_AT + tb.hf[base + VALPTR_AT + l] + code - tb.hf[base + l]]
+}

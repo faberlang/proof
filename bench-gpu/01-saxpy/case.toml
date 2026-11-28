@@ -1,0 +1,52 @@
+version = 1
+id = "01-saxpy"
+input = "faber/saxpy"
+args = ["-", "1", "1", "0", "262147"]
+
+[expect]
+check_only = true
+
+[perf]
+cases_dir = "."
+protocol = "window_ns"
+
+[perf.baseline]
+setup = "uv sync --frozen --project {root}/bench-gpu/env/metal"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/mlx_idiomatic.py {input} {output}"
+
+[[perf.variant]]
+name = "metal"
+directory = "faber/saxpy"
+device = "metal"
+mode = "run-device"
+
+[[perf.twin]]
+name = "mlx_compiled"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/mlx_compiled.py {input} {output}"
+
+[[perf.twin]]
+name = "mlx_metal_kernel"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/mlx_metal_kernel.py {input} {output}"
+
+[[perf.twin]]
+name = "torch_mps"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/torch_mps.py {input} {output}"
+
+[perf.input]
+command = "printf '{output} %s\\n' {size} > {output}"
+
+[perf.sizes.smoke]
+parameters = "1 1 0 n=262147"
+
+[perf.sizes.medium]
+parameters = "5000 5 2 n=1048576"
+
+[perf.sizes.large]
+parameters = "125 5 2 n=67108864"
+
+[perf.check]
+command = "python3 {root}/bench-gpu/env/perf_twin_adapter.py check 01-saxpy allclose twin/numpy_oracle.py {output} {input}"
+
+[perf.timing]
+warmups = 0
+repetitions = 3

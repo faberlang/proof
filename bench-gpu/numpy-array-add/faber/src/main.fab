@@ -1,0 +1,157 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+# Array-add, primary Faber implementation (scenario: numpy-array-add).
+#
+# What this is: one contiguous float32 elementwise array addition, written as
+# the whole-tensor library operation (PATTERNS.md P10): `let o ← a + b` on two
+# rank-one tensors. No per-element host loop exists anywhere in this program —
+# the runtime owns the traversal, and the two bulk list→tensor conversions are
+# the only other data movement.
+#
+# What the scenario tests: how efficiently this Faber application delivers the
+# summed array against the idiomatic NumPy baseline (`a + b`, fresh output;
+# see the scenario README for the contract, budgets and receipts). The complete
+# output is printed after timing so every element is observable.
+#
+# Inputs (shared, deterministic, no random generator): with zero-based i,
+#   a[i] = ((1103515245·i + 12345) mod 8192) − 4096
+#   b[i] = ((2654435761·i + 987654321) mod 8192) − 4096
+# Both are integers in [−4096, 4095], so every sum lies in [−8192, 8190] and is
+# exactly representable in float32: the scenario is checked by exact integer
+# equality, with no float tolerance anywhere.
+#
+# Timing boundary (identical on both competitors): input construction happens
+# once per process, untimed; one timed solve = fresh output tensor allocation
+# + the elementwise add + one consuming touch read at the middle index.
+# Flatten and printing happen after timing.
+#
+# Oracle: the `+++ text stdout` section above the program is the exact output
+# of the reference invocation
+#     faber run . -- 32
+# (32 elements, no samples). With a second argument (samples N) the program
+# prints wall-clock timings per sample before the outputs; timings are
+# measurements, not oracle material. Independent checking against the NumPy
+# baseline is the scenario checker's job, per the README.
+fn input_a(int n) → list<f32> {
+    mut list<f32> values ← empty
+
+    for exclusive n let i {
+        values.append(((i * 1103515245 + 12345) % 8192 - 4096) ↦ f32)
+    }
+
+    return values
+}
+
+fn input_b(int n) → list<f32> {
+    mut list<f32> values ← empty
+
+    for exclusive n let i {
+        values.append(((i * 2654435761 + 987654321) % 8192 - 4096) ↦ f32)
+    }
+
+    return values
+}
+
+# One timed solve: fresh allocation + whole-tensor add + consuming touch.
+fn solve<size n>(tensor<f32, [n]> a, tensor<f32, [n]> b) → tensor<f32, [n]> {
+    return a + b
+}
+
+main args argv {
+    if argv.length() ≺ 1 {
+        panic "expected n [samples]"
+    }
+
+    if argv.length() ≻ 2 {
+        panic "too many arguments"
+    }
+
+    let int n ← argv[0] ↦ int ⊥ 0
+    let int samples ← argv.get(1) coalesce "0" ↦ int ⊥ (-1)
+
+    if n ≺ 1 {
+        panic "n must be at least 1"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    let tensor<f32, [size n]> a ← input_a(n) ↦ tensor<f32, [size n]>
+    let tensor<f32, [size n]> b ← input_b(n) ↦ tensor<f32, [size n]>
+
+    if samples ≡ 0 {
+        let tensor<f32, [size n]> o ← solve(a, b)
+        let list<f32> flat ← o.flatten()
+
+        for from flat let value {
+            print value
+        }
+    }
+    else {
+        # Sample zero is the cold first call, excluded from warm ratios. Every
+        # sample prints its complete output after timing; the token consumes
+        # the touch reads so no solve is dead code.
+        mut f64 token ← 0.0
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            let tensor<f32, [size n]> o ← solve(a, b)
+            let f32 touch ← o.get([n / 2])
+            let int elapsed ← time.monotonic() - started
+            token ← token + (touch ↦ f64)
+            sample ← sample + 1
+            print elapsed
+            let list<f32> flat ← o.flatten()
+
+            for from flat let value {
+                print value
+            }
+        }
+
+        print token
+    }
+}
+
++++ text stdout
+-1814.0
+264.0
+2342.0
+4420.0
+-1694.0
+384.0
+-5730.0
+4540.0
+-1574.0
+504.0
+-5610.0
+-3532.0
+6738.0
+624.0
+2702.0
+-3412.0
+-1334.0
+744.0
+2822.0
+-3292.0
+-1214.0
+864.0
+2942.0
+5020.0
+-1094.0
+984.0
+-5130.0
+5140.0
+-974.0
+1104.0
+-5010.0
+-2932.0

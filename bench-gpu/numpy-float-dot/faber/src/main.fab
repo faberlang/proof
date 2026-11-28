@@ -1,0 +1,120 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+# Float-dot, primary Faber implementation (scenario: numpy-float-dot).
+#
+# What this is: one complete float64 dot product over two equal-length
+# vectors, as a single fused host loop over two list<f64> values (the same
+# host-route shape the numba-integer-dot receipts measured). A second package
+# (`../faber-tensor/`) expresses the same reduction as two whole-tensor
+# library operations (`a ⊙ b` then `.sum()`, PATTERNS.md P10); both are
+# measured and neither is quoted from the MIR runner, which is a correctness
+# oracle only (A2).
+#
+# What the scenario tests: how efficiently this Faber application delivers the
+# reduced scalar against the idiomatic NumPy baseline (`np.dot`, the BLAS
+# ddot path; see the scenario README for the contract, budgets and receipts).
+#
+# Inputs (shared, deterministic, no random generator), with zero-based i and
+# qa(i) = ((1103515245·i + 12345) mod 16) − 8 (an integer in [−8, 7]):
+#   a[i] = qa(i) / 4    and likewise    b[i] = qb(i) / 4
+# Every product qa·qb/16 has at most four fractional bits and magnitude ≤ 4,
+# and the complete sum over n ≤ 2^23 has magnitude ≤ 2^25 at sixteenth
+# resolution (≤ 29 significant bits): every partial sum in any order is exact
+# in float64, so the Faber loop, the tensor library ops and the BLAS ddot all
+# return the same bit-exact value, checked with plain equality — no tolerance.
+#
+# Timing boundary (identical on both competitors): input construction happens
+# once per process, untimed; one timed solve = the complete reduction to the
+# scalar. Printing happens after timing.
+#
+# Oracle: the `+++ text stdout` section above the program is the exact output
+# of the reference invocation
+#     faber run . -- 8
+# (8 elements, no samples). With a second argument (samples N) the program
+# prints one elapsed-nanoseconds line and the dot value per sample; timings
+# are measurements, not oracle material. Independent checking against the
+# NumPy baseline is the scenario checker's job, per the README.
+fn input_a(int n) → list<f64> {
+    mut list<f64> values ← empty
+
+    for exclusive n let i {
+        values.append((((i * 1103515245 + 12345) % 16 - 8) ↦ f64) / 4.0)
+    }
+
+    return values
+}
+
+fn input_b(int n) → list<f64> {
+    mut list<f64> values ← empty
+
+    for exclusive n let i {
+        values.append((((i * 2654435761 + 987654321) % 16 - 8) ↦ f64) / 4.0)
+    }
+
+    return values
+}
+
+# One timed solve: the complete fused reduction. The accumulation is exact in
+# f64 by the input domain (see above), so no compensated summation is needed.
+fn solve(list<f64> a, list<f64> b) → f64 {
+    mut f64 acc ← 0.0
+    let int n ← a.length()
+
+    for exclusive n let i {
+        acc ← acc + a[i] * b[i]
+    }
+
+    return acc
+}
+
+main args argv {
+    if argv.length() ≺ 1 {
+        panic "expected n [samples]"
+    }
+
+    if argv.length() ≻ 2 {
+        panic "too many arguments"
+    }
+
+    let int n ← argv[0] ↦ int ⊥ 0
+    let int samples ← argv.get(1) coalesce "0" ↦ int ⊥ (-1)
+
+    if n ≺ 1 {
+        panic "n must be at least 1"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    let list<f64> a ← input_a(n)
+    let list<f64> b ← input_b(n)
+
+    if samples ≡ 0 {
+        print solve(a, b)
+    }
+    else {
+        # Sample zero is the cold first call, excluded from warm ratios.
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            let f64 value ← solve(a, b)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+            print value
+        }
+    }
+}
+
++++ text stdout
+2.75

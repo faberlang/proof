@@ -1,0 +1,40 @@
++++ toml
+locale = "en"
+
++++ faber
+# Video-decode acceptance workload, step 2: baseline JPEG decoder in Faber.
+#
+#   faber run workloads/video-decode -- IMAGE.jpg OUT.pnm
+#
+# Reads the file with norma:fs, decodes, and writes the PNM bytes (P6 colour, P5
+# gray) to OUT.pnm with norma:fs (`/dev/stdout` works for a pipe). The output goes
+# through fs rather than norma:console because importing console pulls in its
+# stdin routes, which the ts and llvm-host targets refuse and Go cannot emit
+# (GAPS.md, G15). compare.py checks the SHA-256 against golden/checksums.txt.
+#
+# Oracle: this case pins the decoded PNM's SHA-256 from
+# golden/checksums.txt for vectors/01_1x1_444_q75.jpg. The corpus runner
+# substitutes the absolute output path into the `{file:output.pnm}` argument,
+# writes it under a fresh temporary directory and checks the digest after the
+# run. Stdout is exactly empty on every reference run and remains pinned by the
+# empty `+++ text stdout` section.
+
+import from "norma:fs"
+
+import from "./jpeg"
+
+main args args {
+    if args.length() ≢ 2 {
+        panic "usage: video-decode IMAGE.jpg OUT.pnm"
+    }
+
+    do {
+        let list<b8> data ← fs.read_bytes(args[0])
+        fs.write_bytes(args[1], jpeg.decode_to_pnm(data))
+    }
+    catch err {
+        panic "video-decode failed: §"(err)
+    }
+}
+
++++ text stdout

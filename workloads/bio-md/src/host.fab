@@ -1,0 +1,270 @@
++++ toml
+locale = "en"
+
++++ faber
+# Molecular-dynamics trajectory analysis, host version (f64 arithmetic over the f32 file).
+#
+#   faber run src/host.fab -- <data-dir> <reps>                  (MIR runner)
+#   faber build -t rust --release src/host.fab ; <binary> <data-dir> <reps>
+#   (clif cannot build this: no fs, process or tensor support; see README, scalar.fab)
+#
+# Reads <data-dir>/traj.f32 (raw little-endian f32, [FRAMES, ATOMS, 3]) and prints, for the last
+# repeat, `rmsd,<frame>,<v>`, `rg,<frame>,<v>` and `contact,<i>,<j>,<frames>` lines; before them
+# `time,<analysis>,<rep>,<seconds>` lines (the wall around the analysis only, not the read).
+#
+# The three analyses, each per frame:
+#   rmsd      RMSD against frame 0 after optimal superposition, by QCP (Faber has no SVD, no
+#             eigensolver and no det; QCP needs only a Newton iteration on a quartic)
+#   rg        radius of gyration, unweighted
+#   contacts  for every pair of the first CONTACT_ATOMS atoms, the number of frames in which
+#             the pair is within 8 A (d^2 <= 64)
+#
+# The two literal extents of `read_trajectory` are the only place the size is written; the
+# bench substitutes them when it runs a smaller case.
+import from "norma:time"
+
+import from "norma:fs"
+
+import from "norma:process"
+
+const int CONTACT_ATOMS = 500
+
+fn qcp_rmsd(float sxx, float sxy, float sxz, float syx, float syy, float syz, float szx, float szy, float szz, float e0, float n) → float {
+    let float sxx2 ← sxx * sxx
+    let float syy2 ← syy * syy
+    let float szz2 ← szz * szz
+    let float sxy2 ← sxy * sxy
+    let float syz2 ← syz * syz
+    let float sxz2 ← sxz * sxz
+    let float syx2 ← syx * syx
+    let float szy2 ← szy * szy
+    let float szx2 ← szx * szx
+    let float syzszymsyyszz2 ← 2.0 * (syz * szy - syy * szz)
+    let float sxx2syy2szz2syz2szy2 ← syy2 + szz2 - sxx2 + syz2 + szy2
+    let float c2 ← -2.0 * (sxx2 + syy2 + szz2 + sxy2 + syx2 + sxz2 + szx2 + syz2 + szy2)
+    let float c1 ← 8.0 * (sxx * syz * szy + syy * szx * sxz + szz * sxy * syx - sxx * syy * szz - syz * szx * sxy - szy * syx * sxz)
+    let float sxzpszx ← sxz + szx
+    let float syzpszy ← syz + szy
+    let float sxypsyx ← sxy + syx
+    let float syzmszy ← syz - szy
+    let float sxzmszx ← sxz - szx
+    let float sxymsyx ← sxy - syx
+    let float sxxpsyy ← sxx + syy
+    let float sxxmsyy ← sxx - syy
+    let float sxy2sxz2syx2szx2 ← sxy2 + sxz2 - syx2 - szx2
+    let float c0 ← sxy2sxz2syx2szx2 * sxy2sxz2syx2szx2 + (sxx2syy2szz2syz2szy2 + syzszymsyyszz2) * (sxx2syy2szz2syz2szy2 - syzszymsyyszz2) + (0.0 - sxzpszx * syzmszy + sxymsyx * (sxxmsyy - szz)) * (0.0 - sxzmszx * syzpszy + sxymsyx * (sxxmsyy + szz)) + (0.0 - sxzpszx * syzpszy - sxypsyx * (sxxpsyy - szz)) * (0.0 - sxzmszx * syzmszy - sxypsyx * (sxxpsyy + szz)) + (sxypsyx * syzpszy + sxzpszx * (sxxmsyy + szz)) * (0.0 - sxymsyx * syzmszy + sxzpszx * (sxxpsyy + szz)) + (sxypsyx * syzmszy + sxzmszx * (sxxmsyy - szz)) * (0.0 - sxymsyx * syzpszy + sxzmszx * (sxxpsyy - szz))
+    mut float lam ← e0
+    mut int it ← 0
+    mut bool going ← true
+
+    while going and it ≺ 50 {
+        let float old ← lam
+        let float x2 ← lam * lam
+        let float b ← (x2 + c2) * lam
+        let float a ← b + c1
+        lam ← lam - (a * lam + c0) / (2.0 * x2 * lam + b + a)
+        mut float step ← lam - old
+
+        if step ≺ 0.0 {
+            step ← 0.0 - step
+        }
+
+        if step ≺ 1.0e-11 * lam {
+            going ← false
+        }
+
+        it ← it + 1
+    }
+
+    let float v ← 2.0 * (e0 - lam) / n
+
+    if v ≤ 0.0 then return 0.0
+
+    return v.sqrt()
+}
+
+# The reference frame (frame 0) centred, and its G1 = sum |r|^2.
+fn centre_reference<size F, size N>(tensor<f32, [F, N, 3]> x, mut tensor<f64, [N, 3]> ref) → float {
+    mut float cx ← 0.0
+    mut float cy ← 0.0
+    mut float cz ← 0.0
+
+    for exclusive N let i {
+        cx ← cx + (x[[0, i, 0]] ↦ float)
+        cy ← cy + (x[[0, i, 1]] ↦ float)
+        cz ← cz + (x[[0, i, 2]] ↦ float)
+    }
+
+    let float n ← N ↦ float
+    cx ← cx / n
+    cy ← cy / n
+    cz ← cz / n
+    mut float g1 ← 0.0
+
+    for exclusive N let i {
+        let float a ← (x[[0, i, 0]] ↦ float) - cx
+        let float b ← (x[[0, i, 1]] ↦ float) - cy
+        let float c ← (x[[0, i, 2]] ↦ float) - cz
+        ref[[i, 0]] ← a
+        ref[[i, 1]] ← b
+        ref[[i, 2]] ← c
+        g1 ← g1 + a * a + b * b + c * c
+    }
+
+    return g1
+}
+
+fn rmsd_all<size F, size N>(tensor<f32, [F, N, 3]> x, tensor<f64, [N, 3]> ref, float g1, mut tensor<f64, [F]> out) → void {
+    let float n ← N ↦ float
+
+    for exclusive F let t {
+        mut float cx ← 0.0
+        mut float cy ← 0.0
+        mut float cz ← 0.0
+
+        for exclusive N let i {
+            cx ← cx + (x[[t, i, 0]] ↦ float)
+            cy ← cy + (x[[t, i, 1]] ↦ float)
+            cz ← cz + (x[[t, i, 2]] ↦ float)
+        }
+
+        cx ← cx / n
+        cy ← cy / n
+        cz ← cz / n
+        mut float sxx ← 0.0
+        mut float sxy ← 0.0
+        mut float sxz ← 0.0
+        mut float syx ← 0.0
+        mut float syy ← 0.0
+        mut float syz ← 0.0
+        mut float szx ← 0.0
+        mut float szy ← 0.0
+        mut float szz ← 0.0
+        mut float g2 ← 0.0
+
+        for exclusive N let i {
+            let float p0 ← (x[[t, i, 0]] ↦ float) - cx
+            let float p1 ← (x[[t, i, 1]] ↦ float) - cy
+            let float p2 ← (x[[t, i, 2]] ↦ float) - cz
+            let float r0 ← ref[[i, 0]]
+            let float r1 ← ref[[i, 1]]
+            let float r2 ← ref[[i, 2]]
+            g2 ← g2 + p0 * p0 + p1 * p1 + p2 * p2
+            sxx ← sxx + p0 * r0
+            sxy ← sxy + p0 * r1
+            sxz ← sxz + p0 * r2
+            syx ← syx + p1 * r0
+            syy ← syy + p1 * r1
+            syz ← syz + p1 * r2
+            szx ← szx + p2 * r0
+            szy ← szy + p2 * r1
+            szz ← szz + p2 * r2
+        }
+
+        out[[t]] ← qcp_rmsd(sxx, sxy, sxz, syx, syy, syz, szx, szy, szz, 0.5 * (g1 + g2), n)
+    }
+}
+
+fn rg_all<size F, size N>(tensor<f32, [F, N, 3]> x, mut tensor<f64, [F]> out) → void {
+    let float n ← N ↦ float
+
+    for exclusive F let t {
+        mut float cx ← 0.0
+        mut float cy ← 0.0
+        mut float cz ← 0.0
+
+        for exclusive N let i {
+            cx ← cx + (x[[t, i, 0]] ↦ float)
+            cy ← cy + (x[[t, i, 1]] ↦ float)
+            cz ← cz + (x[[t, i, 2]] ↦ float)
+        }
+
+        cx ← cx / n
+        cy ← cy / n
+        cz ← cz / n
+        mut float s ← 0.0
+
+        for exclusive N let i {
+            let float a ← (x[[t, i, 0]] ↦ float) - cx
+            let float b ← (x[[t, i, 1]] ↦ float) - cy
+            let float c ← (x[[t, i, 2]] ↦ float) - cz
+            s ← s + a * a + b * b + c * c
+        }
+
+        out[[t]] ← (s / n).sqrt()
+    }
+}
+
+# counts[[i, j]] for i < j: frames with the pair within 8 A.
+fn contacts_all<size F, size N, size C>(tensor<f32, [F, N, 3]> x, mut tensor<i32, [C, C]> counts) → void {
+    for exclusive C let i {
+        for exclusive C let j {
+            counts[[i, j]] ← 0
+        }
+    }
+
+    for exclusive F let t {
+        for exclusive C let i {
+            let float xi ← x[[t, i, 0]] ↦ float
+            let float yi ← x[[t, i, 1]] ↦ float
+            let float zi ← x[[t, i, 2]] ↦ float
+
+            for range i + 1 ‥ C let j {
+                let float dx ← xi - (x[[t, j, 0]] ↦ float)
+                let float dy ← yi - (x[[t, j, 1]] ↦ float)
+                let float dz ← zi - (x[[t, j, 2]] ↦ float)
+
+                if dx * dx + dy * dy + dz * dz ≤ 64.0 {
+                    counts[[i, j]] ← counts[[i, j]] + 1
+                }
+            }
+        }
+    }
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# The arguments come from `process.argv()`, not `@ cli` + `main args`: the Rust target emits
+# `l_<binder>` for the binder it declared as `<binder>` (GAPS.md, R1).
+main {
+    let list<string> av ← process.argv()
+    let string data ← av[0]
+    let int reps_arg ← av[1] ↦ int ⊥ 1
+    let int t0 ← time.monotonic()
+    let list<b8> raw ← fs.read_bytes(data + "/traj.f32")
+    let tensor<f32, [2000, 5000, 3]> x ← raw ↦ tensor<f32, [2000, 5000, 3]> via le
+    let int t1 ← time.monotonic()
+    print "time,load,0," + secs(t0, t1)
+    mut tensor<f64, [5000, 3]> ref ← tf64[5000, 3] {}
+    let float g1 ← centre_reference(x, mut ref)
+    mut tensor<f64, [2000]> rmsd ← tf64[2000] {}
+    mut tensor<f64, [2000]> rg ← tf64[2000] {}
+    mut tensor<i32, [500, 500]> counts ← ti32[500, 500] {}
+    let int reps ← reps_arg ≺ 1 ✓ 1 ✗ reps_arg
+
+    for exclusive reps let r {
+        let int a0 ← time.monotonic()
+        rmsd_all(x, ref, g1, mut rmsd)
+        let int a1 ← time.monotonic()
+        rg_all(x, mut rg)
+        let int a2 ← time.monotonic()
+        contacts_all(x, mut counts)
+        let int a3 ← time.monotonic()
+        print "time,rmsd,§,"(r) + secs(a0, a1)
+        print "time,rg,§,"(r) + secs(a1, a2)
+        print "time,contacts,§,"(r) + secs(a2, a3)
+    }
+
+    for exclusive 2000 let t {
+        print "rmsd,§,§"(t, rmsd[[t]])
+        print "rg,§,§"(t, rg[[t]])
+    }
+
+    for exclusive 500 let i {
+        for range i + 1 ‥ 500 let j {
+            print "contact,§,§,§"(i, j, counts[[i, j]])
+        }
+    }
+}

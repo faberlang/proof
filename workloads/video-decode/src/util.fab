@@ -1,0 +1,73 @@
++++ toml
+locale = "en"
+
++++ faber
+# Small helpers shared by the JPEG decoder modules.
+
+# The two read-only tables the entropy decoder consults on every symbol: all Huffman
+# tables (huffman.fab) and the four quantization tables (64 entries each, natural order).
+# A class passed as a `mut` parameter (it is only read) because the Rust backend clones a
+# list passed by value on every call (a 2.4k-entry table per Huffman symbol) and cannot
+# index a list reached through a `ref` parameter (GAPS.md, G01); the fields of a `mut`
+# class parameter read fine.
+@ public
+class Tables {
+    let list<int> hf
+    let list<int> qt
+}
+
+# A byte as a number. A b8 has no arithmetic: u8 first (same width), then int.
+@ public
+fn byte_int(b8 b) → int {
+    let u8 n ← b ↦ u8
+    return n ↦ int
+}
+
+@ public
+fn byte_at(list<b8> d, int p) → int {
+    return byte_int(d[p])
+}
+
+@ public
+fn be16(list<b8> d, int p) → int {
+    return byte_at(d, p) * 256 + byte_at(d, p + 1)
+}
+
+# n zeros, appended one at a time (small tables only).
+@ public
+fn zeros_int(int n) → list<int> {
+    mut list<int> z ← empty
+
+    for exclusive n let i {
+        z.append(0)
+    }
+
+    return z
+}
+
+# Appends `count` copies of b. Short loops only: see filled_sat.
+fn append_run(mut list<saturating<u8>> z, saturating<u8> b, int count) → void {
+    for exclusive count let i {
+        z.append(b)
+    }
+}
+
+# n copies of v as saturating bytes (planes are millions long). Appended in runs of
+# 4096 from a helper: llvm-host grows the stack in every loop iteration that touches a
+# list and overflows after about 2^19 of them in one call, so no single loop here is long.
+# (Doubling with list.extend is faster on the runner but has no Python lowering and also
+# crashes llvm-host from 2^18 elements; GAPS.md, G11.)
+@ public
+fn filled_sat(int n, int v) → list<saturating<u8>> {
+    let saturating<u8> b ← v ↦ saturating<u8>
+    mut list<saturating<u8>> z ← empty
+    mut int left ← n
+
+    while left ≻ 0 {
+        let int k ← left ≺ 4096 ✓ left ✗ 4096
+        append_run(mut z, b, k)
+        left ← left - k
+    }
+
+    return z
+}

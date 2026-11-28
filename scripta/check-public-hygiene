@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 FORBIDDEN_RE = re.compile(
     r"vivi|studio-01|studio-02|mini-m1|hub\.local|runpod|/Volumes/Lanes|/Users/|"
-    r"need [0-9a-f]{8}|radix/corpus|corpus/acceptance|campaign",
+    r"need [0-9a-f]{8}|radix/corpus|corpus/acceptance|campaign|peer/main|pharos",
     re.IGNORECASE,
 )
 
@@ -22,8 +22,10 @@ EXCLUDED_PATHS = {
 }
 
 FORBIDDEN_FILE_RE = re.compile(
-    r"(?:^|/)(?:__pycache__|receipts)(?:/|$)|\.(?:log|stdout|stderr|pyc)$"
+    r"(?:^|/)(?:__pycache__|receipts|results|oracle-out)(?:/|$)|\.(?:log|stdout|stderr|pyc)$"
 )
+
+ALLOWED_DOCKER_IMAGE_RE = re.compile(r'^\s*"image"\s*:\s*"runpod/pytorch:[^"]+",?\s*$')
 
 
 def tracked_and_untracked_files() -> list[str]:
@@ -52,6 +54,8 @@ def main() -> int:
         except UnicodeDecodeError:
             continue
         for lineno, line in enumerate(text.splitlines(), 1):
+            if rel.startswith("workload_profiles/") and rel.endswith(".json") and ALLOWED_DOCKER_IMAGE_RE.match(line):
+                continue
             if FORBIDDEN_RE.search(line):
                 hits.append(f"{rel}:{lineno}: {line.strip()[:120]}")
 

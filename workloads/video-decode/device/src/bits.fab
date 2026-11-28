@@ -1,0 +1,109 @@
++++ toml
+locale = "en"
+
++++ faber
+# Entropy-coded bit reader (T.81 F.2.2.5). Bits come MSB first from raw bytes; `FF 00`
+# is a data byte FF and any other `FF xx` is a marker that ends the segment.
+# The current byte is a b8 and each bit is cut out with b8 shifts and masks; only the
+# assembled values are numbers.
+
+import from "./util"
+
+@ public
+class BitReader {
+    mut list<b8> data
+    mut int pos
+    mut b8 cur
+    mut int cnt
+}
+
+@ public
+fn bit_reader(list<b8> data, int pos) → BitReader {
+    return BitReader { data = data, pos = pos, cur = 0, cnt = 0 }
+}
+
+fn fill(mut BitReader br) → void {
+    let int n ← br.data.length()
+    mut int p ← br.pos
+
+    if p ≥ n {
+        panic "entropy data ended"
+    }
+
+    let b8 b ← br.data[p]
+
+    if b ≡ 255 {
+        if p + 1 ≥ n or br.data[p + 1] ≢ 0 {
+            panic "marker inside entropy data"
+        }
+
+        p ← p + 1
+    }
+
+    br.pos ← p + 1
+    br.cur ← b
+    br.cnt ← 8
+}
+
+@ public
+fn next_bit(mut BitReader br) → int {
+    if br.cnt ≡ 0 {
+        fill(mut br)
+    }
+
+    br.cnt ← br.cnt - 1
+    let b8 one ← br.cur ⇒ br.cnt ∧ 1
+    return util.byte_int(one)
+}
+
+@ public
+fn read_bits(mut BitReader br, int n) → int {
+    mut int v ← 0
+
+    for exclusive n let i {
+        v ← v * 2 + next_bit(mut br)
+    }
+
+    return v
+}
+
+# RECEIVE(t) then EXTEND: t magnitude bits to a signed value (T.81 F.2.2.1).
+@ public
+fn receive_extend(mut BitReader br, int t) → int {
+    if t ≡ 0 then return 0
+
+    let int v ← read_bits(mut br, t)
+    let int one ← 1
+
+    if v ≺ one ⇐ t - 1 then return v - (one ⇐ t) + 1
+
+    return v
+}
+
+# Drop the partial byte and consume the RSTn marker `index` (mod 8).
+@ public
+fn restart(mut BitReader br, int index) → void {
+    let int n ← br.data.length()
+    mut int p ← br.pos
+    br.cnt ← 0
+
+    if p ≥ n or br.data[p] ≢ 255 {
+        panic "expected restart marker"
+    }
+
+    while p + 1 ≺ n and br.data[p + 1] ≡ 255 {
+        p ← p + 1
+    }
+
+    let int want ← 208 + index % 8
+
+    if p + 1 ≥ n {
+        panic "expected restart marker"
+    }
+
+    if util.byte_at(br.data, p + 1) ≢ want {
+        panic "wrong restart marker"
+    }
+
+    br.pos ← p + 2
+}

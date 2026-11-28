@@ -1,0 +1,181 @@
++++ toml
+locale = "en"
+
++++ faber
+# Port source: qrstatic 19ecca086726d58848f7ec84be7fc74d29d72a22, qr/decode.rs, qr/format.rs.
+# Known square grids, byte mode EC-H versions 1–6, as in the donor decoder.
+import from "./qr"
+
+import from "./qr_rs"
+
+fn format_mask(list<int> cells, int size) → int {
+    let int one ← 1
+    let int polynomial ← 1335
+    let list<int> positions ← qr.format_positions(size)
+
+    for exclusive 2 let copy_index {
+        mut int raw ← 0
+
+        for exclusive 15 let i {
+            raw ← raw ∨ cells[positions[copy_index * 15 + i]] ⇐ i
+        }
+
+        # Search all BCH words, so a non-H format is refused rather than
+        # accidentally accepted as a nearby H codeword.
+        mut int best_distance ← 16
+        mut int best ← -1
+
+        for exclusive 32 let data {
+            mut int remainder ← data ⇐ 10
+            mut int i ← 4
+
+            while i ≥ 0 {
+                if remainder ∧ one ⇐ i + 10 ≢ 0 {
+                    remainder ← remainder ⊻ polynomial ⇐ i
+                }
+
+                i ← i - 1
+            }
+
+            mut int difference ← raw ⊻ ((data ⇐ 10 ∨ remainder) ⊻ 21522)
+            mut int distance ← 0
+
+            while difference ≻ 0 {
+                distance ← distance + difference % 2
+                difference ← difference / 2
+            }
+
+            if distance ≺ best_distance {
+                best_distance ← distance
+                best ← data
+            }
+        }
+
+        if best_distance ≤ 3 and best / 8 ≡ 2 then return best % 8
+    }
+
+    return -1
+}
+
+@ public
+fn decode(list<int> cells, int size) → list<b8> ∪ none {
+    if size ≺ 21 or size ≻ 41 or (size - 21) % 4 ≢ 0 then return null
+
+    if cells.length() ≢ size * size then return null
+
+    for from cells let cell {
+        if cell ≢ 0 and cell ≢ 1 then return null
+    }
+
+    let int mask ← format_mask(cells, size)
+
+    if mask ≺ 0 then return null
+
+    let list<int> reserved ← qr.reserved_cells(size)
+    mut list<int> codewords ← empty
+    mut int byte ← 0
+    mut int bit_count ← 0
+    mut int col ← size - 1
+
+    while col ≥ 0 {
+        if col ≡ 6 {
+            col ← col - 1
+            continue
+        }
+
+        let bool up ← (size - 1 - col) / 2 % 2 ≡ 0
+
+        for exclusive size let step {
+            let int row ← up ✓ size - 1 - step ✗ step
+
+            for exclusive 2 let dc {
+                let int c ← col - dc
+
+                if c ≥ 0 and c ≺ size and reserved[row * size + c] ≡ 0 {
+                    let int bit ← cells[row * size + c] ⊻ (qr.mask_bit(mask, row, c) ✓ 1 ✗ 0)
+                    byte ← byte * 2 + bit
+                    bit_count ← bit_count + 1
+
+                    if bit_count ≡ 8 {
+                        codewords.append(byte)
+                        byte ← 0
+                        bit_count ← 0
+                    }
+                }
+            }
+        }
+
+        col ← col - 2
+    }
+
+    let int v ← (size - 21) / 4
+    let list<int> ecs ← [17, 28, 22, 16, 22, 28]
+    let list<int> group1 ← [1, 1, 2, 4, 2, 4]
+    let list<int> counts1 ← [9, 16, 13, 9, 11, 15]
+    let list<int> group2 ← [0, 0, 0, 0, 2, 0]
+    let list<int> counts2 ← [0, 0, 0, 0, 12, 0]
+    let int blocks ← group1[v] + group2[v]
+    let int total ← group1[v] * counts1[v] + group2[v] * counts2[v] + blocks * ecs[v]
+
+    if codewords.length() ≺ total then return null
+
+    mut list<list<int>> received ← empty
+
+    for exclusive blocks let b {
+        let list<int> block ← empty
+        received.append(block)
+    }
+
+    mut int offset ← 0
+    let int longest ← counts1[v] ≻ counts2[v] ✓ counts1[v] ✗ counts2[v]
+
+    for exclusive longest let i {
+        for exclusive blocks let b {
+            let int count ← b ≺ group1[v] ✓ counts1[v] ✗ counts2[v]
+
+            if i ≺ count {
+                received[b].append(codewords[offset])
+                offset ← offset + 1
+            }
+        }
+    }
+
+    for exclusive ecs[v] let i {
+        for exclusive blocks let b {
+            received[b].append(codewords[offset])
+            offset ← offset + 1
+        }
+    }
+
+    mut list<int> data ← empty
+
+    for from received let block {
+        let list<int> ∪ none corrected ← qr_rs.decode(block, ecs[v])
+
+        if corrected ≡ null then return null
+
+        let list<int> fallback ← empty
+        let list<int> good ← corrected coalesce fallback
+
+        for from good let value {
+            data.append(value)
+        }
+    }
+
+    if data.length() ≺ 2 then return null
+
+    if data[0] / 16 ≢ 4 then return null
+
+    let int count ← data[0] % 16 * 16 + data[1] / 16
+
+    if 12 + count * 8 ≻ data.length() * 8 then return null
+
+    mut list<b8> result ← empty
+
+    for exclusive count let i {
+        let int value ← data[i + 1] % 16 * 16 + data[i + 2] / 16
+        result.append((value ↦ u8 ⊥ 0) ↦ b8)
+    }
+
+    return result
+}

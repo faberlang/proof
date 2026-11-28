@@ -1,0 +1,587 @@
++++ toml
+locale = "en"
+
++++ faber
+# Baseline sequential Huffman JPEG decoder (ITU-T T.81), port of reference/jpeg.py.
+# Same integer pipeline: entropy decode, dequantize, islow IDCT, plain upsampling,
+# table-driven YCbCr to RGB. Differences of structure only: each block is
+# dequantized as it is decoded and IDCT'd straight into its component plane (no
+# coefficient store), and malformed input panics instead of raising.
+
+import from "./util" let util
+import from "./bits" let bits
+import from "./huffman" let huffman
+import from "./idct" let idct
+import from "./color" let color
+
+const list<int> ZIGZAG = [
+    0, 1, 8, 16, 9, 2, 3, 10,
+    17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63
+]
+
+# One image component. Its scalar fields are set at construction and never written:
+# llvm-host copies a record bound with `mut c ← list[i]`, so a scalar write through the
+# binding would be lost (GAPS.md, G09). Only the plane and coefficient lists are shared.
+class Comp {
+    let int cid
+    let int h
+    let int v
+    let int tq
+    let int bw
+    let int bh
+    let int pw
+    let bool dev
+    mut list<saturating<u8>> plane
+    # Dequantized coefficients in natural order, block-major; empty for the host renderer.
+    mut list<int> coef
+}
+
+class Frame {
+    mut int width
+    mut int height
+    mut int hmax
+    mut int vmax
+    mut int mcux
+    mut int mcuy
+    mut int ri
+    mut int adobe
+    mut list<Comp> comps
+    mut list<bool> scanned
+    mut int scanned_count
+}
+
+fn ceil_div(int a, int b) → int {
+    return (a + b - 1) / b
+}
+
+fn new_frame() → Frame {
+    let list<Comp> comps ← empty
+    let list<bool> scanned ← empty
+    return Frame { width = 0, height = 0, hmax = 1, vmax = 1, mcux = 0, mcuy = 0, ri = 0, adobe = 0 - 1, comps = comps, scanned = scanned, scanned_count = 0 }
+}
+
+# --------------------------------------------------------------- marker segments
+
+fn parse_dht(list<b8> d, int s, int e, mut list<int> hf) {
+    mut int i ← s
+
+    while i ≺ e {
+        let int tc ← util.byte_at(d, i) ⇒ 4
+        let int th ← util.byte_at(d, i) ∧ 15
+        mut list<int> counts ← empty
+        mut int total ← 0
+
+        for exclusive 16 let k {
+            let int n ← util.byte_at(d, i + 1 + k)
+            counts.append(n)
+            total ← total + n
+        }
+
+        mut list<int> symbols ← empty
+
+        for exclusive total let k {
+            symbols.append(util.byte_at(d, i + 17 + k))
+        }
+
+        huffman.huff_load(mut hf, tc * 4 + th, counts, symbols)
+        i ← i + 17 + total
+    }
+}
+
+fn parse_dqt(list<b8> d, int s, int e, mut list<int> qt) {
+    mut int i ← s
+
+    while i ≺ e {
+        let int pq ← util.byte_at(d, i) ⇒ 4
+        let int tq ← util.byte_at(d, i) ∧ 15
+        i ← i + 1
+
+        for exclusive 64 let k {
+            if pq ≻ 0 {
+                qt[tq * 64 + ZIGZAG[k]] ← util.be16(d, i)
+                i ← i + 2
+            }
+            else {
+                qt[tq * 64 + ZIGZAG[k]] ← util.byte_at(d, i)
+                i ← i + 1
+            }
+        }
+    }
+}
+
+# Reads the frame header into `f` and returns the component count. The components
+# themselves are appended by the caller (see decode_to_samples): records appended to a
+# list inside a callee read back as garbage on llvm-host (GAPS.md, G08).
+fn parse_sof(list<b8> d, int s, mut Frame f) → int {
+    if util.byte_at(d, s) ≢ 8 then panic "only 8-bit precision"
+
+    f.height ← util.be16(d, s + 1)
+    f.width ← util.be16(d, s + 3)
+    let int n ← util.byte_at(d, s + 5)
+
+    if f.width ≡ 0 or f.height ≡ 0 or (n ≢ 1 and n ≢ 3) then panic "unsupported frame"
+
+    for exclusive n let i {
+        let int hv ← util.byte_at(d, s + 7 + 3 * i)
+        f.hmax ← f.hmax ⤒ (hv ⇒ 4)
+        f.vmax ← f.vmax ⤒ (hv ∧ 15)
+    }
+
+    f.mcux ← ceil_div(f.width, 8 * f.hmax)
+    f.mcuy ← ceil_div(f.height, 8 * f.vmax)
+    return n
+}
+
+# --------------------------------------------------------------- one block
+
+# Store one dequantized block in the component's block-major coefficient array.
+fn store_coefs(list<int> blk, mut list<int> coef, int at) {
+    for exclusive 64 let i {
+        coef[at + i] ← blk[i]
+    }
+}
+
+# Decode one block, dequantize it into `blk` and either save it for a device IDCT or
+# IDCT it into the host plane. `pred` is the component's DC predictor; returns the new one.
+fn decode_block(mut bits.BitReader br, mut util.Tables tb, int dc, int ac, mut Comp c, int pred, mut list<int> blk, int bx, int by) → int {
+    for exclusive 64 let i {
+        blk[i] ← 0
+    }
+
+    let int t ← huffman.huff_decode(mut tb, dc, mut br)
+    let int dcval ← pred + bits.receive_extend(mut br, t)
+    let int qbase ← c.tq * 64
+    blk[0] ← dcval * tb.qt[qbase]
+    mut int k ← 1
+
+    while k ≺ 64 {
+        let int rs ← huffman.huff_decode(mut tb, ac, mut br)
+        let int r ← rs ⇒ 4
+        let int size ← rs ∧ 15
+
+        if size ≡ 0 {
+            if r ≢ 15 then break
+
+            k ← k + 16
+        }
+        else {
+            k ← k + r
+
+            if k ≻ 63 then panic "AC run past the block"
+
+            let int nat ← ZIGZAG[k]
+            blk[nat] ← bits.receive_extend(mut br, size) * tb.qt[qbase + nat]
+            k ← k + 1
+        }
+    }
+
+    if c.dev {
+        let int at ← (by * c.bw + bx) * 64
+        store_coefs(blk, mut c.coef, at)
+    }
+    else {
+        # Read pw before borrowing the plane; these fields are disjoint (GAPS.md, G04).
+        let int pw ← c.pw
+        idct.idct_block(blk, mut c.plane, pw, bx, by)
+    }
+
+    return dcval
+}
+
+# --------------------------------------------------------------- one scan
+
+# One MCU: every block of every scan component, in scan order. A function of its own
+# because llvm-host grows the stack in a loop body that reads a list and overflows after
+# about 2^18 iterations (GAPS.md, G11); the per-MCU call keeps each loop short.
+fn decode_mcu(mut bits.BitReader br, mut util.Tables tb, mut Frame f, list<int> idx, list<int> dci, list<int> aci, int mx, int my, list<int> preds, mut list<int> blk) → list<int> {
+    let int ns ← idx.length()
+    # the new DC predictors come back as a list: the Rust backend cannot read an element
+    # of a `mut list` parameter (GAPS.md, G01)
+    mut list<int> next ← empty
+
+    for exclusive ns let i {
+        let int ci ← idx[i]
+        let int hs ← ns ≡ 1 ✓ 1 ✗ f.comps[ci].h
+        let int vs ← ns ≡ 1 ✓ 1 ✗ f.comps[ci].v
+        mut int pred ← preds[i]
+
+        for exclusive vs let v {
+            for exclusive hs let h {
+                mut Comp comp ← f.comps[ci]
+                pred ← decode_block(mut br, mut tb, dci[i], 4 + aci[i], mut comp, pred, mut blk, mx * hs + h, my * vs + v)
+            }
+        }
+
+        next.append(pred)
+    }
+
+    return next
+}
+
+# Returns the position just after the entropy-coded segment.
+fn decode_scan(list<b8> d, int s, int e, mut Frame f, mut util.Tables tb) → int {
+    let int ns ← util.byte_at(d, s)
+    mut list<int> idx ← empty
+    mut list<int> dci ← empty
+    mut list<int> aci ← empty
+
+    for exclusive ns let i {
+        let int cid ← util.byte_at(d, s + 1 + 2 * i)
+        let int tabs ← util.byte_at(d, s + 2 + 2 * i)
+        mut int found ← 0 - 1
+
+        for exclusive f.comps.length() let j {
+            if f.comps[j].cid ≡ cid then found ← j
+        }
+
+        if found ≺ 0 then panic "scan names unknown component"
+
+        idx.append(found)
+        dci.append(tabs ⇒ 4)
+        aci.append(tabs ∧ 15)
+    }
+
+    let int ss ← util.byte_at(d, s + 1 + 2 * ns)
+    let int se ← util.byte_at(d, s + 2 + 2 * ns)
+    let int ahal ← util.byte_at(d, s + 3 + 2 * ns)
+
+    if ss ≢ 0 or se ≢ 63 or ahal ≢ 0 then panic "not a baseline scan"
+
+    mut int across ← f.mcux
+    mut int down ← f.mcuy
+
+    if ns ≡ 1 {
+        let Comp c ← f.comps[idx[0]]
+        across ← ceil_div(ceil_div(f.width * c.h, f.hmax), 8)
+        down ← ceil_div(ceil_div(f.height * c.v, f.vmax), 8)
+    }
+
+    mut bits.BitReader br ← bits.bit_reader(d, e)
+    mut list<int> blk ← util.zeros_int(64)
+    mut list<int> preds ← util.zeros_int(ns)
+
+    for exclusive (across * down) let m {
+        if f.ri ≻ 0 and m ≻ 0 and m % f.ri ≡ 0 {
+            bits.restart(mut br, m / f.ri - 1)
+            preds ← util.zeros_int(ns)
+        }
+
+        # the predictors are borrowed (`ref`) by the call, so the result goes to a new name first
+        let list<int> next ← decode_mcu(mut br, mut tb, mut f, idx, dci, aci, m % across, m / across, preds, mut blk)
+        preds ← next
+    }
+
+    for exclusive ns let i {
+        let int ci ← idx[i]
+
+        if not f.scanned[ci] {
+            f.scanned[ci] ← true
+            f.scanned_count ← f.scanned_count + 1
+        }
+    }
+
+    return br.pos
+}
+
+# --------------------------------------------------------------- output
+
+# The PNM header as byte values: "P6" or "P5", then "<w> <h>", then "255", each line
+# ended by a newline. Built from digits, with no text formatting or text conversion
+# (several targets cannot do those yet; GAPS.md, G13 and G19).
+@ public
+fn header(int ncomp, int w, int h) → list<int> {
+    mut list<int> out ← empty
+    out.append(80)
+    out.append(ncomp ≡ 3 ✓ 54 ✗ 53)
+    out.append(10)
+    append_number(mut out, w)
+    out.append(32)
+    append_number(mut out, h)
+    out.append(10)
+    out.append(50)
+    out.append(53)
+    out.append(53)
+    out.append(10)
+    return out
+}
+
+# Decimal digits of n >= 1, most significant first.
+fn append_number(mut list<int> out, int n) {
+    mut int place ← 1
+
+    while place * 10 ≤ n {
+        place ← place * 10
+    }
+
+    mut int rest ← n
+
+    while place ≻ 0 {
+        out.append(48 + rest / place)
+        rest ← rest % place
+        place ← place / 10
+    }
+}
+
+# Output column to component column (replication): x * h / hmax.
+fn column_map(int w, int ch, int hmax) → list<int> {
+    mut list<int> xm ← empty
+
+    for exclusive w let x {
+        xm.append((x * ch) / hmax)
+    }
+
+    return xm
+}
+
+# One output row: upsample (replicate) each component to the pixel grid and convert.
+# r0..r2 are the row's offsets into the planes. A function of its own for the llvm-host
+# stack growth in list-reading loops (GAPS.md, G11).
+fn render_row(Frame f, mut color.ColorTables t, int n, int w, bool rgb, int y, int hl, int r0, int r1, int r2, list<int> x0, list<int> x1, list<int> x2, mut list<saturating<u8>> px) {
+    for exclusive w let x {
+        let int o ← hl + (y * w + x) * n
+
+        if n ≡ 1 {
+            px[o] ← f.comps[0].plane[r0 + x0[x]]
+        }
+        else {
+            let int yy ← f.comps[0].plane[r0 + x0[x]] ↦ int
+            let int cb ← f.comps[1].plane[r1 + x1[x]] ↦ int
+            let int cr ← f.comps[2].plane[r2 + x2[x]] ↦ int
+
+            if rgb {
+                px[o] ↤ yy
+                px[o + 1] ↤ cb
+                px[o + 2] ↤ cr
+            }
+            else {
+                px[o] ↤ yy + t.cr_r[cr]
+                px[o + 1] ↤ yy + color.green_offset(mut t, cb, cr)
+                px[o + 2] ↤ yy + t.cb_b[cb]
+            }
+        }
+    }
+}
+
+fn is_rgb(Frame f) → bool {
+    let int n ← f.comps.length()
+    return f.adobe ≡ 0 or (f.adobe ≡ 0 - 1 and n ≡ 3 and f.comps[0].cid ≡ 82 and f.comps[1].cid ≡ 71 and f.comps[2].cid ≡ 66)
+}
+
+# Plain upsampling (replication) and colour conversion; returns the PNM file's bytes
+# as saturating bytes (header, then the samples row-major).
+fn render(mut Frame f) → list<saturating<u8>> {
+    let int w ← f.width
+    let int h ← f.height
+    let int n ← f.comps.length()
+    let bool rgb ← is_rgb(f)
+    mut color.ColorTables t ← color.color_tables()
+    let list<int> hdr ← header(n, w, h)
+    let int hl ← hdr.length()
+    # header and pixels share one byte list, so no list concatenation is needed
+    mut list<saturating<u8>> px ← util.filled_sat(hl + w * h * n, 0)
+
+    for exclusive hl let i {
+        px[i] ↤ hdr[i]
+    }
+
+    # gray images leave components 1 and 2 empty
+    let int i1 ← n ≡ 3 ✓ 1 ✗ 0
+    let int i2 ← n ≡ 3 ✓ 2 ✗ 0
+    let list<int> x0 ← column_map(w, f.comps[0].h, f.hmax)
+    let list<int> x1 ← column_map(w, f.comps[i1].h, f.hmax)
+    let list<int> x2 ← column_map(w, f.comps[i2].h, f.hmax)
+    let int v0 ← f.comps[0].v
+    let int v1 ← f.comps[i1].v
+    let int v2 ← f.comps[i2].v
+    let int pw0 ← f.comps[0].pw
+    let int pw1 ← f.comps[i1].pw
+    let int pw2 ← f.comps[i2].pw
+
+    for exclusive h let y {
+        let int r0 ← ((y * v0) / f.vmax) * pw0
+        let int r1 ← ((y * v1) / f.vmax) * pw1
+        let int r2 ← ((y * v2) / f.vmax) * pw2
+        render_row(f, mut t, n, w, rgb, y, hl, r0, r1, r2, x0, x1, x2, mut px)
+    }
+
+    return px
+}
+
+# --------------------------------------------------------------- driver
+
+# Decode a baseline JPEG file into PNM bytes (P6 for colour, P5 for gray).
+@ public
+fn decode_to_pnm(list<b8> d) → list<b8> {
+    let list<saturating<u8>> samples ← decode_to_samples(d)
+    mut list<b8> out ← empty
+
+    for exclusive samples.length() let i {
+        out.append((samples[i] ↦ int ↦ u8 ⊥ 0) ↦ b8)
+    }
+
+    return out
+}
+
+# The same file as saturating bytes (no bulk conversion), for hosts that print.
+@ public
+fn decode_to_samples(list<b8> d) → list<saturating<u8>> {
+    mut list<int> meta ← empty
+    mut list<int> coefs ← empty
+    return decode_core(d, false, mut meta, mut coefs)
+}
+
+# Append all elements of `src` to `dst`. Kept separate because Rust cannot index a
+# `mut list` parameter (GAPS.md, G01).
+fn append_all(mut list<int> dst, list<int> src) {
+    let int n ← src.length()
+
+    for exclusive n let i {
+        dst.append(src[i])
+    }
+}
+
+# Decode the frame. With `keep`, skip the host IDCT and append metadata and dequantized
+# component blocks to the supplied lists for a device pipeline; otherwise render normally.
+# Metadata is width, height, component count, hmax, vmax, mode (gray/YCbCr/RGB), then
+# (h, v, block width, block height) for each component.
+@ public
+fn decode_core(list<b8> d, bool keep, mut list<int> meta, mut list<int> coefs) → list<saturating<u8>> {
+    if d.length() ≺ 4 or util.byte_at(d, 0) ≢ 255 or util.byte_at(d, 1) ≢ 216 then panic "not a JPEG (no SOI)"
+
+    mut Frame f ← new_frame()
+    mut list<int> qt ← util.zeros_int(256)
+    mut list<int> hf ← huffman.huff_tables()
+    let int n ← d.length()
+    mut int pos ← 2
+
+    while true {
+        while pos ≺ n and util.byte_at(d, pos) ≢ 255 {
+            pos ← pos + 1
+        }
+
+        while pos ≺ n and util.byte_at(d, pos) ≡ 255 {
+            pos ← pos + 1
+        }
+
+        if pos ≥ n then break
+
+        let int marker ← util.byte_at(d, pos)
+        pos ← pos + 1
+
+        if marker ≡ 217 then break
+
+        if marker ≡ 0 or marker ≡ 1 or (marker ≥ 208 and marker ≤ 216) then continue
+
+        let int length ← util.be16(d, pos)
+        let int s ← pos + 2
+        let int e ← pos + length
+
+        # one `if` per marker: an `elif` chain ending in `continue` fails on the ts target (GAPS.md, G16)
+        if marker ≡ 192 {
+            if f.comps.length() ≻ 0 then panic "second frame"
+
+            let int nc ← parse_sof(d, s, mut f)
+
+            # Device coefficients/planes are allocated below; reject dimensions outside
+            # the device pipeline's advertised limit before constructing those buffers.
+            if keep and (f.width ≻ 8192 or f.height ≻ 8192) then panic "device decoder supports dimensions up to 8192"
+
+            for exclusive nc let i {
+                let int hv ← util.byte_at(d, s + 7 + 3 * i)
+                let int ch ← hv ⇒ 4
+                let int cv ← hv ∧ 15
+                let int cbw ← f.mcux * ch
+                let int cbh ← f.mcuy * cv
+
+                if keep {
+                    f.comps.append(Comp {
+                        cid = util.byte_at(d, s + 6 + 3 * i), h = ch, v = cv, tq = util.byte_at(d, s + 8 + 3 * i),
+                        bw = cbw, bh = cbh, pw = cbw * 8, dev = true, plane = empty, coef = util.zeros_int(cbw * cbh * 64)
+                    })
+                    f.scanned.append(false)
+                }
+                else {
+                    f.comps.append(Comp {
+                        cid = util.byte_at(d, s + 6 + 3 * i), h = ch, v = cv, tq = util.byte_at(d, s + 8 + 3 * i),
+                        bw = cbw, bh = cbh, pw = cbw * 8, dev = false, plane = util.filled_sat(cbw * 8 * cbh * 8, 128), coef = empty
+                    })
+                    f.scanned.append(false)
+                }
+            }
+        }
+
+        if marker ≥ 193 and marker ≤ 207 and marker ≢ 196 and marker ≢ 200 and marker ≢ 204 {
+            panic "unsupported SOF marker (baseline only)"
+        }
+
+        if marker ≡ 196 {
+            parse_dht(d, s, e, mut hf)
+        }
+
+        if marker ≡ 219 {
+            parse_dqt(d, s, e, mut qt)
+        }
+
+        if marker ≡ 221 {
+            f.ri ← util.be16(d, s)
+        }
+
+        if marker ≡ 238 and length ≥ 14 and is_adobe(d, s) {
+            f.adobe ← util.byte_at(d, s + 11)
+        }
+
+        if marker ≡ 218 {
+            if f.comps.length() ≡ 0 then panic "SOS before SOF"
+
+            mut util.Tables tb ← util.Tables { hf = hf, qt = qt }
+            pos ← decode_scan(d, s, e, mut f, mut tb)
+            continue
+        }
+
+        pos ← e
+    }
+
+    if f.comps.length() ≡ 0 or f.scanned_count ≢ f.comps.length() then panic "no complete image"
+
+    if keep {
+        let int nc ← f.comps.length()
+        meta.append(f.width)
+        meta.append(f.height)
+        meta.append(nc)
+        meta.append(f.hmax)
+        meta.append(f.vmax)
+
+        if nc ≡ 1 then meta.append(0)
+
+        if nc ≢ 1 and is_rgb(f) then meta.append(2)
+
+        if nc ≢ 1 and not is_rgb(f) then meta.append(1)
+
+        for exclusive nc let i {
+            meta.append(f.comps[i].h)
+            meta.append(f.comps[i].v)
+            meta.append(f.comps[i].bw)
+            meta.append(f.comps[i].bh)
+        }
+
+        for exclusive nc let i {
+            let list<int> component_coefs ← f.comps[i].coef
+            append_all(mut coefs, component_coefs)
+        }
+
+        return util.filled_sat(0, 0)
+    }
+
+    return render(mut f)
+}
+
+# The APP14 segment starts with the five bytes "Adobe".
+fn is_adobe(list<b8> d, int s) → bool {
+    return util.byte_at(d, s) ≡ 65 and util.byte_at(d, s + 1) ≡ 100 and util.byte_at(d, s + 2) ≡ 111 and util.byte_at(d, s + 3) ≡ 98 and util.byte_at(d, s + 4) ≡ 101
+}

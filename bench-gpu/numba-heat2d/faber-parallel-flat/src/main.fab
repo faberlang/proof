@@ -1,0 +1,136 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+@ kernel
+@ public
+fn initialize(mut tensor<i32, [117]> field) → void {
+    for from field at [i] thread lane let current {
+        let _ row ← i / 13
+        let _ column ← i % 13
+
+        if row ≡ 0 or column ≡ 0 or row ≡ 8 or column ≡ 12 {
+            field[[i]] ← 0
+        }
+        else {
+            let i32 initial ← (17 * row + 31 * column + 7 * row * column + 19) % 256
+            field[[i]] ← initial
+        }
+    }
+}
+
+@ kernel
+@ public
+fn advance(tensor<i32, [117]> source, mut tensor<i32, [117]> destination) → void {
+    for from source at [i] thread lane let center {
+        let _ row ← i / 13
+        let _ column ← i % 13
+
+        if row ≡ 0 or column ≡ 0 or row ≡ 8 or column ≡ 12 {
+            destination[[i]] ← 0
+        }
+        else {
+            destination[[i]] ← (source[[i - 13]] + source[[i + 13]] + source[[i - 1]] + source[[i + 1]]) / 4
+        }
+    }
+}
+
+fn sum_field(tensor<i32, [117]> field) → i64 {
+    mut i64 total ← 0
+
+    for from field at [i] let value {
+        total ← total + (value ↦ i64)
+    }
+
+    return total
+}
+
+fn solve(int steps, mut list<i64> output) → void {
+    mut tensor<i32, [117]> a ← ti32[117] {}
+    mut tensor<i32, [117]> b ← ti32[117] {}
+    initialize(mut a)
+
+    mut int step ← 0
+
+    while step ≺ steps {
+        if step % 2 ≡ 0 {
+            advance(a, mut b)
+            output.append(sum_field(b))
+        }
+        else {
+            advance(b, mut a)
+            output.append(sum_field(a))
+        }
+
+        step ← step + 1
+    }
+
+    if steps % 2 ≡ 0 {
+        for from a at [i] let value {
+            output.append(value ↦ i64)
+        }
+    }
+    else {
+        for from b at [i] let value {
+            output.append(value ↦ i64)
+        }
+    }
+}
+
+main args argv {
+    if argv.length() ≺ 3 {
+        panic "expected rows cols steps [samples]"
+    }
+
+    if argv.length() ≻ 4 {
+        panic "too many arguments"
+    }
+
+    let int rows ← argv[0] ↦ int ⊥ 0
+    let int cols ← argv[1] ↦ int ⊥ 0
+    let int steps ← argv[2] ↦ int ⊥ (-1)
+    let int samples ← argv.get(3) coalesce "0" ↦ int ⊥ (-1)
+
+    if rows ≢ 9 or cols ≢ 13 {
+        panic "this static admission proof accepts only 9 13"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    if samples ≡ 0 {
+        mut list<i64> output ← []
+        solve(steps, mut output)
+
+        for from output let value {
+            print value
+        }
+    }
+    else {
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            mut list<i64> output ← []
+            solve(steps, mut output)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+
+            for from output let value {
+                print value
+            }
+        }
+    }
+}

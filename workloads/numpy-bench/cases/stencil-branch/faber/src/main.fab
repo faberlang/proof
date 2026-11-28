@@ -1,0 +1,103 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case stencil-branch: a diffusion step with a per-cell branch on the neighbourhood, on a
+# periodic 2048 x 2048 f32 grid, 100 steps (two kernel launches per loop turn, ping-pong buffers,
+# the time loop on the host).
+#   avg = ((up + down) + (left + right)) * 0.25
+#   avg > 0.5:  new = c + (avg - c) * 0.25      else:  new = c * 0.9 + avg * 0.1
+#
+#   main <data-dir> <reps>
+#
+# Reads <data-dir>/stencil-branch-a.f32 and prints marked lines:
+#   IO,<s>  TIME,<rep>,<s>  S,<flat index>,<value>
+# The extent 2048 is a literal (bulk byte decode takes literal extents only); the harness rewrites it
+# for the short runner sanity run.
+import from "norma:fs"
+
+import from "norma:time"
+
+import from "norma:process"
+
+const int NN = 2048 * 2048
+
+@ public
+kernel step(tensor<f32, [2048, 2048]> a, mut tensor<f32, [2048, 2048]> b) → void {
+    for from a at [i, j] thread lane let c {
+        let f32 avg ← (a[[(i + 2048 - 1) % 2048, j]] + a[[(i + 1) % 2048, j]] + (a[[i, (j + 2048 - 1) % 2048]] + a[[i, (j + 1) % 2048]])) * 0.25
+        b[[i, j]] ← avg ≻ 0.5 ✓ c + (avg - c) * 0.25 ✗ c * 0.9 + avg * 0.1
+    }
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn emit_sample(tensor<f32, [2048, 2048]> o, int i) → void {
+    print "S," + "§"(i) + "," + "§"(o[[i / 2048, i % 2048]])
+}
+
+fn emit_samples(tensor<f32, [2048, 2048]> o) → void {
+    for exclusive 8 let k {
+        emit_sample(o, k)
+        emit_sample(o, NN - 8 + k)
+    }
+
+    for range 1 ‥ 64 let k {
+        emit_sample(o, k * (NN / 64))
+    }
+
+    for exclusive 64 let k {
+        emit_sample(o, hash32(k + 12345) % NN)
+    }
+}
+
+main {
+    let list<string> argv ← process.argv()
+    let string dir ← argv.get(0) coalesce "."
+    let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
+    let int i0 ← time.monotonic()
+    let list<b8> raw ← fs.read_bytes(dir + "/stencil-branch-a.f32")
+    let tensor<f32, [2048, 2048]> x ← raw ↦ tensor<f32, [2048, 2048]> via le
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut tensor<f32, [2048, 2048]> a ← copy x
+    mut tensor<f32, [2048, 2048]> b ← tf32[2048, 2048] {}
+    mut f32 touch ← 0.0
+
+    for exclusive reps let r {
+        a ← copy x
+        let int t0 ← time.monotonic()
+
+        for exclusive 50 let s {
+            step(a, mut b)
+            step(b, mut a)
+        }
+
+        touch ← a[[0, 0]]
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    print "TOUCH," + "§"(touch)
+    emit_samples(a)
+}
