@@ -1,0 +1,142 @@
++++ toml
+locale = "en"
+category = "loss"
+summary = "A forward row softmax at [256, 49152] (the output layer's width) as one whole-tensor statement, repeated N times, checked against a host f64 recompute."
+work = "N row softmaxes of [256, 49152] logits; each reads 50 MB and writes 50 MB"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: a forward row softmax at the vocabulary width, whole-tensor form.
+#
+#   faber run --device metal training/softmax-wide-expr/main.fab -- <n>
+#
+# SmolLM2-360M's output layer produces T = 256 rows of V = 49,152 logits. One
+# unit is the row softmax of the same logits into a buffer allocated once,
+#
+#   out ⇇ x.softmax()
+#
+# the language form: the compiler chooses the body and the launches. A unit reads
+# the logits once and writes the probabilities once; the floor counted here is
+# 2 x 4 x T x V = 100,663,296 bytes of memory traffic. It is the rung that
+# measures the row-statistics body for few, very wide rows (256 rows is below
+# the 1024 rows at which `crates/radix-mir-metal/src/emit/row_stats.rs` switches
+# a shared-statistics width to its per-row body). The sibling softmax-wide-lane
+# writes the same unit as three hand-written row kernels (the cross-entropy-hand
+# pattern); the gap between the two is the cost of the compiler's body choice.
+#
+# Every unit reads the same logits and writes the same buffer, so no unit feeds
+# the next and the output is the same for every n. Logits are the closed-form
+# pattern ((t * 7 + v * 3) % 11) / 4 - 1.25, so each row holds 11 distinct values.
+#
+# Oracle: exponentials and a division are not exact, so the case checks itself:
+# after the timed units the host recomputes every probability in f64 (the 11
+# distinct shifted exponentials are tabulated, each row's total is summed over
+# its 49,152 entries) and prints how many of the 12.6 M probabilities fall
+# outside abs <= 1e-9 + 1e-4 * abs(ref). Why this tolerance: the entries are
+# between 2e-5 and 1e-4, f32 evaluation of exp and the division is good to a few
+# 1e-7 relative, so 1e-4 relative has a 100-fold margin and still counts a wrong
+# term, and the absolute 1e-9 is under 1e-4 of the smallest entry, so an
+# all-zero output misses everywhere. A second count reports rows whose
+# probabilities do not sum to 1 within abs 1e-4. The check reads the output
+# through `flatten()`, because a host index read of a device tensor costs about
+# 0.2 us.
+
+@ public
+kernel fill_logits(mut tensor<f32, [256, 49152]> lg) → void {
+    for from lg at [t, v] thread lane let old {
+        lg[[t, v]] ← ((t * 7 + v * 3) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel softmax_rows(tensor<f32, [256, 49152]> x, mut tensor<f32, [256, 49152]> out) → void {
+    out ⇇ x.softmax()
+}
+
+fn logit_value(int k) → f64 {
+    return (k ↦ f64) * 0.25 - 1.25
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + rel * want.abs() then return 1
+
+    return 0
+}
+
+fn check(tensor<f32, [256, 49152]> pr) → list<int> {
+    let list<f32> flat ← pr.flatten()
+    mut list<f64> shifted ← []
+
+    for exclusive 11 let k {
+        shifted.append((logit_value(k) - 1.25).exp())
+    }
+
+    mut int bad ← 0
+    mut int bad_rows ← 0
+
+    for exclusive 256 let t {
+        mut f64 total ← 0.0
+
+        for exclusive 49152 let v {
+            total ← total + shifted[(t * 7 + v * 3) % 11]
+        }
+
+        mut f64 got_total ← 0.0
+
+        for exclusive 49152 let v {
+            let f64 want ← shifted[(t * 7 + v * 3) % 11] / total
+            let f64 got ← flat[t * 49152 + v] ↦ f64
+            got_total ← got_total + got
+            bad ← bad + outside(got, want, 0.000000001, 0.0001)
+        }
+
+        bad_rows ← bad_rows + outside(got_total, 1.0, 0.0001, 0.0)
+    }
+
+    return [bad, bad_rows]
+}
+
+@ cli { name = "softmax-wide-expr" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [256, 49152]> lg ← tf32[256, 49152] {}
+    mut tensor<f32, [256, 49152]> pr ← tf32[256, 49152] {}
+    fill_logits(mut lg)
+
+    for exclusive n let step {
+        softmax_rows(lg, mut pr)
+    }
+
+    let list<int> bad ← check(pr)
+    print "unit softmax-wide"
+    print "bytes_per_unit 100663296"
+    print "probabilities_outside_tolerance §"(bad[0])
+    print "rows_off_unit_sum §"(bad[1])
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.000000001, 0.0001) ≡ 1
+    assert outside(∞, 1.0, 0.000000001, 0.0001) ≡ 1
+    assert outside(-∞, 1.0, 0.000000001, 0.0001) ≡ 1
+    assert outside(1.0, nan, 0.000000001, 0.0001) ≡ 1
+    assert outside(1.0, 1.0, 0.000000001, 0.0001) ≡ 0
+    assert outside(1.0, 0.0, 0.000000001, 0.0001) ≡ 1
+}
+
++++ text stdout
+unit softmax-wide
+bytes_per_unit 100663296
+probabilities_outside_tolerance 0
+rows_off_unit_sum 0

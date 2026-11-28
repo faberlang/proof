@@ -1,0 +1,46 @@
++++ toml
+locale = "en"
+category = "tensor"
+summary = "Host matrix multiply with the · operator on tf64[64, 64] matrices, one product against a rotating right operand per round."
+work = "150 rounds of two 64x64 matrix products (78.6 M multiply-adds)"
+
++++ faber
+main {
+    mut tf64[64, 64] a ← tf64[64, 64] {}
+    mut tf64[64, 64] b ← tf64[64, 64] {}
+    mut tf64[64, 64] shift ← tf64[64, 64] {}
+    mut int seed ← 7
+
+    for exclusive 64 let i {
+        shift[[i, (i + 1) % 64]] ← 1.0
+
+        for exclusive 64 let j {
+            seed ← seed * 48271 % 2147483647
+            let int u ← seed % 5
+            a[[i, j]] ← (u - 2) ↦ f64
+            seed ← seed * 48271 % 2147483647
+            let int v ← seed % 5
+            b[[i, j]] ← (v - 2) ↦ f64
+        }
+    }
+
+    mut f64 total ← 0.0
+    mut f64 diag ← 0.0
+
+    for exclusive 150 let r {
+        let tf64[64, 64] c ← a · b
+        total ← total + c.sum()
+        let int d ← r % 64
+        diag ← diag + c[[d, d]]
+        b ← shift · b
+    }
+
+    let int total_sum ← total ↦ int via floor
+    let int diag_sum ← diag ↦ int via floor
+    print total_sum
+    print diag_sum
+}
+
++++ text stdout
+-2963
+-224

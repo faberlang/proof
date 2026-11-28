@@ -1,0 +1,53 @@
++++ toml
+locale = "en"
+category = "optional"
+summary = "Optional values (T ∪ none): list get returning int ∪ none, coalesce defaults, optional chaining ?. and null tests in a hot loop."
+work = "2,600,000 optional lookups"
+
++++ faber
+class Cell {
+    let int value
+}
+
+fn cell_at(int i) → Cell ∪ none {
+    if i % 3 ≡ 0 then return null
+
+    return Cell { value = i % 100 }
+}
+
+main {
+    mut int seed ← 5
+    mut list<int> xs ← []
+
+    for exclusive 1000 let i {
+        seed ← seed * 48271 % 2147483647
+        xs.append(seed % 1000)
+    }
+
+    mut int total ← 0
+    mut int misses ← 0
+    mut int chained ← 0
+
+    for exclusive 2600000 let n {
+        seed ← seed * 48271 % 2147483647
+        let int i ← seed % 1500
+        let int ∪ none found ← xs.get(i)
+        total ← total + found coalesce 7
+
+        if found ≡ null {
+            misses ← misses + 1
+        }
+
+        let Cell ∪ none c ← cell_at(i)
+        chained ← chained + c?.value coalesce 1
+    }
+
+    print total
+    print misses
+    print chained
+}
+
++++ text stdout
+863524422
+865404
+86630352

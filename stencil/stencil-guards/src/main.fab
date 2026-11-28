@@ -1,0 +1,81 @@
++++ toml
+locale = "en"
+category = "stencil"
+summary = "The A2 stencil read set as the solver writes it: line helpers taking the lane coordinate, clamped shifted views of the state, bed and kind planes, and the open-edge guards that read the planes only on edge lanes, summed into an output grid, repeated N times."
+work = "N stencil passes; each reads 22.2 MB of state, 5.6 MB of bed and 1.4 MB of kinds once, and writes 22.2 MB"
+
+[case]
+args = ["2"]
+
++++ faber
+# Stencil rung 3: the A2 stencil read set, as the solver writes it.
+#
+#   faber run --device metal stencil/stencil-guards -- <n>
+#
+# The A2 solver reads its stencil through `line_x` and `line_y` helpers that
+# take the lane coordinate as `i32` arguments, declare clamped shifted views of
+# the state, bed (`f32`) and kind (`u8`) planes, read the state views at the
+# lane's coordinate, and read the bed and kind views only inside the open-edge
+# guards (`j ≺ 2`, `j ≡ 0`, `j ≡ W - 1`, `j ≥ W - 2`, and the same for rows),
+# where a ghost value replaces the clamped neighbour. This rung keeps that
+# structure exactly; only the ghost value is simplified to exact arithmetic over
+# the same inputs. Interior lanes read what rung 2 reads; the difference from
+# rung 2 is the cost of the solver's form.
+#
+# Exact arithmetic: state components and beds are multiples of 1/8 (the state
+# bed of 1/4) and kinds are small integers, so eight times any output is an
+# exact integer. The output is the same for every `n`.
+
+import from "./kernels" let k
+
+@ cli { name = "stencil-guards" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let size H ← 1132
+    let size W ← 1227
+    mut tensor<vector<f32, size 4>, [size H, size W]> src ← tensor<vector<f32, size 4>, [size H, size W]> {}
+    mut tensor<vector<f32, size 4>, [size H, size W]> dst ← tensor<vector<f32, size 4>, [size H, size W]> {}
+    mut tensor<f32, [size H, size W]> bed ← tf32[size H, size W] {}
+    # Kinds 0-3, as the solver's ocean plane holds them; built on the host
+    # because a Metal lane does not narrow to u8.
+    mut list<b8> kind_bytes ← []
+
+    for exclusive 1132 let i {
+        for exclusive 1227 let j {
+            kind_bytes.append(((i + 3 * j) % 4 ↦ u8) ↦ b8)
+        }
+    }
+
+    let tensor<u8, [size H, size W]> kinds ← kind_bytes ↦ tensor<u8, [size H, size W]>
+
+    do device {
+        k.fill_state(mut src)
+        k.fill_bed(mut bed)
+
+        for exclusive n let step {
+            k.stencil(src, bed, kinds, mut dst)
+        }
+    }
+    catch err {
+        print "stencil-guards: kernel failure"
+    }
+
+    mut int total ← 0
+    mut int cell ← 0
+
+    for from dst.flatten() let c {
+        let int part ← (c[0] * 8.0 ↦ int via floor) + 2 * (c[1] * 8.0 ↦ int via floor) + 3 * (c[2] * 8.0 ↦ int via floor) + 4 * (c[3] * 8.0 ↦ int via floor)
+        total ← total + part * (cell % 89 + 1)
+        cell ← cell + 1
+    }
+
+    print "unit stencil"
+    print "bytes_per_unit 51391668"
+    print "checksum §"(total)
+}
+
++++ text stdout
+unit stencil
+bytes_per_unit 51391668
+checksum 2836023529

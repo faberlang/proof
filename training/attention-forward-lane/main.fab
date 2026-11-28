@@ -1,0 +1,318 @@
++++ toml
+locale = "en"
+category = "attention"
+summary = "One layer's causal grouped-query attention forward over T tokens (15 query heads over 5 KV heads of width 64) as hand-written lane kernels, repeated N times, checked against a host f64 recompute."
+work = "N attention forwards; 126.3 MFLOP (causal half) and 2.6 MB of compulsory traffic each at T = 256"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: one layer's attention forward over T tokens, as hand-written lane kernels.
+#
+#   faber run --device metal training/attention-forward-lane/main.fab -- <n>
+#
+# SmolLM2-360M: 15 query heads share 5 KV heads (3 per group), head width 64,
+# T = 256 tokens (fixed in the source: the oracle depends on it). Per head
+#
+#   S = Q . K^T / 8,  keys j > i excluded,  P = softmax(S) along j,  O = P . V
+#
+# One unit is the whole layer's attention forward: Q [5, 3, T, 64] (KV group, head
+# within the group, query, width), K and V [5, T, 64] in, O [5, 3, T, 64] out; head
+# (g, j) reads KV head g. Every unit reads the same inputs and rewrites the same
+# buffers, so no unit feeds the next and the output is the same for every n. Same
+# inputs and same output values as the sibling attention-forward-expr, which writes
+# the unit as whole-tensor statements.
+#
+# Floor: compute plus bandwidth.
+#   flops_per_unit  = 126,320,640 = 15 heads x 2 products x 2 x 64 x 32,896,
+#     where 32,896 = T (T + 1) / 2 is the causal count of (query, key) pairs.
+#     The lane kernels walk only j <= i, so this is the work they do.
+#   bytes_per_unit  = 2,621,440 = 4 x 64 x (15 T read Q + 2 x 5 T read K, V +
+#     15 T write O), the compulsory traffic of a fused kernel. The [5, 3, T, T]
+#     score and probability matrices (3.9 MB each) stay in cache and are not
+#     counted.
+#   At 12 TFLOP/s the compute floor is 10 us, at 546 GB/s the bandwidth floor 5 us.
+#
+# Form: five launches, each a lane per output element, no mask tensor (a causal row
+# is the loop bound j <= i):
+#
+#   scores      lane per (g, h, i, j <= i): 64-term dot of q[g, h, i] and k[g, j], x 0.125
+#   row_part    8 lanes per (g, h, i): online max and sum over every 8th key j <= i
+#   row_fin     lane per (g, h, i): combine the 8 partials into max and sum
+#   probs       lane per (g, h, i, j <= i): exp(s - max) / sum
+#   context     lane per (g, h, i, d): sum over j <= i of p[g, h, i, j] * v[g, j, d]
+#
+# Why this shape, measured on an Apple M5 Max (AC, 2026-11-10, one launch looped
+# alone, us per unit):
+#  - The KV group is a coordinate of the lane domain ([5, 3, T, ...]), not `h / 3`
+#    computed in the lane. With `g ← h / 3` the index `k[[g, j, d]]` cannot be proven
+#    in range (WARN033 unproven_kernel_index: "it stays checked (one compare per
+#    lane, fatal on a miss)"; `↦ 0 ‥ 5` on it gives SEM008 nucleum_extent_unproven)
+#    and the same case took scores 74 -> 25 us, context 87 -> 64 us.
+#  - row_part / row_fin against one lane per row (3,840 lanes, serial): 6.4 us
+#    against 29 us (the cross-entropy-hand and softmax-wide-lane pattern).
+#  - `row_part` keeps one WARN033 (`s[[g, h, i, c]]` with a `while` counter): one
+#    compare per lane on a 4.9 us launch.
+#  - Final launches: scores 25, row_part 4.9, row_fin 1.5, probs 6.2, context 64.
+#  - Tried and not kept: K transposed first so the lanes of `scores` read
+#    consecutive floats (74 -> 64 us before the bounds-check fix, plus a launch);
+#    context split into four key chunks with a combine launch: the strided
+#    `while j <= i` form fails SEM008 nucleum_wide_intermediate ("kernel
+#    intermediate extent -137438953472..81919 exceeds the integer intermediate
+#    range") and the chunked form needs `i32` and `int` mixed (SEM011), so it was
+#    not built. `context` is 245,760 lanes each walking up to 256 keys: it is the
+#    long pole.
+#
+# Oracle: the same as attention-forward-expr. The scores are exact in f32 (q is a
+# multiple of 1/4 in [-1.5, 1.5], k a multiple of 1/4 in [-1.25, 1.25], 64-term sums
+# of products of multiples of 1/16 stay far below 2^24 / 16, and x 0.125 is a power
+# of two), so only exp, the normalizing sum and the P . V accumulation round. After
+# the timed units the host recomputes every output element in f64 from the same
+# closed forms (all 15 x 256 x 64 = 245,760, read through `flatten()` because a host
+# index read of a device tensor costs about 0.2 us) and prints how many fall outside
+# abs <= 1e-6 + 1e-4 * abs(ref). Why this tolerance: the output is a
+# probability-weighted mean of values in [-0.5, 0.5], so entries are up to 0.5 and
+# cancel to 0 in places; f32 error in exp, the 256-term sums and the products is about
+# 1e-7 relative to the 0.5-sized terms, so abs 1e-6 has a 5-10 fold margin, and the
+# 1e-4 relative term still counts a wrong term. Measured with mutated copies: a score
+# scale of 0.12512 (0.1% off) misses 221,096 of 245,760 entries, and row statistics that
+# leave out the diagonal key miss 241,900.
+
+const size T = 256
+
+@ public
+kernel fill_q(mut tensor<f32, [5, 3, 256, 64]> q) → void {
+    for from q at [g, j, t, d] thread lane let old {
+        q[[g, j, t, d]] ← ((((g * 3 + j) * 5 + t * 7 + d * 3) % 13 - 6) ↦ f32) * 0.25
+    }
+}
+
+@ public
+kernel fill_k(mut tensor<f32, [5, 256, 64]> k) → void {
+    for from k at [g, t, d] thread lane let old {
+        k[[g, t, d]] ← (((g * 3 + t * 5 + d * 7) % 11 - 5) ↦ f32) * 0.25
+    }
+}
+
+@ public
+kernel fill_v(mut tensor<f32, [5, 256, 64]> v) → void {
+    for from v at [g, t, d] thread lane let old {
+        v[[g, t, d]] ← ((((g ↦ i32) * 7 + t * 3 + d * 5) % 17 - 8) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel scores(tensor<f32, [5, 3, 256, 64]> q, tensor<f32, [5, 256, 64]> k, mut tensor<f32, [5, 3, 256, 256]> s) → void {
+    for from s at [g, h, i, j] thread lane let old {
+        if j ≤ i {
+            mut f32 acc ← 0.0
+
+            for exclusive 64 let d {
+                acc ← acc + q[[g, h, i, d]] * k[[g, j, d]]
+            }
+
+            s[[g, h, i, j]] ← acc * 0.125
+        }
+    }
+}
+
+@ public
+kernel row_part(tensor<f32, [5, 3, 256, 8]> dom, tensor<f32, [5, 3, 256, 256]> s, mut tensor<f32, [5, 3, 256, 8]> pmx, mut tensor<f32, [5, 3, 256, 8]> psm) → void {
+    for from dom at [g, h, i, p] thread lane let e {
+        mut f32 m ← -3.0e38
+        mut f32 acc ← 0.0
+        mut i32 c ← p
+
+        while c ≤ i {
+            let f32 x ← s[[g, h, i, c]]
+
+            if x ≻ m {
+                acc ← acc * (m - x).exp() + 1.0
+                m ← x
+            }
+            else {
+                acc ← acc + (x - m).exp()
+            }
+
+            c ← c + 8
+        }
+
+        pmx[[g, h, i, p]] ← m
+        psm[[g, h, i, p]] ← acc
+    }
+}
+
+@ public
+kernel row_fin(tensor<f32, [5, 3, 256]> dom, tensor<f32, [5, 3, 256, 8]> pmx, tensor<f32, [5, 3, 256, 8]> psm, mut tensor<f32, [5, 3, 256]> mx, mut tensor<f32, [5, 3, 256]> sm) → void {
+    for from dom at [g, h, i] thread lane let e {
+        mut f32 m ← -3.0e38
+
+        for exclusive 8 let p {
+            if pmx[[g, h, i, p]] ≻ m {
+                m ← pmx[[g, h, i, p]]
+            }
+        }
+
+        mut f32 total ← 0.0
+
+        for exclusive 8 let p {
+            total ← total + psm[[g, h, i, p]] * (pmx[[g, h, i, p]] - m).exp()
+        }
+
+        mx[[g, h, i]] ← m
+        sm[[g, h, i]] ← total
+    }
+}
+
+@ public
+kernel probs(tensor<f32, [5, 3, 256, 256]> s, tensor<f32, [5, 3, 256]> mx, tensor<f32, [5, 3, 256]> sm, mut tensor<f32, [5, 3, 256, 256]> p) → void {
+    for from s at [g, h, i, j] thread lane let x {
+        if j ≤ i {
+            p[[g, h, i, j]] ← (x - mx[[g, h, i]]).exp() / sm[[g, h, i]]
+        }
+    }
+}
+
+@ public
+kernel context(tensor<f32, [5, 3, 256, 256]> p, tensor<f32, [5, 256, 64]> v, mut tensor<f32, [5, 3, 256, 64]> o) → void {
+    for from o at [g, h, i, d] thread lane let old {
+        mut f32 acc ← 0.0
+
+        for exclusive i + 1 let j {
+            acc ← acc + p[[g, h, i, j]] * v[[g, j, d]]
+        }
+
+        o[[g, h, i, d]] ← acc
+    }
+}
+
+fn q_value(int h, int t, int d) → f64 {
+    return (((h * 5 + t * 7 + d * 3) % 13 - 6) ↦ f64) * 0.25
+}
+
+fn k_value(int g, int t, int d) → f64 {
+    return (((g * 3 + t * 5 + d * 7) % 11 - 5) ↦ f64) * 0.25
+}
+
+fn v_value(int g, int t, int d) → f64 {
+    return (((g * 7 + t * 3 + d * 5) % 17 - 8) ↦ f64) * 0.0625
+}
+
+@ public
+fn outside_tolerance(f64 got, f64 want, f64 tolerance) → bool {
+    return not ((got - want).abs() ≤ tolerance)
+}
+
+fn check_group(int g, list<f32> flat) → int {
+    mut list<f64> kk ← []
+    mut list<f64> vv ← []
+
+    for exclusive 256 let t {
+        for exclusive 64 let d {
+            kk.append(k_value(g, t, d))
+            vv.append(v_value(g, t, d))
+        }
+    }
+
+    mut int bad ← 0
+
+    for exclusive 3 let j {
+        let int h ← g * 3 + j
+
+        for exclusive 256 let t {
+            mut list<f64> weight ← []
+            mut f64 top ← -1.0e300
+
+            for exclusive t + 1 let c {
+                mut f64 acc ← 0.0
+
+                for exclusive 64 let d {
+                    acc ← acc + q_value(h, t, d) * kk[c * 64 + d]
+                }
+
+                let f64 s ← acc * 0.125
+                weight.append(s)
+
+                if s ≻ top {
+                    top ← s
+                }
+            }
+
+            mut f64 total ← 0.0
+
+            for exclusive t + 1 let c {
+                weight[c] ← (weight[c] - top).exp()
+                total ← total + weight[c]
+            }
+
+            for exclusive 64 let d {
+                mut f64 want ← 0.0
+
+                for exclusive t + 1 let c {
+                    want ← want + weight[c] * vv[c * 64 + d]
+                }
+
+                want ← want / total
+                let f64 got ← flat[(h * 256 + t) * 64 + d] ↦ f64
+
+                if outside_tolerance(got, want, 0.000001 + 0.0001 * want.abs()) {
+                    bad ← bad + 1
+                }
+            }
+        }
+    }
+
+    return bad
+}
+
+@ cli { name = "attention-forward-lane" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [5, 3, 256, 64]> q ← empty
+    mut tensor<f32, [5, 256, 64]> k ← empty
+    mut tensor<f32, [5, 256, 64]> v ← empty
+    mut tensor<f32, [5, 3, 256, 256]> s ← empty
+    let tensor<f32, [5, 3, 256, 8]> pdom ← empty
+    let tensor<f32, [5, 3, 256]> rdom ← empty
+    mut tensor<f32, [5, 3, 256, 8]> pmx ← empty
+    mut tensor<f32, [5, 3, 256, 8]> psm ← empty
+    mut tensor<f32, [5, 3, 256]> mx ← empty
+    mut tensor<f32, [5, 3, 256]> sm ← empty
+    mut tensor<f32, [5, 3, 256, 256]> p ← empty
+    mut tensor<f32, [5, 3, 256, 64]> o ← empty
+    fill_q(mut q)
+    fill_k(mut k)
+    fill_v(mut v)
+
+    for exclusive n let step {
+        scores(q, k, mut s)
+        row_part(pdom, s, mut pmx, mut psm)
+        row_fin(rdom, pmx, psm, mut mx, mut sm)
+        probs(s, mx, sm, mut p)
+        context(p, v, mut o)
+    }
+
+    let list<f32> flat ← o.flatten()
+    let int bad ← check_group(0, flat) + check_group(1, flat) + check_group(2, flat) + check_group(3, flat) + check_group(4, flat)
+    print "unit attention-forward"
+    print "bytes_per_unit 2621440"
+    print "flops_per_unit 126320640"
+    print "output_elements_checked 245760"
+    print "output_outside_tolerance §"(bad)
+}
+
++++ faber test
+test "NaN results fall outside tolerance" {
+    assert outside_tolerance(nan, 0.0, 1.0e-6)
+    assert not outside_tolerance(1.0, 1.0, 1.0e-6)
+    assert outside_tolerance(1.0, 0.0, 1.0e-6)
+}
+
++++ text stdout
+unit attention-forward
+bytes_per_unit 2621440
+flops_per_unit 126320640
+output_elements_checked 245760
+output_outside_tolerance 0

@@ -1,0 +1,485 @@
++++ toml
+locale = "en"
+category = "loss"
+summary = "Token-chunked masked next-token cross-entropy plus KL distillation loss and (dH, dW_lm_head) gradients differentiated through @ radix backward companions on CPU and Metal without materializing full [T, V] logits."
+work = "N chunked masked CE + KL distillation loss and AD backward passes over T = 64 tokens (4 chunks of 16), D = 32, V = 512"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: token-chunked masked cross-entropy + KL distillation loss,
+# compiler-generated AD backward (`@ radix backward`).
+#
+#   faber run --device metal training/chunked-ce-distill-ad/main.fab -- <n>
+#
+# The twin of chunked-ce-distill-hand: T = 64 tokens split into C = 4 chunks of
+# B = 16, hidden D = 32, vocab V = 512, alpha = 0.5, tau = 2.0, frozen teacher
+# projection z_t = H_t · W_t, valid-token mask (t % 4 != 3 -> 48 valid tokens,
+# 16 masked tokens). Full [T, V] logits are never materialized: each chunk runs
+# the student projection + softmax under `@ radix { lane = "air" }` with
+# `@ radix backward` companions (`chunk_ce_probs_backward` and
+# `chunk_kl_probs_backward`), feeds exact masked NLL/KL probability cotangents
+# `d_ps = -(alpha / N_valid) * onehot / ps` and `d_qs = -((1 - alpha) / N_valid)
+# * pt / qs` (exact zero for masked rows) into the generated companions, and
+# accumulates `(dH, dW_lm_head)` across the 4 chunks.
+#
+# Findings exposed against origin/main:
+#   1. Saved-intermediate friction (issue 2641): `@ radix backward` companions take
+#      `nil()` in their saves slot and provide no ABI to reuse `ps` / `qs` from
+#      the forward call, so each companion recomputes `hc · ws` and `.softmax()`
+#      from scratch on every chunk.
+#   2. Single-kernel fused CE+KL loss AD is blocked across three routes:
+#      - `kernel` with `zs.softmax().ln()` inside a single `.sum()` fails KIR
+#        lowering (`E_DEVICE_UNSUPPORTED: a row operation inside a larger kernel
+#        body`), and with three separate `.sum()` calls fails device-program
+#        validation (`buffer BufferId(17) version 1 has conflicting shapes:
+#        first 32 elements ..., second 1 elements ...`).
+#      - `fn` with `ps.ln()` is declined by the clif-jit host (`unary operation
+#        Log on Tensor`).
+#      - `zs.cross_entropy(targets)` assumes every row sums to 1 in its VJP
+#        (`(softmax(z) - targets) / B`), so it cannot represent masked rows with
+#        zero gradient, and currently declines on clif-jit (`representation
+#        mismatch Float to Tensor`).
+#      Splitting the forward probability maps (`chunk_ce_probs`, `chunk_kl_probs`)
+#      from the masked NLL/KL upstream cotangent kernel lets compiler AD run end-
+#      to-end through both softmax and LM-head matmul on both CPU and Metal.
+#   3. Contiguous chunk slicing (issue 2704): without zero-copy `H.slice<16>(off)` /
+#      writable `dH.slice<16>(off) ⇇ ...`, each chunk uses explicit slice/scatter
+#      kernels (`slice_h_chunk`, `scatter_dh_chunk`).
+
+const size T = 64
+
+const size B = 16
+
+const size D = 32
+
+const size V = 512
+
+@ radix { lane = "air" }
+@ radix backward "chunk_ce_probs_backward"
+@ public
+kernel chunk_ce_probs(tensor<f32, [16, 32]> hc, tensor<f32, [32, 512]> ws) → tensor<f32, [16, 512]> {
+    let _ zs ← hc · ws
+    return zs.softmax()
+}
+
+@ radix { lane = "air" }
+@ radix backward "chunk_kl_probs_backward"
+@ public
+kernel chunk_kl_probs(tensor<f32, [16, 32]> hc, tensor<f32, [32, 512]> ws, tensor<f32, [16, 512]> inv_tau_t) → tensor<f32, [16, 512]> {
+    let _ zs ← hc · ws
+    let _ zs_tau ← zs ⊙ inv_tau_t
+    return zs_tau.softmax()
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+kernel fill_hs(mut tensor<f32, [64, 32]> h) → void {
+    for from h at [t, d] thread lane let old {
+        h[[t, d]] ← (((t * 3 + d * 5 + 1) % 13 - 6) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_ht(mut tensor<f32, [64, 32]> h) → void {
+    for from h at [t, d] thread lane let old {
+        h[[t, d]] ← (((t * 5 + d * 3 + 2) % 11 - 5) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_ws(mut tensor<f32, [32, 512]> w) → void {
+    for from w at [d, v] thread lane let old {
+        w[[d, v]] ← (((d * 7 + v * 3 + 1) % 11 - 5) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_wt(mut tensor<f32, [32, 512]> w) → void {
+    for from w at [d, v] thread lane let old {
+        w[[d, v]] ← (((d * 5 + v * 7 + 3) % 11 - 5) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_targets(mut tensor<i32, [64]> tg) → void {
+    for from tg at [t] thread lane let old {
+        tg[[t]] ← (t * 37 + 13) % 512
+    }
+}
+
+@ public
+kernel fill_mask(mut tensor<f32, [64]> m) → void {
+    for from m at [t] thread lane let old {
+        m[[t]] ← t % 4 ≡ 3 ✓ 0.0 ✗ 1.0
+    }
+}
+
+@ public
+kernel fill_const_chunk(mut tensor<f32, [16, 512]> t, f32 val) → void {
+    for from t at [b, v] thread lane let old {
+        t[[b, v]] ← val
+    }
+}
+
+@ public
+kernel zero_dw(mut tensor<f32, [32, 512]> dw) → void {
+    for from dw at [d, v] thread lane let old {
+        dw[[d, v]] ← 0.0
+    }
+}
+
+@ public
+kernel zero_dh(mut tensor<f32, [64, 32]> dh) → void {
+    for from dh at [t, d] thread lane let old {
+        dh[[t, d]] ← 0.0
+    }
+}
+
+@ public
+kernel zero_loss(mut tensor<f32, [64]> loss) → void {
+    for from loss at [t] thread lane let old {
+        loss[[t]] ← 0.0
+    }
+}
+
+@ public
+kernel slice_h_chunk(tensor<f32, [64, 32]> h, mut tensor<f32, [16, 32]> hc, i32 chunk_id) → void {
+    for from hc at [b, d] thread lane let old {
+        let i32 row_t ← (chunk_id ∧ 3) * 16 + b
+        hc[[b, d]] ← h[[row_t, d]]
+    }
+}
+
+@ public
+kernel project_chunk(tensor<f32, [16, 32]> hc, tensor<f32, [32, 512]> w, mut tensor<f32, [16, 512]> z) → void {
+    z ⇇ hc · w
+}
+
+@ public
+kernel teacher_lse_and_loss(tensor<f32, [16, 512]> ps, tensor<f32, [16, 512]> qs, tensor<f32, [16, 512]> zt, tensor<i32, [64]> tg, tensor<f32, [64]> mask, mut tensor<f32, [16]> lse_tt, mut tensor<f32, [16]> chunk_loss, i32 chunk_id, f32 alpha, f32 inv_tau, f32 inv_valid) → void {
+    for from lse_tt at [b] thread lane let old {
+        let i32 row_t ← (chunk_id ∧ 3) * 16 + b
+        let f32 m_val ← mask[[row_t]]
+
+        if m_val ≤ 0.0 {
+            lse_tt[[b]] ← 0.0
+            chunk_loss[[b]] ← 0.0
+        }
+        else {
+            mut f32 mtt ← -3.0e38
+
+            for exclusive 512 let v {
+                let f32 ttv ← zt[[b, v]] * inv_tau
+
+                if ttv ≻ mtt {
+                    mtt ← ttv
+                }
+            }
+
+            mut f32 stt ← 0.0
+
+            for exclusive 512 let v {
+                stt ← stt + (zt[[b, v]] * inv_tau - mtt).exp()
+            }
+
+            let f32 ltt ← mtt + stt.ln()
+            lse_tt[[b]] ← ltt
+            let i32 tv ← tg[[row_t]] ∧ 511
+            let f32 ce ← -ps[[b, tv]].ln()
+            mut f32 kl ← 0.0
+
+            for exclusive 512 let v {
+                let f32 log_pt ← zt[[b, v]] * inv_tau - ltt
+                kl ← kl + log_pt.exp() * (log_pt - qs[[b, v]].ln())
+            }
+
+            chunk_loss[[b]] ← (alpha * ce + (1.0 - alpha) * kl) * inv_valid
+        }
+    }
+}
+
+@ public
+kernel scatter_loss_chunk(tensor<f32, [16]> chunk_loss, mut tensor<f32, [64]> row_loss, i32 chunk_id) → void {
+    for from row_loss at [t] thread lane let cur {
+        let i32 offset ← (chunk_id ∧ 3) * 16
+
+        if t ≥ offset and t ≺ offset + 16 {
+            let i32 loc ← t - offset ∧ 15
+            row_loss[[t]] ← chunk_loss[[loc]]
+        }
+        else {
+            row_loss[[t]] ← cur
+        }
+    }
+}
+
+@ public
+kernel build_prob_cotangents(tensor<f32, [16, 512]> ps, tensor<f32, [16, 512]> qs, tensor<f32, [16, 512]> zt, tensor<f32, [16]> lse_tt, tensor<i32, [64]> tg, tensor<f32, [64]> mask, mut tensor<f32, [16, 512]> d_ps, mut tensor<f32, [16, 512]> d_qs, i32 chunk_id, f32 alpha, f32 inv_tau, f32 inv_valid) → void {
+    for from d_ps at [b, v] thread lane let old {
+        let i32 row_t ← (chunk_id ∧ 3) * 16 + b
+        let f32 m_val ← mask[[row_t]]
+
+        if m_val ≤ 0.0 {
+            d_ps[[b, v]] ← 0.0
+            d_qs[[b, v]] ← 0.0
+        }
+        else {
+            mut f32 hit ← 0.0
+
+            if v ≅ tg[[row_t]] {
+                hit ← 1.0
+            }
+
+            let f32 pt ← (zt[[b, v]] * inv_tau - lse_tt[[b]]).exp()
+            d_ps[[b, v]] ← -(alpha * inv_valid * hit) / ps[[b, v]]
+            d_qs[[b, v]] ← -((1.0 - alpha) * inv_valid * pt) / qs[[b, v]]
+        }
+    }
+}
+
+@ public
+kernel scatter_dh_sum(tensor<f32, [16, 32]> dh_ce, tensor<f32, [16, 32]> dh_kl, mut tensor<f32, [64, 32]> dh, i32 chunk_id) → void {
+    for from dh at [t, d] thread lane let cur {
+        let i32 offset ← (chunk_id ∧ 3) * 16
+
+        if t ≥ offset and t ≺ offset + 16 {
+            let i32 loc ← t - offset ∧ 15
+            dh[[t, d]] ← dh_ce[[loc, d]] + dh_kl[[loc, d]]
+        }
+        else {
+            dh[[t, d]] ← cur
+        }
+    }
+}
+
+@ public
+kernel accum_dw_sum(tensor<f32, [32, 512]> dw_ce, tensor<f32, [32, 512]> dw_kl, mut tensor<f32, [32, 512]> dw) → void {
+    for from dw at [d, v] thread lane let cur {
+        dw[[d, v]] ← cur + dw_ce[[d, v]] + dw_kl[[d, v]]
+    }
+}
+
+fn hs_ref(int t, int d) → f64 {
+    return (((t * 3 + d * 5 + 1) % 13 - 6) ↦ f64) * 0.0625
+}
+
+fn ht_ref(int t, int d) → f64 {
+    return (((t * 5 + d * 3 + 2) % 11 - 5) ↦ f64) * 0.0625
+}
+
+fn ws_ref(int d, int v) → f64 {
+    return (((d * 7 + v * 3 + 1) % 11 - 5) ↦ f64) * 0.0625
+}
+
+fn wt_ref(int d, int v) → f64 {
+    return (((d * 5 + v * 7 + 3) % 11 - 5) ↦ f64) * 0.0625
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor) → int {
+    if not ((got - want).abs() ≤ floor + 0.0005 * want.abs()) then return 1
+
+    return 0
+}
+
+@ cli { name = "chunked-ce-distill-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let f32 alpha ← 0.5
+    let f32 inv_tau ← 0.5
+    let f32 inv_valid ← 1.0 / 48.0
+    mut tensor<f32, [64, 32]> hs ← empty
+    mut tensor<f32, [64, 32]> ht ← empty
+    mut tensor<f32, [32, 512]> ws ← empty
+    mut tensor<f32, [32, 512]> wt ← empty
+    mut tensor<i32, [64]> tg ← empty
+    mut tensor<f32, [64]> mask ← empty
+    mut tensor<f32, [16, 512]> inv_tau_t ← empty
+    fill_hs(mut hs)
+    fill_ht(mut ht)
+    fill_ws(mut ws)
+    fill_wt(mut wt)
+    fill_targets(mut tg)
+    fill_mask(mut mask)
+    fill_const_chunk(mut inv_tau_t, inv_tau)
+    mut tensor<f32, [16, 32]> hsc ← empty
+    mut tensor<f32, [16, 32]> htc ← empty
+    mut tensor<f32, [16, 512]> zt ← empty
+    mut tensor<f32, [16]> lse_tt ← empty
+    mut tensor<f32, [16]> chunk_loss ← empty
+    mut tensor<f32, [16, 512]> d_ps ← empty
+    mut tensor<f32, [16, 512]> d_qs ← empty
+    mut tensor<f32, [64]> row_loss ← empty
+    mut tensor<f32, [64, 32]> dh ← empty
+    mut tensor<f32, [32, 512]> dw ← empty
+
+    for exclusive n let step {
+        zero_dw(mut dw)
+        zero_dh(mut dh)
+        zero_loss(mut row_loss)
+
+        for exclusive 4 let chunk {
+            let i32 chunk_id ← chunk ↦ i32
+            slice_h_chunk(hs, mut hsc, chunk_id)
+            slice_h_chunk(ht, mut htc, chunk_id)
+            project_chunk(htc, wt, mut zt)
+            let tensor<f32, [16, 512]> ps ← chunk_ce_probs(hsc, ws)
+            let tensor<f32, [16, 512]> qs ← chunk_kl_probs(hsc, ws, inv_tau_t)
+            teacher_lse_and_loss(ps, qs, zt, tg, mask, mut lse_tt, mut chunk_loss, chunk_id, alpha, inv_tau, inv_valid)
+            scatter_loss_chunk(chunk_loss, mut row_loss, chunk_id)
+            build_prob_cotangents(ps, qs, zt, lse_tt, tg, mask, mut d_ps, mut d_qs, chunk_id, alpha, inv_tau, inv_valid)
+            let _ g_ce ← chunk_ce_probs_backward(hsc, ws, nil(), d_ps)
+            let [dh_ce, dw_ce] ← g_ce
+            let _ g_kl ← chunk_kl_probs_backward(hsc, ws, inv_tau_t, nil(), d_qs)
+            let [dh_kl, dw_kl, ?] ← g_kl
+            scatter_dh_sum(dh_ce, dh_kl, mut dh, chunk_id)
+            accum_dw_sum(dw_ce, dw_kl, mut dw)
+        }
+    }
+
+    let list<f32> loss_flat ← row_loss.flatten()
+    let list<f32> dh_flat ← dh.flatten()
+    let list<f32> dw_flat ← dw.flatten()
+    mut f64 got_loss ← 0.0
+
+    for from loss_flat let lv {
+        got_loss ← got_loss + (lv ↦ f64)
+    }
+
+    # Host f64 recompute of loss, dH, and dW_lm_head.
+    mut f64 want_loss ← 0.0
+    mut int bad_dh ← 0
+    mut int masked_nonzero ← 0
+    mut list<f64> dw_ref ← []
+
+    for exclusive 32 * 512 {
+        dw_ref.append(0.0)
+    }
+
+    for exclusive 64 let t {
+        if t % 4 ≡ 3 {
+            for exclusive 32 let d {
+                if (dh_flat[t * 32 + d] ↦ f64) ≢ 0.0 {
+                    masked_nonzero ← masked_nonzero + 1
+                }
+            }
+        }
+        else {
+            mut list<f64> zs_row ← []
+            mut list<f64> zt_row ← []
+            mut f64 ms ← -1.0e30
+            mut f64 mst ← -1.0e30
+            mut f64 mtt ← -1.0e30
+
+            for exclusive 512 let v {
+                mut f64 sv ← 0.0
+                mut f64 tv ← 0.0
+
+                for exclusive 32 let d {
+                    sv ← sv + hs_ref(t, d) * ws_ref(d, v)
+                    tv ← tv + ht_ref(t, d) * wt_ref(d, v)
+                }
+
+                zs_row.append(sv)
+                zt_row.append(tv)
+
+                if sv ≻ ms {
+                    ms ← sv
+                }
+
+                if sv * 0.5 ≻ mst {
+                    mst ← sv * 0.5
+                }
+
+                if tv * 0.5 ≻ mtt {
+                    mtt ← tv * 0.5
+                }
+            }
+
+            mut f64 ss ← 0.0
+            mut f64 sst ← 0.0
+            mut f64 stt ← 0.0
+
+            for exclusive 512 let v {
+                ss ← ss + (zs_row[v] - ms).exp()
+                sst ← sst + (zs_row[v] * 0.5 - mst).exp()
+                stt ← stt + (zt_row[v] * 0.5 - mtt).exp()
+            }
+
+            let f64 ls ← ms + ss.ln()
+            let f64 lst ← mst + sst.ln()
+            let f64 ltt ← mtt + stt.ln()
+            let int target ← (t * 37 + 13) % 512
+            let f64 ce ← ls - zs_row[target]
+            mut f64 kl ← 0.0
+            mut list<f64> dz_row ← []
+
+            for exclusive 512 let v {
+                let f64 log_pt ← zt_row[v] * 0.5 - ltt
+                let f64 log_qs ← zs_row[v] * 0.5 - lst
+                let f64 pt ← log_pt.exp()
+                let f64 qs ← log_qs.exp()
+                let f64 ps ← (zs_row[v] - ls).exp()
+                kl ← kl + pt * (log_pt - log_qs)
+                mut f64 hit ← 0.0
+
+                if v ≡ target {
+                    hit ← 1.0
+                }
+
+                dz_row.append((0.5 * (ps - hit) + 0.25 * (qs - pt)) / 48.0)
+            }
+
+            want_loss ← want_loss + (0.5 * ce + 0.5 * kl) / 48.0
+
+            for exclusive 32 let d {
+                mut f64 want_dh ← 0.0
+                let f64 hval ← hs_ref(t, d)
+
+                for exclusive 512 let v {
+                    let f64 dzv ← dz_row[v]
+                    want_dh ← want_dh + dzv * ws_ref(d, v)
+                    dw_ref[d * 512 + v] ← dw_ref[d * 512 + v] + hval * dzv
+                }
+
+                bad_dh ← bad_dh + outside(dh_flat[t * 32 + d] ↦ f64, want_dh, 1.0e-6)
+            }
+        }
+    }
+
+    mut int bad_dw ← 0
+
+    for exclusive 32 * 512 let i {
+        bad_dw ← bad_dw + outside(dw_flat[i] ↦ f64, dw_ref[i], 1.0e-6)
+    }
+
+    print "unit chunked-ce-distill"
+    print "chunks 4"
+    print "loss_e4 §"(got_loss * 10000.0 ↦ int via half_even ⊥ 0)
+    print "loss_outside_tolerance §"(outside(got_loss, want_loss, 1.0e-4))
+    print "dh_outside_tolerance §"(bad_dh)
+    print "dw_outside_tolerance §"(bad_dw)
+    print "masked_dh_nonzero §"(masked_nonzero)
+}
+
++++ faber test
+test "outside tolerance rejects NaN and mismatches" {
+    assert outside(nan, 0.0, 1.0e-6) ≡ 1
+    assert outside(1.0, 1.0, 1.0e-6) ≡ 0
+    assert outside(1.0, 2.0, 1.0e-6) ≡ 1
+}
+
++++ text stdout
+unit chunked-ce-distill
+chunks 4
+loss_e4 31563
+loss_outside_tolerance 0
+dh_outside_tolerance 0
+dw_outside_tolerance 0
+masked_dh_nonzero 0

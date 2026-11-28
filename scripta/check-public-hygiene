@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Fail closed on internal host/orchestration leaks or raw run artifacts."""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+FORBIDDEN_RE = re.compile(
+    r"vivi|studio-01|studio-02|mini-m1|hub\.local|runpod|/Volumes/Lanes|/Users/|"
+    r"need [0-9a-f]{8}|radix/corpus|corpus/acceptance|campaign",
+    re.IGNORECASE,
+)
+
+EXCLUDED_PATHS = {
+    ".github/workflows/metal-oracle.yml",
+    "scripta/check-public-hygiene",
+}
+
+FORBIDDEN_FILE_RE = re.compile(
+    r"(?:^|/)(?:__pycache__|receipts)(?:/|$)|\.(?:log|stdout|stderr|pyc)$"
+)
+
+
+def tracked_and_untracked_files() -> list[str]:
+    out = subprocess.check_output(
+        ["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
+        text=True,
+    )
+    return [line for line in out.splitlines() if line]
+
+
+def main() -> int:
+    hits: list[str] = []
+    bad_files: list[str] = []
+
+    for rel in tracked_and_untracked_files():
+        if FORBIDDEN_FILE_RE.search(rel):
+            bad_files.append(rel)
+            continue
+        if rel in EXCLUDED_PATHS:
+            continue
+        path = ROOT / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if FORBIDDEN_RE.search(line):
+                hits.append(f"{rel}:{lineno}: {line.strip()[:120]}")
+
+    if bad_files:
+        print("ERROR: forbidden artifact/receipt files present:", file=sys.stderr)
+        for f in bad_files:
+            print(f"  {f}", file=sys.stderr)
+    if hits:
+        print("ERROR: internal hygiene references found:", file=sys.stderr)
+        for h in hits:
+            print(f"  {h}", file=sys.stderr)
+    if bad_files or hits:
+        return 1
+    print("check-public-hygiene: clean")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

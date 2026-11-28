@@ -1,0 +1,144 @@
++++ toml
+locale = "en"
+category = "optimizer"
+summary = "One layer's seven SGD updates (p' = p - lr * g over SmolLM2-360M's q, k, v, o, gate, up, down), each one whole-tensor statement, repeated N times."
+work = "N layers of 7 SGD updates; each layer reads 78.7 MB and writes 39.3 MB"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: the SGD update over one decoder layer's weights.
+#
+#   faber run --device metal training/sgd-layer-expr/main.fab -- <n>
+#
+# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
+# [2560, 960], down [960, 2560]: 9,830,400 f32 weights, kept as seven separate
+# tensors as a real model keeps them, so one unit is seven launches.
+# Each update is one whole-tensor statement, `out ⇇ p - g * lr`: tensor
+# arithmetic over whole tensors, the language form. The compiler chooses the
+# loop, the lanes and the launch.
+# The gap between this rung and sgd-layer-lane is the cost of the whole-tensor form alone.
+#
+# The unit is out of place: p' = p - lr * g is written to a separate buffer and
+# p and g are never changed, so every unit does the same work, reads the same
+# values and the output is the same for every n. Per unit that is 9,830,400
+# weights x (4 bytes read of p + 4 read of g + 4 written of p') = 117,964,800
+# bytes. Floor: memory bandwidth.
+#
+# Inputs are chosen so the update is exact in f32: p[r, c] = (a - 5) / 4 with
+# a = (7r + 3c + layer) mod 11; g[r, c] = (b - 6) / 8 with
+# b = (5r + 11c + 3 layer) mod 13; lr = 1/8. Then 64 p' = 16 (a - 5) - (b - 6),
+# an exact integer. Each tensor's checksum is the sum over every element of
+# 64 p' times (c mod 89 + 1) times (r mod 89 + 1), computed on the host after
+# the timed units. reference.py computes the same integers independently.
+
+@ public
+kernel fill_param<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_grad<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 5 + c * 11 + layer * 3) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel sgd_step<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> out, f32 lr) → void {
+    out ⇇ p - g * lr
+}
+
+fn weigh<size R, size C>(tensor<f32, [R, C]> t) → int {
+    mut int total ← 0
+
+    for exclusive R let r {
+        mut int row ← 0
+
+        for exclusive C let c {
+            row ← row + (t[[r, c]] * 64.0 ↦ int via floor ⊥ 0) * (c % 89 + 1)
+        }
+
+        total ← total + row * (r % 89 + 1)
+    }
+
+    return total
+}
+
+@ cli { name = "sgd-layer-expr" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let f32 lr ← 0.125
+    mut tensor<f32, [960, 960]> p_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> g_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> o_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [320, 960]> p_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> g_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> o_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> p_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> g_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> o_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [960, 960]> p_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> g_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> o_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [2560, 960]> p_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> g_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> o_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> p_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> g_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> o_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [960, 2560]> p_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> g_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> o_down ← tensor<f32, [960, 2560]> {}
+    fill_param(mut p_q, 0)
+    fill_grad(mut g_q, 0)
+    fill_param(mut p_k, 1)
+    fill_grad(mut g_k, 1)
+    fill_param(mut p_v, 2)
+    fill_grad(mut g_v, 2)
+    fill_param(mut p_o, 3)
+    fill_grad(mut g_o, 3)
+    fill_param(mut p_gate, 4)
+    fill_grad(mut g_gate, 4)
+    fill_param(mut p_up, 5)
+    fill_grad(mut g_up, 5)
+    fill_param(mut p_down, 6)
+    fill_grad(mut g_down, 6)
+
+    for exclusive n let step {
+        sgd_step(p_q, g_q, mut o_q, lr)
+        sgd_step(p_k, g_k, mut o_k, lr)
+        sgd_step(p_v, g_v, mut o_v, lr)
+        sgd_step(p_o, g_o, mut o_o, lr)
+        sgd_step(p_gate, g_gate, mut o_gate, lr)
+        sgd_step(p_up, g_up, mut o_up, lr)
+        sgd_step(p_down, g_down, mut o_down, lr)
+    }
+
+    print "unit layer"
+    print "bytes_per_unit 117964800"
+    print "launches_per_unit 7"
+    print "q §"(weigh(o_q))
+    print "k §"(weigh(o_k))
+    print "v §"(weigh(o_v))
+    print "o §"(weigh(o_o))
+    print "gate §"(weigh(o_gate))
+    print "up §"(weigh(o_up))
+    print "down §"(weigh(o_down))
+}
+
++++ text stdout
+unit layer
+bytes_per_unit 117964800
+launches_per_unit 7
+q 37543
+k -1001840
+v 1182935
+o 669128
+gate 343290
+up -1530053
+down 71891

@@ -1,0 +1,38 @@
++++ toml
+locale = "en"
+category = "lanes"
+summary = "Memory-bound lane kernel: one f64 step per lane over 1,000,000 lanes, launched 200 times, so each launch streams two large tensors."
+work = "200 launches of 1,000,000 lanes x 1 step"
+
++++ faber
+@ public
+kernel halve(tensor<f64, [1000000]> seeds, mut tensor<f64, [1000000]> out) → void {
+    for from seeds at [i] thread lane let start {
+        out[[i]] ← start * 0.5 + 1.0
+    }
+}
+
+main {
+    mut tensor<f64, [1000000]> seeds ← tensor<f64, [1000000]> {}
+    mut tensor<f64, [1000000]> out ← tensor<f64, [1000000]> {}
+
+    for exclusive 1000000 let i {
+        seeds[[i]] ← i ↦ f64
+    }
+
+    for exclusive 200 let round {
+        halve(seeds, mut out)
+    }
+
+    mut int total ← 0
+
+    for exclusive 1000000 let i {
+        let int value ← out[[i]] ↦ int via floor
+        total ← total + value
+    }
+
+    print total
+}
+
++++ text stdout
+250000500000

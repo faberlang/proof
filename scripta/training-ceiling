@@ -1,0 +1,965 @@
+#!/usr/bin/env python3
+"""Time each training rung's work in MLX, the production ceiling for the Faber cases.
+
+The Faber training cases (training) report how fast Faber does one unit
+of work. This script does the same unit in MLX, Apple's production array
+framework, on the same GPU, at the same shapes, so a Faber number can be read
+as a fraction of what a tuned production stack reaches. It is a measuring
+stick, not a corpus case: it is not clean-room Faber and has no oracle.
+
+Each row is the MLX cost of one unit, as the slope of wall time between n and
+2n units (the same slope corpus-ramp takes), so fixed setup drops out. Two
+device rows give the hardware context: a large square f32 GEMM (the compute
+ceiling) and a 256 MB element-wise pass (the bandwidth ceiling).
+
+With `--compare`, the script reads corpus-ramp JSON files and prints each Faber
+case beside its MLX unit with the ratio (Faber time / MLX time; 1.0 means
+production speed, 5.0 means five times slower).
+
+Usage (needs MLX: Homebrew python3 with `mlx` installed):
+  PATH=/opt/homebrew/bin:$PATH scripta/training-ceiling
+  scripta/training-ceiling --case gemm-layer --case adamw-layer
+  scripta/training-ceiling --compare /tmp/gemm-ramp.json --compare /tmp/adamw-ramp.json
+  scripta/training-ceiling --json /tmp/ceiling.json
+
+Measure on a quiet GPU on AC power: the power state is recorded at the start and
+the end. On battery the laptop runs 2-2.5x slower, so compare battery numbers
+only with battery numbers.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+try:
+    import mlx.core as mx
+except ImportError:
+    mx = None
+
+# SmolLM2-360M, as in training/README.md.
+HIDDEN = 960
+KV = 320
+FFN = 2560
+VOCAB = 49152
+T = 256
+# (name, in, out): the seven projections of one layer, weights stored [in, out].
+PROJECTIONS = [
+    ("q", HIDDEN, HIDDEN),
+    ("k", HIDDEN, KV),
+    ("v", HIDDEN, KV),
+    ("o", HIDDEN, HIDDEN),
+    ("gate", HIDDEN, FFN),
+    ("up", HIDDEN, FFN),
+    ("down", FFN, HIDDEN),
+]
+LAYER_WEIGHTS = sum(i * o for _, i, o in PROJECTIONS)  # 9,830,400
+
+
+def power_state() -> dict:
+    """The power source, battery charge and power mode now, from macOS `pmset`."""
+    if not shutil.which("pmset"):
+        return {"source": "unknown"}
+    batt = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+    settings = subprocess.run(["pmset", "-g"], capture_output=True, text=True).stdout
+    source = re.search(r"drawing from '([^']+)'", batt)
+    charge = re.search(r"(\d+)%", batt)
+    mode = re.search(r"^\s*powermode\s+(\d+)", settings, re.M)
+    return {
+        "source": source.group(1) if source else "unknown",
+        "battery_percent": int(charge.group(1)) if charge else None,
+        "powermode": int(mode.group(1)) if mode else None,
+    }
+
+
+def power_regime_changed(start: dict, end: dict) -> bool:
+    """Whether the power source or macOS power mode changed (ignoring battery charge drift)."""
+    return (start.get("source"), start.get("powermode")) != (
+        end.get("source"),
+        end.get("powermode"),
+    )
+
+
+def describe_power(state: dict) -> str:
+    parts = [state["source"]]
+    if state.get("battery_percent") is not None:
+        parts.append(f"battery {state['battery_percent']}%")
+    if state.get("powermode") is not None:
+        parts.append(f"powermode {state['powermode']}")
+    return ", ".join(parts)
+
+
+def normal(*shape: int) -> mx.array:
+    return mx.random.normal(shape, dtype=mx.float32)
+
+
+# Each builder returns (step, facts): step() queues one unit and returns its
+# outputs; facts carry flops_per_unit and/or bytes_per_unit.
+
+
+def gemm_layer():
+    x = normal(T, HIDDEN)
+    h = normal(T, FFN)
+    ws = [normal(i, o) for _, i, o in PROJECTIONS]
+
+    def step():
+        return [(h if name == "down" else x) @ w for (name, _, _), w in zip(PROJECTIONS, ws)]
+
+    return step, {"flops_per_unit": 2 * T * LAYER_WEIGHTS}
+
+
+def gemm_layer_bf16():
+    # bf16 storage (X, W and Y), f32 accumulation inside the product: what a mixed-precision forward does.
+    x = normal(T, HIDDEN).astype(mx.bfloat16)
+    h = normal(T, FFN).astype(mx.bfloat16)
+    ws = [normal(i, o).astype(mx.bfloat16) for _, i, o in PROJECTIONS]
+    mx.eval(x, h, ws)
+
+    def step():
+        return [(h if name == "down" else x) @ w for (name, _, _), w in zip(PROJECTIONS, ws)]
+
+    # bytes_per_unit as the Faber bf16 cases count it: W once, X or H per projection, Y written.
+    bytes_per_unit = 2 * LAYER_WEIGHTS + 2 * T * (6 * HIDDEN + FFN) + 2 * T * sum(o for _, _, o in PROJECTIONS)
+    return step, {"flops_per_unit": 2 * T * LAYER_WEIGHTS, "bytes_per_unit": bytes_per_unit}
+
+
+def gemm_layer_backward():
+    xs = [normal(T, i) for _, i, _ in PROJECTIONS]
+    ws = [normal(i, o) for _, i, o in PROJECTIONS]
+    dys = [normal(T, o) for _, _, o in PROJECTIONS]
+
+    def step():
+        out = []
+        for x, w, dy in zip(xs, ws, dys):
+            out.append(dy @ w.T)
+            out.append(x.T @ dy)
+        return out
+
+    return step, {"flops_per_unit": 4 * T * LAYER_WEIGHTS}
+
+
+def sgd_layer():
+    ps = [normal(i, o) for _, i, o in PROJECTIONS]
+    gs = [normal(i, o) for _, i, o in PROJECTIONS]
+    update = mx.compile(lambda p, g: p - 0.125 * g)
+
+    def step():
+        return [update(p, g) for p, g in zip(ps, gs)]
+
+    return step, {"bytes_per_unit": 12 * LAYER_WEIGHTS}
+
+
+def adamw_layer():
+    ps = [normal(i, o) for _, i, o in PROJECTIONS]
+    gs = [normal(i, o) for _, i, o in PROJECTIONS]
+    ms = [normal(i, o) * 0.01 for _, i, o in PROJECTIONS]
+    vs = [mx.abs(normal(i, o)) * 0.01 for _, i, o in PROJECTIONS]
+    b1, b2, eps, lr, wd, t = 0.9, 0.999, 1e-8, 1e-3, 0.01, 10
+    bc1 = 1 - b1 ** t
+    bc2 = 1 - b2 ** t
+
+    @mx.compile
+    def update(p, g, m, v):
+        m2 = b1 * m + (1 - b1) * g
+        v2 = b2 * v + (1 - b2) * g * g
+        p2 = p * (1 - lr * wd) - lr * (m2 / bc1) / (mx.sqrt(v2 / bc2) + eps)
+        return p2, m2, v2
+
+    def step():
+        out = []
+        for p, g, m, v in zip(ps, gs, ms, vs):
+            out.extend(update(p, g, m, v))
+        return out
+
+    return step, {"bytes_per_unit": 28 * LAYER_WEIGHTS}
+
+
+def adamw_layer_mixed():
+    # f32 master weights and moments, a bf16 gradient, and a bf16 copy of the new weights.
+    ps = [normal(i, o) for _, i, o in PROJECTIONS]
+    gs = [normal(i, o).astype(mx.bfloat16) for _, i, o in PROJECTIONS]
+    ms = [normal(i, o) * 0.01 for _, i, o in PROJECTIONS]
+    vs = [mx.abs(normal(i, o)) * 0.01 for _, i, o in PROJECTIONS]
+    mx.eval(ps, gs, ms, vs)
+    b1, b2, eps, lr, wd, t = 0.9, 0.999, 1e-8, 1e-3, 0.01, 10
+    bc1 = 1 - b1 ** t
+    bc2 = 1 - b2 ** t
+
+    @mx.compile
+    def update(p, g, m, v):
+        g = g.astype(mx.float32)
+        m2 = b1 * m + (1 - b1) * g
+        v2 = b2 * v + (1 - b2) * g * g
+        p2 = p * (1 - lr * wd) - lr * (m2 / bc1) / (mx.sqrt(v2 / bc2) + eps)
+        return p2, m2, v2, p2.astype(mx.bfloat16)
+
+    def step():
+        out = []
+        for p, g, m, v in zip(ps, gs, ms, vs):
+            out.extend(update(p, g, m, v))
+        return out
+
+    # 14 bytes read (p 4, g 2, m 4, v 4) and 14 written (p', m', v' 12, bf16 copy 2) per weight.
+    return step, {"bytes_per_unit": 28 * LAYER_WEIGHTS}
+
+
+def cross_entropy():
+    logits = normal(T, VOCAB)
+    targets = mx.random.randint(0, VOCAB, (T,))
+
+    def loss(z):
+        picked = mx.take_along_axis(z, targets[:, None], axis=-1)[:, 0]
+        return mx.mean(mx.logsumexp(z, axis=-1) - picked)
+
+    value_and_grad = mx.compile(mx.value_and_grad(loss))
+
+    def step():
+        value, grad = value_and_grad(logits)
+        return [value, grad]
+
+    return step, {"bytes_per_unit": 2 * 4 * T * VOCAB}
+
+
+def grad_clip_layer():
+    gs = [normal(i, o) * 0.5 for _, i, o in PROJECTIONS]
+    limit = 1024.0
+
+    @mx.compile
+    def clip(gs):
+        total = sum(mx.sum(g * g) for g in gs)
+        scale = mx.minimum(1.0, limit / mx.sqrt(total))
+        return [g * scale for g in gs]
+
+    return (lambda: clip(gs)), {"bytes_per_unit": 12 * LAYER_WEIGHTS}
+
+
+def softmax_wide():
+    logits = normal(T, VOCAB)
+    softmax = mx.compile(lambda z: mx.softmax(z, axis=-1))
+    return (lambda: [softmax(logits)]), {"bytes_per_unit": 2 * 4 * T * VOCAB}
+
+
+def swiglu_backward():
+    g, u, dh = normal(T, FFN), normal(T, FFN), normal(T, FFN)
+
+    def forward(g_, u_):
+        return mx.sigmoid(g_) * g_ * u_
+
+    backward = mx.compile(lambda g_, u_, dh_: mx.vjp(forward, [g_, u_], [dh_])[1])
+    return (lambda: list(backward(g, u, dh))), {"bytes_per_unit": 5 * 4 * T * FFN, "batch": 8}
+
+
+def _rope_tables():
+    pair = mx.arange(32, dtype=mx.float32)
+    theta = mx.arange(T, dtype=mx.float32)[:, None] * mx.exp(-(pair / 32.0) * math.log(100000.0))
+    return mx.cos(theta), mx.sin(theta)
+
+
+def _rope(x, cos, sin, width):
+    halves = x.reshape(T, width // 64, 2, 32)
+    a, b = halves[:, :, 0, :], halves[:, :, 1, :]
+    c, s = cos[:, None, :], sin[:, None, :]
+    return mx.stack([a * c - b * s, b * c + a * s], axis=2).reshape(T, width)
+
+
+def rope_backward():
+    cos, sin = _rope_tables()
+    dq, dk = normal(T, HIDDEN), normal(T, KV)
+    zq, zk = mx.zeros((T, HIDDEN)), mx.zeros((T, KV))
+
+    def backward(dq_, dk_):
+        gq = mx.vjp(lambda x: _rope(x, cos, sin, HIDDEN), [zq], [dq_])[1][0]
+        gk = mx.vjp(lambda x: _rope(x, cos, sin, KV), [zk], [dk_])[1][0]
+        return gq, gk
+
+    compiled = mx.compile(backward)
+    return (lambda: list(compiled(dq, dk))), {"bytes_per_unit": 2 * 4 * T * (HIDDEN + KV), "batch": 8}
+
+
+def embedding_backward():
+    # The token-id pattern of training/embedding-backward-*: 89 distinct ids, some repeated.
+    ids = mx.array([((t * t + t // 4) % 97) * 499 + 7 for t in range(T)], dtype=mx.uint32)
+    de = normal(T, HIDDEN)
+
+    def step():
+        return [mx.zeros((VOCAB, HIDDEN), dtype=mx.float32).at[ids].add(de)]
+
+    return step, {"bytes_per_unit": 4 * VOCAB * HIDDEN + 2 * 4 * T * HIDDEN + 4 * T}
+
+
+HEADS = 15
+
+
+def softmax_backward():
+    scores = normal(HEADS, T, T)
+    scores = mx.where(mx.tril(mx.ones((T, T), dtype=mx.bool_)), scores, -3.0e38)
+    y = mx.softmax(scores, axis=-1)
+    dy = normal(HEADS, T, T)
+    mx.eval(y, dy)
+
+    @mx.compile
+    def grad(y_, dy_):
+        return y_ * (dy_ - mx.sum(dy_ * y_, axis=-1, keepdims=True))
+
+    return (lambda: [grad(y, dy)]), {"bytes_per_unit": 3 * 4 * HEADS * T * T, "batch": 8}
+
+
+def rmsnorm_backward():
+    x = normal(T, HIDDEN)
+    gamma = 1.0 + 0.1 * normal(HIDDEN)
+    dy = normal(T, HIDDEN)
+    mx.eval(x, gamma, dy)
+
+    @mx.compile
+    def grad(x_, g_, dy_):
+        return mx.vjp(lambda a, b: mx.fast.rms_norm(a, b, 1e-5), [x_, g_], [dy_])[1]
+
+    return (lambda: list(grad(x, gamma, dy))), {
+        "bytes_per_unit": 3 * 4 * T * HIDDEN + 2 * 4 * HIDDEN,
+        "batch": 8,
+    }
+
+
+def attention_forward():
+    # One layer's causal grouped-query attention forward: 15 query heads over 5 KV heads of width 64.
+    # MLX's fused kernel does only the causal half of the T x T work, so flops_per_unit is the causal
+    # count 15 heads x 2 products x 2 x 64 x T (T + 1) / 2, the same figure the Faber cases print.
+    q = normal(1, 15, T, 64)
+    k = normal(1, 5, T, 64)
+    v = normal(1, 5, T, 64)
+    mx.eval(q, k, v)
+
+    def step():
+        return [mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125, mask="causal")]
+
+    flops = 15 * 2 * 2 * 64 * (T * (T + 1) // 2)
+    return step, {"flops_per_unit": flops, "bytes_per_unit": 4 * 64 * (15 * T + 2 * 5 * T + 15 * T), "batch": 8}
+
+
+def _causal_gqa_eager(q, k, v, scale: float):
+    # q: [B, H_q, T, HD], k/v: [B, H_kv, T, HD] with H_q % H_kv == 0
+    bsz, hq, seq, hd = q.shape
+    hkv = k.shape[1]
+    group = hq // hkv
+    k_rep = mx.repeat(k, group, axis=1)
+    v_rep = mx.repeat(v, group, axis=1)
+    scores = (q @ mx.swapaxes(k_rep, -1, -2)) * scale
+    mask = mx.tril(mx.ones((seq, seq), dtype=mx.bool_))
+    scores = mx.where(mask, scores, -3.0e38)
+    probs = mx.softmax(scores, axis=-1)
+    return probs @ v_rep
+
+
+def attention_backward():
+    # One layer's causal GQA backward: 15 query heads over 5 KV heads of width 64, T = 256.
+    q = normal(1, 15, T, 64)
+    k = normal(1, 5, T, 64)
+    v = normal(1, 5, T, 64)
+    do = normal(1, 15, T, 64)
+    mx.eval(q, k, v, do)
+
+    @mx.compile
+    def grad(q_, k_, v_, do_):
+        return mx.vjp(lambda a, b, c: _causal_gqa_eager(a, b, c, 0.125), [q_, k_, v_], [do_])[1]
+
+    flops = 15 * 5 * 2 * 64 * (T * (T + 1) // 2)
+    bytes_per_unit = 4 * 64 * T * (15 + 5 + 5 + 15 + 15 + 5 + 5)
+    return (lambda: list(grad(q, k, v, do))), {
+        "flops_per_unit": flops,
+        "bytes_per_unit": bytes_per_unit,
+        "batch": 4,
+    }
+
+
+def chunked_ce_distill():
+    # T = 64 in 4 chunks of B = 16, D = 32, V = 512, alpha = 0.5, tau = 2.0, 48 valid tokens.
+    seq, chunk, dim, vocab = 64, 16, 32, 512
+    hs = normal(seq, dim)
+    ht = normal(seq, dim)
+    ws = normal(dim, vocab)
+    wt = normal(dim, vocab)
+    targets = mx.random.randint(0, vocab, (seq,))
+    mask = mx.array([0.0 if t % 4 == 3 else 1.0 for t in range(seq)], dtype=mx.float32)
+    n_valid = 48.0
+    alpha, tau = 0.5, 2.0
+    mx.eval(hs, ht, ws, wt, targets, mask)
+
+    def chunk_loss(hc_s, ws_, hc_t, tgt, msk):
+        zs = hc_s @ ws_
+        zt = mx.stop_gradient(hc_t @ wt)
+        picked = mx.take_along_axis(zs, tgt[:, None], axis=-1)[:, 0]
+        ce = mx.logsumexp(zs, axis=-1) - picked
+        log_ps = zs / tau - mx.logsumexp(zs / tau, axis=-1, keepdims=True)
+        log_pt = zt / tau - mx.logsumexp(zt / tau, axis=-1, keepdims=True)
+        kl = mx.sum(mx.exp(log_pt) * (log_pt - log_ps), axis=-1)
+        return mx.sum(msk * (alpha * ce + (1.0 - alpha) * kl)) / n_valid
+
+    chunk_vg = mx.value_and_grad(chunk_loss, argnums=(0, 1))
+
+    @mx.compile
+    def step_fn(hs_, ws_):
+        total_loss = mx.array(0.0, dtype=mx.float32)
+        dw = mx.zeros_like(ws_)
+        dh_chunks = []
+        for c in range(seq // chunk):
+            lo, hi = c * chunk, (c + 1) * chunk
+            val, (dh_c, dw_c) = chunk_vg(hs_[lo:hi], ws_, ht[lo:hi], targets[lo:hi], mask[lo:hi])
+            total_loss = total_loss + val
+            dw = dw + dw_c
+            dh_chunks.append(dh_c)
+        return total_loss, mx.concatenate(dh_chunks, axis=0), dw
+
+    return (lambda: list(step_fn(hs, ws))), {"batch": 4}
+
+
+def lora_frozen_base():
+    # Frozen base W_base [960, 2560], trainable rank-16 A [960, 16] and B [16, 2560], scale = 0.25.
+    x = normal(T, HIDDEN)
+    w_base = normal(HIDDEN, FFN)
+    a = normal(HIDDEN, 16)
+    b = normal(16, FFN)
+    dy = normal(T, FFN)
+    mx.eval(x, w_base, a, b, dy)
+
+    @mx.compile
+    def grad(x_, a_, b_, dy_):
+        return mx.vjp(lambda x1, a1, b1: x1 @ w_base + 0.25 * ((x1 @ a1) @ b1), [x_, a_, b_], [dy_])[1]
+
+    return (lambda: list(grad(x, a, b, dy))), {
+        "flops_per_unit": 1_324_081_152,
+        "bytes_per_unit": 14_870_528,
+    }
+
+
+def qat_ste_linear():
+    # Group-16 symmetric int4 QAT + clipped STE over [256, 960] x [960, 2560].
+    x = normal(T, HIDDEN)
+    w_master = normal(HIDDEN, FFN)
+    dy = normal(T, FFN)
+    mx.eval(x, w_master, dy)
+
+    @mx.compile
+    def step_fn(x_, w_, dy_):
+        grouped = w_.reshape(HIDDEN, FFN // 16, 16)
+        scales = mx.max(mx.abs(grouped), axis=-1, keepdims=True) * 0.125
+        safe_s = mx.where(scales > 0.0, scales, 1.0)
+        q = mx.clip(mx.round(grouped / safe_s), -7.0, 7.0)
+        w_q = mx.where(scales > 0.0, q * scales, 0.0).reshape(HIDDEN, FFN)
+        mask = mx.where((scales <= 0.0) | (mx.abs(grouped) <= scales * 7.0), 1.0, 0.0).reshape(HIDDEN, FFN)
+        dx = dy_ @ w_q.T
+        dw = (x_.T @ dy_) * mask
+        return dx, dw
+
+    return (lambda: list(step_fn(x, w_master, dy))), {
+        "flops_per_unit": 2_519_040_000,
+        "bytes_per_unit": 24_248_320,
+    }
+
+
+def moe_routed_backward():
+    # Sigmoid-gated top-2 routed MoE backward + loss-free bias update: T=128, D=256, E=16, F=256.
+    seq, dim, experts, ffn = 128, 256, 16, 256
+    x = normal(seq, dim)
+    w_router = normal(dim, experts) * 0.1
+    bias = mx.zeros((experts,), dtype=mx.float32)
+    w_gate = normal(experts, dim, ffn) * 0.05
+    w_up = normal(experts, dim, ffn) * 0.05
+    w_down = normal(experts, ffn, dim) * 0.05
+    dy = normal(seq, dim)
+    mx.eval(x, w_router, bias, w_gate, w_up, w_down, dy)
+
+    @mx.compile
+    def step_fn(x_, wr_, bias_, wg_, wu_, wd_, dy_):
+        # Bias selects top-2 experts without gradient; normalized unbiased sigmoid gates carry grads.
+        r0 = x_ @ wr_
+        s0 = mx.sigmoid(r0)
+        aff = mx.stop_gradient(s0 + bias_)
+        order = mx.argsort(aff, axis=-1)
+        idx = order[:, -2:]  # [T, 2]
+        counts = mx.zeros((experts,), dtype=mx.float32).at[idx.reshape(-1)].add(1.0)
+        bias_next = bias_ + 0.001 * mx.sign(16.0 - counts)
+
+        def forward(x1, wr1, wg1, wu1, wd1):
+            s = mx.sigmoid(x1 @ wr1)
+            picked = mx.take_along_axis(s, idx, axis=-1)  # [T, 2]
+            gates = picked / mx.sum(picked, axis=-1, keepdims=True)
+            flat_x = mx.repeat(x1[:, None, :], 2, axis=1).reshape(seq * 2, 1, dim)
+            flat_idx = idx.reshape(seq * 2)
+            g = mx.gather_mm(flat_x, wg1, rhs_indices=flat_idx)
+            u = mx.gather_mm(flat_x, wu1, rhs_indices=flat_idx)
+            h = (mx.sigmoid(g) * g) * u
+            o = mx.gather_mm(h, wd1, rhs_indices=flat_idx).reshape(seq, 2, dim)
+            return mx.sum(gates[:, :, None] * o, axis=1)
+
+        grads = mx.vjp(forward, [x_, wr_, wg_, wu_, wd_], [dy_])[1]
+        return (*grads, bias_next)
+
+    return (lambda: list(step_fn(x, w_router, bias, w_gate, w_up, w_down, dy))), {
+        "flops_per_unit": 305_135_616,
+        "bytes_per_unit": 25_591_936,
+    }
+
+
+def mhc_residual_backward():
+    # 4-stream mHC residual mixing backward with 8 Sinkhorn-Knopp iterations over [256, 4, 512].
+    seq, streams, dim = 256, 4, 512
+    h = normal(seq, streams, dim)
+    dh_out = normal(seq, streams, dim)
+    m_raw = normal(streams, streams) * 0.25
+    h_pre = mx.array([0.2, 0.25, 0.3, 0.35], dtype=mx.float32)
+    h_post = mx.array([0.4, 0.5, 0.6, 0.7], dtype=mx.float32)
+    mx.eval(h, dh_out, m_raw, h_pre, h_post)
+
+    def forward(h_, m_raw_, h_pre_, h_post_):
+        p = mx.exp(m_raw_)
+        for _ in range(8):
+            p = p / mx.sum(p, axis=-1, keepdims=True)
+            p = p / mx.sum(p, axis=-2, keepdims=True)
+        u = mx.sum(h_ * h_pre_[None, :, None], axis=1)
+        y = mx.sigmoid(u) * u
+        mixed = mx.einsum("ij,tjd->tid", p, h_)
+        return mixed + h_post_[None, :, None] * y[:, None, :]
+
+    @mx.compile
+    def grad(h_, m_raw_, h_pre_, h_post_, dh_):
+        return mx.vjp(forward, [h_, m_raw_, h_pre_, h_post_], [dh_])[1]
+
+    return (lambda: list(grad(h, m_raw, h_pre, h_post, dh_out))), {
+        "bytes_per_unit": 6_291_648,
+        "batch": 4,
+    }
+
+
+def muon_layer():
+    # Hybrid Muon (7 2D projections, 5-step quintic Newton-Schulz) + AdamW (2 1D norms).
+    shapes_2d = [(64, 64), (32, 64), (32, 64), (64, 64), (128, 64), (128, 64), (64, 128)]
+    ps = [normal(r, c) for r, c in shapes_2d]
+    gs = [normal(r, c) * 0.1 for r, c in shapes_2d]
+    bs = [normal(r, c) * 0.1 for r, c in shapes_2d]
+    n_ps = [normal(64), normal(64)]
+    n_gs = [normal(64) * 0.1, normal(64) * 0.1]
+    n_ms = [normal(64) * 0.01, normal(64) * 0.01]
+    n_vs = [mx.abs(normal(64)) * 0.01, mx.abs(normal(64)) * 0.01]
+    mx.eval(ps, gs, bs, n_ps, n_gs, n_ms, n_vs)
+    a_ns, b_ns, c_ns = 3.4445, -4.7750, 2.0315
+    beta, eps_m, lr_m, decay_m = 0.95, 1e-7, 0.02, 1.0 - 0.02 * 0.01
+    b1, b2, eps_a, lr_a, decay_a = 0.9, 0.999, 1e-8, 1e-3, 1.0 - 1e-3 * 0.01
+    bc1, bc2 = 1.0 - b1 ** 10, 1.0 - b2 ** 10
+
+    def muon_one(p, g, b):
+        r, c = p.shape
+        bn = beta * b + g
+        x = bn / (mx.sqrt(mx.sum(bn * bn)) + eps_m)
+        tall = r > c
+        if tall:
+            x = x.T
+        for _ in range(5):
+            a = x @ x.T
+            bmat = b_ns * a + c_ns * (a @ a)
+            x = a_ns * x + bmat @ x
+        if tall:
+            x = x.T
+        scale = math.sqrt(max(1.0, r / c))
+        pn = p * decay_m - (lr_m * scale) * x
+        return pn, bn
+
+    def adamw_one(p, g, m, v):
+        mn = b1 * m + (1.0 - b1) * g
+        vn = b2 * v + (1.0 - b2) * g * g
+        pn = p * decay_a - lr_a * (mn / bc1) / (mx.sqrt(vn / bc2) + eps_a)
+        return pn, mn, vn
+
+    @mx.compile
+    def step_fn(ps_, gs_, bs_, n_ps_, n_gs_, n_ms_, n_vs_):
+        out = []
+        for p, g, b in zip(ps_, gs_, bs_):
+            out.extend(muon_one(p, g, b))
+        for p, g, m, v in zip(n_ps_, n_gs_, n_ms_, n_vs_):
+            out.extend(adamw_one(p, g, m, v))
+        return out
+
+    return (lambda: step_fn(ps, gs, bs, n_ps, n_gs, n_ms, n_vs)), {
+        "flops_per_unit": 58_327_040,
+        "bytes_per_unit": 740_864,
+        "batch": 4,
+    }
+
+
+def looped_layer_backward():
+    # 3-pass shared-weight looped core with depthwise AttnRes + tanh forget/gain controller ([16, 32]).
+    seq, dim, hidden = 16, 32, 64
+    prelude = normal(seq, dim)
+    b0 = normal(seq, dim)
+    dy = normal(seq, dim)
+    gamma = 1.0 + 0.1 * normal(dim)
+    q_res = normal(dim, 3) * 0.2
+    w_forget = normal(dim, dim) * 0.1
+    w_gain = normal(dim, dim) * 0.1
+    w1 = normal(dim, hidden) * 0.1
+    w2 = normal(hidden, dim) * 0.1
+    mx.eval(prelude, b0, dy, gamma, q_res, w_forget, w_gain, w1, w2)
+
+    def one_pass(pre_, bk0_, bk1_, msg_, g_, qr_, wf_, wg_, w1_, w2_):
+        rn0 = mx.fast.rms_norm(pre_, g_, 1e-5)
+        rn1 = mx.fast.rms_norm(bk0_, g_, 1e-5)
+        rn2 = mx.fast.rms_norm(bk1_, g_, 1e-5)
+        scores = mx.stack(
+            [
+                mx.sum(rn0 * qr_[:, 0], axis=-1),
+                mx.sum(rn1 * qr_[:, 1], axis=-1),
+                mx.sum(rn2 * qr_[:, 2], axis=-1),
+            ],
+            axis=-1,
+        )
+        alpha = mx.softmax(scores, axis=-1)
+        cur = alpha[:, 0:1] * pre_ + alpha[:, 1:2] * bk0_ + alpha[:, 2:3] * bk1_
+        f_gate = mx.tanh(cur @ wf_)
+        g_gate = mx.tanh(msg_ @ wg_)
+        state = (1.0 - f_gate) * cur + g_gate * msg_
+        nh = mx.fast.rms_norm(state, g_, 1e-5)
+        z1 = nh @ w1_
+        h = mx.sigmoid(z1) * z1
+        return state + h @ w2_
+
+    def forward(pre_, b0_, g_, qr_, wf_, wg_, w1_, w2_):
+        out0 = one_pass(pre_, b0_, pre_, pre_, g_, qr_, wf_, wg_, w1_, w2_)
+        out1 = one_pass(pre_, pre_, out0, out0, g_, qr_, wf_, wg_, w1_, w2_)
+        return one_pass(pre_, out0, out1, out1, g_, qr_, wf_, wg_, w1_, w2_)
+
+    @mx.compile
+    def grad(pre_, b0_, g_, qr_, wf_, wg_, w1_, w2_, dy_):
+        return mx.vjp(forward, [pre_, b0_, g_, qr_, wf_, wg_, w1_, w2_], [dy_])[1]
+
+    return (lambda: list(grad(prelude, b0, gamma, q_res, w_forget, w_gain, w1, w2, dy))), {
+        "flops_per_unit": 1_852_416,
+        "batch": 4,
+    }
+
+
+def record_step_device():
+    # 2-layer MLP forward + backward + AdamW at [16, 32] -> [16, 64] -> [16, 32].
+    x = normal(16, 32)
+    target = normal(16, 32)
+    w1 = normal(32, 64) * 0.1
+    w2 = normal(64, 32) * 0.1
+    m1, v1 = mx.zeros_like(w1), mx.zeros_like(w1)
+    m2, v2 = mx.zeros_like(w2), mx.zeros_like(w2)
+    mx.eval(x, target, w1, w2, m1, v1, m2, v2)
+    b1, b2, eps, lr, decay = 0.9, 0.999, 1e-8, 1e-3, 1.0 - 1e-3 * 0.01
+    bc1, bc2 = 1.0 - b1 ** 10, 1.0 - b2 ** 10
+
+    def loss(w1_, w2_):
+        z1 = x @ w1_
+        h = z1 * z1
+        y = h @ w2_
+        return mx.mean((y - target) ** 2)
+
+    vg = mx.value_and_grad(loss, argnums=(0, 1))
+
+    def adamw(p, g, m, v):
+        mn = b1 * m + (1.0 - b1) * g
+        vn = b2 * v + (1.0 - b2) * g * g
+        pn = p * decay - lr * (mn / bc1) / (mx.sqrt(vn / bc2) + eps)
+        return pn, mn, vn
+
+    @mx.compile
+    def step_fn(w1_, w2_, m1_, v1_, m2_, v2_):
+        val, (dw1, dw2) = vg(w1_, w2_)
+        return (val, *adamw(w1_, dw1, m1_, v1_), *adamw(w2_, dw2, m2_, v2_))
+
+    return (lambda: list(step_fn(w1, w2, m1, v1, m2, v2))), {"batch": 8}
+
+
+def _rope_small(x, cos, sin, heads):
+    seq = x.shape[0]
+    hd = x.shape[1] // heads
+    halves = x.reshape(seq, heads, 2, hd // 2)
+    a, b = halves[:, :, 0, :], halves[:, :, 1, :]
+    c, s = cos[:, None, :], sin[:, None, :]
+    return mx.stack([a * c - b * s, b * c + a * s], axis=2).reshape(seq, heads, hd)
+
+
+def _decoder_layer(x, params, cos, sin, hq: int, hkv: int, hd: int):
+    g1, wq, wk, wv, wo, g2, wg, wu, wd = params
+    xn1 = mx.fast.rms_norm(x, g1, 1e-5)
+    q = _rope_small(xn1 @ wq, cos, sin, hq).transpose(1, 0, 2)[None]
+    k = _rope_small(xn1 @ wk, cos, sin, hkv).transpose(1, 0, 2)[None]
+    v = (xn1 @ wv).reshape(x.shape[0], hkv, hd).transpose(1, 0, 2)[None]
+    o = _causal_gqa_eager(q, k, v, 1.0 / math.sqrt(hd))[0].transpose(1, 0, 2).reshape(x.shape[0], hq * hd)
+    h1 = x + o @ wo
+    xn2 = mx.fast.rms_norm(h1, g2, 1e-5)
+    g = xn2 @ wg
+    act = (mx.sigmoid(g) * g) * (xn2 @ wu)
+    return h1 + act @ wd
+
+
+def _adamw_list(ps, gs, ms, vs, lr=1e-3, wd=0.01, b1=0.9, b2=0.999, eps=1e-8, step=10):
+    decay = 1.0 - lr * wd
+    bc1, bc2 = 1.0 - b1 ** step, 1.0 - b2 ** step
+    out = []
+    for p, g, m, v in zip(ps, gs, ms, vs):
+        mn = b1 * m + (1.0 - b1) * g
+        vn = b2 * v + (1.0 - b2) * g * g
+        pn = p * decay - lr * (mn / bc1) / (mx.sqrt(vn / bc2) + eps)
+        out.extend((pn, mn, vn))
+    return out
+
+
+def train_layer():
+    # Complete SmolLM2-ratio decoder layer fwd + bwd + AdamW: T=16, D=96, 6 Q / 2 KV heads of 16, F=256.
+    seq, dim, kv, ffn, hq, hkv, hd = 16, 96, 32, 256, 6, 2, 16
+    pair = mx.arange(hd // 2, dtype=mx.float32)
+    theta = mx.arange(seq, dtype=mx.float32)[:, None] * mx.exp(-(pair / (hd // 2)) * math.log(100000.0))
+    cos, sin = mx.cos(theta), mx.sin(theta)
+    x = normal(seq, dim)
+    target = normal(seq, dim)
+    params = [
+        1.0 + 0.1 * normal(dim),
+        normal(dim, dim) * 0.05,
+        normal(dim, kv) * 0.05,
+        normal(dim, kv) * 0.05,
+        normal(dim, dim) * 0.05,
+        1.0 + 0.1 * normal(dim),
+        normal(dim, ffn) * 0.05,
+        normal(dim, ffn) * 0.05,
+        normal(ffn, dim) * 0.05,
+    ]
+    ms = [mx.zeros_like(p) for p in params]
+    vs = [mx.zeros_like(p) for p in params]
+    mx.eval(cos, sin, x, target, params, ms, vs)
+
+    def loss(x_, ps):
+        y = _decoder_layer(x_, ps, cos, sin, hq, hkv, hd)
+        return 0.5 * mx.mean((y - target) ** 2)
+
+    vg = mx.value_and_grad(loss, argnums=(0, 1))
+
+    @mx.compile
+    def step_fn(x_, ps, ms_, vs_):
+        val, (dx, gs) = vg(x_, ps)
+        return [val, dx, *_adamw_list(ps, gs, ms_, vs_)]
+
+    return (lambda: step_fn(x, params, ms, vs)), {"flops_per_unit": 9_619_968, "batch": 4}
+
+
+def train_step():
+    # End-to-end L=2 LM step: T=16 (14 active), V=128, D=48, 3 Q / 1 KV heads of 16, F=128.
+    seq, vocab, dim, kv, ffn, hq, hkv, hd = 16, 128, 48, 16, 128, 3, 1, 16
+    pair = mx.arange(hd // 2, dtype=mx.float32)
+    theta = mx.arange(seq, dtype=mx.float32)[:, None] * mx.exp(-(pair / (hd // 2)) * math.log(100000.0))
+    cos, sin = mx.cos(theta), mx.sin(theta)
+    inp = mx.array([((t * 5 + (t // 4) * 3 + 7) % 11) * 11 + 3 for t in range(seq)], dtype=mx.uint32)
+    tgt = mx.array([(t * 17 + 29) % vocab for t in range(seq)], dtype=mx.uint32)
+    mask = mx.array([1.0 if t < 14 else 0.0 for t in range(seq)], dtype=mx.float32)
+
+    def layer_params():
+        return [
+            1.0 + 0.1 * normal(dim),
+            normal(dim, dim) * 0.05,
+            normal(dim, kv) * 0.05,
+            normal(dim, kv) * 0.05,
+            normal(dim, dim) * 0.05,
+            1.0 + 0.1 * normal(dim),
+            normal(dim, ffn) * 0.05,
+            normal(dim, ffn) * 0.05,
+            normal(ffn, dim) * 0.05,
+        ]
+
+    params = [normal(vocab, dim) * 0.05, *layer_params(), *layer_params(), 1.0 + 0.1 * normal(dim)]
+    ms = [mx.zeros_like(p) for p in params]
+    vs = [mx.zeros_like(p) for p in params]
+    mx.eval(cos, sin, inp, tgt, mask, params, ms, vs)
+
+    def loss(ps):
+        emb = ps[0]
+        h = emb[inp]
+        h = _decoder_layer(h, ps[1:10], cos, sin, hq, hkv, hd)
+        h = _decoder_layer(h, ps[10:19], cos, sin, hq, hkv, hd)
+        hn = mx.fast.rms_norm(h, ps[19], 1e-5)
+        logits = hn @ emb.T
+        picked = mx.take_along_axis(logits, tgt[:, None], axis=-1)[:, 0]
+        return mx.sum(mask * (mx.logsumexp(logits, axis=-1) - picked)) / 14.0
+
+    vg = mx.value_and_grad(loss)
+
+    @mx.compile
+    def step_fn(ps, ms_, vs_):
+        val, gs = vg(ps)
+        total_sq = sum(mx.sum(g * g) for g in gs)
+        scale = mx.minimum(1.0, 0.5 / mx.sqrt(total_sq))
+        clipped = [g * scale for g in gs]
+        return [val, *_adamw_list(ps, clipped, ms_, vs_)]
+
+    return (lambda: step_fn(params, ms, vs)), {"flops_per_unit": 5_491_200, "batch": 4}
+
+
+def device_gemm():
+    size = 4096
+    a = normal(size, size)
+    b = normal(size, size)
+    return (lambda: [a @ b]), {"flops_per_unit": 2 * size ** 3}
+
+
+def device_stream():
+    count = 64 * 1024 * 1024  # 256 MB of f32
+    x = normal(count)
+    scale = mx.compile(lambda v: v * 1.5 + 0.25)
+    return (lambda: [scale(x)]), {"bytes_per_unit": 8 * count}
+
+
+CASES = {
+    "gemm-layer": gemm_layer,
+    "gemm-layer-bf16": gemm_layer_bf16,
+    "gemm-layer-backward": gemm_layer_backward,
+    "sgd-layer": sgd_layer,
+    "adamw-layer": adamw_layer,
+    "adamw-layer-mixed": adamw_layer_mixed,
+    "cross-entropy": cross_entropy,
+    "grad-clip": grad_clip_layer,
+    "softmax-wide": softmax_wide,
+    "swiglu-backward": swiglu_backward,
+    "rope-backward": rope_backward,
+    "embedding-backward": embedding_backward,
+    "softmax-backward": softmax_backward,
+    "rmsnorm-backward": rmsnorm_backward,
+    "attention-forward": attention_forward,
+    "attention-backward": attention_backward,
+    "chunked-ce-distill": chunked_ce_distill,
+    "lora-frozen-base": lora_frozen_base,
+    "qat-ste-linear": qat_ste_linear,
+    "moe-routed-backward": moe_routed_backward,
+    "mhc-residual-backward": mhc_residual_backward,
+    "muon-layer": muon_layer,
+    "looped-layer-backward": looped_layer_backward,
+    "record-step-device": record_step_device,
+    "train-layer": train_layer,
+    "train-step": train_step,
+    "device-gemm-4096": device_gemm,
+    "device-stream-256mb": device_stream,
+}
+
+CASE_ALIASES = {
+    "bf16-native-gemm": "gemm-layer-bf16",
+    "bf16-native-adamw": "adamw-layer-mixed",
+}
+
+
+def run(step, n: int, batch: int = 1) -> float:
+    """Wall seconds for n steps of `batch` units each, queued asynchronously and waited on once.
+
+    MLX pays about 15 us of host dispatch per evaluated step, which swamps a unit of a few
+    microseconds; a builder whose unit is that small sets `batch` so several independent units
+    share one step, as a production loop would queue them.
+    """
+    mx.synchronize()
+    start = time.perf_counter()
+    out = None
+    for _ in range(n):
+        out = []
+        for _ in range(batch):
+            out.extend(step())
+        mx.async_eval(out)
+    mx.eval(out)
+    mx.synchronize()
+    return time.perf_counter() - start
+
+
+def measure(step, target_s: float, repeat: int, batch: int = 1) -> dict:
+    for _ in range(3):
+        mx.eval(step())
+    n = 1
+    while run(step, n, batch) < target_s and n < 1 << 20:
+        n *= 2
+    slopes = []
+    for _ in range(repeat):
+        small = run(step, n, batch)
+        large = run(step, 2 * n, batch)
+        slopes.append((large - small) / (n * batch))
+    slopes.sort()
+    return {"n": n, "unit_s": slopes[len(slopes) // 2], "slopes_s": slopes}
+
+
+def rates(unit_s: float, facts: dict) -> dict:
+    out = {"unit_ms": round(unit_s * 1e3, 4)}
+    if unit_s > 0 and "flops_per_unit" in facts:
+        out["gflop_per_s"] = round(facts["flops_per_unit"] / unit_s / 1e9, 1)
+    if unit_s > 0 and "bytes_per_unit" in facts:
+        out["gb_per_s"] = round(facts["bytes_per_unit"] / unit_s / 1e9, 1)
+    return out
+
+
+def ceiling_key(case: str) -> str:
+    """The MLX row for a Faber case: alias or name without the variant suffix."""
+    if case in CASE_ALIASES:
+        return CASE_ALIASES[case]
+    return re.sub(r"-(expr|lane|ad|hand|reduce)$", "", case)
+
+
+def main() -> int:
+    if mx is None:
+        sys.exit(
+            "training-ceiling needs MLX: run with Homebrew python3 "
+            "(PATH=/opt/homebrew/bin:$PATH) and `pip install mlx`"
+        )
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--case", action="append", default=[], choices=sorted(CASES), help="row to time (repeatable; default all)")
+    parser.add_argument("--target", type=float, default=1.0, help="seconds the smaller run of each slope should take")
+    parser.add_argument("--repeat", type=int, default=3, help="slopes per row; the median is used")
+    parser.add_argument("--compare", action="append", default=[], type=Path, help="corpus-ramp JSON to set beside the MLX rows (repeatable)")
+    parser.add_argument("--json", type=Path, help="write every row here")
+    args = parser.parse_args()
+
+    names = args.case or list(CASES)
+    power_start = power_state()
+    print(f"mlx {mx.__version__} on {mx.default_device()}; power at start: {describe_power(power_start)}")
+    rows = {}
+    for name in names:
+        step, facts = CASES[name]()
+        result = measure(step, args.target, args.repeat, facts.pop("batch", 1))
+        rows[name] = {**facts, **result, **rates(result["unit_s"], facts)}
+        row = rows[name]
+        print(f"  {name:<22} {row['unit_ms']:>9.4f} ms  "
+              f"{row.get('gflop_per_s', '-'):>8} GFLOP/s  {row.get('gb_per_s', '-'):>7} GB/s  (n {result['n']})")
+    power_end = power_state()
+    print(f"power at end: {describe_power(power_end)}")
+    if power_regime_changed(power_start, power_end):
+        print("warning: the power state changed during the run; compare with care")
+
+    if args.compare:
+        print()
+        print(f"{'faber case':<28} {'faber ms':>9} {'mlx ms':>9} {'ratio':>7}  power")
+        unmatched = []
+        for path in args.compare:
+            ramp = json.loads(path.read_text())
+            ramp_power = describe_power(ramp.get("power_start", {"source": "unknown"}))
+            for case, row in ramp.get("cases", {}).items():
+                if row.get("status") != "pass":
+                    continue
+                key = ceiling_key(case)
+                if key not in rows:
+                    unmatched.append(case)
+                    continue
+                ratio = row["unit_ms"] / rows[key]["unit_ms"] if rows[key]["unit_ms"] else float("nan")
+                print(f"{case:<28} {row['unit_ms']:>9.4f} {rows[key]['unit_ms']:>9.4f} {ratio:>7.2f}  {ramp_power}")
+        if unmatched:
+            print(f"\nunmatched passed cases ({len(unmatched)}): {', '.join(unmatched)}")
+
+    if args.json:
+        args.json.write_text(json.dumps({
+            "mlx": mx.__version__,
+            "power_start": power_start,
+            "power_end": power_end,
+            "rows": rows,
+        }, indent=2) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

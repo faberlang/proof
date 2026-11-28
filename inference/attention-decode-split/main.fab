@@ -1,0 +1,280 @@
++++ toml
+locale = "en"
+category = "attention"
+summary = "One layer's decode attention against a full KV cache, split across lanes: scores, partial softmax statistics merged per head, probabilities once per position, then a split-K context sum."
+work = "N attention steps at a fixed context length"
+
+[case]
+args = ["2", "512"]
+
++++ faber
+# Inference rung: decode attention for one layer, split across lanes.
+#
+#   faber run --device metal inference/attention-decode-split/main.fab -- <n> <context>
+#
+# The same inputs, scores kernel and self-check as attention-decode. Gradus's
+# `softmax_wide` runs one lane per head (15 lanes, each walking the context
+# twice) and `attn_wide` one lane per output element, each recomputing every
+# exponential of its head. Here the work is spread the way the split-K GEMV
+# spreads a dot product:
+#
+#   softmax_part   lanes [head, p]: max and sum of exp over positions p, p + 64, ...
+#   softmax_fin    lanes [head]: merge the 64 partial (max, sum) pairs
+#   probabilities  lanes [head, position]: one exp per score
+#   context_part   lanes [p, j]: sum over positions p, p + 16, ... of prob * V;
+#                  neighboring lanes read neighboring V elements
+#   context_fin    lanes [j]: add the 16 partials
+#
+# Six launches instead of three.
+
+# Exponentials are not exact, so this case checks itself: after the device
+# steps, the host recomputes the attention in f64 from the same closed-form
+# inputs and compares every context element at Gradus's decode tolerance,
+# abs <= 1e-5 + 1e-4 * abs(ref). The output is the same for every `n` and
+# every context length.
+
+@ public
+kernel fill_qkv(mut tensor<f32, [1600]> qkv) → void {
+    for from qkv at [j] thread lane let old {
+        qkv[[j]] ← ((j * 5 + 1) % 13 ↦ f32) * 0.0625 - 0.375
+    }
+}
+
+@ public
+kernel fill_keys<size C>(mut tensor<f32, [C, 320]> kc) → void {
+    for from kc at [c, j] thread lane let old {
+        kc[[c, j]] ← ((c * 7 + j * 3) % 11 ↦ f32) * 0.0625 - 0.3125
+    }
+}
+
+@ public
+kernel fill_values<size C>(mut tensor<f32, [C, 320]> vc) → void {
+    for from vc at [c, j] thread lane let old {
+        vc[[c, j]] ← ((c * 3 + j * 5) % 17 ↦ f32) * 0.0625 - 0.5
+    }
+}
+
+@ public
+kernel scores_wide<size H, size C, size R, size KVD>(tensor<f32, [R]> awqkv, tensor<f32, [C, KVD]> awkc, mut tensor<f32, [H, C]> awsc, i32 awpos, i32 awdh, i32 awgroup, f32 awscale) → void {
+    for from awsc at [h, c] thread lane let e {
+        if c ≤ awpos and awgroup ≻ 0 and awdh ≥ 1 and awdh ≤ 960 {
+            let i32 dh ← awdh
+            let i32 base ← h / awgroup * dh
+            mut f32 acc ← 0.0
+
+            for exclusive dh let k {
+                acc ← acc + awqkv[[h * dh + k]] * awkc[[c, base + k]]
+            }
+
+            awsc[[h, c]] ← acc * awscale
+        }
+    }
+}
+
+@ public
+kernel softmax_part<size H, size C, size P>(tensor<f32, [H, P]> spdom, tensor<f32, [H, C]> spsc, mut tensor<f32, [H, P]> spmx, mut tensor<f32, [H, P]> spsm, i32 sppos) → void {
+    for from spdom at [h, p] thread lane let e {
+        if sppos ≥ 0 and sppos ≺ C {
+            mut f32 m ← -3.0e38
+            mut i32 c ← p
+
+            while c ≤ sppos {
+                if spsc[[h, c]] ≻ m {
+                    m ← spsc[[h, c]]
+                }
+
+                c ← c + P
+            }
+
+            mut f32 acc ← 0.0
+            c ← p
+
+            while c ≤ sppos {
+                acc ← acc + (spsc[[h, c]] - m).exp()
+                c ← c + P
+            }
+
+            spmx[[h, p]] ← m
+            spsm[[h, p]] ← acc
+        }
+    }
+}
+
+@ public
+kernel softmax_fin<size H, size P>(tensor<f32, [H]> sfdom, tensor<f32, [H, P]> sfpm, tensor<f32, [H, P]> sfps, mut tensor<f32, [H]> sfmx, mut tensor<f32, [H]> sfsm) → void {
+    for from sfdom at [h] thread lane let e {
+        mut f32 m ← -3.0e38
+
+        for exclusive P let p {
+            if sfps[[h, p]] ≻ 0.0 and sfpm[[h, p]] ≻ m {
+                m ← sfpm[[h, p]]
+            }
+        }
+
+        mut f32 acc ← 0.0
+
+        for exclusive P let p {
+            if sfps[[h, p]] ≻ 0.0 {
+                acc ← acc + sfps[[h, p]] * (sfpm[[h, p]] - m).exp()
+            }
+        }
+
+        sfmx[[h]] ← m
+        sfsm[[h]] ← acc
+    }
+}
+
+@ public
+kernel probabilities<size H, size C>(tensor<f32, [H, C]> prsc, tensor<f32, [H]> prmx, tensor<f32, [H]> prsm, mut tensor<f32, [H, C]> prp, i32 prpos) → void {
+    for from prsc at [h, c] thread lane let s {
+        if c ≤ prpos {
+            prp[[h, c]] ← (s - prmx[[h]]).exp() / prsm[[h]]
+        }
+        else {
+            prp[[h, c]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel context_part<size P, size QD, size H, size C, size KVD>(tensor<f32, [P, QD]> cpdom, tensor<f32, [H, C]> cpp, tensor<f32, [C, KVD]> cpvc, mut tensor<f32, [P, QD]> cpo, i32 cppos, i32 cpdh, i32 cpgroup) → void {
+    for from cpdom at [p, j] thread lane let e {
+        if cpgroup ≻ 0 and cpdh ≥ 1 and cpdh ≤ 960 and cppos ≥ 0 and cppos ≺ C {
+            let i32 h ← j / cpdh
+            let i32 d ← j % cpdh
+            let i32 base ← h / cpgroup * cpdh
+            mut f32 acc ← 0.0
+            mut i32 c ← p
+
+            while c ≤ cppos {
+                acc ← acc + cpp[[h, c]] * cpvc[[c, base + d]]
+                c ← c + P
+            }
+
+            cpo[[p, j]] ← acc
+        }
+    }
+}
+
+@ public
+kernel context_fin<size P, size QD>(tensor<f32, [QD]> cfdom, tensor<f32, [P, QD]> cfpart, mut tensor<f32, [QD]> cfo) → void {
+    for from cfdom at [j] thread lane let e {
+        mut f32 acc ← 0.0
+
+        for exclusive P let p {
+            acc ← acc + cfpart[[p, j]]
+        }
+
+        cfo[[j]] ← acc
+    }
+}
+
+fn outside_tolerance(f64 got, f64 want) → bool {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return true
+
+    return (got - want).abs() ≻ 1.0e-5 + 1.0e-4 * want.abs()
+}
+
+fn query(int j) → f64 {
+    return ((j * 5 + 1) % 13 ↦ f64) * 0.0625 - 0.375
+}
+
+fn key(int c, int j) → f64 {
+    return ((c * 7 + j * 3) % 11 ↦ f64) * 0.0625 - 0.3125
+}
+
+fn value(int c, int j) → f64 {
+    return ((c * 3 + j * 5) % 17 ↦ f64) * 0.0625 - 0.5
+}
+
+@ cli { name = "attention-decode-split" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = context }
+main args args {
+    let int n ← args.n
+    let int context ← args.context
+    let size C ← context
+    let i32 pos ← (context - 1) ↦ i32
+    mut tensor<f32, [1600]> qkv ← tensor<f32, [1600]> {}
+    mut tensor<f32, [size C, 320]> kc ← tensor<f32, [size C, 320]> {}
+    mut tensor<f32, [size C, 320]> vc ← tensor<f32, [size C, 320]> {}
+    mut tensor<f32, [15, size C]> sc ← tensor<f32, [15, size C]> {}
+    mut tensor<f32, [15]> mx ← tensor<f32, [15]> {}
+    mut tensor<f32, [15]> sm ← tensor<f32, [15]> {}
+    mut tensor<f32, [960]> ctx ← tensor<f32, [960]> {}
+    let tensor<f32, [15, 64]> sdom ← tensor<f32, [15, 64]> {}
+    mut tensor<f32, [15, 64]> pm ← tensor<f32, [15, 64]> {}
+    mut tensor<f32, [15, 64]> ps ← tensor<f32, [15, 64]> {}
+    let tensor<f32, [15]> hdom ← tensor<f32, [15]> {}
+    mut tensor<f32, [15, size C]> pr ← tensor<f32, [15, size C]> {}
+    let tensor<f32, [16, 960]> cdom ← tensor<f32, [16, 960]> {}
+    mut tensor<f32, [16, 960]> cpart ← tensor<f32, [16, 960]> {}
+    let tensor<f32, [960]> jdom ← tensor<f32, [960]> {}
+    fill_qkv(mut qkv)
+    fill_keys(mut kc)
+    fill_values(mut vc)
+
+    for exclusive n let step {
+        scores_wide(qkv, kc, mut sc, pos, 64, 3, 0.125)
+        softmax_part(sdom, sc, mut pm, mut ps, pos)
+        softmax_fin(hdom, pm, ps, mut mx, mut sm)
+        probabilities(sc, mx, sm, mut pr, pos)
+        context_part(cdom, pr, vc, mut cpart, pos, 64, 3)
+        context_fin(jdom, cpart, mut ctx)
+    }
+
+    mut int bad ← 0
+
+    for exclusive 15 let h {
+        let int base ← h / 3 * 64
+        mut list<f64> scores ← []
+        mut f64 top ← -1.0e300
+
+        for exclusive context let c {
+            mut f64 acc ← 0.0
+
+            for exclusive 64 let k {
+                acc ← acc + query(h * 64 + k) * key(c, base + k)
+            }
+
+            let f64 s ← acc * 0.125
+            scores.append(s)
+
+            if s ≻ top {
+                top ← s
+            }
+        }
+
+        mut f64 total ← 0.0
+
+        for exclusive context let c {
+            total ← total + (scores[c] - top).exp()
+        }
+
+        for exclusive 64 let d {
+            mut f64 want ← 0.0
+
+            for exclusive context let c {
+                want ← want + (scores[c] - top).exp() / total * value(c, base + d)
+            }
+
+            let f64 got ← ctx[[h * 64 + d]] ↦ f64
+
+            if outside_tolerance(got, want) {
+                bad ← bad + 1
+            }
+        }
+    }
+
+    print "unit attention"
+    print "elements_outside_tolerance §"(bad)
+}
+
++++ text stdout
+unit attention
+elements_outside_tolerance 0

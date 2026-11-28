@@ -1,0 +1,81 @@
+# Swarm decimal
+
+This is a deterministic, invented ecosystem simulation: 800 prey, 150 predators,
+and 50 regrowing food patches interact for 500 ticks. Each tick builds a spatial
+index, makes independent per-entity decisions, resolves predator/food conflicts
+in stable id order, integrates movement and energy, and performs births, deaths,
+and order-preserving compaction. `d64` decimal arithmetic makes every stored
+value and every state hash reproducible. The interesting device work is the
+divergent neighbor search and decision step, not a regular matrix operation.
+
+`src/` is the host Faber port. `device/` is its kernel variant: the same
+simulation phases and outputs, with the prey and predator decisions expressed
+as lane kernels. The Python reference, tests, and compact golden outputs are in
+`reference/`; focused compiler reproductions are in `repros/`. The small route
+smoke is a separate package under `smoke/`, so it checks the device toolchain
+without running the full 500-tick simulation.
+
+## Same device source on each route
+
+Every route below runs the same `device/` package and the same 500-tick
+simulation. Run the small route smoke first for a fast output check:
+
+```sh
+faber check simulations/swarm-decimal
+faber check simulations/swarm-decimal/device
+faber run --device cpu --threads 2 simulations/swarm-decimal/smoke
+```
+
+| Route | Command |
+| --- | --- |
+| CPU (8 workers) | `faber run --device cpu --threads 8 simulations/swarm-decimal/device` |
+| Metal | `faber run --device metal simulations/swarm-decimal/device` |
+| CUDA (`sm_80+`) | `faber run --device cuda simulations/swarm-decimal/device` |
+
+`compare.py` can compare each of those routes against the five checked-in
+output sections, byte for byte:
+
+```sh
+python3 simulations/swarm-decimal/compare.py \
+  --faber /path/to/faber --targets device-reference,device-cpu-8,device-metal
+```
+
+**Device routes:** In this checkout, `cargo build -p faber` includes the CPU,
+Metal (macOS), and CUDA (`sm_80+`, PTX `d64` decimals) device runtimes; the
+public export omits the device runtimes and requires a released `faber` binary.
+The checked-in output sections are recorded data (build with `--features
+interpreter` if running `--device interpreter`). Both `smoke/` and the full
+500-tick `device/` package run end-to-end on `--device cuda`. No partitioned
+result is claimed.
+
+## Timing record
+
+The historical runner baseline was 495 s for 500 ticks (see
+`the internal acceptance archive/swarm-decimal/GAPS.md`, measured 2026-10-28). A follow-up on
+2026-11-24 on Apple M5 Max (arm64, macOS) used `faber 1.19.1` and
+`compare.py --targets runner`: 73.9 s run time for all 500 ticks. The command
+reported byte-for-byte matches for hashes, summary, and snapshots 0, 100, and
+500. The executable was the installed `faber` selected by `command -v faber`,
+not a binary built from this checkout; the receipt is an observed runner run,
+not a source-build verification.
+
+| Route | Timing | Date / hardware | Receipt |
+| --- | --- | --- | --- |
+| Runner (500 ticks) | 495 s before; 73.9 s after | 2026-11-24, Apple M5 Max, arm64, macOS | `compare.py --faber "$(command -v faber)" --targets runner`; `faber 1.19.1`; all five output sections matched |
+| Reference | not reported | — | no retained timing receipt |
+| CPU device | not reported | — | no retained timing receipt |
+| Metal | not reported | — | no retained timing receipt |
+
+## Reference tests and output
+
+```sh
+python3 -m unittest discover -s simulations/swarm-decimal/reference
+python3 simulations/swarm-decimal/compare.py \
+  --faber /path/to/faber --targets device-reference
+```
+
+The output includes the state hash at every tick, summary rows, and snapshots at
+ticks 0, 100, and 500. The hash covers every entity's id, state, position,
+velocity, and energy. The comparison driver verifies every section without a
+tolerance; it also accepts CPU and Metal device labels as shown above. Long-run
+benchmark harnesses and measurement notes remain under `the internal acceptance archive/`.

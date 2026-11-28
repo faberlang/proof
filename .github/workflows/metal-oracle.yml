@@ -51,18 +51,22 @@ jobs:
           echo "lane $LANE_NAME at ${WANT:0:10}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Take prebuilt faber (${{ env.MODE }})
+        id: faber
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ "$MODE" = edge ]; then
+            series="edge-"
+            cache="proof-metal-edge-results"
             d=$(cd /Volumes/Lanes/vivi/cache/faber-builds/full/current && pwd -P)
             [ -f "$d/ok" ] || { echo "::error::$d is not a complete build"; exit 1; }
-            echo "FABER_BIN=$d/faber" >> "$GITHUB_ENV"
+            faber="$d/faber"
             commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sha"])' "$d/meta.json")
-            echo "FABER_COMMIT=$commit" >> "$GITHUB_ENV"
-            echo "faber: edge full build, radix ${commit:0:10}: $("$d/faber" --version 2>&1 | head -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "faber: edge full build, radix ${commit:0:10}: $("$faber" --version 2>&1 | head -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
           else
+            series="nightly-"
+            cache="proof-metal-nightly-results"
             tag=$(gh api --paginate repos/faberlang/releases/releases -q '.[] | select((.prerelease | not) and (.draft | not) and (.tag_name | test("^faber-v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name' | sed 's/^faber-v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | sed 's/^/faber-v/')
             [ -n "$tag" ] || { echo "::error::no release in faberlang/releases"; exit 1; }
             d="$RUNNER_TEMP/nightly"
@@ -71,12 +75,64 @@ jobs:
             gh release download "$tag" --repo faberlang/releases --pattern "*$TRIPLE*" --dir "$d"
             (cd "$d" && shasum -a 256 -c ./*.tar.gz.sha256)
             tar xzf "$d"/*.tar.gz -C "$d"
-            echo "FABER_BIN=$d/bin/faber" >> "$GITHUB_ENV"
+            faber="$d/bin/faber"
             commit=$(python3 -c 'import glob, json, sys; print(json.load(open(glob.glob(sys.argv[1] + "/*.identity.json")[0]))["sourceCommit"])' "$d")
-            echo "FABER_COMMIT=$commit" >> "$GITHUB_ENV"
-            echo "faber: nightly $tag, radix ${commit:0:10}: $("$d/bin/faber" --version 2>&1 | head -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "faber: nightly $tag, radix ${commit:0:10}: $("$faber" --version 2>&1 | head -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo "FABER_BIN=$faber"
+            echo "FABER_COMMIT=$commit"
+            echo "SERIES=$series"
+          } >> "$GITHUB_ENV"
+          echo "cache=$cache" >> "$GITHUB_OUTPUT"
+
+      - name: Restore previous run results
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/proof-handoff
+          key: ${{ steps.faber.outputs.cache }}-${{ github.run_id }}
+          restore-keys: ${{ steps.faber.outputs.cache }}-
+
+      - name: Merge previous results
+        run: |
+          mkdir -p "$RESULTS"
+          if [ -d "$RUNNER_TEMP/proof-handoff" ]; then
+            mv "$RUNNER_TEMP/proof-handoff" "$RUNNER_TEMP/proof-previous"
+            for f in "$RUNNER_TEMP"/proof-previous/*.jsonl; do
+              [ -f "$f" ] || continue
+              [ -e "$RESULTS/$(basename "$f")" ] || cp "$f" "$RESULTS/"
+            done
           fi
 
-      - name: Run Metal smoke
+      - name: Run Metal oracle suites
         working-directory: ${{ env.REPO_DIR }}
-        run: ./scripta/check-smoke --device metal --mode "$MODE"
+        run: |
+          set -euo pipefail
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          mkdir -p "$RESULTS" "$RUNNER_TEMP/proof-handoff"
+          for suite in inference training stencil simulations; do
+            out="${SERIES}clif-jit-metal-${FABER_COMMIT:0:10}-${suite}-${stamp}.jsonl"
+            "$FABER_BIN" corpus "$suite" --target clif-jit --device metal \
+              > "$RESULTS/$out" 2> "$RUNNER_TEMP/metal-${suite}.err" || true
+            tail -n 1 "$RUNNER_TEMP/metal-${suite}.err"
+            cp "$RESULTS/$out" "$RUNNER_TEMP/proof-handoff/"
+          done
+          if [ "$MODE" = "nightly" ]; then
+            "$FABER_BIN" corpus bench --target clif-jit --device cpu
+          fi
+
+      - name: Save handoff results
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/proof-handoff
+          key: ${{ steps.faber.outputs.cache }}-${{ github.run_id }}
+
+      - name: Compare against previous run
+        working-directory: ${{ env.REPO_DIR }}
+        env:
+          CORPUS_TARGET: ${{ env.SERIES }}clif-jit-metal
+        run: |
+          set -o pipefail
+          python3 .github/corpus/compare "$RESULTS" "$FABER_COMMIT" inference training stencil simulations \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          exit ${PIPESTATUS[0]}

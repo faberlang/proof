@@ -1,0 +1,599 @@
++++ toml
+locale = "en"
+category = "decode"
+summary = "One full SmolLM2-360M decode token: 32 decoder layers on distinct weights, the final RMSNorm, the [49152, 960] head GEMV and an on-device argmax."
+work = "N tokens at a fixed context; 1.45 GB of weights each"
+
+[case]
+args = ["1", "64", "0"]
+
++++ faber
+# Inference rung: one complete decode token.
+#
+#   faber run --device metal inference/decode-token/main.fab -- <n> <context> <readback>
+#
+# decode-layer 32 times, each layer on its own weights and caches (held in lists
+# of tensors, as Inferentia holds them), then the final RMSNorm, the output head
+# as one `⇇ ·` GEMV and `reduce via argmax` on the device: 19 * 32 + 3 = 611
+# launches and 1.45 GB of weight reads per token. Every token processes position
+# `context - 1` from the same input, so every token is the same work and the
+# output is the same for every `n`.
+#
+# `readback` 1 reads each token's id on the host after its argmax, as a streaming
+# decode must (to stream, detokenize and stop at an end token); 0 never reads
+# between tokens, so the device runs the chain unbroken. The output is the same
+# either way; the time difference is the cost of a host read per token
+# (`scripta/corpus-ramp --case decode-token --extra "64 1"`).
+#
+# Compare with Gradus's decode-token-bench-metal (its wide path) and with the
+# weight-read floor: 1.45 GB at the device's bandwidth. `bytes_per_unit` counts
+# weights only, so the ramp's GB/s is weight bandwidth; cache reads come on top.
+#
+# Layer l uses seeds 13 * l + 0 .. 13 * l + 10 (as decode-layer's layer 0 uses
+# 0 .. 10); the head uses seed 5000 and its norm seed 4001. A full host recompute
+# of 32 layers would dominate every run, so the case checks what composition can
+# break: the last layer, recomputed in f64 from its downloaded input; 507 sampled
+# head rows, from the downloaded final hidden state; and the device argmax
+# against the argmax of the downloaded logits.
+
+# ---------------------------------------------------------------------------
+# Fills: the closed-form weights, norms, input and cache rows.
+
+@ kernel
+@ public
+fn fill_weight<size N, size K>(mut tensor<f32, [N, K]> fw, i32 fwseed) → void {
+    for from fw at [r, c] thread lane let old {
+        fw[[r, c]] ← (((r * 7 + c * 3 + fwseed) % 11 ↦ f32) - 5.0) * 0.02
+    }
+}
+
+@ kernel
+@ public
+fn fill_norm<size D>(mut tensor<f32, [D]> fnw, i32 fnseed) → void {
+    for from fnw at [j] thread lane let old {
+        fnw[[j]] ← 1.0 + (((j * 5 + fnseed) % 7 ↦ f32) - 3.0) * 0.01
+    }
+}
+
+@ kernel
+@ public
+fn fill_input(mut tensor<f32, [960]> fi) → void {
+    for from fi at [j] thread lane let old {
+        fi[[j]] ← (((j * 5 + 1) % 13 ↦ f32) - 6.0) * 0.125
+    }
+}
+
+@ kernel
+@ public
+fn fill_keys<size C>(mut tensor<f32, [C, 320]> fk, i32 fkseed) → void {
+    for from fk at [c, j] thread lane let old {
+        fk[[c, j]] ← (((c * 7 + j * 3 + fkseed) % 11 ↦ f32) - 5.0) * 0.1
+    }
+}
+
+@ kernel
+@ public
+fn fill_values<size C>(mut tensor<f32, [C, 320]> fv, i32 fvseed) → void {
+    for from fv at [c, j] thread lane let old {
+        fv[[c, j]] ← (((c * 3 + j * 5 + fvseed) % 17 ↦ f32) - 8.0) * 0.0625
+    }
+}
+
+# ---------------------------------------------------------------------------
+# The layer's kernels.
+
+# RMSNorm as the language's row operation, one launch.
+@ kernel
+@ public
+fn rms_norm<size D>(tensor<f32, [D]> rmx, tensor<f32, [D]> rmw, mut tensor<f32, [D]> rmo, f32 rmeps) → void {
+    rmo ⇇ rmx.rms_norm(axis 0, rmeps, rmw)
+}
+
+@ kernel
+@ public
+fn gemv<size N, size K>(tensor<f32, [N, K]> gmw, tensor<f32, [K]> gmx, mut tensor<f32, [N]> gmy) → void {
+    gmy ⇇ gmw · gmx
+}
+
+@ kernel
+@ public
+fn rope_half<size N>(tensor<f32, [N]> rhx, mut tensor<f32, [N]> rho, i32 rhpos, i32 rhspan, f32 rhlntheta) → void {
+    for from rhx at [j] thread lane let v {
+        if rhspan ≻ 0 and rhspan ≤ 960 {
+            let i32 hf ← rhspan
+            let i32 jj ← j % (2 * hf)
+            let i32 base ← j - jj
+            let i32 p ← jj % hf
+            let f32 freq ← (-(p ↦ f32) / (hf ↦ f32) * rhlntheta).exp()
+            let f32 ang ← (rhpos ↦ f32) * freq
+            let f32 c ← ang.cos()
+            let f32 s ← ang.sin()
+
+            if jj ≺ hf {
+                rho[[j]] ← v * c - rhx[[base + jj + hf]] * s
+            }
+            else {
+                rho[[j]] ← rhx[[base + jj - hf]] * s + v * c
+            }
+        }
+    }
+}
+
+@ kernel
+@ public
+fn kv_write<size C, size K>(tensor<f32, [K]> kwk, tensor<f32, [K]> kwv, mut tensor<f32, [C, K]> kwkc, mut tensor<f32, [C, K]> kwvc, i32 kwpos) → void {
+    for from kwk at [j] thread lane let kval {
+        if kwpos ≥ 0 and kwpos ≺ C {
+            kwkc[[kwpos, j]] ← kval
+            kwvc[[kwpos, j]] ← kwv[[j]]
+        }
+    }
+}
+
+@ kernel
+@ public
+fn scores<size H, size C, size QD, size KVD>(tensor<f32, [QD]> awq, tensor<f32, [C, KVD]> awkc, mut tensor<f32, [H, C]> awsc, i32 awpos, i32 awdh, i32 awgroup, f32 awscale) → void {
+    for from awsc at [h, c] thread lane let e {
+        if c ≤ awpos and awgroup ≻ 0 and awdh ≥ 1 and awdh ≤ 960 {
+            let i32 dh ← awdh
+            let i32 base ← h / awgroup * dh
+            mut f32 acc ← 0.0
+
+            for exclusive dh let k {
+                acc ← acc + awq[[h * dh + k]] * awkc[[c, base + k]]
+            }
+
+            awsc[[h, c]] ← acc * awscale
+        }
+        else {
+            awsc[[h, c]] ← -3.0e38
+        }
+    }
+}
+
+@ kernel
+@ public
+fn row_softmax<size H, size C>(tensor<f32, [H, C]> rss, mut tensor<f32, [H, C]> rso) → void {
+    rso ⇇ rss.softmax()
+}
+
+@ kernel
+@ public
+fn context_part<size P, size QD, size H, size C, size KVD>(tensor<f32, [P, QD]> cpdom, tensor<f32, [H, C]> cpp, tensor<f32, [C, KVD]> cpvc, mut tensor<f32, [P, QD]> cpo, i32 cppos, i32 cpdh, i32 cpgroup) → void {
+    for from cpdom at [p, j] thread lane let e {
+        if cpgroup ≻ 0 and cpdh ≥ 1 and cpdh ≤ 960 and cppos ≥ 0 and cppos ≺ C {
+            let i32 h ← j / cpdh
+            let i32 d ← j % cpdh
+            let i32 base ← h / cpgroup * cpdh
+            mut f32 acc ← 0.0
+            mut i32 c ← p
+
+            while c ≤ cppos {
+                acc ← acc + cpp[[h, c]] * cpvc[[c, base + d]]
+                c ← c + P
+            }
+
+            cpo[[p, j]] ← acc
+        }
+    }
+}
+
+@ kernel
+@ public
+fn context_fin<size P, size QD>(tensor<f32, [QD]> cfdom, tensor<f32, [P, QD]> cfpart, mut tensor<f32, [QD]> cfo) → void {
+    for from cfdom at [j] thread lane let e {
+        mut f32 acc ← 0.0
+
+        for exclusive P let p {
+            acc ← acc + cfpart[[p, j]]
+        }
+
+        cfo[[j]] ← acc
+    }
+}
+
+@ kernel
+@ public
+fn residual_add<size D>(tensor<f32, [D]> rea, tensor<f32, [D]> reb, mut tensor<f32, [D]> reo) → void {
+    for from rea at [j] thread lane let a {
+        reo[[j]] ← a + reb[[j]]
+    }
+}
+
+@ kernel
+@ public
+fn swiglu<size F>(tensor<f32, [F]> swg, tensor<f32, [F]> swu, mut tensor<f32, [F]> swo) → void {
+    for from swg at [j] thread lane let v {
+        swo[[j]] ← v / (1.0 + (-v).exp()) * swu[[j]]
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Host reference, in f64, from the same closed forms.
+
+fn outside_tolerance(f64 got, f64 want) → bool {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return true
+
+    return (got - want).abs() ≻ 0.00001 + 0.0001 * want.abs()
+}
+
+fn weight(int r, int c, int seed) → f64 {
+    return (((r * 7 + c * 3 + seed) % 11 ↦ f64) - 5.0) * 0.02
+}
+
+fn norm_weight(int j, int seed) → f64 {
+    return 1.0 + (((j * 5 + seed) % 7 ↦ f64) - 3.0) * 0.01
+}
+
+fn key_row(int c, int j, int seed) → f64 {
+    return (((c * 7 + j * 3 + seed) % 11 ↦ f64) - 5.0) * 0.1
+}
+
+fn value_row(int c, int j, int seed) → f64 {
+    return (((c * 3 + j * 5 + seed) % 17 ↦ f64) - 8.0) * 0.0625
+}
+
+fn ref_rmsnorm(list<f64> x, int seed) → list<f64> {
+    mut f64 ss ← 0.0
+
+    for exclusive 960 let j {
+        ss ← ss + x[j] * x[j]
+    }
+
+    let f64 s ← 1.0 / (ss / 960.0 + 0.00001).sqrt()
+    mut list<f64> out ← []
+
+    for exclusive 960 let j {
+        out.append(x[j] * s * norm_weight(j, seed))
+    }
+
+    return out
+}
+
+fn ref_gemv(list<f64> x, int rows, int cols, int seed) → list<f64> {
+    mut list<f64> out ← []
+
+    for exclusive rows let r {
+        mut f64 acc ← 0.0
+
+        for exclusive cols let c {
+            acc ← acc + weight(r, c, seed) * x[c]
+        }
+
+        out.append(acc)
+    }
+
+    return out
+}
+
+fn ref_rope(list<f64> x, int pos) → list<f64> {
+    mut list<f64> out ← []
+
+    for exclusive x.length() let j {
+        let int jj ← j % 64
+        let int base ← j - jj
+        let int p ← jj % 32
+        let f64 freq ← (-(p ↦ f64) / 32.0 * 11.512925).exp()
+        let f64 ang ← (pos ↦ f64) * freq
+
+        if jj ≺ 32 {
+            out.append(x[j] * ang.cos() - x[base + jj + 32] * ang.sin())
+        }
+        else {
+            out.append(x[base + jj - 32] * ang.sin() + x[j] * ang.cos())
+        }
+    }
+
+    return out
+}
+
+# One layer: h -> h + o(attn(norm(h))) -> ... + down(swiglu(gate, up)), at `pos`,
+# with weights seeded from `seed` and cache rows before `pos` from the closed forms.
+fn ref_layer(list<f64> h, int pos, int seed) → list<f64> {
+    let list<f64> xn ← ref_rmsnorm(h, seed + 7)
+    let list<f64> q ← ref_rope(ref_gemv(xn, 960, 960, seed), pos)
+    let list<f64> k ← ref_rope(ref_gemv(xn, 320, 960, seed + 1), pos)
+    let list<f64> v ← ref_gemv(xn, 320, 960, seed + 2)
+    mut list<f64> ctx ← []
+
+    for exclusive 15 let head {
+        let int base ← head / 3 * 64
+        mut list<f64> sc ← []
+        mut f64 top ← -1.0e300
+
+        for exclusive pos + 1 let c {
+            mut f64 acc ← 0.0
+
+            for exclusive 64 let d {
+                mut f64 kv ← 0.0
+
+                if c ≡ pos {
+                    kv ← k[base + d]
+                }
+                else {
+                    kv ← key_row(c, base + d, seed + 9)
+                }
+
+                acc ← acc + q[head * 64 + d] * kv
+            }
+
+            let f64 s ← acc * 0.125
+            sc.append(s)
+
+            if s ≻ top {
+                top ← s
+            }
+        }
+
+        mut f64 total ← 0.0
+
+        for exclusive pos + 1 let c {
+            total ← total + (sc[c] - top).exp()
+        }
+
+        for exclusive 64 let d {
+            mut f64 acc ← 0.0
+
+            for exclusive pos + 1 let c {
+                mut f64 vv ← 0.0
+
+                if c ≡ pos {
+                    vv ← v[base + d]
+                }
+                else {
+                    vv ← value_row(c, base + d, seed + 10)
+                }
+
+                acc ← acc + (sc[c] - top).exp() / total * vv
+            }
+
+            ctx.append(acc)
+        }
+    }
+
+    let list<f64> ao ← ref_gemv(ctx, 960, 960, seed + 3)
+    mut list<f64> h1 ← []
+
+    for exclusive 960 let j {
+        h1.append(h[j] + ao[j])
+    }
+
+    let list<f64> fx ← ref_rmsnorm(h1, seed + 8)
+    let list<f64> gate ← ref_gemv(fx, 2560, 960, seed + 4)
+    let list<f64> up ← ref_gemv(fx, 2560, 960, seed + 5)
+    mut list<f64> act ← []
+
+    for exclusive 2560 let j {
+        act.append(gate[j] / (1.0 + (-gate[j]).exp()) * up[j])
+    }
+
+    let list<f64> dn ← ref_gemv(act, 960, 2560, seed + 6)
+    mut list<f64> out ← []
+
+    for exclusive 960 let j {
+        out.append(h1[j] + dn[j])
+    }
+
+    return out
+}
+
+# The device layer: decode-layer's 23 launches, from `hin` to `hout`.
+fn layer_step<size C>(tensor<f32, [960]> hin, mut tensor<f32, [960]> hout, tensor<f32, [960, 960]> wq, tensor<f32, [320, 960]> wk, tensor<f32, [320, 960]> wv, tensor<f32, [960, 960]> wo, tensor<f32, [2560, 960]> wg, tensor<f32, [2560, 960]> wu, tensor<f32, [960, 2560]> wd, tensor<f32, [960]> anorm, tensor<f32, [960]> fnorm, mut tensor<f32, [C, 320]> kc, mut tensor<f32, [C, 320]> vc, mut tensor<f32, [960]> xn, mut tensor<f32, [960]> q, mut tensor<f32, [320]> k, mut tensor<f32, [320]> v, mut tensor<f32, [960]> qr, mut tensor<f32, [320]> kr, mut tensor<f32, [15, C]> sc, mut tensor<f32, [15, C]> pr, tensor<f32, [16, 960]> cdom, mut tensor<f32, [16, 960]> cpart, tensor<f32, [960]> jdom, mut tensor<f32, [960]> ctx, mut tensor<f32, [960]> ao, mut tensor<f32, [960]> h1, mut tensor<f32, [2560]> gate, mut tensor<f32, [2560]> up, mut tensor<f32, [2560]> act, mut tensor<f32, [960]> dn, i32 pos) → void {
+    rms_norm(hin, anorm, mut xn, 0.00001)
+    gemv(wq, xn, mut q)
+    gemv(wk, xn, mut k)
+    gemv(wv, xn, mut v)
+    rope_half(q, mut qr, pos, 32, 11.512925)
+    rope_half(k, mut kr, pos, 32, 11.512925)
+    kv_write(kr, v, mut kc, mut vc, pos)
+    scores(qr, kc, mut sc, pos, 64, 3, 0.125)
+    row_softmax(sc, mut pr)
+    context_part(cdom, pr, vc, mut cpart, pos, 64, 3)
+    context_fin(jdom, cpart, mut ctx)
+    gemv(wo, ctx, mut ao)
+    residual_add(hin, ao, mut h1)
+    rms_norm(h1, fnorm, mut xn, 0.00001)
+    gemv(wg, xn, mut gate)
+    gemv(wu, xn, mut up)
+    swiglu(gate, up, mut act)
+    gemv(wd, act, mut dn)
+    residual_add(h1, dn, mut hout)
+}
+
+@ kernel
+@ public
+fn argmax_token<size V>(tensor<f32, [V]> atx, mut tensor<i32, [1]> atid) → void {
+    atid[0] ← reduce via argmax from atx at [i] thread lane let v {
+        return v
+    } coalesce 0
+}
+
+@ cli { name = "decode-token" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = context }
+@ operand { type = int, binding = readback }
+main args args {
+    let int n ← args.n
+    let int context ← args.context
+    let int readback ← args.readback
+    mut int last_id ← -1
+    let size C ← context
+    let i32 pos ← (context - 1) ↦ i32
+
+    mut list<tensor<f32, [960, 960]>> wq ← empty
+    mut list<tensor<f32, [320, 960]>> wk ← empty
+    mut list<tensor<f32, [320, 960]>> wv ← empty
+    mut list<tensor<f32, [960, 960]>> wo ← empty
+    mut list<tensor<f32, [2560, 960]>> wg ← empty
+    mut list<tensor<f32, [2560, 960]>> wu ← empty
+    mut list<tensor<f32, [960, 2560]>> wd ← empty
+    mut list<tensor<f32, [960]>> an ← empty
+    mut list<tensor<f32, [960]>> fnl ← empty
+    mut list<tensor<f32, [size C, 320]>> kcs ← empty
+    mut list<tensor<f32, [size C, 320]>> vcs ← empty
+
+    for exclusive 32 let l {
+        let i32 seed ← l * 13 ↦ i32
+        mut tensor<f32, [960, 960]> aq ← tf32[960, 960] {}
+        mut tensor<f32, [320, 960]> ak ← tf32[320, 960] {}
+        mut tensor<f32, [320, 960]> av ← tf32[320, 960] {}
+        mut tensor<f32, [960, 960]> ao ← tf32[960, 960] {}
+        mut tensor<f32, [2560, 960]> ag ← tf32[2560, 960] {}
+        mut tensor<f32, [2560, 960]> au ← tf32[2560, 960] {}
+        mut tensor<f32, [960, 2560]> ad ← tf32[960, 2560] {}
+        mut tensor<f32, [960]> aan ← tf32[960] {}
+        mut tensor<f32, [960]> afn ← tf32[960] {}
+        mut tensor<f32, [size C, 320]> akc ← tf32[size C, 320] {}
+        mut tensor<f32, [size C, 320]> avc ← tf32[size C, 320] {}
+        fill_weight(mut aq, seed)
+        fill_weight(mut ak, seed + 1)
+        fill_weight(mut av, seed + 2)
+        fill_weight(mut ao, seed + 3)
+        fill_weight(mut ag, seed + 4)
+        fill_weight(mut au, seed + 5)
+        fill_weight(mut ad, seed + 6)
+        fill_norm(mut aan, seed + 7)
+        fill_norm(mut afn, seed + 8)
+        fill_keys(mut akc, seed + 9)
+        fill_values(mut avc, seed + 10)
+        wq.append(aq)
+        wk.append(ak)
+        wv.append(av)
+        wo.append(ao)
+        wg.append(ag)
+        wu.append(au)
+        wd.append(ad)
+        an.append(aan)
+        fnl.append(afn)
+        kcs.append(akc)
+        vcs.append(avc)
+    }
+
+    mut tensor<f32, [49152, 960]> head ← tf32[49152, 960] {}
+    mut tensor<f32, [960]> onorm ← tf32[960] {}
+    fill_weight(mut head, 5000)
+    fill_norm(mut onorm, 4001)
+    mut tensor<f32, [960]> hin ← tf32[960] {}
+    fill_input(mut hin)
+
+    mut tensor<f32, [960]> xn ← tf32[960] {}
+    mut tensor<f32, [960]> q ← tf32[960] {}
+    mut tensor<f32, [320]> k ← tf32[320] {}
+    mut tensor<f32, [320]> v ← tf32[320] {}
+    mut tensor<f32, [960]> qr ← tf32[960] {}
+    mut tensor<f32, [320]> kr ← tf32[320] {}
+    mut tensor<f32, [15, size C]> sc ← tf32[15, size C] {}
+    mut tensor<f32, [15, size C]> pr ← tf32[15, size C] {}
+    let tensor<f32, [16, 960]> cdom ← tf32[16, 960] {}
+    mut tensor<f32, [16, 960]> cpart ← tf32[16, 960] {}
+    let tensor<f32, [960]> jdom ← tf32[960] {}
+    mut tensor<f32, [960]> ctx ← tf32[960] {}
+    mut tensor<f32, [960]> ao ← tf32[960] {}
+    mut tensor<f32, [960]> h1 ← tf32[960] {}
+    mut tensor<f32, [2560]> gate ← tf32[2560] {}
+    mut tensor<f32, [2560]> up ← tf32[2560] {}
+    mut tensor<f32, [2560]> act ← tf32[2560] {}
+    mut tensor<f32, [960]> dn ← tf32[960] {}
+    mut tensor<f32, [960]> ha ← tf32[960] {}
+    mut tensor<f32, [960]> hb ← tf32[960] {}
+    mut tensor<f32, [49152]> logits ← tf32[49152] {}
+    mut tensor<i32, [1]> ids ← ti32[1] {}
+
+    for exclusive n let step {
+        # Layer 0 reads the input; then the hidden state ping-pongs, ending in hb
+        # (layer 31 reads ha).
+        for exclusive 32 let l {
+            mut tensor<f32, [size C, 320]> kc ← kcs[l]
+            mut tensor<f32, [size C, 320]> vc ← vcs[l]
+
+            if l ≡ 0 {
+                layer_step(hin, mut ha, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
+            }
+            elif l % 2 ≡ 1 {
+                layer_step(ha, mut hb, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
+            }
+            else {
+                layer_step(hb, mut ha, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
+            }
+        }
+
+        rms_norm(hb, onorm, mut xn, 0.00001)
+        gemv(head, xn, mut logits)
+        argmax_token(logits, mut ids)
+
+        if readback ≡ 1 {
+            last_id ← ids[[0]] ↦ int
+        }
+    }
+
+    # The last layer, from its downloaded input (ha) to its output (hb).
+    mut list<f64> h31 ← []
+
+    for exclusive 960 let j {
+        h31.append(ha[[j]] ↦ f64)
+    }
+
+    let list<f64> want ← ref_layer(h31, context - 1, 31 * 13)
+    mut list<f64> h32 ← []
+    mut int bad_layer ← 0
+
+    for exclusive 960 let j {
+        let f64 got ← hb[[j]] ↦ f64
+        h32.append(got)
+
+        if outside_tolerance(got, want[j]) {
+            bad_layer ← bad_layer + 1
+        }
+    }
+
+    # Sampled head rows, from the downloaded final hidden state.
+    let list<f64> fx ← ref_rmsnorm(h32, 4001)
+    mut int bad_head ← 0
+
+    for exclusive 507 let i {
+        let int r ← i * 97
+        mut f64 acc ← 0.0
+
+        for exclusive 960 let c {
+            acc ← acc + weight(r, c, 5000) * fx[c]
+        }
+
+        let f64 got ← logits[[r]] ↦ f64
+
+        if outside_tolerance(got, acc) {
+            bad_head ← bad_head + 1
+        }
+    }
+
+    # The device argmax against the downloaded logits (lowest index on ties).
+    mut int best ← 0
+    mut f32 top ← logits[[0]]
+
+    for range 1 ‥ 49152 let r {
+        if logits[[r]] ≻ top {
+            top ← logits[[r]]
+            best ← r
+        }
+    }
+
+    let int chosen ← ids[[0]] ↦ int
+    print "unit token"
+    print "bytes_per_unit 1447034880"
+    print "launches_per_unit 611"
+    print "last_layer_outside_tolerance §"(bad_layer)
+    print "head_rows_outside_tolerance §"(bad_head)
+    print "argmax_agrees §"(chosen ≡ best)
+}
+
++++ text stdout
+unit token
+bytes_per_unit 1447034880
+launches_per_unit 611
+last_layer_outside_tolerance 0
+head_rows_outside_tolerance 0
+argmax_agrees true

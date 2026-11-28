@@ -1,0 +1,53 @@
++++ toml
+locale = "en"
+category = "json"
+summary = "norma:json round trip: format a JSON document, parse it, decode its fields into a class, and encode the class back to JSON and stringify it."
+work = "20,000 documents"
+
++++ faber
+import from "norma:json"
+
+@ json
+class Record {
+    mut int id
+    mut string name
+    mut int score
+    mut list<int> parts
+}
+
+fn round(int n, int seed) → int ⇥ string {
+    let int score ← seed % 1000
+    let int p0 ← seed % 7
+    let int p1 ← seed % 11
+    let int p2 ← seed % 13
+    let string head ← «{"id":§,"name":"item-§",»(n, n)
+    let string mid ← «"score":§,"parts":[§,»(score, p0)
+    let string tail ← "§,§]}"(p1, p2)
+    let string wire ← head + mid + tail
+    let json doc ← json.parse(wire)
+    let Record rec ← doc ↦ Record
+    let json encoded ← rec ↦ json
+    let string again ← json.stringify(encoded)
+    return rec.id + rec.score + rec.parts[0] + rec.parts[1] + rec.parts[2] + rec.name.length() + again.length()
+}
+
+main {
+    mut int seed ← 1
+    mut int total ← 0
+
+    for exclusive 20000 let n {
+        seed ← seed * 48271 % 2147483647
+
+        do {
+            total ← total + round(n, seed)
+        }
+        catch err {
+            print err
+        }
+    }
+
+    print total
+}
+
++++ text stdout
+211668166

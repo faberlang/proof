@@ -1,0 +1,64 @@
++++ toml
+locale = "en"
+category = "workload"
+summary = "Conway's Game of Life on a 64 by 64 toroidal grid in flat int lists, with a generation function over two alternating buffers and wrapped neighbour indices."
+work = "420 generations of 4,096 cells"
+
++++ faber
+fn generation(int n, list<int> src, mut list<int> dst) → void {
+    for exclusive n let r {
+        let int up ← (r + n - 1) % n * n
+        let int mid ← r * n
+        let int down ← (r + 1) % n * n
+
+        for exclusive n let c {
+            let int left ← (c + n - 1) % n
+            let int right ← (c + 1) % n
+            let int alive ← src[up + left] + src[up + c] + src[up + right] + src[mid + left] + src[mid + right] + src[down + left] + src[down + c] + src[down + right]
+            let int here ← src[mid + c]
+
+            if alive ≡ 3 or alive ≡ 2 and here ≡ 1 {
+                dst[mid + c] ← 1
+            }
+            else {
+                dst[mid + c] ← 0
+            }
+        }
+    }
+}
+
+main {
+    let int n ← 64
+    mut int seed ← 5
+    mut list<int> a ← []
+    mut list<int> b ← []
+
+    for exclusive n * n let i {
+        seed ← seed * 48271 % 2147483647
+        let int roll ← seed % 100
+        a.append(roll ≺ 30 ✓ 1 ✗ 0)
+        b.append(0)
+    }
+
+    for exclusive 210 let pair {
+        generation(n, a, mut b)
+        generation(n, b, mut a)
+    }
+
+    mut int live ← 0
+    mut int hash ← 0
+
+    for exclusive n * n let i {
+        if a[i] ≡ 1 {
+            live ← live + 1
+            hash ← (hash * 31 + i) % 1000003
+        }
+    }
+
+    print live
+    print hash
+}
+
++++ text stdout
+298
+590331

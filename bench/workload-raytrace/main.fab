@@ -1,0 +1,113 @@
++++ toml
+locale = "en"
+category = "workload"
+summary = "A small ray tracer: three class-based spheres, one point light with diffuse shading and shadow rays, f64 vector math with √, quantized to integer pixels."
+work = "72 frames of 160 by 120 pixels, 3 spheres, shadow rays"
+
++++ faber
+class Sphere {
+    let f64 cx
+    let f64 cy
+    let f64 cz
+    let f64 radius
+    let f64 albedo
+}
+
+# Distance along the ray to the nearest hit in front of the origin, or -1.0 for a miss.
+fn hit(Sphere s, f64 ox, f64 oy, f64 oz, f64 dx, f64 dy, f64 dz) → f64 {
+    let f64 px ← ox - s.cx
+    let f64 py ← oy - s.cy
+    let f64 pz ← oz - s.cz
+    let f64 b ← px * dx + py * dy + pz * dz
+    let f64 c ← px * px + py * py + pz * pz - s.radius * s.radius
+    let f64 disc ← b * b - c
+
+    if disc ≺ 0.0 then return -1.0
+
+    let f64 t ← 0.0 - b - √ disc
+
+    if t ≻ 0.001 then return t
+
+    return -1.0
+}
+
+fn shade(list<Sphere> spheres, f64 dx, f64 dy, f64 dz, f64 lx, f64 ly, f64 lz) → f64 {
+    mut f64 best ← 1000000.0
+    mut int which ← -1
+
+    for exclusive spheres.length() let i {
+        let f64 t ← hit(spheres[i], 0.0, 0.0, 0.0, dx, dy, dz)
+
+        if t ≻ 0.0 and t ≺ best {
+            best ← t
+            which ← i
+        }
+    }
+
+    if which ≺ 0 then return 0.2 + 0.3 * (dy + 1.0)
+
+    let Sphere s ← spheres[which]
+    let f64 hx ← dx * best
+    let f64 hy ← dy * best
+    let f64 hz ← dz * best
+    let f64 nx ← (hx - s.cx) ÷ s.radius
+    let f64 ny ← (hy - s.cy) ÷ s.radius
+    let f64 nz ← (hz - s.cz) ÷ s.radius
+    let f64 tx ← lx - hx
+    let f64 ty ← ly - hy
+    let f64 tz ← lz - hz
+    let f64 dist ← √ (tx * tx + ty * ty + tz * tz)
+    let f64 ux ← tx ÷ dist
+    let f64 uy ← ty ÷ dist
+    let f64 uz ← tz ÷ dist
+    mut f64 diffuse ← nx * ux + ny * uy + nz * uz
+
+    if diffuse ≺ 0.0 {
+        diffuse ← 0.0
+    }
+
+    for exclusive spheres.length() let i {
+        if i ≢ which {
+            let f64 t ← hit(spheres[i], hx, hy, hz, ux, uy, uz)
+
+            if t ≻ 0.0 and t ≺ dist {
+                diffuse ← 0.0
+            }
+        }
+    }
+
+    return 0.1 + 0.9 * diffuse * s.albedo
+}
+
+main {
+    let list<Sphere> spheres ← [Sphere { cx = 0.0, cy = -0.2, cz = 4.0, radius = 1.0, albedo = 1.0 }, Sphere { cx = 1.8, cy = 0.1, cz = 5.0, radius = 1.2, albedo = 0.8 }, Sphere { cx = -1.7, cy = 0.5, cz = 3.5, radius = 0.6, albedo = 0.6 }]
+    let int width ← 160
+    let int height ← 120
+    mut int total ← 0
+    mut int hash ← 0
+
+    for exclusive 72 let frame {
+        let int phase ← frame % 12
+        let f64 lx ← ((phase ↦ f64) - 6.0) * 0.5
+
+        for exclusive height let py {
+            let f64 v ← 1.0 - ((py ↦ f64) + 0.5) ÷ (height ↦ f64) * 2.0
+
+            for exclusive width let px {
+                let f64 u ← (((px ↦ f64) + 0.5) ÷ (width ↦ f64) * 2.0 - 1.0) * 1.333
+                let f64 inv ← 1.0 ÷ √ (u * u + v * v + 1.0)
+                let f64 level ← shade(spheres, u * inv, v * inv, inv, lx, 3.0, 0.0)
+                let int pixel ← level * 255.0 ↦ int via floor
+                total ← total + pixel
+                hash ← (hash * 31 + pixel) % 1000003
+            }
+        }
+    }
+
+    print total
+    print hash
+}
+
++++ text stdout
+175090752
+773423

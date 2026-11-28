@@ -1,0 +1,78 @@
++++ toml
+locale = "en"
+category = "stencil"
+summary = "Stencil rung 13: the solver's one-lane clock kernel: the next time step, the flip kinematics and the frame rotation for the step, one dependent launch after another, on the A2 grid, repeated N times."
+work = "N single-lane launches over 1132 x 1227 cells"
+
+[case]
+args = ["64"]
+
++++ faber
+# Stencil rung 13: the solver's one-lane clock kernel: the next time step, the flip kinematics and the frame rotation for the step, one dependent launch after another.
+#
+#   faber run --device metal stencil/solver-advance -- <n>
+#
+# The kernels are the A2 solver's (../solver/kernels.fab, copied unchanged from
+# simulations/a2-flood) with this rung's entry; the grid is the synthetic
+# A2-shaped grid of ../solver/grid.fab, at hour 18 of the crust flip. Each rung
+# has a WebGPU twin running the donor's same-named shader functions
+# (the reference ladder); the oracle below is the twin's summary,
+# the mean absolute value of each output component to four significant digits.
+#
+# The speed slot starts at zero: the donor's advance zeroes it after reading it
+# and this solver's does not, so only a zero speed gives both the same time step
+# (dt_max, 60 s) at every launch.
+
+import from "norma:process"
+
+import from "§solver/params"
+
+import from "§solver/grid"
+
+import from "§solver/kernels" let k
+
+@ cli { name = "solver-advance" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let int h ← grid.HEIGHT
+    let int w ← grid.WIDTH
+    let int gh ← grid.GEO_HEIGHT
+    let int gw ← grid.GEO_WIDTH
+    let size H ← h
+    let size W ← w
+    let size GH ← gh
+    let size GW ← gw
+    let params.Params p ← params.make_params(grid.meta(), params.flip_profile())
+    let tensor<u8, [size H, size W]> kinds ← grid.kind_bytes() ↦ tensor<u8, [size H, size W]>
+    let tensor<vector<f32, size 4>, [size GH, size GW, 3]> geo ← grid.load_geo(grid.geo_raw(), gh * gw) ↦ tensor<vector<f32, size 4>, [size GH, size GW, 3]>
+    mut tensor<f32, [size H, size W]> elev ← tf32[size H, size W] {}
+    mut tensor<vector<f32, size 4>, [size H, size W]> a ← tensor<vector<f32, size 4>, [size H, size W]> {}
+    mut tensor<vector<f32, size 4>, [size H, size W]> b ← tensor<vector<f32, size 4>, [size H, size W]> {}
+    mut tensor<f32, [24]> clock ← tf32[24] {}
+    clock[[0]] ← grid.START_SECONDS ↦ f32
+
+    do device {
+        k.fill_bed(mut elev)
+        k.fill_state(elev, mut a)
+        k.advance(p, mut clock)
+
+        for exclusive n let step {
+            k.advance(p, mut clock)
+        }
+    }
+    catch err {
+        print "solver-advance: kernel failure"
+        process.exit_process(1)
+    }
+
+    print "unit advance"
+    print "bytes_per_unit 0"
+    let f32 dt ← clock[[2]]
+    print "dt " + grid.four_digits(dt ↦ float)
+}
+
++++ text stdout
+unit advance
+bytes_per_unit 0
+dt 6000e1

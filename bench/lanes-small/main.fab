@@ -1,0 +1,38 @@
++++ toml
+locale = "en"
+category = "lanes"
+summary = "Launch overhead guard: a 100-lane kernel with one f64 step per lane, launched 20,000 times, where splitting across workers costs more than it saves."
+work = "20,000 launches of 100 lanes x 1 step"
+
++++ faber
+@ public
+kernel bump(tensor<f64, [100]> seeds, mut tensor<f64, [100]> out) → void {
+    for from seeds at [i] thread lane let start {
+        out[[i]] ← start * 0.5 + 1.0
+    }
+}
+
+main {
+    mut tensor<f64, [100]> seeds ← tensor<f64, [100]> {}
+    mut tensor<f64, [100]> out ← tensor<f64, [100]> {}
+
+    for exclusive 100 let i {
+        seeds[[i]] ← i ↦ f64
+    }
+
+    for exclusive 20000 let round {
+        bump(seeds, mut out)
+    }
+
+    mut int total ← 0
+
+    for exclusive 100 let i {
+        let int value ← out[[i]] ↦ int via floor
+        total ← total + value
+    }
+
+    print total
+}
+
++++ text stdout
+2550

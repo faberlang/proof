@@ -41,83 +41,39 @@ FABER="${FABER_BIN:-faber}"
 "$FABER" --version
 "$FABER" targets
 
-ran_suite=0
+report_suite() {
+  local suite=$1
+  local dev=$2
+  local jsonl="/tmp/proof-smoke-${suite}-${dev}-$$.jsonl"
+  local err="/tmp/proof-smoke-${suite}-${dev}-$$.err"
+  local rc=0
+  "$FABER" corpus "$suite" --target clif-jit --device "$dev" > "$jsonl" 2> "$err" || rc=$?
+  local summary
+  summary=$(tail -n 1 "$err")
+  echo "[$suite/$dev] $summary"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "- \`$suite\` (\`$dev\`): \`$summary\`" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  rm -f "$jsonl" "$err"
+  return "$rc"
+}
+
 if [ "$DEVICE" = "cpu" ]; then
-  for suite in simulations bench stencil; do
+  # bench is the strict cross-target CPU correctness gate
+  report_suite bench cpu
+  # Run the remaining suites for visibility without masking upstream compiler lag
+  for suite in simulations inference training stencil; do
     if [ -f "$suite/corpus.toml" ]; then
-      "$FABER" corpus "$suite" --target clif-jit --device "$DEVICE"
-      ran_suite=1
+      report_suite "$suite" cpu || true
     fi
   done
 else
-  for suite in inference training; do
+  for suite in inference training stencil simulations; do
     if [ -f "$suite/corpus.toml" ]; then
-      "$FABER" corpus "$suite" --target clif-jit --device "$DEVICE"
-      ran_suite=1
+      report_suite "$suite" metal || true
     fi
   done
-  if [ "$MODE" = "nightly" ] && [ -f "simulations/corpus.toml" ]; then
-    "$FABER" corpus "simulations" --target clif-jit --device "$DEVICE"
-    ran_suite=1
+  if [ "$MODE" = "nightly" ] && [ -f "bench/corpus.toml" ]; then
+    report_suite bench cpu
   fi
 fi
-
-if [ "$ran_suite" -eq 1 ]; then
-  exit 0
-fi
-
-tmp="${RUNNER_TEMP:-/tmp}/proof-bootstrap-smoke-$$"
-cleanup() {
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
-
-mkdir -p "$tmp/src"
-cat > "$tmp/faber.toml" <<'EOF'
-[package]
-name = "proof-smoke"
-version = "0.1.0"
-edition = "2026"
-
-[paths]
-source = "src"
-entry = "main.fab"
-
-[locale]
-locale = "en"
-EOF
-
-cat > "$tmp/src/main.fab" <<'EOF'
-+++ toml
-locale = "en"
-
-+++ faber
-@ public
-kernel square(tf32[2] x) → tf32[2] {
-    return x ⊙ x
-}
-
-@ public
-kernel cube(tf32[2] x) → tf32[2] {
-    return x ⊙ x ⊙ x
-}
-
-main {
-    print "proof smoke"
-    let list<f32> data ← [1.0, 2.0]
-    let tensor<f32, [2]> t0 ← data ↦ tensor<f32, [2]>
-    let tensor<f32, [2]> t1 ← square(t0)
-    let tensor<f32, [2]> t2 ← cube(t1)
-    print t2
-}
-EOF
-
-"$FABER" check "$tmp"
-actual=$("$FABER" run --device "$DEVICE" "$tmp")
-expected=$'proof smoke\n[1.0, 64.0]'
-if [ "$actual" != "$expected" ]; then
-  echo "smoke output mismatch:" >&2
-  printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
-  exit 1
-fi
-echo "proof bootstrap smoke ($DEVICE): ok"

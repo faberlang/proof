@@ -1,0 +1,131 @@
++++ toml
+locale = "en"
+category = "gemm"
+summary = "One decoder layer's seven projections forward over T tokens as hand-written lane kernels (a lane per output element, serial dot) at SmolLM2-360M shapes, repeated N times."
+work = "N layers of 7 GEMMs over T tokens; 5.03 GFLOP per layer at T = 256"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: one decoder layer's projections forward over T tokens, as hand-written lane kernels.
+#
+#   faber run --device metal training/gemm-layer-lane/main.fab -- <n>
+#
+# SmolLM2-360M per layer, weights stored [in, out]: q and o [960, 960], k and v
+# [960, 320], gate and up [960, 2560], down [2560, 960]. X is [T, 960] for the
+# six 960-wide projections and H is [T, 2560] for down, so each is
+# `Y[T, out] = X[T, in] · W[in, out]`. T is 256, fixed in the source rather than
+# an operand: the checksums depend on T and the ramp checks every run against
+# this one oracle.
+# 9.83 M weights, 2 · T · 9,830,400 FLOP per layer.
+#
+# Floor: compute. Weights are multiples of 1/4 in [-1.25, 1.25], inputs
+# multiples of 1/8 in [-0.75, 0.75], so every output is an exact multiple of
+# 1/32 in f32 under any summation order. The projections read fixed inputs
+# rather than each other's outputs, and a layer never feeds the next.
+# Each projection prints its own checksum: every output element times its flat
+# index weight (index % 89 + 1), summed over Y * 32.
+
+@ public
+kernel fill_w<size K, size N>(mut tensor<f32, [K, N]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_x<size T, size K>(mut tensor<f32, [T, K]> x) → void {
+    for from x at [r, c] thread lane let old {
+        x[[r, c]] ← ((r * 3 + c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel gemm<size T, size K, size N>(tensor<f32, [T, K]> x, tensor<f32, [K, N]> w, mut tensor<f32, [T, N]> y) → void {
+    for from y at [t, c] thread lane let old {
+        mut f32 acc ← 0.0
+
+        for exclusive K let k {
+            acc ← acc + x[[t, k]] * w[[k, c]]
+        }
+
+        y[[t, c]] ← acc
+    }
+}
+
+fn weigh<size T, size N>(tensor<f32, [T, N]> y) → int {
+    mut int total ← 0
+
+    for exclusive T let t {
+        for exclusive N let c {
+            total ← total + (y[[t, c]] * 32.0 ↦ int via floor ⊥ 0) * ((t * N + c) % 89 + 1)
+        }
+    }
+
+    return total
+}
+
+const size T = 256
+
+@ cli { name = "gemm-layer-lane" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [960, 960]> wq ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 320]> wk ← tensor<f32, [960, 320]> {}
+    mut tensor<f32, [960, 320]> wv ← tensor<f32, [960, 320]> {}
+    mut tensor<f32, [960, 960]> wo ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 2560]> wg ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> wu ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [2560, 960]> wd ← tensor<f32, [2560, 960]> {}
+    fill_w(mut wq, 0)
+    fill_w(mut wk, 1)
+    fill_w(mut wv, 2)
+    fill_w(mut wo, 3)
+    fill_w(mut wg, 4)
+    fill_w(mut wu, 5)
+    fill_w(mut wd, 6)
+    mut tensor<f32, [256, 960]> x ← empty
+    mut tensor<f32, [256, 2560]> h ← empty
+    fill_x(mut x)
+    fill_x(mut h)
+    mut tensor<f32, [256, 960]> q ← empty
+    mut tensor<f32, [256, 320]> k ← empty
+    mut tensor<f32, [256, 320]> v ← empty
+    mut tensor<f32, [256, 960]> o ← empty
+    mut tensor<f32, [256, 2560]> gate ← empty
+    mut tensor<f32, [256, 2560]> up ← empty
+    mut tensor<f32, [256, 960]> down ← empty
+
+    for exclusive n let step {
+        gemm(x, wq, mut q)
+        gemm(x, wk, mut k)
+        gemm(x, wv, mut v)
+        gemm(x, wo, mut o)
+        gemm(x, wg, mut gate)
+        gemm(x, wu, mut up)
+        gemm(h, wd, mut down)
+    }
+
+    print "unit layer"
+    print "flops_per_unit 5033164800"
+    print "q §"(weigh(q))
+    print "k §"(weigh(k))
+    print "v §"(weigh(v))
+    print "o §"(weigh(o))
+    print "gate §"(weigh(gate))
+    print "up §"(weigh(up))
+    print "down §"(weigh(down))
+}
+
++++ text stdout
+unit layer
+flops_per_unit 5033164800
+q 69290
+k -98589
+v 101732
+o -6062
+gate -38727
+up -9641
+down -15778

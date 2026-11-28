@@ -1,0 +1,267 @@
++++ toml
+locale = "en"
+category = "normalization"
+summary = "RMSNorm backward over 256 tokens of width 960: dx per row and dgamma summed over the 256 rows, as five hand lane kernels."
+work = "N RMSNorm backwards over [256, 960]"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: RMSNorm backward, hand-written.
+#
+#   faber run --device metal training/rmsnorm-backward-hand/main.fab -- <n>
+#
+# One norm of the decoder at SmolLM2-360M's width: T = 256 tokens of D = 960,
+# eps = 1e-5. Forward y[t, j] = x[t, j] * r[t] * g[j] with r[t] = 1 / sqrt(mean over
+# j of x[t, j]^2 + eps). Given x, g and the upstream gradient dy, one unit writes
+#
+#   dx[t, j] = dy[t, j] * g[j] * r[t] - x[t, j] * r[t]^3 * s[t] / D,
+#              s[t] = sum over j of dy[t, j] * g[j] * x[t, j]
+#   dg[j]    = sum over t of dy[t, j] * x[t, j] * r[t]
+#
+# dx needs a row reduction (r and s over the 960 columns of a token); dg is a
+# column reduction, summing down the 256 tokens, the other direction from the row
+# work. A unit reads x and dy and writes dx (3 x 4 x 256 x 960 = 2,949,120 bytes)
+# plus g and dg (2 x 3,840): 2,956,800 bytes. Floor: bandwidth, about 5.4 us at
+# 546 GB/s. The working set is under 3 MB and stays in cache; an empty dependent
+# launch costs 0.9 us (inference launch-chain), so the five launches below carry
+# about 4.5 us of the unit before any kernel runs a lane.
+#
+# Form: five launches. `row_part` runs P = 32 lanes per token, each striding the
+# row for its share of sum(x^2) and sum(dy * g * x); `row_fin` is a lane per token
+# that combines the 32 partials into r and the dx correction coefficient
+# r^3 * s / D; `dx_pass` is a lane per element. The column sum is a second pair
+# of kernels, the same split-and-combine as the row work: `dg_part` is a lane per
+# (row block, column) that adds 8 consecutive tokens (32 blocks x 960 columns, so
+# 30,720 lanes and neighbouring lanes read neighbouring columns), and `dg_fin` is
+# a lane per column adding the 32 block sums. There are no atomics to use: the
+# language's atomic cell is i32 or u32 only. A single kernel with a lane per
+# column and a serial loop over the 256 tokens (960 lanes) is the simpler form;
+# measured 2026-11-09 on an Apple M5 Max, AC power, quiet GPU, as the ramp's unit
+# cost, the unit takes 19.9 us with it against 13.0 us with the two-stage sum,
+# because 960 lanes do not fill the GPU. The 8 tokens of a block are written as eight
+# terms, not a loop, because a loop's trip counter has a different integer type
+# from the lane's block index, and an index built from a loop counter is refused
+# as a wide intermediate (SEM008 nucleum_wide_intermediate: "kernel intermediate
+# extent -2061584302080..245759 exceeds the integer intermediate range").
+# Refusals met on the way to this form, all recorded: a host `x.reshape(..)` of a
+# device tensor ("clif-jit declined the host half of this kernel program: runtime
+# call Collection(TensorReshape)"); a reshape inside a kernel ("lane kernel has no
+# carried lane-domain source identity"); a nested `for from` inside a lane kernel
+# ("lane kernel statement other than assign: Construct ...").
+#
+# Inputs are closed-form: x(t, j) = ((7t + 3j + 1) % 13) / 4 - 1.5, g(j) = 1 +
+# (((5j + 2) % 7) - 3) / 16, dy(t, j) = ((5t + 11j + 3) % 9) / 8 - 0.5. Every unit
+# reads the same inputs and rewrites the same dx and dg; no unit feeds the next.
+#
+# The result is inexact (sqrt, f32 sums), so the case checks itself after the timed
+# units: the host recomputes r, dx and dg in f64 from the closed forms for all
+# 245,760 dx entries and all 960 dg entries (both read as flattened lists) and
+# prints how many fall outside the tolerance. dx: abs <= 2e-7 + 1e-6 * abs(ref).
+# dx entries run up to 0.65, so an f32 ulp is 6e-8 and the worst measured error is
+# about 1e-7 (the bound passes at half of this floor and relative term); the bound
+# is tight enough to catch a dx correction coefficient off by 1e-4 and an eps of
+# 2e-5 or 0 instead of 1e-5 (218,453 entries miss), and it cannot pass an
+# all-zero dx. dg: abs <= 5e-6 + 5e-6 * abs(ref): each dg entry sums 256 terms of
+# about 0.3, so the f32 error is up to about 1e-6, the smallest |dg| is about 9e-4,
+# and the bound passes at a fifth of this floor and relative term, so an all-zero
+# dg or one missing a single token's term (960 entries miss) is counted.
+
+const size T = 256
+
+const size D = 960
+
+@ public
+kernel fill_x(mut tensor<f32, [256, 960]> x) → void {
+    for from x at [t, j] thread lane let old {
+        x[[t, j]] ← ((t * 7 + j * 3 + 1) % 13 ↦ f32) * 0.25 - 1.5
+    }
+}
+
+@ public
+kernel fill_gamma(mut tensor<f32, [960]> g) → void {
+    for from g at [j] thread lane let old {
+        g[[j]] ← 1.0 + (((j * 5 + 2) % 7 ↦ f32) - 3.0) * 0.0625
+    }
+}
+
+@ public
+kernel fill_dy(mut tensor<f32, [256, 960]> g) → void {
+    for from g at [t, j] thread lane let old {
+        g[[t, j]] ← ((t * 5 + j * 11 + 3) % 9 ↦ f32) * 0.125 - 0.5
+    }
+}
+
+@ public
+kernel row_part(tensor<f32, [256, 32]> dom, tensor<f32, [256, 960]> x, tensor<f32, [256, 960]> dy, tensor<f32, [960]> g, mut tensor<f32, [256, 32]> pss, mut tensor<f32, [256, 32]> pdt) → void {
+    for from dom at [t, p] thread lane let e {
+        mut f32 ss ← 0.0
+        mut f32 dt ← 0.0
+        mut i32 j ← p
+
+        while j ≺ 960 {
+            let f32 xv ← x[[t, j]]
+            ss ← ss + xv * xv
+            dt ← dt + dy[[t, j]] * g[[j]] * xv
+            j ← j + 32
+        }
+
+        pss[[t, p]] ← ss
+        pdt[[t, p]] ← dt
+    }
+}
+
+@ public
+kernel row_fin(tensor<f32, [256]> dom, tensor<f32, [256, 32]> pss, tensor<f32, [256, 32]> pdt, mut tensor<f32, [256]> rinv, mut tensor<f32, [256]> coef) → void {
+    for from dom at [t] thread lane let e {
+        mut f32 ss ← 0.0
+        mut f32 dt ← 0.0
+
+        for exclusive 32 let p {
+            ss ← ss + pss[[t, p]]
+            dt ← dt + pdt[[t, p]]
+        }
+
+        let f32 r ← 1.0 / (ss / 960.0 + 0.00001).sqrt()
+        rinv[[t]] ← r
+        coef[[t]] ← r * r * r * dt / 960.0
+    }
+}
+
+@ public
+kernel dx_pass(tensor<f32, [256, 960]> x, tensor<f32, [256, 960]> dy, tensor<f32, [960]> g, tensor<f32, [256]> rinv, tensor<f32, [256]> coef, mut tensor<f32, [256, 960]> dx) → void {
+    for from x at [t, j] thread lane let xv {
+        dx[[t, j]] ← dy[[t, j]] * g[[j]] * rinv[[t]] - xv * coef[[t]]
+    }
+}
+
+@ public
+kernel dg_part(tensor<f32, [32, 960]> dom, tensor<f32, [256, 960]> x, tensor<f32, [256, 960]> dy, tensor<f32, [256]> rinv, mut tensor<f32, [32, 960]> part) → void {
+    for from dom at [q, j] thread lane let e {
+        part[[q, j]] ← dy[[q * 8 + 0, j]] * x[[q * 8 + 0, j]] * rinv[[q * 8 + 0]] + dy[[q * 8 + 1, j]] * x[[q * 8 + 1, j]] * rinv[[q * 8 + 1]] + dy[[q * 8 + 2, j]] * x[[q * 8 + 2, j]] * rinv[[q * 8 + 2]] + dy[[q * 8 + 3, j]] * x[[q * 8 + 3, j]] * rinv[[q * 8 + 3]] + dy[[q * 8 + 4, j]] * x[[q * 8 + 4, j]] * rinv[[q * 8 + 4]] + dy[[q * 8 + 5, j]] * x[[q * 8 + 5, j]] * rinv[[q * 8 + 5]] + dy[[q * 8 + 6, j]] * x[[q * 8 + 6, j]] * rinv[[q * 8 + 6]] + dy[[q * 8 + 7, j]] * x[[q * 8 + 7, j]] * rinv[[q * 8 + 7]]
+    }
+}
+
+@ public
+kernel dg_fin(tensor<f32, [960]> dom, tensor<f32, [32, 960]> part, mut tensor<f32, [960]> dg) → void {
+    for from dom at [j] thread lane let e {
+        mut f32 acc ← 0.0
+
+        for exclusive 32 let q {
+            acc ← acc + part[[q, j]]
+        }
+
+        dg[[j]] ← acc
+    }
+}
+
+fn xval(int t, int j) → f64 {
+    return ((t * 7 + j * 3 + 1) % 13 ↦ f64) * 0.25 - 1.5
+}
+
+fn gval(int j) → f64 {
+    return 1.0 + (((j * 5 + 2) % 7 ↦ f64) - 3.0) * 0.0625
+}
+
+fn dyval(int t, int j) → f64 {
+    return ((t * 5 + j * 11 + 3) % 9 ↦ f64) * 0.125 - 0.5
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + rel * want.abs() then return 1
+
+    return 0
+}
+
+@ cli { name = "rmsnorm-backward-hand" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [256, 960]> x ← empty
+    mut tensor<f32, [960]> g ← empty
+    mut tensor<f32, [256, 960]> dy ← empty
+    fill_x(mut x)
+    fill_gamma(mut g)
+    fill_dy(mut dy)
+    let tensor<f32, [256, 32]> pdom ← empty
+    mut tensor<f32, [256, 32]> pss ← empty
+    mut tensor<f32, [256, 32]> pdt ← empty
+    let tensor<f32, [256]> rdom ← empty
+    mut tensor<f32, [256]> rinv ← empty
+    mut tensor<f32, [256]> coef ← empty
+    let tensor<f32, [960]> cdom ← empty
+    let tensor<f32, [32, 960]> qdom ← empty
+    mut tensor<f32, [32, 960]> part ← empty
+    mut tensor<f32, [256, 960]> dx ← empty
+    mut tensor<f32, [960]> dg ← empty
+
+    for exclusive n let step {
+        row_part(pdom, x, dy, g, mut pss, mut pdt)
+        row_fin(rdom, pss, pdt, mut rinv, mut coef)
+        dx_pass(x, dy, g, rinv, coef, mut dx)
+        dg_part(qdom, x, dy, rinv, mut part)
+        dg_fin(cdom, part, mut dg)
+    }
+
+    let list<f32> grad ← dx.flatten()
+    let list<f32> ggrad ← dg.flatten()
+    mut int bad_x ← 0
+    mut int bad_g ← 0
+    mut list<f64> want_g ← []
+
+    for exclusive 960 let j {
+        want_g.append(0.0)
+    }
+
+    for exclusive 256 let t {
+        mut f64 ss ← 0.0
+        mut f64 dot ← 0.0
+
+        for exclusive 960 let j {
+            ss ← ss + xval(t, j) * xval(t, j)
+            dot ← dot + dyval(t, j) * gval(j) * xval(t, j)
+        }
+
+        let f64 r ← 1.0 / (ss / 960.0 + 0.00001).sqrt()
+
+        for exclusive 960 let j {
+            let f64 want ← dyval(t, j) * gval(j) * r - xval(t, j) * r * r * r * dot / 960.0
+            bad_x ← bad_x + outside(grad[t * 960 + j] ↦ f64, want, 0.0000002, 0.000001)
+            want_g[j] ← want_g[j] + dyval(t, j) * xval(t, j) * r
+        }
+    }
+
+    for exclusive 960 let j {
+        bad_g ← bad_g + outside(ggrad[j] ↦ f64, want_g[j], 0.000005, 0.000005)
+    }
+
+    print "unit rmsnorm-backward"
+    print "bytes_per_unit 2956800"
+    print "dx_outside_tolerance §"(bad_x)
+    print "dgamma_outside_tolerance §"(bad_g)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.0000002, 0.000001) ≡ 1
+    assert outside(∞, 1.0, 0.0000002, 0.000001) ≡ 1
+    assert outside(-∞, 1.0, 0.0000002, 0.000001) ≡ 1
+    assert outside(1.0, nan, 0.0000002, 0.000001) ≡ 1
+    assert outside(1.0, 1.0, 0.0000002, 0.000001) ≡ 0
+    assert outside(1.0, 0.0, 0.0000002, 0.000001) ≡ 1
+}
+
++++ text stdout
+unit rmsnorm-backward
+bytes_per_unit 2956800
+dx_outside_tolerance 0
+dgamma_outside_tolerance 0

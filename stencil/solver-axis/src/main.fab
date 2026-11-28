@@ -1,0 +1,77 @@
++++ toml
+locale = "en"
+category = "stencil"
+summary = "Stencil rung 6: one axis of the right-hand side at every cell: three reconstructions and two HLL fluxes, with hydrostatic reconstruction, on the A2 grid, repeated N times."
+work = "N axis passes over 1132 x 1227 cells"
+
+[case]
+args = ["64"]
+
++++ faber
+# Stencil rung 6: one axis of the right-hand side at every cell: three reconstructions and two HLL fluxes, with hydrostatic reconstruction.
+#
+#   faber run --device metal stencil/solver-axis -- <n>
+#
+# The kernels are the A2 solver's (../solver/kernels.fab, copied unchanged from
+# simulations/a2-flood) with this rung's entry; the grid is the synthetic
+# A2-shaped grid of ../solver/grid.fab, at hour 18 of the crust flip. Each rung
+# has a WebGPU twin running the donor's same-named shader functions
+# (the reference ladder); the oracle below is the twin's summary,
+# the mean absolute value of each output component to four significant digits.
+
+import from "norma:process"
+
+import from "§solver/params"
+
+import from "§solver/grid"
+
+import from "§solver/kernels" let k
+
+@ cli { name = "solver-axis" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let int h ← grid.HEIGHT
+    let int w ← grid.WIDTH
+    let int gh ← grid.GEO_HEIGHT
+    let int gw ← grid.GEO_WIDTH
+    let size H ← h
+    let size W ← w
+    let size GH ← gh
+    let size GW ← gw
+    let params.Params p ← params.make_params(grid.meta(), params.flip_profile())
+    let tensor<u8, [size H, size W]> kinds ← grid.kind_bytes() ↦ tensor<u8, [size H, size W]>
+    let tensor<vector<f32, size 4>, [size GH, size GW, 3]> geo ← grid.load_geo(grid.geo_raw(), gh * gw) ↦ tensor<vector<f32, size 4>, [size GH, size GW, 3]>
+    mut tensor<f32, [size H, size W]> elev ← tf32[size H, size W] {}
+    mut tensor<vector<f32, size 4>, [size H, size W]> a ← tensor<vector<f32, size 4>, [size H, size W]> {}
+    mut tensor<vector<f32, size 4>, [size H, size W]> b ← tensor<vector<f32, size 4>, [size H, size W]> {}
+    mut tensor<f32, [24]> clock ← tf32[24] {}
+    clock[[0]] ← grid.START_SECONDS ↦ f32
+
+    do device {
+        k.fill_bed(mut elev)
+        k.fill_state(elev, mut a)
+        k.wave_speed(p, a, mut clock)
+        k.advance(p, mut clock)
+
+        for exclusive n let step {
+            k.rung_axis(p, a, mut b)
+        }
+    }
+    catch err {
+        print "solver-axis: kernel failure"
+        process.exit_process(1)
+    }
+
+    print "unit axis"
+    print "bytes_per_unit 44446848"
+
+    for from grid.summary(b.flatten()) let line {
+        print line
+    }
+}
+
++++ text stdout
+unit axis
+bytes_per_unit 44446848
+mean_abs 2632e-3 6796e-2 1209e-1 0

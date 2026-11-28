@@ -1,0 +1,123 @@
++++ toml
+locale = "en"
+category = "workload"
+origin = "simulations/bio-align"
+summary = "Smith-Waterman local alignment with affine gaps over generated 20-letter sequences: integer dynamic programming with a rolling row, a substitution-table gather and a result class."
+work = "one 1,650 by 1,650 alignment, 2.7 M cells"
+
++++ faber
+const int GAP_OPEN = 8
+
+const int GAP_EXT = 1
+
+class Hit {
+    let int score
+    let int aend
+    let int bend
+    let int last_row
+}
+
+# Substitution table: +5 for a match, -1 to -4 for a mismatch (symmetric, 20 by 20).
+fn substitution() → list<int> {
+    mut list<int> table ← []
+
+    for exclusive 20 let i {
+        for exclusive 20 let j {
+            let int spread ← (i + j) % 4
+            table.append(i ≡ j ✓ 5 ✗ -1 - spread)
+        }
+    }
+
+    return table
+}
+
+fn random_seq(int seed, int n) → list<int> {
+    mut int s ← seed
+    mut list<int> out ← []
+
+    for exclusive n let k {
+        s ← s * 48271 % 2147483647
+        let int r ← s % 20
+        out.append(r)
+    }
+
+    return out
+}
+
+# A gap of length k costs GAP_OPEN + (k - 1) * GAP_EXT. The end cell is the first cell of
+# the row-major scan that reaches the best score.
+fn align(list<int> a, list<int> b, list<int> sub) → Hit {
+    let int m ← b.length()
+    mut list<int> h ← []
+    mut list<int> f ← []
+
+    for exclusive m + 1 let j {
+        h.append(0)
+        f.append(0)
+    }
+
+    mut int best ← 0
+    mut int bi ← 0
+    mut int bj ← 0
+
+    for range 1 ‥ a.length() + 1 let i {
+        let int row ← a[i - 1] * 20
+        mut int diag ← 0
+        mut int left ← 0
+        mut int e ← 0
+
+        for range 1 ‥ m + 1 let j {
+            let int up ← h[j]
+            e ← (left - GAP_OPEN).maximum(e - GAP_EXT)
+            let int fv ← (up - GAP_OPEN).maximum(f[j] - GAP_EXT)
+            f[j] ← fv
+            mut int v ← diag + sub[row + b[j - 1]]
+            v ← v.maximum(e)
+            v ← v.maximum(fv)
+            v ← v.maximum(0)
+            h[j] ← v
+            diag ← up
+            left ← v
+
+            if v ≻ best {
+                best ← v
+                bi ← i
+                bj ← j
+            }
+        }
+    }
+
+    mut int last_row ← 0
+
+    for from h let v {
+        last_row ← last_row + v
+    }
+
+    return Hit { score = best, aend = bi, bend = bj, last_row = last_row }
+}
+
+main {
+    let int n ← 1650
+    let list<int> a ← random_seq(1, n)
+    mut list<int> b ← random_seq(2, n)
+    # Plant a 200 residue segment of a in b, with every 10th residue replaced.
+    mut int s ← 7
+
+    for exclusive 200 let k {
+        s ← s * 48271 % 2147483647
+        let int r ← s % 20
+        b[840 + k] ← k % 10 ≡ 9 ✓ r ✗ a[420 + k]
+    }
+
+    let Hit hit ← align(a, b, substitution())
+    print hit.score
+    print hit.aend
+    print hit.bend
+    print hit.last_row
+}
+
++++ text stdout
+852
+621
+1042
+28964

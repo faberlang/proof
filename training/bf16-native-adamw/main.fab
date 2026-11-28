@@ -1,0 +1,276 @@
++++ toml
+locale = "en"
+category = "optimizer"
+summary = "Native mixed-precision AdamW over one decoder layer's seven weight tensors: f32 master weights and moments, native tensor<bf16> gradients, and a native tensor<bf16> updated weight copy."
+work = "N layers of 7 native mixed-precision AdamW updates; 275 MB per layer"
+
+[case]
+args = ["1"]
+
++++ faber
+import from "norma:kernel"
+
+# Training rung: native mixed-precision AdamW over one decoder layer's seven weight tensors.
+#
+#   faber run --device metal training/bf16-native-adamw/main.fab -- <n>
+#
+# Retires the u32 bit-pack workaround in adamw-layer-mixed-expr / -lane:
+# master weights p and moments m, v stay in f32, gradients g arrive in native
+# `tensor<bf16, [R, C]>`, and each fused lane kernel widens `g[[r, c]] ↦ f32`,
+# updates f32 `(pn, mn, vn)`, and narrows `next_p ↦ bf16` into `ph` in one pass
+# (7 launches per layer instead of 35 in -expr or 14 in -lane).
+#
+# Same SmolLM2-360M shapes, closed-form dyadic inputs, and host f64 recompute
+# tolerances as adamw-layer-mixed-expr (f32 state at `kernel.ATOL + kernel.RTOL
+# * |ref|`, bf16 copy at `1e-6 + 2^-8 * |ref|`). Runs and passes on both
+# `--device cpu` (clif-jit) and `--device metal`.
+
+@ public
+kernel fill_param<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_grad_bf16<size R, size C>(mut tensor<bf16, [R, C]> g, i32 layer) → void {
+    for from g at [r, c] thread lane let old {
+        g[[r, c]] ← (((r * 5 + c * 11 + layer * 3) % 13 ↦ f32) * 0.125 - 0.75) ↦ bf16
+    }
+}
+
+@ public
+kernel fill_first<size R, size C>(mut tensor<f32, [R, C]> m, i32 layer) → void {
+    for from m at [r, c] thread lane let old {
+        m[[r, c]] ← ((r * 3 + c * 7 + layer) % 5 ↦ f32) * 0.0625 - 0.125
+    }
+}
+
+@ public
+kernel fill_second<size R, size C>(mut tensor<f32, [R, C]> v, i32 layer) → void {
+    for from v at [r, c] thread lane let old {
+        v[[r, c]] ← (((r * 11 + c + layer * 2) % 7 + 1) ↦ f32) * 0.015625
+    }
+}
+
+@ public
+kernel adamw_mixed_bf16<size R, size C>(tensor<f32, [R, C]> p, tensor<bf16, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, mut tensor<bf16, [R, C]> ph, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from p at [r, c] thread lane let pv {
+        let f32 gv ← g[[r, c]] ↦ f32
+        let f32 next_m ← m[[r, c]] * b1 + gv * omb1
+        let f32 next_v ← v[[r, c]] * b2 + gv * gv * omb2
+        let f32 next_p ← pv * decay - lr * (next_m / bc1) / (√ (next_v / bc2) + eps)
+        mn[[r, c]] ← next_m
+        vn[[r, c]] ← next_v
+        pn[[r, c]] ← next_p
+        ph[[r, c]] ← next_p ↦ bf16
+    }
+}
+
+@ public
+kernel widen_bf16<size R, size C>(tensor<bf16, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane let old {
+        dst[[r, c]] ← src[[r, c]] ↦ f32
+    }
+}
+
+@ public
+fn outside_tolerance(f64 got, f64 want, f64 tolerance) → bool {
+    return not ((got - want).abs() ≤ tolerance)
+}
+
+fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<f32, [R, C]> vn, tensor<f32, [R, C]> ph, int layer) → list<int> {
+    let list<f32> pn_flat ← pn.flatten()
+    let list<f32> mn_flat ← mn.flatten()
+    let list<f32> vn_flat ← vn.flatten()
+    let list<f32> ph_flat ← ph.flatten()
+    mut int bad_p ← 0
+    mut int bad_m ← 0
+    mut int bad_v ← 0
+    mut int bad_h ← 0
+
+    for exclusive R let r {
+        for exclusive C let c {
+            let int idx ← r * C + c
+            let f64 p ← ((r * 7 + c * 3 + layer) % 11 ↦ f64) * 0.25 - 1.25
+            let f64 g ← ((r * 5 + c * 11 + layer * 3) % 13 ↦ f64) * 0.125 - 0.75
+            let f64 m ← ((r * 3 + c * 7 + layer) % 5 ↦ f64) * 0.0625 - 0.125
+            let f64 v ← (((r * 11 + c + layer * 2) % 7 + 1) ↦ f64) * 0.015625
+            let f64 want_m ← 0.9 * m + 0.1 * g
+            let f64 want_v ← 0.999 * v + 0.001 * g * g
+            let f64 want_p ← p * (1.0 - 0.001 * 0.01) - 0.001 * (want_m / 0.6513215599) / (√ (want_v / 0.00995511979025179) + 1.0e-8)
+
+            if outside_tolerance(pn_flat[idx] ↦ f64, want_p, kernel.ATOL + kernel.RTOL * want_p.abs()) {
+                bad_p ← bad_p + 1
+            }
+
+            if outside_tolerance(mn_flat[idx] ↦ f64, want_m, kernel.ATOL + kernel.RTOL * want_m.abs()) {
+                bad_m ← bad_m + 1
+            }
+
+            if outside_tolerance(vn_flat[idx] ↦ f64, want_v, kernel.ATOL + kernel.RTOL * want_v.abs()) {
+                bad_v ← bad_v + 1
+            }
+
+            if outside_tolerance(ph_flat[idx] ↦ f64, want_p, 1.0e-6 + 0.00390625 * want_p.abs()) {
+                bad_h ← bad_h + 1
+            }
+        }
+    }
+
+    return [bad_p, bad_m, bad_v, bad_h]
+}
+
+@ cli { name = "bf16-native-adamw" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let f32 lr ← 0.001
+    let f32 decay ← 0.99999
+    let f32 b1 ← 0.9
+    let f32 omb1 ← 0.1
+    let f32 b2 ← 0.999
+    let f32 omb2 ← 0.001
+    let f32 eps ← 1.0e-8
+    let f32 bc1 ← 0.6513215599
+    let f32 bc2 ← 0.00995511979025179
+    mut tensor<f32, [960, 960]> p_q ← empty
+    mut tensor<bf16, [960, 960]> g_q ← empty
+    mut tensor<f32, [960, 960]> m_q ← empty
+    mut tensor<f32, [960, 960]> v_q ← empty
+    mut tensor<f32, [960, 960]> pn_q ← empty
+    mut tensor<f32, [960, 960]> mn_q ← empty
+    mut tensor<f32, [960, 960]> vn_q ← empty
+    mut tensor<bf16, [960, 960]> ph_q ← empty
+    mut tensor<f32, [960, 960]> pf_q ← empty
+    mut tensor<f32, [320, 960]> p_k ← empty
+    mut tensor<bf16, [320, 960]> g_k ← empty
+    mut tensor<f32, [320, 960]> m_k ← empty
+    mut tensor<f32, [320, 960]> v_k ← empty
+    mut tensor<f32, [320, 960]> pn_k ← empty
+    mut tensor<f32, [320, 960]> mn_k ← empty
+    mut tensor<f32, [320, 960]> vn_k ← empty
+    mut tensor<bf16, [320, 960]> ph_k ← empty
+    mut tensor<f32, [320, 960]> pf_k ← empty
+    mut tensor<f32, [320, 960]> p_v ← empty
+    mut tensor<bf16, [320, 960]> g_v ← empty
+    mut tensor<f32, [320, 960]> m_v ← empty
+    mut tensor<f32, [320, 960]> v_v ← empty
+    mut tensor<f32, [320, 960]> pn_v ← empty
+    mut tensor<f32, [320, 960]> mn_v ← empty
+    mut tensor<f32, [320, 960]> vn_v ← empty
+    mut tensor<bf16, [320, 960]> ph_v ← empty
+    mut tensor<f32, [320, 960]> pf_v ← empty
+    mut tensor<f32, [960, 960]> p_o ← empty
+    mut tensor<bf16, [960, 960]> g_o ← empty
+    mut tensor<f32, [960, 960]> m_o ← empty
+    mut tensor<f32, [960, 960]> v_o ← empty
+    mut tensor<f32, [960, 960]> pn_o ← empty
+    mut tensor<f32, [960, 960]> mn_o ← empty
+    mut tensor<f32, [960, 960]> vn_o ← empty
+    mut tensor<bf16, [960, 960]> ph_o ← empty
+    mut tensor<f32, [960, 960]> pf_o ← empty
+    mut tensor<f32, [2560, 960]> p_gate ← empty
+    mut tensor<bf16, [2560, 960]> g_gate ← empty
+    mut tensor<f32, [2560, 960]> m_gate ← empty
+    mut tensor<f32, [2560, 960]> v_gate ← empty
+    mut tensor<f32, [2560, 960]> pn_gate ← empty
+    mut tensor<f32, [2560, 960]> mn_gate ← empty
+    mut tensor<f32, [2560, 960]> vn_gate ← empty
+    mut tensor<bf16, [2560, 960]> ph_gate ← empty
+    mut tensor<f32, [2560, 960]> pf_gate ← empty
+    mut tensor<f32, [2560, 960]> p_up ← empty
+    mut tensor<bf16, [2560, 960]> g_up ← empty
+    mut tensor<f32, [2560, 960]> m_up ← empty
+    mut tensor<f32, [2560, 960]> v_up ← empty
+    mut tensor<f32, [2560, 960]> pn_up ← empty
+    mut tensor<f32, [2560, 960]> mn_up ← empty
+    mut tensor<f32, [2560, 960]> vn_up ← empty
+    mut tensor<bf16, [2560, 960]> ph_up ← empty
+    mut tensor<f32, [2560, 960]> pf_up ← empty
+    mut tensor<f32, [960, 2560]> p_down ← empty
+    mut tensor<bf16, [960, 2560]> g_down ← empty
+    mut tensor<f32, [960, 2560]> m_down ← empty
+    mut tensor<f32, [960, 2560]> v_down ← empty
+    mut tensor<f32, [960, 2560]> pn_down ← empty
+    mut tensor<f32, [960, 2560]> mn_down ← empty
+    mut tensor<f32, [960, 2560]> vn_down ← empty
+    mut tensor<bf16, [960, 2560]> ph_down ← empty
+    mut tensor<f32, [960, 2560]> pf_down ← empty
+    fill_param(mut p_q, 0)
+    fill_grad_bf16(mut g_q, 0)
+    fill_first(mut m_q, 0)
+    fill_second(mut v_q, 0)
+    fill_param(mut p_k, 1)
+    fill_grad_bf16(mut g_k, 1)
+    fill_first(mut m_k, 1)
+    fill_second(mut v_k, 1)
+    fill_param(mut p_v, 2)
+    fill_grad_bf16(mut g_v, 2)
+    fill_first(mut m_v, 2)
+    fill_second(mut v_v, 2)
+    fill_param(mut p_o, 3)
+    fill_grad_bf16(mut g_o, 3)
+    fill_first(mut m_o, 3)
+    fill_second(mut v_o, 3)
+    fill_param(mut p_gate, 4)
+    fill_grad_bf16(mut g_gate, 4)
+    fill_first(mut m_gate, 4)
+    fill_second(mut v_gate, 4)
+    fill_param(mut p_up, 5)
+    fill_grad_bf16(mut g_up, 5)
+    fill_first(mut m_up, 5)
+    fill_second(mut v_up, 5)
+    fill_param(mut p_down, 6)
+    fill_grad_bf16(mut g_down, 6)
+    fill_first(mut m_down, 6)
+    fill_second(mut v_down, 6)
+
+    for exclusive n let step {
+        adamw_mixed_bf16(p_q, g_q, m_q, v_q, mut pn_q, mut mn_q, mut vn_q, mut ph_q, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_mixed_bf16(p_k, g_k, m_k, v_k, mut pn_k, mut mn_k, mut vn_k, mut ph_k, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_mixed_bf16(p_v, g_v, m_v, v_v, mut pn_v, mut mn_v, mut vn_v, mut ph_v, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_mixed_bf16(p_o, g_o, m_o, v_o, mut pn_o, mut mn_o, mut vn_o, mut ph_o, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_mixed_bf16(p_gate, g_gate, m_gate, v_gate, mut pn_gate, mut mn_gate, mut vn_gate, mut ph_gate, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_mixed_bf16(p_up, g_up, m_up, v_up, mut pn_up, mut mn_up, mut vn_up, mut ph_up, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_mixed_bf16(p_down, g_down, m_down, v_down, mut pn_down, mut mn_down, mut vn_down, mut ph_down, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+    }
+
+    widen_bf16(ph_q, mut pf_q)
+    widen_bf16(ph_k, mut pf_k)
+    widen_bf16(ph_v, mut pf_v)
+    widen_bf16(ph_o, mut pf_o)
+    widen_bf16(ph_gate, mut pf_gate)
+    widen_bf16(ph_up, mut pf_up)
+    widen_bf16(ph_down, mut pf_down)
+    print "unit layer"
+    print "bytes_per_unit 275251200"
+    print "launches_per_unit 7"
+    let list<int> bad_q ← check(pn_q, mn_q, vn_q, pf_q, 0)
+    let list<int> bad_k ← check(pn_k, mn_k, vn_k, pf_k, 1)
+    let list<int> bad_v ← check(pn_v, mn_v, vn_v, pf_v, 2)
+    let list<int> bad_o ← check(pn_o, mn_o, vn_o, pf_o, 3)
+    let list<int> bad_gate ← check(pn_gate, mn_gate, vn_gate, pf_gate, 4)
+    let list<int> bad_up ← check(pn_up, mn_up, vn_up, pf_up, 5)
+    let list<int> bad_down ← check(pn_down, mn_down, vn_down, pf_down, 6)
+    print "p_outside_tolerance §"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
+    print "m_outside_tolerance §"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
+    print "v_outside_tolerance §"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
+    print "h_outside_tolerance §"(bad_q[3] + bad_k[3] + bad_v[3] + bad_o[3] + bad_gate[3] + bad_up[3] + bad_down[3])
+}
+
++++ faber test
+test "NaN results fall outside tolerance" {
+    assert outside_tolerance(nan, 0.0, 1.0e-6)
+    assert not outside_tolerance(1.0, 1.0, 1.0e-6)
+    assert outside_tolerance(1.0, 0.0, 1.0e-6)
+}
+
++++ text stdout
+unit layer
+bytes_per_unit 275251200
+launches_per_unit 7
+p_outside_tolerance 0
+m_outside_tolerance 0
+v_outside_tolerance 0
+h_outside_tolerance 0

@@ -1,0 +1,64 @@
++++ toml
+locale = "en"
+category = "stencil"
+summary = "Copy a [1132, 1227] grid of vec4 f32 cells from one tensor to another, repeated N times; the memory-bandwidth floor of a shallow-water step."
+work = "N copies; each reads and writes 22.2 MB"
+
+[case]
+args = ["2"]
+
++++ faber
+# Stencil rung 1: copy the state grid.
+#
+#   faber run --device metal stencil/copy-state -- <n>
+#
+# The grid is the A2 flood solver's: 1132 rows by 1227 columns of
+# vector<f32, size 4> cells (depth, two momenta, bed), sized at run time as
+# the solver sizes it. One copy reads every cell once and writes every cell
+# once, 44.4 MB, so its floor is the device's memory bandwidth. Every other
+# stencil rung moves at least this much, so this rung is their floor.
+#
+# Exact arithmetic: every component is a multiple of 1/8 (the bed of 1/4), so
+# eight times any value is an exact integer. The output is the same for every
+# `n`, so one oracle covers the whole ramp.
+
+import from "./kernels" let k
+
+@ cli { name = "copy-state" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let size H ← 1132
+    let size W ← 1227
+    mut tensor<vector<f32, size 4>, [size H, size W]> src ← tensor<vector<f32, size 4>, [size H, size W]> {}
+    mut tensor<vector<f32, size 4>, [size H, size W]> dst ← tensor<vector<f32, size 4>, [size H, size W]> {}
+
+    do device {
+        k.fill_state(mut src)
+
+        for exclusive n let step {
+            k.copy(src, mut dst)
+        }
+    }
+    catch err {
+        print "copy-state: kernel failure"
+    }
+
+    mut int total ← 0
+    mut int cell ← 0
+
+    for from dst.flatten() let c {
+        let int part ← (c[0] * 8.0 ↦ int via floor) + 2 * (c[1] * 8.0 ↦ int via floor) + 3 * (c[2] * 8.0 ↦ int via floor) + 4 * (c[3] * 8.0 ↦ int via floor)
+        total ← total + part * (cell % 89 + 1)
+        cell ← cell + 1
+    }
+
+    print "unit copy"
+    print "bytes_per_unit 44446848"
+    print "checksum §"(total)
+}
+
++++ text stdout
+unit copy
+bytes_per_unit 44446848
+checksum 312504925

@@ -1,0 +1,217 @@
++++ toml
+locale = "en"
+category = "attention"
+summary = "One layer's decode attention (15 query heads over 5 KV heads of width 64) against a full KV cache, in Gradus's wide form: scores, softmax statistics, context."
+work = "N attention steps at a fixed context length"
+
+[case]
+args = ["2", "512"]
+
++++ faber
+# Inference rung: decode attention for one layer, as Gradus writes it.
+#
+#   faber run --device metal inference/attention-decode/main.fab -- <n> <context>
+#
+# SmolLM2-360M: 15 query heads share 5 KV heads (3 per group), head width 64.
+# One decode step at position `context - 1` reads the whole K and V cache,
+# 2 x context x 320 f32, and runs three launches. The kernels are
+# `gradus:decode_step.scores_wide`, `softmax_wide` and `attn_wide`, copied as
+# written; the query sits in the first 960 elements of a [1600] q/k/v vector,
+# as `qkv_fin` leaves it.
+#
+# Exponentials are not exact, so this case checks itself: after the device
+# steps, the host recomputes the attention in f64 from the same closed-form
+# inputs and compares every context element at Gradus's decode tolerance,
+# abs <= 1e-5 + 1e-4 * abs(ref). The output is the same for every `n` and
+# every context length.
+
+@ public
+kernel fill_qkv(mut tensor<f32, [1600]> qkv) → void {
+    for from qkv at [j] thread lane let old {
+        qkv[[j]] ← ((j * 5 + 1) % 13 ↦ f32) * 0.0625 - 0.375
+    }
+}
+
+@ public
+kernel fill_keys<size C>(mut tensor<f32, [C, 320]> kc) → void {
+    for from kc at [c, j] thread lane let old {
+        kc[[c, j]] ← ((c * 7 + j * 3) % 11 ↦ f32) * 0.0625 - 0.3125
+    }
+}
+
+@ public
+kernel fill_values<size C>(mut tensor<f32, [C, 320]> vc) → void {
+    for from vc at [c, j] thread lane let old {
+        vc[[c, j]] ← ((c * 3 + j * 5) % 17 ↦ f32) * 0.0625 - 0.5
+    }
+}
+
+@ public
+kernel scores_wide<size H, size C, size R, size KVD>(tensor<f32, [R]> awqkv, tensor<f32, [C, KVD]> awkc, mut tensor<f32, [H, C]> awsc, i32 awpos, i32 awdh, i32 awgroup, f32 awscale) → void {
+    for from awsc at [h, c] thread lane let e {
+        if c ≤ awpos and awgroup ≻ 0 and awdh ≥ 1 and awdh ≤ 960 {
+            let i32 dh ← awdh
+            let i32 base ← h / awgroup * dh
+            mut f32 acc ← 0.0
+
+            for exclusive dh let k {
+                acc ← acc + awqkv[[h * dh + k]] * awkc[[c, base + k]]
+            }
+
+            awsc[[h, c]] ← acc * awscale
+        }
+    }
+}
+
+@ public
+kernel softmax_wide<size H, size C>(tensor<f32, [H, C]> smsc, mut tensor<f32, [H]> smmx, mut tensor<f32, [H]> smsm, i32 smpos) → void {
+    for from smmx at [h] thread lane let e {
+        if smpos ≥ 0 and smpos ≤ 2147483646 and smpos ≺ C {
+            let i32 n ← smpos + 1
+            mut f32 m ← smsc[[h, 0]]
+
+            for range 1 ‥ n let k {
+                if smsc[[h, k]] ≻ m {
+                    m ← smsc[[h, k]]
+                }
+            }
+
+            smmx[[h]] ← m
+            mut f32 acc ← 0.0
+
+            for exclusive n let q {
+                acc ← acc + (smsc[[h, q]] - m).exp()
+            }
+
+            smsm[[h]] ← acc
+        }
+    }
+}
+
+@ public
+kernel attn_wide<size QD, size H, size C, size KVD>(tensor<f32, [H, C]> axsc, tensor<f32, [H]> axmx, tensor<f32, [H]> axsm, tensor<f32, [C, KVD]> axvc, mut tensor<f32, [QD]> axctx, i32 axpos, i32 axdh, i32 axgroup) → void {
+    for from axctx at [j] thread lane let e {
+        if axgroup ≻ 0 and axdh ≥ 1 and axdh ≤ 960 and axpos ≥ 0 and axpos ≤ 2147483646 and axpos ≺ C {
+            let i32 dh ← axdh
+            let i32 h ← j / dh
+            let i32 d ← j % dh
+            let i32 base ← h / axgroup * dh
+            let i32 n ← axpos + 1
+            mut f32 acc ← 0.0
+
+            for exclusive n let c {
+                acc ← acc + (axsc[[h, c]] - axmx[[h]]).exp() / axsm[[h]] * axvc[[c, base + d]]
+            }
+
+            axctx[[j]] ← acc
+        }
+    }
+}
+
+@ public
+fn outside_tolerance(f64 got, f64 want) → bool {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return true
+
+    return (got - want).abs() ≻ 1.0e-5 + 1.0e-4 * want.abs()
+}
+
+fn query(int j) → f64 {
+    return ((j * 5 + 1) % 13 ↦ f64) * 0.0625 - 0.375
+}
+
+fn key(int c, int j) → f64 {
+    return ((c * 7 + j * 3) % 11 ↦ f64) * 0.0625 - 0.3125
+}
+
+fn value(int c, int j) → f64 {
+    return ((c * 3 + j * 5) % 17 ↦ f64) * 0.0625 - 0.5
+}
+
+@ cli { name = "attention-decode" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = context }
+main args args {
+    let int n ← args.n
+    let int context ← args.context
+    let size C ← context
+    let i32 pos ← (context - 1) ↦ i32
+    mut tensor<f32, [1600]> qkv ← tensor<f32, [1600]> {}
+    mut tensor<f32, [size C, 320]> kc ← tensor<f32, [size C, 320]> {}
+    mut tensor<f32, [size C, 320]> vc ← tensor<f32, [size C, 320]> {}
+    mut tensor<f32, [15, size C]> sc ← tensor<f32, [15, size C]> {}
+    mut tensor<f32, [15]> mx ← tensor<f32, [15]> {}
+    mut tensor<f32, [15]> sm ← tensor<f32, [15]> {}
+    mut tensor<f32, [960]> ctx ← tensor<f32, [960]> {}
+    fill_qkv(mut qkv)
+    fill_keys(mut kc)
+    fill_values(mut vc)
+
+    for exclusive n let step {
+        scores_wide(qkv, kc, mut sc, pos, 64, 3, 0.125)
+        softmax_wide(sc, mut mx, mut sm, pos)
+        attn_wide(sc, mx, sm, vc, mut ctx, pos, 64, 3)
+    }
+
+    mut int bad ← 0
+
+    for exclusive 15 let h {
+        let int base ← h / 3 * 64
+        mut list<f64> scores ← []
+        mut f64 top ← -1.0e300
+
+        for exclusive context let c {
+            mut f64 acc ← 0.0
+
+            for exclusive 64 let k {
+                acc ← acc + query(h * 64 + k) * key(c, base + k)
+            }
+
+            let f64 s ← acc * 0.125
+            scores.append(s)
+
+            if s ≻ top {
+                top ← s
+            }
+        }
+
+        mut f64 total ← 0.0
+
+        for exclusive context let c {
+            total ← total + (scores[c] - top).exp()
+        }
+
+        for exclusive 64 let d {
+            mut f64 want ← 0.0
+
+            for exclusive context let c {
+                want ← want + (scores[c] - top).exp() / total * value(c, base + d)
+            }
+
+            let f64 got ← ctx[[h * 64 + d]] ↦ f64
+
+            if outside_tolerance(got, want) {
+                bad ← bad + 1
+            }
+        }
+    }
+
+    print "unit attention"
+    print "elements_outside_tolerance §"(bad)
+}
+
++++ faber test
+test "non-finite device values fail closed" {
+    let f64 nan ← (9221120237041090560 ∷ u64 ↦ b64) ↦ f64
+    assert outside_tolerance(nan, 0.0)
+    assert not outside_tolerance(0.0, 0.0)
+    assert outside_tolerance(1.0, 0.0)
+}
+
++++ text stdout
+unit attention
+elements_outside_tolerance 0

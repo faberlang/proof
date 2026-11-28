@@ -1,0 +1,64 @@
++++ toml
+locale = "en"
+category = "workload"
+origin = "bench-gpu/numba-heat2d"
+summary = "A 2D five-point heat stencil over flat f64 lists with fixed hot edges, a sweep function and two alternating buffers, folded to integer checksums."
+work = "1,200 sweeps of a 64 by 64 grid"
+
++++ faber
+fn sweep(int n, f64 alpha, list<f64> src, mut list<f64> dst) → void {
+    for range 1 ‥ n - 1 let r {
+        let int row ← r * n
+
+        for range 1 ‥ n - 1 let c {
+            let int at ← row + c
+            let f64 u ← src[at]
+            let f64 lap ← src[at - n] + src[at + n] + src[at - 1] + src[at + 1] - 4.0 * u
+            dst[at] ← u + alpha * lap
+        }
+    }
+}
+
+main {
+    let int n ← 64
+    let f64 alpha ← 0.2
+    mut list<f64> a ← []
+    mut list<f64> b ← []
+
+    for exclusive n let r {
+        for exclusive n let c {
+            mut f64 v ← 0.0
+
+            if r ≡ 0 {
+                v ← 100.0
+            }
+
+            if c ≡ 0 {
+                v ← 50.0
+            }
+
+            a.append(v)
+            b.append(v)
+        }
+    }
+
+    for exclusive 600 let pair {
+        sweep(n, alpha, a, mut b)
+        sweep(n, alpha, b, mut a)
+    }
+
+    mut f64 total ← 0.0
+
+    for exclusive n * n let i {
+        total ← total + a[i]
+    }
+
+    let int total_scaled ← total * 1000.0 ↦ int via floor
+    let int center ← a[32 * n + 32] * 1000000.0 ↦ int via floor
+    print total_scaled
+    print center
+}
+
++++ text stdout
+123986976
+18328891

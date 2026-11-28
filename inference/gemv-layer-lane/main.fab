@@ -1,0 +1,176 @@
++++ toml
+locale = "en"
+category = "gemv"
+summary = "One decoder layer's seven projections as Gradus decode writes them: a lane per output row with a serial dot (gemv_lane), at SmolLM2-360M shapes, repeated N times."
+work = "N layers of 7 GEMVs; each layer reads 39.3 MB of weights"
+
+[case]
+args = ["2"]
+
++++ faber
+# Inference rung: one decoder layer's projections, in Gradus's GEMV form.
+#
+#   faber run --device metal inference/gemv-layer-lane/main.fab -- <n>
+#
+# The same weights, inputs, launches and oracle as gemv-layer; only the GEMV
+# body differs. Gradus decode (`gradus:decode_step.gemv_lane`, used for all
+# seven projections and the output head) computes each output row in its own
+# lane with a serial `while` dot over the input. The dedicated `⇇ ·` recipe
+# lowers literal shapes only; a run-time shaped product lowers through the
+# general product recipe. The kernel below is that body, copied as written.
+# The gap between this rung and gemv-layer is the cost of the GEMV form alone.
+
+@ public
+kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_320x960(mut tensor<f32, [320, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_2560x960(mut tensor<f32, [2560, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_960x2560(mut tensor<f32, [960, 2560]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_input_960(mut tensor<f32, [960]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel fill_input_2560(mut tensor<f32, [2560]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel gemv_lane<size N, size K>(tensor<f32, [N]> gvdom, tensor<f32, [N, K]> gvw, tensor<f32, [K]> gvx, mut tensor<f32, [N]> gvo, i32 gvk) → void {
+    for from gvdom at [i] thread lane let e {
+        let i32 n ← gvk
+        mut f32 acc ← 0.0
+        mut i32 k ← 0
+
+        while k ≺ n {
+            acc ← acc + gvw[[i, k]] * gvx[[k]]
+            k ← k + 1
+        }
+
+        gvo[[i]] ← acc
+    }
+}
+
+fn weigh_960(tensor<f32, [960]> y) → int {
+    mut int total ← 0
+
+    for exclusive 960 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+fn weigh_320(tensor<f32, [320]> y) → int {
+    mut int total ← 0
+
+    for exclusive 320 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+fn weigh_2560(tensor<f32, [2560]> y) → int {
+    mut int total ← 0
+
+    for exclusive 2560 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+@ cli { name = "gemv-layer-lane" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [960, 960]> wq ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [320, 960]> wk ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> wv ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [960, 960]> wo ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [2560, 960]> wg ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> wu ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [960, 2560]> wd ← tensor<f32, [960, 2560]> {}
+    fill_960x960(mut wq, 0)
+    fill_320x960(mut wk, 1)
+    fill_320x960(mut wv, 2)
+    fill_960x960(mut wo, 3)
+    fill_2560x960(mut wg, 4)
+    fill_2560x960(mut wu, 5)
+    fill_960x2560(mut wd, 6)
+    mut tensor<f32, [960]> x ← tensor<f32, [960]> {}
+    mut tensor<f32, [2560]> h ← tensor<f32, [2560]> {}
+    fill_input_960(mut x)
+    fill_input_2560(mut h)
+    mut tensor<f32, [960]> q ← tensor<f32, [960]> {}
+    mut tensor<f32, [320]> k ← tensor<f32, [320]> {}
+    mut tensor<f32, [320]> v ← tensor<f32, [320]> {}
+    mut tensor<f32, [960]> o ← tensor<f32, [960]> {}
+    mut tensor<f32, [2560]> gate ← tensor<f32, [2560]> {}
+    mut tensor<f32, [2560]> up ← tensor<f32, [2560]> {}
+    mut tensor<f32, [960]> down ← tensor<f32, [960]> {}
+    let tensor<f32, [960]> dom960 ← tensor<f32, [960]> {}
+    let tensor<f32, [320]> dom320 ← tensor<f32, [320]> {}
+    let tensor<f32, [2560]> dom2560 ← tensor<f32, [2560]> {}
+
+    for exclusive n let step {
+        gemv_lane(dom960, wq, x, mut q, 960)
+        gemv_lane(dom320, wk, x, mut k, 960)
+        gemv_lane(dom320, wv, x, mut v, 960)
+        gemv_lane(dom960, wo, x, mut o, 960)
+        gemv_lane(dom2560, wg, x, mut gate, 960)
+        gemv_lane(dom2560, wu, x, mut up, 960)
+        gemv_lane(dom960, wd, h, mut down, 2560)
+    }
+
+    print "unit layer"
+    print "bytes_per_unit 39389440"
+    print "flops_per_unit 19660800"
+    print "q §"(weigh_960(q))
+    print "k §"(weigh_320(k))
+    print "v §"(weigh_320(v))
+    print "o §"(weigh_960(o))
+    print "gate §"(weigh_2560(gate))
+    print "up §"(weigh_2560(up))
+    print "down §"(weigh_960(down))
+}
+
++++ text stdout
+unit layer
+bytes_per_unit 39389440
+flops_per_unit 19660800
+q 1149
+k 57
+v -46
+o -2563
+gate 560
+up 1893
+down -4301

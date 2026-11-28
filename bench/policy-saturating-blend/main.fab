@@ -1,0 +1,49 @@
++++ toml
+locale = "en"
+category = "policy"
+summary = "saturating<u8> store policy: pixel-style blending between two list<saturating<u8>> buffers, clamped once per element store."
+work = "1,000 blend passes over 2 x 2,048 pixels (4,096,000 clamped stores)"
+
++++ faber
+main {
+    mut list<saturating<u8>> front ← []
+    mut list<saturating<u8>> back ← []
+    mut int seed ← 99
+
+    for exclusive 2048 let i {
+        seed ← seed * 48271 % 2147483647
+        front.append(seed % 256 ↦ saturating<u8>)
+        seed ← seed * 48271 % 2147483647
+        back.append(seed % 256 ↦ saturating<u8>)
+    }
+
+    for exclusive 1000 let pass {
+        for exclusive 2048 let i {
+            front[i] ← front[i] + back[i] - 128
+            back[i] ← back[i] + 128 - front[i]
+        }
+    }
+
+    mut int clipped ← 0
+
+    for from front let pixel {
+        if pixel ≡ 0 or pixel ≡ 255 {
+            clipped ← clipped + 1
+        }
+    }
+
+    for from back let pixel {
+        if pixel ≡ 0 or pixel ≡ 255 {
+            clipped ← clipped + 1
+        }
+    }
+
+    print front.sum()
+    print back.sum()
+    print clipped
+}
+
++++ text stdout
+265323
+260044
+280

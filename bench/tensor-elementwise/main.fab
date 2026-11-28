@@ -1,0 +1,40 @@
++++ toml
+locale = "en"
+category = "tensor"
+summary = "Host tf64 elementwise arithmetic: tensor add and subtract, scalar lift, and the sum method, all on whole tensors."
+work = "4,400 rounds of 5 whole-tensor operations over 4,096 elements"
+
++++ faber
+main {
+    mut tf64[4096] weights ← tf64[4096] {}
+    mut tf64[4096] bias ← tf64[4096] {}
+    mut tf64[4096] x ← tf64[4096] {}
+
+    for exclusive 4096 let i {
+        let int k ← i * 7 % 3
+        let int m ← i * 5 % 4
+        weights[i] ← (k - 1) ↦ f64
+        bias[i] ← m ↦ f64
+        x[i] ← m ↦ f64
+    }
+
+    mut tf64[4096] acc ← tf64[4096] {}
+    mut f64 trace ← 0.0
+
+    for exclusive 4400 let r {
+        x ← x + weights
+        let tf64[4096] y ← x * 3.0 - bias
+        acc ← acc + y - x
+        trace ← trace + x.sum()
+    }
+
+    let int trace_sum ← trace ↦ int via floor
+    let f64 acc_sum ← acc.sum()
+    let int acc_total ← acc_sum ↦ int via floor
+    print trace_sum
+    print acc_total
+}
+
++++ text stdout
+17351400
+7669200
