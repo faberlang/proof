@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Strict validator for bench-gpu/*/case.toml performance manifests."""
+
+from __future__ import annotations
+
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BENCH_GPU = ROOT / "bench-gpu"
+
+TOP_KEYS = {
+    "version",
+    "id",
+    "category",
+    "input",
+    "args",
+    "skip_targets",
+    "expect",
+    "cases_dir",
+    "perf",
+}
+PERF_KEYS = {
+    "version",
+    "cases_dir",
+    "protocol",
+    "baseline",
+    "variant",
+    "twin",
+    "input",
+    "sizes",
+    "check",
+    "timing",
+}
+BASELINE_KEYS = {"setup", "run"}
+VARIANT_KEYS = {"name", "directory", "build_flags", "device", "mode"}
+TWIN_KEYS = {"name", "run"}
+INPUT_KEYS = {"command", "file"}
+SIZE_KEYS = {"parameters"}
+CHECK_KEYS = {"command"}
+TIMING_KEYS = {"warmups", "repetitions"}
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def fail(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def check_keys(table: dict, allowed: set[str], ctx: str) -> None:
+    unknown = set(table.keys()) - allowed
+    if unknown:
+        fail(f"{ctx}: unknown keys {sorted(unknown)}")
+
+
+def validate_cases_dir(raw: object, ctx: str) -> Path:
+    if not isinstance(raw, str) or not raw:
+        fail(f"{ctx}: cases_dir must be a nonempty string")
+    p = Path(raw)
+    if p.is_absolute() or ".." in p.parts:
+        fail(f"{ctx}: cases_dir must be relative without '..': {raw!r}")
+    return p
+
+
+def validate_rel_path(raw: object, ctx: str) -> Path:
+    if not isinstance(raw, str) or not raw:
+        fail(f"{ctx}: must be a nonempty string")
+    p = Path(raw)
+    if p.is_absolute() or any(part in ("..", ".", "") for part in p.parts):
+        fail(f"{ctx}: must be a nonempty relative path without traversal: {raw!r}")
+    return p
+
+
+def validate_manifest(scenario: Path) -> None:
+    manifest_path = scenario / "case.toml"
+    with manifest_path.open("rb") as f:
+        data = tomllib.load(f)
+
+    ctx = str(manifest_path.relative_to(ROOT))
+    check_keys(data, TOP_KEYS, ctx)
+    if data.get("version") != 1:
+        fail(f"{ctx}: unsupported version {data.get('version')!r}")
+    perf = data.get("perf")
+    if not isinstance(perf, dict):
+        fail(f"{ctx}: missing [perf] table")
+    check_keys(perf, PERF_KEYS, f"{ctx} [perf]")
+
+    protocol = perf.get("protocol", "wall")
+    if protocol not in ("wall", "window_ns"):
+        fail(f"{ctx}: unsupported perf.protocol {protocol!r}")
+
+    top_cases_dir = validate_cases_dir(data.get("cases_dir", "."), ctx)
+    perf_cases_dir = validate_cases_dir(perf.get("cases_dir", "."), f"{ctx} [perf]")
+    cases_dir = perf_cases_dir if perf_cases_dir != Path(".") else top_cases_dir
+    cases_root = scenario / cases_dir
+
+    baseline = perf.get("baseline")
+    if not isinstance(baseline, dict):
+        fail(f"{ctx}: missing [perf.baseline]")
+    check_keys(baseline, BASELINE_KEYS, f"{ctx} [perf.baseline]")
+    for k in ("setup", "run"):
+        v = baseline.get(k)
+        if not isinstance(v, str) or not v.strip():
+            fail(f"{ctx}: [perf.baseline].{k} must be a nonempty string")
+
+    variants = perf.get("variant")
+    if not isinstance(variants, list) or not variants:
+        fail(f"{ctx}: at least one [[perf.variant]] entry is required")
+    variant_names: set[str] = set()
+    for idx, var in enumerate(variants):
+        vctx = f"{ctx} [[perf.variant]][{idx}]"
+        if not isinstance(var, dict):
+            fail(f"{vctx}: must be a table")
+        check_keys(var, VARIANT_KEYS, vctx)
+        name = var.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name) or name in variant_names:
+            fail(f"{vctx}: invalid or duplicate variant name {name!r}")
+        variant_names.add(name)
+
+        vdir = validate_rel_path(var.get("directory"), f"{vctx}.directory")
+        if not (cases_root / vdir / "faber.toml").is_file():
+            fail(f"{vctx}: missing Faber package {(cases_root / vdir / 'faber.toml').relative_to(ROOT)}")
+
+        device = var.get("device")
+        if device not in ("cpu", "gpu", "metal", "cuda"):
+            fail(f"{vctx}: invalid device {device!r}")
+        mode = var.get("mode", "build-rust")
+        if mode not in ("build-rust", "run-device"):
+            fail(f"{vctx}: invalid mode {mode!r}")
+        build_flags = var.get("build_flags", [])
+        if not isinstance(build_flags, list) or not all(isinstance(x, str) for x in build_flags):
+            fail(f"{vctx}: build_flags must be a list of strings")
+
+    twins = perf.get("twin", [])
+    if not isinstance(twins, list):
+        fail(f"{ctx}: [perf.twin] must be a list")
+    twin_names: set[str] = set()
+    for idx, twin in enumerate(twins):
+        tctx = f"{ctx} [[perf.twin]][{idx}]"
+        if not isinstance(twin, dict):
+            fail(f"{tctx}: must be a table")
+        check_keys(twin, TWIN_KEYS, tctx)
+        name = twin.get("name")
+        if not isinstance(name, str) or not NAME_RE.match(name) or name in twin_names:
+            fail(f"{tctx}: invalid or duplicate twin name {name!r}")
+        if name == "baseline" or name in variant_names:
+            fail(f"{tctx}: twin name {name!r} collides with baseline or variant")
+        twin_names.add(name)
+        run = twin.get("run")
+        if not isinstance(run, str) or not run.strip():
+            fail(f"{tctx}: run must be a nonempty string")
+
+    inp = perf.get("input")
+    if not isinstance(inp, dict):
+        fail(f"{ctx}: missing [perf.input]")
+    check_keys(inp, INPUT_KEYS, f"{ctx} [perf.input]")
+    has_cmd = "command" in inp
+    has_file = "file" in inp
+    if has_cmd == has_file:
+        fail(f"{ctx}: [perf.input] requires exactly one of command or file")
+    if has_cmd:
+        cmd = inp["command"]
+        if not isinstance(cmd, str) or not cmd.strip():
+            fail(f"{ctx}: [perf.input].command must be nonempty")
+    else:
+        frel = validate_rel_path(inp["file"], f"{ctx} [perf.input].file")
+        if not (cases_root / frel).is_file():
+            fail(f"{ctx}: missing fixed input {(cases_root / frel).relative_to(ROOT)}")
+
+    sizes = perf.get("sizes")
+    if not isinstance(sizes, dict) or set(sizes.keys()) != {"smoke", "medium", "large"}:
+        fail(f"{ctx}: [perf.sizes] must define exactly smoke, medium, and large")
+    for sname, sval in sizes.items():
+        sctx = f"{ctx} [perf.sizes.{sname}]"
+        if not isinstance(sval, dict):
+            fail(f"{sctx}: must be a table")
+        check_keys(sval, SIZE_KEYS, sctx)
+        params = sval.get("parameters")
+        if not isinstance(params, str) or not params.strip():
+            fail(f"{sctx}: parameters must be nonempty")
+
+    chk = perf.get("check")
+    if not isinstance(chk, dict):
+        fail(f"{ctx}: missing [perf.check]")
+    check_keys(chk, CHECK_KEYS, f"{ctx} [perf.check]")
+    if not isinstance(chk.get("command"), str) or not chk["command"].strip():
+        fail(f"{ctx}: [perf.check].command must be nonempty")
+
+    timing = perf.get("timing")
+    if not isinstance(timing, dict):
+        fail(f"{ctx}: missing [perf.timing]")
+    check_keys(timing, TIMING_KEYS, f"{ctx} [perf.timing]")
+    warmups = timing.get("warmups")
+    reps = timing.get("repetitions")
+    if not isinstance(warmups, int) or isinstance(warmups, bool) or warmups < 0:
+        fail(f"{ctx}: [perf.timing].warmups must be a non-negative integer")
+    if not isinstance(reps, int) or isinstance(reps, bool) or reps <= 0:
+        fail(f"{ctx}: [perf.timing].repetitions must be a positive integer")
+
+
+def main() -> None:
+    if not BENCH_GPU.is_dir():
+        fail(f"missing {BENCH_GPU}")
+    scenario_count = 0
+    for entry in sorted(BENCH_GPU.iterdir()):
+        if not entry.is_dir() or entry.name == "receipts":
+            continue
+        manifest = entry / "case.toml"
+        if not manifest.is_file():
+            if (entry / "README.md").is_file():
+                fail(f"documented scenario {entry.relative_to(ROOT)} must have case.toml")
+            continue
+        scenario_count += 1
+        validate_manifest(entry)
+
+    if scenario_count != 22:
+        fail(f"expected 22 bench-gpu scenarios, found {scenario_count}")
+    print(f"check-bench-gpu-manifests: {scenario_count} scenarios ok")
+
+
+if __name__ == "__main__":
+    main()
