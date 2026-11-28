@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DEVICE="cpu"
+MODE="edge"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --device)
+      DEVICE="${2:?missing value for --device}"
+      shift 2
+      ;;
+    --mode)
+      MODE="${2:?missing value for --mode}"
+      shift 2
+      ;;
+    *)
+      echo "usage: $0 [--device cpu|metal] [--mode edge|nightly]" >&2
+      exit 64
+      ;;
+  esac
+done
+
+case "$DEVICE" in
+  cpu|metal) ;;
+  *)
+    echo "unsupported device: $DEVICE (expected cpu or metal)" >&2
+    exit 64
+    ;;
+esac
+
+case "$MODE" in
+  edge|nightly) ;;
+  *)
+    echo "unsupported mode: $MODE (expected edge or nightly)" >&2
+    exit 64
+    ;;
+esac
+
+FABER="${FABER_BIN:-faber}"
+"$FABER" --version
+"$FABER" targets
+
+ran_suite=0
+if [ "$DEVICE" = "cpu" ]; then
+  for suite in simulations bench stencil; do
+    if [ -f "$suite/corpus.toml" ]; then
+      "$FABER" corpus "$suite" --target clif-jit --device "$DEVICE"
+      ran_suite=1
+    fi
+  done
+else
+  for suite in inference training; do
+    if [ -f "$suite/corpus.toml" ]; then
+      "$FABER" corpus "$suite" --target clif-jit --device "$DEVICE"
+      ran_suite=1
+    fi
+  done
+  if [ "$MODE" = "nightly" ] && [ -f "simulations/corpus.toml" ]; then
+    "$FABER" corpus "simulations" --target clif-jit --device "$DEVICE"
+    ran_suite=1
+  fi
+fi
+
+if [ "$ran_suite" -eq 1 ]; then
+  exit 0
+fi
+
+tmp="${RUNNER_TEMP:-/tmp}/proof-bootstrap-smoke-$$"
+cleanup() {
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+mkdir -p "$tmp/src"
+cat > "$tmp/faber.toml" <<'EOF'
+[package]
+name = "proof-smoke"
+version = "0.1.0"
+edition = "2026"
+
+[paths]
+source = "src"
+entry = "main.fab"
+
+[locale]
+locale = "en"
+EOF
+
+cat > "$tmp/src/main.fab" <<'EOF'
++++ toml
+locale = "en"
+
++++ faber
+@ public
+kernel square(tf32[2] x) → tf32[2] {
+    return x ⊙ x
+}
+
+@ public
+kernel cube(tf32[2] x) → tf32[2] {
+    return x ⊙ x ⊙ x
+}
+
+main {
+    print "proof smoke"
+    let list<f32> data ← [1.0, 2.0]
+    let tensor<f32, [2]> t0 ← data ↦ tensor<f32, [2]>
+    let tensor<f32, [2]> t1 ← square(t0)
+    let tensor<f32, [2]> t2 ← cube(t1)
+    print t2
+}
+EOF
+
+"$FABER" check "$tmp"
+actual=$("$FABER" run --device "$DEVICE" "$tmp")
+expected=$'proof smoke\n[1.0, 64.0]'
+if [ "$actual" != "$expected" ]; then
+  echo "smoke output mismatch:" >&2
+  printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
+  exit 1
+fi
+echo "proof bootstrap smoke ($DEVICE): ok"

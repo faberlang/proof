@@ -1,0 +1,82 @@
+name: Metal oracle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "45 8 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "faber build mode (edge or nightly)"
+        type: choice
+        options: [edge, nightly]
+        default: edge
+
+permissions:
+  contents: read
+
+concurrency:
+  group: metal-oracle-${{ github.ref }}-${{ inputs.mode || (github.event_name == 'schedule' && 'nightly' || 'edge') }}
+  cancel-in-progress: false
+
+jobs:
+  metal:
+    runs-on: [self-hosted, faber-proof]
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    timeout-minutes: 45
+    env:
+      TRIPLE: aarch64-apple-darwin
+      WANT: ${{ github.event.pull_request.head.sha || github.sha }}
+      MODE: ${{ inputs.mode || (github.event_name == 'schedule' && 'nightly' || 'edge') }}
+      RESULTS: /Volumes/Lanes/vivi/cache/proof-results
+    steps:
+      - name: Prepare the lane (${{ env.WANT }})
+        run: |
+          set -euo pipefail
+          : "${LANE_REPO:?this runner is not a lane}"
+          if [ -d "$LANE_REPO/.git" ]; then
+            find "$LANE_REPO/.git" -name '*.lock' -delete 2>/dev/null || true
+            git -C "$LANE_REPO" config core.hooksPath /dev/null
+          elif [ -n "${LANE_CLONE_URL:-}" ]; then
+            rm -rf "$LANE_REPO"
+            git clone -q "$LANE_CLONE_URL" "$LANE_REPO"
+            git -C "$LANE_REPO" config core.hooksPath /dev/null
+          fi
+          git -C "$LANE_REPO" fetch -q origin "$WANT" 2>/dev/null || git -C "$LANE_REPO" fetch -q origin
+          git -C "$LANE_REPO" show "$WANT:.github/lane/prepare" > "$RUNNER_TEMP/prepare"
+          repo=$(bash "$RUNNER_TEMP/prepare" "$WANT")
+          echo "REPO_DIR=$repo" >> "$GITHUB_ENV"
+          echo "lane $LANE_NAME at ${WANT:0:10}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Take prebuilt faber (${{ env.MODE }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = edge ]; then
+            d=$(cd /Volumes/Lanes/vivi/cache/faber-builds/full/current && pwd -P)
+            [ -f "$d/ok" ] || { echo "::error::$d is not a complete build"; exit 1; }
+            echo "FABER_BIN=$d/faber" >> "$GITHUB_ENV"
+            commit=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sha"])' "$d/meta.json")
+            echo "FABER_COMMIT=$commit" >> "$GITHUB_ENV"
+            echo "faber: edge full build, radix ${commit:0:10}: $("$d/faber" --version 2>&1 | head -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            tag=$(gh api --paginate repos/faberlang/releases/releases -q '.[] | select((.prerelease | not) and (.draft | not) and (.tag_name | test("^faber-v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name' | sed 's/^faber-v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | sed 's/^/faber-v/')
+            [ -n "$tag" ] || { echo "::error::no release in faberlang/releases"; exit 1; }
+            d="$RUNNER_TEMP/nightly"
+            rm -rf "$d"
+            mkdir -p "$d"
+            gh release download "$tag" --repo faberlang/releases --pattern "*$TRIPLE*" --dir "$d"
+            (cd "$d" && shasum -a 256 -c ./*.tar.gz.sha256)
+            tar xzf "$d"/*.tar.gz -C "$d"
+            echo "FABER_BIN=$d/bin/faber" >> "$GITHUB_ENV"
+            commit=$(python3 -c 'import glob, json, sys; print(json.load(open(glob.glob(sys.argv[1] + "/*.identity.json")[0]))["sourceCommit"])' "$d")
+            echo "FABER_COMMIT=$commit" >> "$GITHUB_ENV"
+            echo "faber: nightly $tag, radix ${commit:0:10}: $("$d/bin/faber" --version 2>&1 | head -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run Metal smoke
+        working-directory: ${{ env.REPO_DIR }}
+        run: ./scripta/check-smoke --device metal --mode "$MODE"

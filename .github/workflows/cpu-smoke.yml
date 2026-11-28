@@ -1,0 +1,49 @@
+name: CPU smoke
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      faber:
+        description: "faberlang/releases tag to test with"
+        required: false
+        default: faber-edge
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FABER_TAG: ${{ inputs.faber || 'faber-edge' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download faber (${{ env.FABER_TAG }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/faber"
+          rm -rf "$d"
+          mkdir -p "$d"
+          gh release download "$FABER_TAG" --repo faberlang/releases --dir "$d" \
+            --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz" \
+            --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz.sha256" \
+            --pattern "faber-v*-x86_64-unknown-linux-gnu.identity.json"
+          (cd "$d" && sha256sum -c ./*.tar.gz.sha256)
+          tar xzf "$d"/*.tar.gz -C "$d"
+          echo "FABER_BIN=$d/bin/faber" >> "$GITHUB_ENV"
+          commit=$(python3 -c 'import glob, json, sys; print(json.load(open(glob.glob(sys.argv[1] + "/*.identity.json")[0]))["sourceCommit"])' "$d")
+          echo "faber from $FABER_TAG, radix ${commit:0:10}: $("$d/bin/faber" --version 2>&1 | head -n 1)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run CPU smoke
+        run: ./scripta/check-smoke --device cpu

@@ -1,0 +1,73 @@
+#!/bin/bash
+# .github/lane/prepare <commit-or-branch>: put this job's lane clone ($LANE_REPO) at the commit or branch,
+# clean, and print the path (clean and switch a persistent self-hosted runner clone).
+# The clone persists between jobs, so whatever a killed or careless job left is undone here, before the switch:
+# locks, an unfinished rebase/merge/cherry-pick (rebase-merge survives `reset --hard`), changes, untracked files,
+# hooks and agent-mutated git config. Ignored files stay (no `git clean -x`). A clone in a state this cannot
+# recognise is re-cloned from $LANE_CLONE_URL (or origin).
+# Usage in a workflow step:  REPO=$(.github/lane/prepare "$GITHUB_SHA")   (run from any directory)
+set -euo pipefail
+want=${1:?commit or branch}
+: "${LANE_DIR:?not a lane runner (no LANE_DIR in the runner .env)}"
+repo=${LANE_REPO:?no LANE_REPO in the runner .env}
+say() { echo "lane-prepare: $*" >&2; }
+
+reset_config() {
+  git -C "$1" config core.hooksPath /dev/null
+  git -C "$1" config --unset-all core.fsmonitor 2>/dev/null || true
+  git -C "$1" config --unset-all core.sshCommand 2>/dev/null || true
+  git -C "$1" config --unset-all credential.helper 2>/dev/null || true
+  if [ -n "${LANE_CLONE_URL:-}" ]; then
+    git -C "$1" remote set-url origin "$LANE_CLONE_URL" 2>/dev/null || true
+  fi
+}
+
+reclone() {
+  say "re-cloning ($1)"
+  url=${LANE_CLONE_URL:-$(git -C "$repo" remote get-url origin 2>/dev/null || true)}
+  [ -n "$url" ] || { say "no origin or LANE_CLONE_URL to re-clone from"; exit 1; }
+  cd "$LANE_DIR"          # never delete the directory this runs in
+  rm -rf "$repo.new"
+  git clone -q "$url" "$repo.new"
+  rm -rf "$repo" && mv "$repo.new" "$repo"
+  reset_config "$repo"
+  cd "$repo"
+}
+
+if [ ! -d "$repo/.git" ]; then
+  reclone "missing .git"
+else
+  cd "$repo"
+  find .git -name '*.lock' -delete 2>/dev/null || true
+  git rebase --abort >/dev/null 2>&1 || true
+  git merge --abort >/dev/null 2>&1 || true
+  git cherry-pick --abort >/dev/null 2>&1 || true
+  rm -rf .git/rebase-merge .git/rebase-apply
+  reset_config "$repo"
+  git reset -q --hard 2>/dev/null || reclone "reset failed"
+  git clean -q -ffd
+fi
+
+# Fetch exactly what was asked: a commit (40 hex), a pull-request ref (refs/pull/...), or a branch.
+# A branch is taken only from a fetch that just returned it (a stale remote ref after a branch was
+# retired would bring back rejected commits: 11-22).
+fetch_and_checkout() {
+  if [[ $want =~ ^[0-9a-f]{40}$ ]]; then
+    git fetch -q origin "$want" 2>/dev/null || git fetch -q origin
+    git checkout -q --detach "$want"
+  elif [[ $want == refs/pull/* ]]; then
+    git fetch -q origin "$want"
+    git checkout -q --detach FETCH_HEAD
+  else
+    git check-ref-format --branch "$want" >/dev/null || { say "not a branch name: $want"; exit 1; }
+    git fetch -q origin "+refs/heads/$want:refs/remotes/origin/$want" || { say "no branch $want on origin"; exit 1; }
+    git checkout -q -B "$want" "refs/remotes/origin/$want"
+  fi
+}
+
+if ! fetch_and_checkout; then
+  git fsck --connectivity-only --no-progress >/dev/null 2>&1 || reclone "fetch/fsck failed"
+  fetch_and_checkout
+fi
+say "$(git log -1 --format='%h %s' | cut -c1-80)"
+echo "$repo"
