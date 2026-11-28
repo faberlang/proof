@@ -61,6 +61,20 @@ report_suite() {
 if [ "$DEVICE" = "cpu" ]; then
   # bench is the strict cross-target CPU correctness gate
   report_suite bench cpu
+  # h264-encoder native conversation-vs-serial byte-identity gate
+  h264_dir="/tmp/proof-h264-conv-$$"
+  rm -rf "$h264_dir"
+  "$FABER" build --target rust simulations/h264-encoder/conversation-smoke -o "$h264_dir" >/dev/null
+  h264_out=$("$h264_dir/h264-encoder-conversation-smoke")
+  rm -rf "$h264_dir"
+  if [ "$h264_out" != $'true\ntrue' ]; then
+    echo "[h264-conversation-smoke] expected true/true, got: $h264_out" >&2
+    exit 1
+  fi
+  echo "[h264-conversation-smoke] byte-identical stream and reconstruction (true/true)"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    echo "- \`h264-encoder/conversation-smoke\` (\`rust\`): \`byte-identical (true/true)\`" >> "$GITHUB_STEP_SUMMARY"
+  fi
   # Run the remaining suites for visibility without masking upstream compiler lag
   for suite in simulations inference training stencil bench-gpu; do
     if [ -f "$suite/corpus.toml" ]; then
