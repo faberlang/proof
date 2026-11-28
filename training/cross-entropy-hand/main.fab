@@ -1,0 +1,232 @@
++++ toml
+locale = "en"
+category = "loss"
+summary = "Softmax cross-entropy loss and logit gradient for 256 rows of 49,152 logits with integer targets, written as three hand kernels."
+work = "N losses and logit gradients of [256, 49152] logits"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: softmax cross-entropy and its logit gradient, hand-written.
+#
+#   faber run --device metal training/cross-entropy-hand/main.fab -- <n>
+#
+# SmolLM2-360M's output layer: T = 256 rows of V = 49,152 logits, one integer
+# target id per row. One unit is
+#
+#   loss      = mean over rows of (logsumexp(row) - row[target])
+#   dlogits   = (softmax(row) - onehot(target)) / T
+#
+# in three launches: partial row statistics (P = 256 lanes per row, each lane
+# striding the row and keeping a running max and a rescaled sum of
+# exponentials in one pass), a per-row combine that also writes the row's
+# logsumexp and loss, and one element-wise pass that writes the gradient with a
+# single exponential per element. A unit reads the logits twice and writes the
+# gradient once; the floor counted here is one read and one write,
+# 2 x 4 x T x V bytes. The row stride and P below are the literal 256 in
+# `row_part` and `row_fin`. Every unit starts from the same logits and writes
+# the same buffers, so no unit feeds the next.
+#
+# `.softmax()` is not used: measured 2026-11-09 on an Apple M5 Max (battery),
+# `pr ⇇ lg.softmax()` alone costs 26 ms per [256, 49152] unit (2.4 ms at 16384
+# wide, under 0.05 ms at 4096), where this whole unit takes 0.2-0.6 ms. The
+# shared row-statistics body rescans W / 128 elements for every output element,
+# so its cost grows with the square of the row width.
+#
+# Exponentials and logarithms are not exact, so the case checks itself: after
+# the timed units the host recomputes loss and gradient in f64 from the same
+# closed-form logits and prints the loss to three decimals as an integer and
+# how many elements miss the tolerance. The loss is checked at abs <= 1e-4 +
+# 1e-4 * abs(ref). The gradient is checked at abs <= 1e-9 + 1e-4 * abs(ref)
+# instead: its entries are about p / T, near 1e-7, so the training ladder's
+# proposed abs term of 1e-4 would pass an all-zero gradient except at the
+# target entries.
+#
+# Logits are ((t * 7 + v * 3) % 11) / 4 - 1.25, so each row holds 11 distinct
+# values; the target of row t is (t * 977 + 13) % V.
+
+const size T = 256
+
+const size V = 49152
+
+const size P = 256
+
+@ public
+kernel fill_logits(mut tensor<f32, [256, 49152]> lg) → void {
+    for from lg at [t, v] thread lane let old {
+        lg[[t, v]] ← ((t * 7 + v * 3) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_targets(mut tensor<i32, [256]> tg) → void {
+    for from tg at [t] thread lane let old {
+        tg[[t]] ← ((t ↦ i32) * 977 + 13) % 49152
+    }
+}
+
+@ public
+kernel row_part(tensor<f32, [256, 256]> dom, tensor<f32, [256, 49152]> lg, mut tensor<f32, [256, 256]> pmx, mut tensor<f32, [256, 256]> psm) → void {
+    for from dom at [t, p] thread lane let e {
+        mut f32 m ← -3.0e38
+        mut f32 acc ← 0.0
+        mut i32 c ← p
+
+        while c ≺ 49152 {
+            let f32 x ← lg[[t, c]]
+
+            if x ≻ m {
+                acc ← acc * (m - x).exp() + 1.0
+                m ← x
+            }
+            else {
+                acc ← acc + (x - m).exp()
+            }
+
+            c ← c + 256
+        }
+
+        pmx[[t, p]] ← m
+        psm[[t, p]] ← acc
+    }
+}
+
+@ public
+kernel row_fin(tensor<f32, [256]> dom, tensor<f32, [256, 49152]> lg, tensor<i32, [256]> tg, tensor<f32, [256, 256]> pmx, tensor<f32, [256, 256]> psm, mut tensor<f32, [256]> lse, mut tensor<f32, [256]> loss) → void {
+    for from dom at [t] thread lane let e {
+        mut f32 m ← -3.0e38
+
+        for exclusive 256 let p {
+            if pmx[[t, p]] ≻ m {
+                m ← pmx[[t, p]]
+            }
+        }
+
+        mut f32 total ← 0.0
+
+        for exclusive 256 let p {
+            total ← total + psm[[t, p]] * (pmx[[t, p]] - m).exp()
+        }
+
+        let f32 row ← m + total.ln()
+        lse[[t]] ← row
+        loss[[t]] ← row - lg[[t, tg[[t]]]]
+    }
+}
+
+@ public
+kernel logit_grad(tensor<f32, [256, 49152]> lg, tensor<i32, [256]> tg, tensor<f32, [256]> lse, mut tensor<f32, [256, 49152]> dl) → void {
+    for from lg at [t, v] thread lane let x {
+        mut f32 hit ← 0.0
+
+        if v ≅ tg[[t]] {
+            hit ← 1.0
+        }
+
+        dl[[t, v]] ← ((x - lse[[t]]).exp() - hit) * 0.00390625
+    }
+}
+
+fn logit(int t, int v) → f64 {
+    return ((t * 7 + v * 3) % 11 ↦ f64) * 0.25 - 1.25
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+@ cli { name = "cross-entropy-hand" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [256, 49152]> lg ← empty
+    mut tensor<i32, [256]> tg ← empty
+    let tensor<f32, [256, 256]> pdom ← empty
+    mut tensor<f32, [256, 256]> pmx ← empty
+    mut tensor<f32, [256, 256]> psm ← empty
+    let tensor<f32, [256]> rdom ← empty
+    mut tensor<f32, [256]> lse ← empty
+    mut tensor<f32, [256]> loss ← empty
+    mut tensor<f32, [256, 49152]> dl ← empty
+    fill_logits(mut lg)
+    fill_targets(mut tg)
+
+    for exclusive n let step {
+        row_part(pdom, lg, mut pmx, mut psm)
+        row_fin(rdom, lg, tg, pmx, psm, mut lse, mut loss)
+        logit_grad(lg, tg, lse, mut dl)
+    }
+
+    let list<f32> loss_rows ← loss.flatten()
+    let list<f32> grad ← dl.flatten()
+    mut f64 got_loss ← 0.0
+    mut f64 want_loss ← 0.0
+    mut int bad ← 0
+
+    for exclusive 256 let t {
+        mut f64 m ← logit(t, 0)
+
+        for exclusive 49152 let v {
+            if logit(t, v) ≻ m {
+                m ← logit(t, v)
+            }
+        }
+
+        mut f64 total ← 0.0
+
+        for exclusive 49152 let v {
+            total ← total + (logit(t, v) - m).exp()
+        }
+
+        let f64 row ← m + total.ln()
+        let int target ← (t * 977 + 13) % 49152
+        want_loss ← want_loss + (row - logit(t, target))
+        got_loss ← got_loss + (loss_rows[t] ↦ f64)
+
+        for exclusive 49152 let v {
+            mut f64 want ← (logit(t, v) - row).exp()
+
+            if v ≡ target {
+                want ← want - 1.0
+            }
+
+            bad ← bad + outside(grad[t * 49152 + v] ↦ f64, want / 256.0, 0.000000001)
+        }
+    }
+
+    let f64 mean_got ← got_loss / 256.0
+    let f64 mean_want ← want_loss / 256.0
+    print "unit cross-entropy"
+    print "bytes_per_unit 100663296"
+    print "loss_e3 §"(mean_got * 1000.0 ↦ int via half_even ⊥ 0)
+    print "loss_outside_tolerance §"(outside(mean_got, mean_want, 0.0001))
+    print "gradient_outside_tolerance §"(bad)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.000000001) ≡ 1
+    assert outside(∞, 1.0, 0.000000001) ≡ 1
+    assert outside(-∞, 1.0, 0.000000001) ≡ 1
+    assert outside(1.0, nan, 0.000000001) ≡ 1
+    assert outside(1.0, 1.0, 0.000000001) ≡ 0
+    assert outside(1.0, 0.0, 0.000000001) ≡ 1
+}
+
++++ text stdout
+unit cross-entropy
+bytes_per_unit 100663296
+loss_e3 11108
+loss_outside_tolerance 0
+gradient_outside_tolerance 0

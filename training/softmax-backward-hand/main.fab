@@ -1,0 +1,220 @@
++++ toml
+locale = "en"
+category = "attention"
+summary = "Causal attention softmax backward for one layer, 15 heads of 256 x 256 rows: dx = y * (dy - rowsum(dy * y)), written as two hand kernels."
+work = "N softmax backwards over 15 heads of [256, 256] probabilities"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: attention softmax backward, hand-written.
+#
+#   faber run --device metal training/softmax-backward-hand/main.fab -- <n>
+#
+# One decoder layer's attention probabilities: 15 heads of T x T rows, T = 256,
+# causal (probability zero above the diagonal). Given the forward probabilities y
+# and the upstream gradient dy, one unit writes
+#
+#   dx[row, c] = y[row, c] * (dy[row, c] - sum over c' of dy[row, c'] * y[row, c'])
+#
+# for every row. A unit reads y and dy and writes dx: 3 x 4 x 15 x 256 x 256 =
+# 11,796,480 bytes. Floor: bandwidth (about 22 us at 546 GB/s). The three 3.9 MB
+# tensors fit in cache, so the unit can run faster than the DRAM figure suggests
+# and launch cost matters as much as bytes.
+#
+# The 15 heads are folded into rows: tensors are [R, T] with R = 15 * 256 = 3840,
+# row r being head r / 256, query position r % 256. The twin softmax-backward-ad
+# uses the same layout because the generated backward needs a rank 2 tensor
+# (its row reduction refuses rank 3: "tensor sum_axis requires rank 1 or 2").
+#
+# Form: two launches. `dot_part` runs P = 8 lanes per row, each striding the row
+# for its share of sum(dy * y) so neighbouring lanes read neighbouring floats;
+# `dx_pass` is one lane per element, summing the row's 8 partials (the same 8
+# values for every lane of a row, read from cache) and writing y * (dy - dot).
+# Measured 2026-11-09 on an Apple M5 Max, AC power, quiet GPU, as the ramp's unit
+# cost: P = 4 16.1 us, P = 8 15.4 us, P = 16 17.0 us, P = 32 23.0 us, and a single
+# launch with one lane per row and two serial passes 17.9 us (the lanes of that
+# form read rows 1 KB apart, but the data is cache-resident, so it loses only
+# 15%). P = 8 is the least of these. No unit feeds the next: every unit reads the
+# same y and dy and rewrites the same dx.
+#
+# The scores that y comes from are masked with a large negative fill, as
+# inference/decode-token does: score(h, t, c) = ((7h + 3t + 5c) % 13) / 4
+# - 1.5 for c <= t, and -3.0e38 above the diagonal. y is made once, before the
+# timed units, by `.softmax()` over the scores; the timed work starts from y.
+# dy(h, t, c) = ((5h + 11t + 3c) % 7) / 8 - 0.375 everywhere, masked or not, as an
+# upstream gradient on the full probability matrix is.
+#
+# The result is inexact (exp in y, f32 sums), so the case checks itself after the
+# timed units: the host recomputes y and dx for every row in f64 from the closed
+# forms, over all 983,040 entries (read as one flattened list), and prints how
+# many fall outside abs <= 1e-8 + 1e-4 * abs(ref). Why this tolerance: a dx
+# entry is y * (dy - dot) with y about 1/(t + 1), so entries run from 0.2 (early
+# rows) to 1e-3 (late rows) and cancel to near zero where dy is close to dot.
+# The f32 error of exp and of the 256-term sums is a few 1e-7 relative. Measured
+# on Metal the worst entry uses 14% of the allowance (largest absolute error 1.4e-8,
+# on an entry of about 0.2), so the bound is loose enough for f32 and tight
+# enough that a wrong term is counted: a dot scaled by 1.001 misses 46,098
+# entries and an all-zero dx misses 492,583. The absolute floor 1e-8 is far under
+# typical entries, so it cannot hide an all-zero dx. Entries above the diagonal
+# must be exactly zero within the floor.
+
+const size T = 256
+
+const size R = 3840
+
+@ public
+kernel fill_scores(mut tensor<f32, [3840, 256]> x) → void {
+    for from x at [r, c] thread lane let old {
+        let i32 t ← r % 256
+        let i32 h ← r / 256
+
+        if c ≤ t {
+            x[[r, c]] ← ((h * 7 + t * 3 + c * 5) % 13 ↦ f32) * 0.25 - 1.5
+        }
+        else {
+            x[[r, c]] ← -3.0e38
+        }
+    }
+}
+
+@ public
+kernel fill_dy(mut tensor<f32, [3840, 256]> g) → void {
+    for from g at [r, c] thread lane let old {
+        let i32 t ← r % 256
+        let i32 h ← r / 256
+        g[[r, c]] ← ((h * 5 + t * 11 + c * 3) % 7 ↦ f32) * 0.125 - 0.375
+    }
+}
+
+@ public
+kernel row_softmax(tensor<f32, [3840, 256]> x, mut tensor<f32, [3840, 256]> y) → void {
+    y ⇇ x.softmax()
+}
+
+@ public
+kernel dot_part(tensor<f32, [3840, 8]> dom, tensor<f32, [3840, 256]> y, tensor<f32, [3840, 256]> dy, mut tensor<f32, [3840, 8]> part) → void {
+    for from dom at [r, p] thread lane let e {
+        mut f32 acc ← 0.0
+        mut i32 c ← p
+
+        while c ≺ 256 {
+            acc ← acc + dy[[r, c]] * y[[r, c]]
+            c ← c + 8
+        }
+
+        part[[r, p]] ← acc
+    }
+}
+
+@ public
+kernel dx_pass(tensor<f32, [3840, 256]> y, tensor<f32, [3840, 256]> dy, tensor<f32, [3840, 8]> part, mut tensor<f32, [3840, 256]> dx) → void {
+    for from y at [r, c] thread lane let yv {
+        mut f32 dot ← 0.0
+
+        for exclusive 8 let p {
+            dot ← dot + part[[r, p]]
+        }
+
+        dx[[r, c]] ← yv * (dy[[r, c]] - dot)
+    }
+}
+
+fn score(int h, int t, int c) → f64 {
+    return ((h * 7 + t * 3 + c * 5) % 13 ↦ f64) * 0.25 - 1.5
+}
+
+fn upstream(int h, int t, int c) → f64 {
+    return ((h * 5 + t * 11 + c * 3) % 7 ↦ f64) * 0.125 - 0.375
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+@ cli { name = "softmax-backward-hand" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [3840, 256]> x ← empty
+    mut tensor<f32, [3840, 256]> y ← empty
+    mut tensor<f32, [3840, 256]> dy ← empty
+    mut tensor<f32, [3840, 256]> dx ← empty
+    let tensor<f32, [3840, 8]> dom ← empty
+    mut tensor<f32, [3840, 8]> part ← empty
+    fill_scores(mut x)
+    fill_dy(mut dy)
+    row_softmax(x, mut y)
+
+    for exclusive n let step {
+        dot_part(dom, y, dy, mut part)
+        dx_pass(y, dy, part, mut dx)
+    }
+
+    let list<f32> grad ← dx.flatten()
+    mut int bad ← 0
+
+    for exclusive 3840 let r {
+        let int h ← r / 256
+        let int t ← r % 256
+        mut f64 m ← score(h, t, 0)
+
+        for exclusive t + 1 let c {
+            if score(h, t, c) ≻ m {
+                m ← score(h, t, c)
+            }
+        }
+
+        mut f64 total ← 0.0
+
+        for exclusive t + 1 let c {
+            total ← total + (score(h, t, c) - m).exp()
+        }
+
+        mut f64 dot ← 0.0
+
+        for exclusive t + 1 let c {
+            dot ← dot + upstream(h, t, c) * (score(h, t, c) - m).exp() / total
+        }
+
+        for exclusive 256 let c {
+            mut f64 want ← 0.0
+
+            if c ≤ t {
+                want ← (score(h, t, c) - m).exp() / total * (upstream(h, t, c) - dot)
+            }
+
+            bad ← bad + outside(grad[r * 256 + c] ↦ f64, want, 0.00000001)
+        }
+    }
+
+    print "unit softmax-backward"
+    print "bytes_per_unit 11796480"
+    print "dx_outside_tolerance §"(bad)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.00000001) ≡ 1
+    assert outside(∞, 1.0, 0.00000001) ≡ 1
+    assert outside(-∞, 1.0, 0.00000001) ≡ 1
+    assert outside(1.0, nan, 0.00000001) ≡ 1
+    assert outside(1.0, 1.0, 0.00000001) ≡ 0
+    assert outside(1.0, 0.0, 0.00000001) ≡ 1
+}
+
++++ text stdout
+unit softmax-backward
+bytes_per_unit 11796480
+dx_outside_tolerance 0

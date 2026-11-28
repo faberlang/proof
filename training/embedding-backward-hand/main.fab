@@ -1,0 +1,242 @@
++++ toml
+locale = "en"
+category = "embedding"
+summary = "The embedding gradient of one batch: 256 upstream rows of width 960 accumulated into a fresh [49152, 960] table by token id (repeated ids, most rows zero), written as two hand kernels, repeated N times."
+work = "N embedding gradients of a [49152, 960] table over 256 tokens; each writes 188.7 MB"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: the embedding gradient of one batch, hand-written.
+#
+#   faber run --device metal training/embedding-backward-hand/main.fab -- <n>
+#
+# SmolLM2-360M's tied embedding table is [V = 49152, D = 960]. The backward of
+# the lookup `E[t] = table[id(t)]` over T = 256 tokens takes the upstream rows
+# dE[T, D] and builds the table gradient: row r of G is the sum of dE[t] over
+# every token t whose id is r, and zero for every id not in the batch. One unit
+# writes a fresh G, so it is the zeroing of 188.7 MB plus the scatter-add of 256
+# rows. Floor: bandwidth (a scattered write, but each row is 3.8 KB, contiguous).
+#
+# Token ids (closed form): id(t) = ((t * t + t / 4) % 97) * 499 + 7. They give 89
+# distinct ids, 69 of them used more than once (1 to 8 tokens each), so the
+# accumulation is tested; 0.18% of the table is touched and the rest stays zero.
+# Upstream rows: dE[t, c] = ((t * 5 + c * 3 + 1) % 13 - 6) / 8, multiples of 1/8
+# in [-0.75, 0.75]. Every G entry is then an exact multiple of 1/8 under any
+# summation order, so the oracle is exact. T is a constant, not an operand: the
+# checksums depend on the batch.
+#
+# Bytes per unit, 190,710,784: the full table written 188,743,680 (zero rows
+# included), plus the scatter's own traffic 1,967,104 (dE read 983,040, the 256
+# row accumulates counted as one write each 983,040, the ids 1,024). The scatter
+# alone would be 1,967,104 bytes, 1% of the unit: a unit that did not write the
+# zeros would not be bandwidth-bound at all. The floor at 546 GB/s is 0.349 ms.
+#
+# Why a gather. A `thread lane` loop may write only its own coordinate: the
+# lane at [t, c] writing g[[id, c]] is refused, `SEM010:filum_independence_unproven`,
+# "cannot prove thread iteration independence: write_not_own_coordinate". A kernel
+# cell with an atomic add does not exist for f32 (`atomic<T>` is i32 or u32 only,
+# with exchange and compare_exchange; not tried). So the scatter is turned into a
+# gather: each output element finds the tokens that name its row. Two launches:
+#   row_hits      one lane per table row: how many of the 256 ids name it.
+#   gather_table  one lane per table element: 0.0 when its row has no hit
+#                 (one read of the row's count, shared by the 960 lanes of the
+#                 row), else the sum of dE[t, c] over the tokens naming the row.
+# The ids are scanned 256 times for each of the 49,152 rows and 256 times for the
+# 89 x 960 lanes of the touched rows; the other 47 M lanes only write a zero.
+#
+# Forms timed 2026-11-09 on an Apple M5 Max (AC power, powermode 2), ms per unit,
+# each checked against this oracle:
+#   this file (row_hits + gather_table)                     0.367   95% of 546 GB/s
+#   one launch, a lane per table row zeroing and adding     0.523   67%
+#     (for from rows at [r]: write 960 zeros, then add the dE rows of its hits)
+#   one launch, a lane per table element scanning all ids  27.2      1%
+#     (12.1 G id compares per unit)
+#   grouped reduction `g ⇇ reduce via sum from de at [t, c] per [tok[t], c]`
+#     refused at the full table: "clif-jit declined: shader function
+#     `scatter_reduce` was not admitted to the device: kernel `scatter_reduce`
+#     has no device kernel: device program constructor: kernel 2 ABI synthesis
+#     failed: grid reduction partial slot count overflows u32" (the scratch is
+#     1024 partial slots per bucket, and the buckets are all 47.2 M table
+#     elements; the most a reduction takes is under 4.19 M buckets). Cut into 12
+#     column blocks of [49152, 80] (3.9 M buckets each, twelve separate gradient
+#     tensors) it runs, and two entries read back match the oracle, at 4,720 ms per unit for the 12
+#     blocks (393 ms each): 13,000 times the gather.
+# The AD twin is embedding-backward-ad.
+#
+# Oracle: reference.py computes the rows with a dictionary, independent of this
+# program. The case prints touched_rows (distinct ids, from the closed form on
+# the host), repeated_rows, untouched_nonzero_rows (rows outside the id set that
+# hold any nonzero entry, from a device kernel that sums |G| per row over the
+# whole table, so nothing is sampled; the host walks its 49,152 results),
+# checksum (touched rows only, each G * 8 times (r * 960 + c) % 89 + 1, read by
+# the host from the 89 touched rows) and abs_sum (the same rows, sum of |G * 8|).
+# All five are integers and exact.
+
+const size T = 256
+
+const size V = 49152
+
+const size D = 960
+
+@ public
+kernel fill_tokens(mut tensor<i32, [256]> tok) → void {
+    for from tok at [t] thread lane let old {
+        tok[[t]] ← (t * t + t / 4) % 97 * 499 + 7
+    }
+}
+
+@ public
+kernel fill_upstream(mut tensor<f32, [256, 960]> de) → void {
+    for from de at [t, c] thread lane let old {
+        de[[t, c]] ← ((t * 5 + c * 3 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel row_hits(tensor<i32, [256]> tok, mut tensor<i32, [49152]> hits) → void {
+    for from hits at [r] thread lane let old {
+        mut i32 count ← 0
+
+        for exclusive 256 let t {
+            if tok[[t]] ≡ r {
+                count ← count + 1
+            }
+        }
+
+        hits[[r]] ← count
+    }
+}
+
+@ public
+kernel gather_table(tensor<f32, [256, 960]> de, tensor<i32, [256]> tok, tensor<i32, [49152]> hits, mut tensor<f32, [49152, 960]> g) → void {
+    for from g at [r, c] thread lane let old {
+        mut f32 acc ← 0.0
+
+        if hits[[r]] ≻ 0 {
+            for exclusive 256 let t {
+                if tok[[t]] ≡ r {
+                    acc ← acc + de[[t, c]]
+                }
+            }
+        }
+
+        g[[r, c]] ← acc
+    }
+}
+
+@ public
+kernel row_abs(tensor<f32, [49152, 960]> g, mut tensor<f32, [49152]> ra) → void {
+    for from ra at [r] thread lane let old {
+        mut f32 s ← 0.0
+
+        for exclusive 960 let c {
+            s ← s + g[[r, c]].abs()
+        }
+
+        ra[[r]] ← s
+    }
+}
+
+fn token(int t) → int {
+    return (t * t + t / 4) % 97 * 499 + 7
+}
+
+fn first_seen(int t) → bool {
+    for exclusive t let u {
+        if token(u) ≡ token(t) then return false
+    }
+
+    return true
+}
+
+fn is_touched(int r) → bool {
+    for exclusive 256 let t {
+        if token(t) ≡ r then return true
+    }
+
+    return false
+}
+
+@ cli { name = "embedding-backward-hand" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<i32, [256]> tok ← empty
+    mut tensor<f32, [256, 960]> de ← empty
+    mut tensor<i32, [49152]> hits ← empty
+    mut tensor<f32, [49152, 960]> g ← empty
+    mut tensor<f32, [49152]> ra ← empty
+    fill_tokens(mut tok)
+    fill_upstream(mut de)
+
+    for exclusive n let step {
+        row_hits(tok, mut hits)
+        gather_table(de, tok, hits, mut g)
+    }
+
+    row_abs(g, mut ra)
+    let list<f32> row_sums ← ra.flatten()
+    mut int stray ← 0
+
+    for exclusive 49152 let r {
+        if row_sums[r] ≻ 0.0 {
+            if not is_touched(r) {
+                stray ← stray + 1
+            }
+        }
+    }
+
+    mut int touched ← 0
+    mut int repeated ← 0
+    mut int checksum ← 0
+    mut int abs_sum ← 0
+
+    for exclusive 256 let t {
+        if first_seen(t) {
+            touched ← touched + 1
+            let int r ← token(t)
+            mut int count ← 0
+
+            for exclusive 256 let u {
+                if token(u) ≡ r {
+                    count ← count + 1
+                }
+            }
+
+            if count ≻ 1 {
+                repeated ← repeated + 1
+            }
+
+            for exclusive 960 let c {
+                let int v ← g[[r, c]] * 8.0 ↦ int via floor ⊥ 0
+                checksum ← checksum + v * ((r * 960 + c) % 89 + 1)
+
+                if v ≺ 0 {
+                    abs_sum ← abs_sum - v
+                }
+                else {
+                    abs_sum ← abs_sum + v
+                }
+            }
+        }
+    }
+
+    print "unit embedding-backward"
+    print "bytes_per_unit 190710784"
+    print "touched_rows §"(touched)
+    print "repeated_rows §"(repeated)
+    print "untouched_nonzero_rows §"(stray)
+    print "checksum §"(checksum)
+    print "abs_sum §"(abs_sum)
+}
+
++++ text stdout
+unit embedding-backward
+bytes_per_unit 190710784
+touched_rows 89
+repeated_rows 69
+untouched_nonzero_rows 0
+checksum 2352
+abs_sum 429359

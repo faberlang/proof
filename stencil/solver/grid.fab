@@ -1,0 +1,147 @@
++++ toml
+locale = "en"
+
++++ faber
+# Stencil ladder: the synthetic grid every solver rung runs on, built on the
+# host, and the summary every rung prints.
+#
+# The grid has the A2 run's shape (1227 x 1132 cells of 2000 m, a 78 x 72 geo
+# lattice every 16 cells) and the same mix the real run sees: ocean deepening to
+# the west, land rising to the east, scattered wet cells on land, and water
+# moving in both directions. Every input is an integer formula scaled by a power
+# of two, so it is exact in f32 and identical in the WebGPU twins
+# (the reference ladder) on every device.
+
+import from "norma:math"
+
+import from "./params"
+
+@ public
+const int WIDTH = 1227
+
+@ public
+const int HEIGHT = 1132
+
+@ public
+const int CELL = 2000
+
+@ public
+const int GEO_STEP = 16
+
+@ public
+const int GEO_WIDTH = 78
+
+@ public
+const int GEO_HEIGHT = 72
+
+# Simulated seconds on the clock when a rung starts: hour 18 of the crust flip,
+# so the frame rotates and the flip forces are not zero.
+@ public
+const float START_SECONDS = 64800.0
+
+@ public
+fn meta() → params.Meta {
+    return params.Meta { width = WIDTH, height = HEIGHT, cell = CELL, geo = params.GeoMeta { step = GEO_STEP, width = GEO_WIDTH, height = GEO_HEIGHT } }
+}
+
+# Cell kinds, one byte each, row-major: 1 (ocean) where the bed is below sea
+# level, else 0 (land). The bed formula is the one `fill_bed` evaluates.
+@ public
+fn kind_bytes() → list<b8> {
+    mut list<b8> bytes ← []
+
+    for exclusive HEIGHT let i {
+        for exclusive WIDTH let j {
+            let int units ← (j - 500) * 2 + (i * 13 + j * 7) % 32 - 32
+            let int kind ← units ≺ 0 ✓ 1 ✗ 0
+            bytes.append((kind ↦ u8 ⊥ 0) ↦ b8)
+        }
+    }
+
+    return bytes
+}
+
+# The raw lattice, four f32 per node (lat, lon, gamma, unused), in radians.
+@ public
+fn geo_raw() → list<f32> {
+    mut list<f32> data ← []
+
+    for exclusive GEO_HEIGHT let gy {
+        for exclusive GEO_WIDTH let gx {
+            data.append(((400 + gy) ↦ f32) * 0.0009765625)
+            data.append(((gx - 1400) ↦ f32) * 0.0009765625)
+            data.append((((gx * 7 + gy * 3) % 64 - 32) ↦ f32) * 0.000244140625)
+            data.append(0.0)
+        }
+    }
+
+    return data
+}
+
+# The A2 solver's vectorLattice (load.fab): 3 vec4 per node, (n, tan lat),
+# (ex, ex . east), (ey, ey . east), trig in f64 rounded to f32 once.
+@ public
+fn load_geo(list<f32> data, int nodes_count) → list<vector<f32, size 4>> {
+    mut list<vector<f32, size 4>> nodes ← []
+
+    for exclusive nodes_count let k {
+        let float lat ← data[4 * k] ↦ float
+        let float lon ← data[4 * k + 1] ↦ float
+        let float gamma ← data[4 * k + 2] ↦ float
+        let float cl ← math.cos(lat)
+        let float sl ← math.sin(lat)
+        let float co ← math.cos(lon)
+        let float so ← math.sin(lon)
+        let float cg ← math.cos(gamma)
+        let float sg ← math.sin(gamma)
+        let float ex_x ← cg * -so + sg * (-sl * co)
+        let float ex_y ← cg * co + sg * (-sl * so)
+        let float ex_z ← cg * 0.0 + sg * cl
+        let float ey_x ← sg * -so - cg * (-sl * co)
+        let float ey_y ← sg * co - cg * (-sl * so)
+        let float ey_z ← sg * 0.0 - cg * cl
+        nodes.append([cl * co ↦ f32, cl * so ↦ f32, sl ↦ f32, sl ÷ cl ↦ f32] ↦ vector<f32, size 4>)
+        nodes.append([ex_x ↦ f32, ex_y ↦ f32, ex_z ↦ f32, cg ↦ f32] ↦ vector<f32, size 4>)
+        nodes.append([ey_x ↦ f32, ey_y ↦ f32, ey_z ↦ f32, sg ↦ f32] ↦ vector<f32, size 4>)
+    }
+
+    return nodes
+}
+
+# `value` to four significant digits as `<mantissa>e<exponent>` (mantissa 1000
+# to 9999), or `0`. A device result differs from its twin by rounding; the mean
+# of a million cells keeps far more than four digits of agreement.
+@ public
+fn four_digits(float value) → string {
+    if value ≡ 0.0 then return "0"
+
+    let float lg ← math.ln(value) ÷ math.ln(10.0)
+    mut int e ← lg ↦ int via floor ⊥ 0
+    mut int mantissa ← value ÷ 10.0.power((e - 3) ↦ float) ↦ int via half_even ⊥ 0
+
+    if mantissa ≥ 10000 {
+        e ← e + 1
+        mantissa ← value ÷ 10.0.power((e - 3) ↦ float) ↦ int via half_even ⊥ 0
+    }
+
+    return (mantissa ↦ string) + "e" + (e ↦ string)
+}
+
+# The rung summary: the mean absolute value of each component over the grid.
+@ public
+fn summary(list<vector<f32, size 4>> cells) → list<string> {
+    mut float a ← 0.0
+    mut float b ← 0.0
+    mut float c ← 0.0
+    mut float d ← 0.0
+
+    for from cells let v {
+        a ← a + (v[0] ↦ float).abs()
+        b ← b + (v[1] ↦ float).abs()
+        c ← c + (v[2] ↦ float).abs()
+        d ← d + (v[3] ↦ float).abs()
+    }
+
+    let float n ← cells.length() ↦ float
+    return ["mean_abs " + four_digits(a ÷ n) + " " + four_digits(b ÷ n) + " " + four_digits(c ÷ n) + " " + four_digits(d ÷ n)]
+}

@@ -1,0 +1,62 @@
++++ toml
+locale = "en"
+category = "float"
+summary = "f64 arithmetic with the √ radical: a four-body gravity step loop over lists, folded to an integer energy checksum."
+work = "116,000 steps of 6 body pairs"
+
++++ faber
+main {
+    let int bodies ← 4
+    let f64 dt ← 0.002
+    let list<f64> mass ← [1000.0, 1.0, 2.0, 1.0]
+    mut list<f64> x ← [0.0, 10.0, 20.0, 35.0]
+    mut list<f64> y ← [0.0, 0.0, 0.0, 0.0]
+    mut list<f64> vx ← [0.0, 0.0, 0.0, 0.0]
+    mut list<f64> vy ← [0.0, 0.0, 0.0, 0.0]
+
+    for range 1 ‥ bodies let b {
+        vy[b] ← √ (1000.0 ÷ x[b])
+    }
+
+    for exclusive 116000 let step {
+        for exclusive bodies let i {
+            for range i + 1 ‥ bodies let j {
+                let f64 dx ← x[j] - x[i]
+                let f64 dy ← y[j] - y[i]
+                let f64 d2 ← dx * dx + dy * dy
+                let f64 dist ← √ d2
+                let f64 mag ← dt ÷ (d2 * dist)
+                vx[i] ← vx[i] + dx * mass[j] * mag
+                vy[i] ← vy[i] + dy * mass[j] * mag
+                vx[j] ← vx[j] - dx * mass[i] * mag
+                vy[j] ← vy[j] - dy * mass[i] * mag
+            }
+        }
+
+        for exclusive bodies let i {
+            x[i] ← x[i] + dt * vx[i]
+            y[i] ← y[i] + dt * vy[i]
+        }
+    }
+
+    mut f64 energy ← 0.0
+
+    for exclusive bodies let i {
+        energy ← energy + 0.5 * mass[i] * (vx[i] * vx[i] + vy[i] * vy[i])
+
+        for range i + 1 ‥ bodies let j {
+            let f64 dx ← x[j] - x[i]
+            let f64 dy ← y[j] - y[i]
+            energy ← energy - mass[i] * mass[j] ÷ √ (dx * dx + dy * dy)
+        }
+    }
+
+    let int scaled ← energy * 1000.0 ↦ int via floor
+    let int radius ← √ (x[3] * x[3] + y[3] * y[3]) * 1000.0 ↦ int via floor
+    print scaled
+    print radius
+}
+
++++ text stdout
+-114660
+27831

@@ -1,0 +1,101 @@
++++ toml
+locale = "en"
+category = "queue"
+summary = "Priority queue: a binary min-heap over a pre-sized list<int>, sift-up on insert and sift-down on extract."
+work = "4,096 heap inserts, then 1,500,000 extract-and-insert rounds over the 4,096-slot heap (34.2 M swap levels)"
+
++++ faber
+fn sift_up(mut list<int> heap, int start) → int {
+    mut int i ← start
+    mut int swaps ← 0
+
+    while i ≻ 0 {
+        let int parent ← (i - 1) / 2
+
+        if heap[parent] ≤ heap[i] then return swaps
+
+        let int moved ← heap[i]
+        heap[i] ← heap[parent]
+        heap[parent] ← moved
+        i ← parent
+        swaps ← swaps + 1
+    }
+
+    return swaps
+}
+
+fn sift_down(mut list<int> heap, int start, int heap_size) → int {
+    mut int i ← start
+    mut int swaps ← 0
+
+    while true {
+        let int left ← 2 * i + 1
+        let int right ← left + 1
+        mut int smallest ← i
+
+        if left ≺ heap_size {
+            if heap[left] ≺ heap[smallest] {
+                smallest ← left
+            }
+        }
+
+        if right ≺ heap_size {
+            if heap[right] ≺ heap[smallest] {
+                smallest ← right
+            }
+        }
+
+        if smallest ≡ i then return swaps
+
+        let int moved ← heap[i]
+        heap[i] ← heap[smallest]
+        heap[smallest] ← moved
+        i ← smallest
+        swaps ← swaps + 1
+    }
+}
+
+main {
+    let int capacity ← 4096
+    mut list<int> heap ← []
+
+    for exclusive capacity let slot {
+        heap.append(0)
+    }
+
+    mut int heap_size ← 0
+    mut int seed ← 42
+    mut int checksum ← 0
+    mut int swaps ← 0
+
+    for exclusive capacity let fill {
+        seed ← seed * 48271 % 2147483647
+        heap[heap_size] ← seed % 1000003
+        heap_size ← heap_size + 1
+        swaps ← swaps + sift_up(mut heap, heap_size - 1)
+    }
+
+    for exclusive 1500000 let round {
+        seed ← seed * 48271 % 2147483647
+        checksum ← (checksum * 31 + heap[0]) % 1000000007
+
+        heap_size ← heap_size - 1
+        heap[0] ← heap[heap_size]
+        swaps ← swaps + sift_down(mut heap, 0, heap_size)
+
+        heap[heap_size] ← seed % 1000003
+        heap_size ← heap_size + 1
+        swaps ← swaps + sift_up(mut heap, heap_size - 1)
+    }
+
+    print heap_size
+    print checksum
+    print swaps
+    print heap[0]
+}
+
++++ text stdout
+4096
+441757559
+34208692
+203672

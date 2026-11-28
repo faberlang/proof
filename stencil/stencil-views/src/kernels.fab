@@ -1,0 +1,32 @@
++++ toml
+locale = "en"
+
++++ faber
+# stencil-views: the rung's device kernels. See main.fab for what the rung measures.
+
+@ public
+kernel fill_state<size H, size W>(mut tensor<vector<f32, size 4>, [H, W]> state) relaxed → void {
+    for from state at [i, j] thread lane let old {
+        let f32 h ← ((i * 7 + j * 3) % 11 ↦ f32) * 0.125
+        let f32 hu ← ((i + 2 * j) % 5 ↦ f32) * 0.125 - 0.25
+        let f32 hv ← ((3 * i + j) % 7 ↦ f32) * 0.125 - 0.375
+        let f32 z ← ((5 * i + j) % 13 ↦ f32) * 0.25 - 1.5
+        state[[i, j]] ← [h, hu, hv, z] ↦ vector<f32, size 4>
+    }
+}
+
+@ public
+kernel stencil<size H, size W>(tensor<vector<f32, size 4>, [H, W]> src, mut tensor<vector<f32, size 4>, [H, W]> dst) relaxed → void {
+    let tensor<vector<f32, size 4>, [H, W]> w2 ← src.shift([0, -2]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> w1 ← src.shift([0, -1]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e2 ← src.shift([0, 2]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> n2 ← src.shift([-2, 0]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> n1 ← src.shift([-1, 0]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s1 ← src.shift([1, 0]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s2 ← src.shift([2, 0]).edge<clamp>()
+
+    for from src at [i, j] thread lane let c {
+        dst[[i, j]] ← c + w2[[i, j]] + w1[[i, j]] + e1[[i, j]] + e2[[i, j]] + n2[[i, j]] + n1[[i, j]] + s1[[i, j]] + s2[[i, j]]
+    }
+}

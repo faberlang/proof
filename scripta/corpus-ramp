@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Ramp a corpus throughput suite (inference, training) on a device.
+
+Each case is a program that does `n` units of work (GEMVs, tokens, training
+steps) and prints the same stdout for every `n`. Its first operand is `n`; any
+further operands are fixed for the whole ramp and come from the rest of the
+case's header `args` (or `--extra`, which replaces them, e.g. a context length): what one unit reads and
+computes, then a checksum. This script runs a case at n = 1, 2, 4, ... as one
+`faber run --device <d>` process each, times every process from
+outside, checks every run's stdout against the case's `+++ text stdout` oracle,
+and stops at the first run whose wall time passes the limit.
+
+The cost of one unit is the slope from the first run to the last,
+(wall(n_last) - wall(n_first)) / (n_last - n_first); the fixed setup (compile,
+JIT, weight fill) is what the line leaves at n = 0. The slope of the last
+doubling alone is reported beside it: when the two differ by more than 20% the
+line is not straight (thermal limits, memory pressure) and the row says so. A faster implementation simply reaches a larger
+`n` inside the same limit, so no case is ever resized.
+
+Reported per case: the last `n`, the setup, the unit cost, units per second, and
+when the case prints `bytes_per_unit` / `flops_per_unit`, the achieved GB/s and
+GFLOP/s (and percent of `--peak-gbps` / `--peak-gflops` when given). Non-ramp
+suite members (reject oracles with `diagnostics` and fixed cases with empty or
+missing `[case].args`) are skipped cleanly, and named device capability refusals
+(`PKG001:E_DEVICE_UNSUPPORTED*`, exit 69) are reported as `refused` rather than
+errors; interpreter-fallback refusals (`ENGINE001`/`ENGINE002`) remain errors.
+
+Usage:
+  scripta/corpus-ramp [--suite inference] [--case gemv-output-head]
+                      [--device metal] [--limit 5] [--start 1] [--repeat 1]
+                      [--extra "2048"] [--peak-gbps 546] [--peak-gflops <rate>]
+                      [--faber target/release/faber]
+                      [--json out.json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import tomllib
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RUN_TIMEOUT_SECS = 120
+MAX_DOUBLINGS = 40
+EX_UNAVAILABLE = 69
+DEVICE_REFUSAL_RE = re.compile(
+    r"^error\[(PKG001:E_DEVICE_UNSUPPORTED(?:_not_yet)?)\]", re.M
+)
+
+
+class DeviceRefused(RuntimeError):
+    """Named device capability refusal (`PKG001:E_DEVICE_UNSUPPORTED*`, exit 69)."""
+
+    def __init__(self, diagnostic: str, detail: str) -> None:
+        super().__init__(detail)
+        self.diagnostic = diagnostic
+        self.detail = detail
+
+
+def power_state() -> dict:
+    """The power source, battery charge and power mode now, from macOS `pmset`."""
+    if not shutil.which("pmset"):
+        return {"source": "unknown"}
+    batt = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+    settings = subprocess.run(["pmset", "-g"], capture_output=True, text=True).stdout
+    source = re.search(r"drawing from '([^']+)'", batt)
+    charge = re.search(r"(\d+)%", batt)
+    mode = re.search(r"^\s*powermode\s+(\d+)", settings, re.M)
+    return {
+        "source": source.group(1) if source else "unknown",
+        "battery_percent": int(charge.group(1)) if charge else None,
+        "powermode": int(mode.group(1)) if mode else None,
+    }
+
+
+def power_regime_changed(start: dict, end: dict) -> bool:
+    """Whether the power source or macOS power mode changed (ignoring battery charge drift)."""
+    return (start.get("source"), start.get("powermode")) != (
+        end.get("source"),
+        end.get("powermode"),
+    )
+
+
+def describe_power(state: dict) -> str:
+    parts = [state["source"]]
+    if state.get("battery_percent") is not None:
+        parts.append(f"battery {state['battery_percent']}%")
+    if state.get("powermode") is not None:
+        parts.append(f"powermode {state['powermode']}")
+    return ", ".join(parts)
+
+
+def case_header(path: Path) -> Path:
+    """The sectioned file holding a case's header and oracle: the case file itself, or a
+    package case's `src/main.fab`."""
+    return path / "src" / "main.fab" if path.is_dir() else path
+
+
+def case_path(suite: Path, name: str) -> Path:
+    """What `faber run` runs for a case: `<name>/main.fab`, or the package directory
+    `<name>/` when the case is a package (`faber.toml` beside a `src/main.fab`)."""
+    package = suite / name
+    return package if (package / "faber.toml").exists() else package / "main.fab"
+
+
+def case_header_toml(path: Path) -> dict:
+    """Parsed `+++ toml` header for a case, or `{}` when absent."""
+    text = case_header(path).read_text()
+    match = re.match(r"\+\+\+ toml\n(.*?)(?=^\+\+\+ |\Z)", text, re.S | re.M)
+    if not match:
+        return {}
+    return tomllib.loads(match.group(1))
+
+
+def case_skip_reason(path: Path) -> str | None:
+    """Return why a suite member is not a throughput ramp case, or `None` if it is."""
+    header = case_header_toml(path)
+    if header.get("diagnostics"):
+        return "reject oracle (diagnostics)"
+    args = header.get("case", {}).get("args")
+    if not args:
+        return "non-ramp case (no [case].args)"
+    return None
+
+
+def case_oracle(path: Path) -> str:
+    """The case's `+++ text stdout` section, exactly as the corpus runner reads it."""
+    text = case_header(path).read_text()
+    match = re.search(r"^\+\+\+ text stdout\n(.*?)(?=^\+\+\+ |\Z)", text, re.S | re.M)
+    if not match:
+        raise RuntimeError(f"{path}: no `+++ text stdout` oracle")
+    return match.group(1)
+
+
+def case_fixed_args(path: Path) -> list[str]:
+    """The case's header `args` after the first, which is `n`."""
+    args = case_header_toml(path).get("case", {}).get("args", [])
+    return [str(a) for a in args[1:]]
+
+
+def classify_device_refusal(returncode: int, stderr: str) -> DeviceRefused | None:
+    """Recognize named device capability refusals (`PKG001:E_DEVICE_UNSUPPORTED*`, exit 69).
+
+    Interpreter-fallback refusals (`ENGINE001`/`ENGINE002`) remain errors because
+    throughput rungs must never land on the interpreter.
+    """
+    if returncode != EX_UNAVAILABLE:
+        return None
+    match = DEVICE_REFUSAL_RE.search(stderr)
+    if not match:
+        return None
+    diagnostic = match.group(1)
+    msg_match = re.search(r"^message:\s*(.+)$", stderr, re.M)
+    detail = msg_match.group(1).strip() if msg_match else stderr.strip()[-400:]
+    return DeviceRefused(diagnostic, f"{diagnostic}: {detail}")
+
+
+def run_once(faber: Path, device: str, case: Path, n: int, fixed: list[str]) -> tuple[float, str]:
+    argv = [str(faber), "run", "--device", device, str(case), "--", str(n), *fixed]
+    started = time.perf_counter()
+    done = subprocess.run(
+        argv, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, timeout=RUN_TIMEOUT_SECS,
+    )
+    elapsed = time.perf_counter() - started
+    if done.returncode != 0:
+        refusal = classify_device_refusal(done.returncode, done.stderr)
+        if refusal is not None:
+            raise refusal
+        raise RuntimeError(f"n={n}: exit {done.returncode}: {done.stderr.strip()[-400:]}")
+    return elapsed, done.stdout
+
+
+def timed(faber: Path, device: str, case: Path, n: int, fixed: list[str], oracle: str, repeat: int) -> float:
+    """Median wall seconds of `repeat` runs at `n`; every run must print the oracle."""
+    samples = []
+    for _ in range(repeat):
+        elapsed, stdout = run_once(faber, device, case, n, fixed)
+        if stdout.strip() != oracle.strip():
+            raise RuntimeError(f"n={n}: stdout differs from the oracle:\n{stdout}")
+        samples.append(elapsed)
+    return statistics.median(samples)
+
+
+def per_unit_facts(oracle: str) -> dict:
+    facts = {}
+    for key in ("unit", "bytes_per_unit", "flops_per_unit"):
+        match = re.search(rf"^{key} (\S+)$", oracle, re.M)
+        if match:
+            facts[key] = match.group(1) if key == "unit" else int(match.group(1))
+    return facts
+
+
+def ramp(faber: Path, device: str, case: Path, fixed: list[str], limit: float, start: int, repeat: int) -> dict:
+    oracle = case_oracle(case)
+    points = []
+    n = start
+    for _ in range(MAX_DOUBLINGS):
+        wall = timed(faber, device, case, n, fixed, oracle, repeat)
+        points.append({"n": n, "wall_s": round(wall, 4)})
+        print(f"  n={n:<8d} wall {wall * 1000:9.1f} ms", flush=True)
+        if wall > limit and len(points) >= 2:
+            break
+        n *= 2
+    else:
+        raise RuntimeError(f"no run passed {limit} s after {MAX_DOUBLINGS} doublings")
+    first_n, first_w = points[0]["n"], points[0]["wall_s"]
+    (n0, w0), (n1, w1) = ((p["n"], p["wall_s"]) for p in points[-2:])
+    # The unit cost is the average over the whole ramp: the first run is almost
+    # all setup, so (last - first) / (n_last - n_first) is the work alone. The
+    # marginal cost of the last doubling shows whether the line stays straight
+    # under sustained load (thermal limits, memory pressure).
+    unit_s = (w1 - first_w) / (n1 - first_n)
+    marginal_s = (w1 - w0) / (n1 - n0)
+    result = {
+        "points": points,
+        "last_n": n1,
+        "unit_ms": round(unit_s * 1000, 4),
+        "marginal_unit_ms": round(marginal_s * 1000, 4),
+        "units_per_s": round(1 / unit_s, 2) if unit_s > 0 else None,
+        "setup_s": round(first_w - unit_s * first_n, 3),
+        "straight": unit_s > 0 and abs(marginal_s - unit_s) <= 0.2 * unit_s,
+    }
+    facts = per_unit_facts(oracle)
+    result.update(facts)
+    if unit_s > 0 and "bytes_per_unit" in facts:
+        result["gb_per_s"] = round(facts["bytes_per_unit"] / unit_s / 1e9, 1)
+    if unit_s > 0 and "flops_per_unit" in facts:
+        result["gflop_per_s"] = round(facts["flops_per_unit"] / unit_s / 1e9, 1)
+    return result
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--suite", type=Path, default=ROOT / "inference")
+    parser.add_argument("--case", action="append", default=[], help="case directory name (repeatable)")
+    parser.add_argument("--device", default="metal")
+    parser.add_argument("--limit", type=float, default=5.0, help="stop after a run passes this many seconds")
+    parser.add_argument("--start", type=int, default=1, help="first n of the ramp")
+    parser.add_argument("--repeat", type=int, default=1, help="runs per n; the median is used")
+    parser.add_argument("--extra", help="operands after n, replacing the case header's (e.g. \"2048\")")
+    parser.add_argument("--peak-gbps", type=float, help="device bandwidth to report percent of")
+    parser.add_argument("--peak-gflops", type=float, help="device compute rate to report percent of")
+    parser.add_argument("--faber", type=Path, default=Path(os.environ["FABER_BIN"]) if os.environ.get("FABER_BIN") else Path(shutil.which("faber") or "faber"))
+    parser.add_argument("--json", type=Path, help="write every point and result here")
+    args = parser.parse_args()
+
+    suite = args.suite if args.suite.is_absolute() else (Path.cwd() / args.suite)
+    if not args.faber.exists():
+        raise SystemExit(f"corpus-ramp: no faber at {args.faber}; pass --faber <path> or set FABER_BIN")
+    names = args.case or sorted(
+        {p.parent.name for p in suite.glob("*/main.fab")} | {p.parent.name for p in suite.glob("*/faber.toml")}
+    )
+    if not names:
+        raise SystemExit(f"corpus-ramp: no cases under {suite}")
+
+    power_start = power_state()
+    print(f"power at start: {describe_power(power_start)}")
+    results = {}
+    for name in names:
+        case = case_path(suite, name)
+        skip_reason = case_skip_reason(case)
+        if skip_reason is not None:
+            results[name] = {"status": "skipped", "reason": skip_reason}
+            print(f"{name}: skipped ({skip_reason})", flush=True)
+            continue
+        fixed = shlex.split(args.extra) if args.extra is not None else case_fixed_args(case)
+        label = " ".join([name, *fixed])
+        print(f"{label} on {args.device}:", flush=True)
+        try:
+            results[label] = {"status": "pass", "fixed_args": fixed,
+                              **ramp(args.faber, args.device, case, fixed, args.limit, args.start, args.repeat)}
+        except DeviceRefused as refusal:
+            results[label] = {
+                "status": "refused",
+                "fixed_args": fixed,
+                "diagnostic": refusal.diagnostic,
+                "reason": refusal.detail,
+            }
+            print(f"  refused: {refusal.detail}")
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            results[label] = {"status": "error", "fixed_args": fixed, "reason": str(error)}
+            print(f"  error: {error}")
+    power_end = power_state()
+    print(f"power at end: {describe_power(power_end)}")
+    if power_regime_changed(power_start, power_end):
+        print("warning: the power state changed during the run; compare with care")
+
+    print()
+    print(f"{'case':<28} {'last n':>8} {'setup s':>8} {'unit ms':>9} {'last ms':>9} {'units/s':>10} {'GB/s':>7} {'GFLOP/s':>8}")
+    for name, row in results.items():
+        status = row["status"]
+        if status == "skipped":
+            print(f"{name:<28} skipped ({row['reason']})")
+            continue
+        if status == "refused":
+            print(f"{name:<28} refused ({row['diagnostic']})")
+            continue
+        if status != "pass":
+            print(f"{name:<28} error")
+            continue
+        gbps = row.get("gb_per_s")
+        line = (
+            f"{name:<28} {row['last_n']:>8} {row['setup_s']:>8.3f} {row['unit_ms']:>9.4f} "
+            f"{row['marginal_unit_ms']:>9.4f} "
+            f"{row['units_per_s'] or 0:>10.1f} {gbps if gbps is not None else '-':>7} "
+            f"{row.get('gflop_per_s', '-'):>8}"
+        )
+        if gbps is not None and args.peak_gbps:
+            line += f"  {100 * gbps / args.peak_gbps:.0f}% of {args.peak_gbps:g} GB/s"
+        gflops = row.get("gflop_per_s")
+        if gflops is not None and args.peak_gflops:
+            line += f"  {100 * gflops / args.peak_gflops:.0f}% of {args.peak_gflops:g} GFLOP/s"
+        if not row["straight"]:
+            line += "  NOT STRAIGHT: the last doubling cost differs from the ramp average by over 20%"
+        print(line)
+
+    passed = sum(r["status"] == "pass" for r in results.values())
+    refused = sum(r["status"] == "refused" for r in results.values())
+    skipped = sum(r["status"] == "skipped" for r in results.values())
+    errors = sum(r["status"] == "error" for r in results.values())
+    print(f"\nsummary: {passed} passed, {refused} refused, {skipped} skipped, {errors} errors")
+
+    if args.json:
+        args.json.write_text(json.dumps({
+            "suite": str(suite.relative_to(ROOT)) if suite.is_relative_to(ROOT) else str(suite),
+            "device": args.device,
+            "limit_s": args.limit,
+            "repeat": args.repeat,
+            "faber": str(args.faber),
+            "power_start": power_start,
+            "power_end": power_end,
+            "cases": results,
+        }, indent=2) + "\n")
+    return 0 if errors == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

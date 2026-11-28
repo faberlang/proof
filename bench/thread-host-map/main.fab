@@ -1,0 +1,46 @@
++++ toml
+locale = "en"
+category = "thread"
+summary = "Host for-thread loop: every lane runs an independent hash chain over its own seed and stores one result, folded by an order-free sum."
+work = "512 lanes of 27,000 chain steps (13.8 M steps)"
+
++++ faber
+main {
+    mut list<int> seeds ← []
+    mut list<int> hashes ← []
+    mut int seed ← 1
+
+    for exclusive 512 let i {
+        seed ← seed * 48271 % 2147483647
+        seeds.append(seed)
+        hashes.append(0)
+    }
+
+    for from seeds at [i] thread lane let start {
+        mut int h ← start
+
+        for exclusive 27000 let step {
+            h ← h * 48271 % 2147483647
+        }
+
+        hashes[i] ← h
+    }
+
+    mut int total ← 0
+    mut int top ← 0
+
+    for from hashes let h {
+        total ← total + h
+
+        if h ≻ top {
+            top ← h
+        }
+    }
+
+    print total
+    print top
+}
+
++++ text stdout
+563632894576
+2139388771

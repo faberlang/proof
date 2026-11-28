@@ -1,0 +1,44 @@
++++ toml
+locale = "en"
+category = "lanes"
+summary = "Compute-bound lane kernel: 4,096 independent lanes each settle x ← x * 0.5 + start over 20,000 f64 steps, launched twice; the CPU device splits lanes across workers."
+work = "2 launches of 4,096 lanes x 20,000 steps (164 M multiply-adds)"
+
++++ faber
+@ public
+kernel settle(tensor<f64, [4096]> seeds, mut tensor<f64, [4096]> out) → void {
+    for from seeds at [i] thread lane let start {
+        mut f64 x ← 0.0
+
+        for exclusive 20000 let step {
+            x ← x * 0.5 + start
+        }
+
+        out[[i]] ← x
+    }
+}
+
+main {
+    mut tensor<f64, [4096]> seeds ← tensor<f64, [4096]> {}
+    mut tensor<f64, [4096]> out ← tensor<f64, [4096]> {}
+
+    for exclusive 4096 let i {
+        seeds[[i]] ← i ↦ f64
+    }
+
+    for exclusive 2 let round {
+        settle(seeds, mut out)
+    }
+
+    mut int total ← 0
+
+    for exclusive 4096 let i {
+        let int value ← out[[i]] ↦ int via floor
+        total ← total + value
+    }
+
+    print total
+}
+
++++ text stdout
+16773120

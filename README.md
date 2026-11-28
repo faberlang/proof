@@ -8,21 +8,35 @@
 
 Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com/faberlang/releases/releases/latest) (documentation at [faberlang.dev](https://faberlang.dev)), and ensure `faber` is on your `PATH` (or set `FABER_BIN=/path/to/faber`).
 
-## Running Smoke Checks
+## Suite Layout
+
+- `simulations/` — 10 end-to-end physical and numerical simulations with compact reference oracles
+- `inference/` — SmolLM2-360M inference throughput rungs and Python `f64` references
+- `bench/` — Cross-target fixed-work benchmarks (`faber perf bench`)
+- `training/` — Autograd and training throughput rungs
+- `stencil/` — Finite-volume shallow-water stencil throughput rungs
+
+## Running Suites & Drivers
 
 ```bash
+# Smoke check across the Phase 1 suites
 ./scripta/check-smoke --device cpu
 ./scripta/check-smoke --device metal
+
+# Run individual corpus suites
+faber corpus bench --target clif-jit --device cpu
+faber corpus simulations --target clif-jit --device cpu
+faber corpus inference --target clif-jit --device metal
+faber corpus training --target clif-jit --device metal
+
+# Cross-target fixed-work timing
+faber perf bench
+
+# Throughput ramp & MLX ceiling comparison (macOS with MLX)
+./scripta/corpus-ramp --suite inference --device metal
+./scripta/corpus-ramp --suite training --device metal --json /tmp/training-ramp.json
+./scripta/training-ceiling --compare /tmp/training-ramp.json
 ```
-
-## Planned Suite Layout
-
-- `simulations/` — End-to-end physical and numerical simulations
-- `inference/` — SmolLM2 inference throughput rungs and Python `f64` references
-- `bench/` — Cross-target fixed-work benchmarks
-- `training/` — Autograd and training workloads
-- `stencil/` — Stencil compute benchmarks
-- `bench-gpu/` — GPU benchmarks and external baselines
 
 ## License
 

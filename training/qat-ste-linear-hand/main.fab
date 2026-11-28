@@ -1,0 +1,316 @@
++++ toml
+locale = "en"
+category = "qat"
+summary = "Quantization-Aware Training (QAT) linear backward with group-16 symmetric 4-bit clipped Straight-Through Estimator (STE) over a [960, 2560] F32 master weight, hand-written with zero redundant forward GEMM replay."
+work = "N QAT/STE linear backwards of [256, 960] x [960, 2560] (G = 16, int4 symmetric, clipped STE); 2.519 GFLOP GEMM+STE work per unit"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: QAT / Straight-Through Estimator (STE) linear backward, hand-written.
+#
+#   faber run --device metal training/qat-ste-linear-hand/main.fab -- <n>
+#
+# Forcing models: Inkling NVFP4/MXFP8 QAT and Flint 4-bit lm_head healing.
+# Twin: qat-ste-linear-ad, same shapes, inputs, oracle, and stdout.
+#
+# Quantization-Aware Training (QAT) over an F32 master weight W_master [960, 2560]
+# grouped into contiguous 16-element micro-blocks along N (160 groups per row,
+# 153,600 groups total, matching NVFP4 block granularity) with symmetric 4-bit
+# integer levels q in [-7, +7] and clipped-absmax scaling (clip = 0.875):
+#
+#   amax_g  = max_{j in 0..16} |W_master[k, 16*g + j]|
+#   limit_g = 0.875 * amax_g
+#   s_g     = limit_g / 7.0 = 0.125 * amax_g        (exact dyadic power-of-two)
+#   q       = clamp(round_half_even(W_master / s_g), -7, 7)
+#   W_q     = q * s_g
+#   Y       = X · W_q
+#
+# Hand-written Clipped Straight-Through Estimator (STE) backward:
+#   1. `group_scales`  : per-group absmax scale s_g [960, 160] (1 lane/group)
+#   2. `quant_apply`   : W_q [960, 2560] and clip mask [960, 2560] (1 lane/weight)
+#   3. `grad_x`        : dX = dY · W_qᵀ        (1,258,291,200 FLOP)
+#   4. `grad_w`        : dW_q = Xᵀ · dY        (1,258,291,200 FLOP)
+#   5. `apply_ste_mask`: dW_master = dW_q ⊙ mask   (2,457,600 FLOP)
+#
+# Comparison vs `qat-ste-linear-ad`:
+#   - `-hand` writes the entire QAT/STE step explicitly (`group_scales`,
+#     `quant_apply`, right-transposed `grad_x`, `grad_w`, `apply_ste_mask`).
+#   - `-ad` must keep quantization and STE masking outside AIR (no `abs`,
+#     `max`, `round`, `clamp`, `detach`, or custom-VJP in `@ radix backward`),
+#     calling `@ radix backward` only on bare `X · W_q`.
+#   - Compare runtime launch counts and device time between twins via
+#     `faber run --device metal --stats <file> -- <n>`.
+#
+# Floor: compute. Useful backward work: 2,519,040,000 FLOP (two [256, 960, 2560]
+# GEMMs + STE mask, plus ~17.2 M ops for group quantization). Compulsory bytes:
+# read W_master (9.83 MB), X (0.98 MB), dY (2.62 MB); write dX (0.98 MB),
+# dW_master (9.83 MB) = 24,248,320 bytes.
+#
+# Oracle: W_master is chosen so every element's scaled value |w / s| stays
+# >= 0.011 away from any half-integer tie and |w| stays >= 0.011 away from the
+# clip threshold (zero f32/f64 rounding flips across all 2,457,600 weights;
+# exactly 353,948 weights = 14.40% are clipped). Every dX entry is an exact
+# multiple of 1/2048 and every dW_master entry an exact multiple of 1/64. The
+# host recomputes scales, W_q, mask, and sampled rows of dX and dW_master in
+# f64 and verifies 0 outside tolerance alongside full-tensor checksums.
+
+@ public
+kernel fill_x(mut tensor<f32, [256, 960]> x) → void {
+    for from x at [t, k] thread lane let old {
+        x[[t, k]] ← (((t * 3 + k * 5 + 1) % 13 ↦ f32) - 6.0) * 0.125
+    }
+}
+
+@ public
+kernel fill_w_master(mut tensor<f32, [960, 2560]> w) → void {
+    for from w at [k, n] thread lane let old {
+        w[[k, n]] ← (((k * 7 + n * 5 + 3) % 23 ↦ f32) - 11.0) * 0.125 + 0.03125
+    }
+}
+
+@ public
+kernel fill_dy(mut tensor<f32, [256, 2560]> dy) → void {
+    for from dy at [t, n] thread lane let old {
+        dy[[t, n]] ← (((t * 5 + n * 3 + 4) % 7 ↦ f32) - 3.0) * 0.125
+    }
+}
+
+@ public
+kernel group_scales(tensor<f32, [960, 2560]> w, mut tensor<f32, [960, 160]> scales) → void {
+    for from scales at [k, g] thread lane let old {
+        let f32 m0 ← w[[k, g * 16 + 0]].abs().maximum(w[[k, g * 16 + 1]].abs()).maximum(w[[k, g * 16 + 2]].abs()).maximum(w[[k, g * 16 + 3]].abs())
+        let f32 m1 ← w[[k, g * 16 + 4]].abs().maximum(w[[k, g * 16 + 5]].abs()).maximum(w[[k, g * 16 + 6]].abs()).maximum(w[[k, g * 16 + 7]].abs())
+        let f32 m2 ← w[[k, g * 16 + 8]].abs().maximum(w[[k, g * 16 + 9]].abs()).maximum(w[[k, g * 16 + 10]].abs()).maximum(w[[k, g * 16 + 11]].abs())
+        let f32 m3 ← w[[k, g * 16 + 12]].abs().maximum(w[[k, g * 16 + 13]].abs()).maximum(w[[k, g * 16 + 14]].abs()).maximum(w[[k, g * 16 + 15]].abs())
+        let f32 amax ← m0.maximum(m1).maximum(m2.maximum(m3))
+        scales[[k, g]] ← amax * 0.125
+    }
+}
+
+@ public
+kernel quant_apply(tensor<f32, [960, 2560]> w, tensor<f32, [960, 160]> scales, mut tensor<f32, [960, 2560]> w_q, mut tensor<f32, [960, 2560]> mask) → void {
+    for from w at [k, n] thread lane let v {
+        let f32 s ← scales[[k, n / 16]]
+
+        if s ≻ 0.0 {
+            let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0).minimum(7.0)
+            w_q[[k, n]] ← q * s
+
+            if v.abs() ≤ s * 7.0 {
+                mask[[k, n]] ← 1.0
+            }
+            else {
+                mask[[k, n]] ← 0.0
+            }
+        }
+        else {
+            w_q[[k, n]] ← 0.0
+            mask[[k, n]] ← 1.0
+        }
+    }
+}
+
+@ public
+kernel grad_x(tensor<f32, [256, 2560]> dy, tensor<f32, [960, 2560]> w_q, mut tensor<f32, [256, 960]> dx) → void {
+    let _ wt ← w_q.transpose()
+    dx ⇇ dy · wt
+}
+
+@ public
+kernel grad_w(tensor<f32, [256, 960]> x, tensor<f32, [256, 2560]> dy, mut tensor<f32, [960, 2560]> dw_q) → void {
+    let _ xt ← x.transpose()
+    dw_q ⇇ xt · dy
+}
+
+@ public
+kernel apply_ste_mask(tensor<f32, [960, 2560]> dw_q, tensor<f32, [960, 2560]> mask, mut tensor<f32, [960, 2560]> dw_master) → void {
+    for from dw_q at [k, n] thread lane let v {
+        dw_master[[k, n]] ← v * mask[[k, n]]
+    }
+}
+
+fn x_f64(int t, int k) → f64 {
+    return (((t * 3 + k * 5 + 1) % 13 ↦ f64) - 6.0) * 0.125
+}
+
+fn wm_f64(int k, int n) → f64 {
+    return (((k * 7 + n * 5 + 3) % 23 ↦ f64) - 11.0) * 0.125 + 0.03125
+}
+
+fn dy_f64(int t, int n) → f64 {
+    return (((t * 5 + n * 3 + 4) % 7 ↦ f64) - 3.0) * 0.125
+}
+
+@ public
+fn quant_level_f64(f64 v, f64 s) → f64 {
+    if s ≤ 0.0 then return 0.0
+
+    let f64 q ← (⌊v / s⌉ ↦ f64).maximum(-7.0).minimum(7.0)
+    return q * s
+}
+
+@ public
+fn outside(f64 got, f64 want) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ 0.000001 + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+fn weigh<size R, size C>(tensor<f32, [R, C]> m, f32 mult) → int {
+    let list<f32> values ← m ↦ list<f32>
+    mut int total ← 0
+    mut int at ← 0
+
+    for from values let v {
+        total ← total + (v * mult ↦ int via floor ⊥ 0) * (at % 89 + 1)
+        at ← at + 1
+    }
+
+    return total
+}
+
+@ cli { name = "qat-ste-linear-hand" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [256, 960]> x ← empty
+    mut tensor<f32, [960, 2560]> w_master ← empty
+    mut tensor<f32, [256, 2560]> dy ← empty
+    fill_x(mut x)
+    fill_w_master(mut w_master)
+    fill_dy(mut dy)
+    mut tensor<f32, [960, 160]> scales ← empty
+    mut tensor<f32, [960, 2560]> w_q ← empty
+    mut tensor<f32, [960, 2560]> mask ← empty
+    mut tensor<f32, [256, 960]> dx ← empty
+    mut tensor<f32, [960, 2560]> dw_q ← empty
+    mut tensor<f32, [960, 2560]> dw_master ← empty
+
+    for exclusive n let step {
+        group_scales(w_master, mut scales)
+        quant_apply(w_master, scales, mut w_q, mut mask)
+        grad_x(dy, w_q, mut dx)
+        grad_w(x, dy, mut dw_q)
+        apply_ste_mask(dw_q, mask, mut dw_master)
+    }
+
+    # Host f64 oracle: recompute all 153,600 group scales, W_q, and clip mask,
+    # count clipped weights, and check 8 rows of dX and 8 rows of dW_master.
+    let list<f32> mask_vals ← mask.flatten()
+    let list<f32> dx_vals ← dx.flatten()
+    let list<f32> dw_vals ← dw_master.flatten()
+    mut int clipped ← 0
+
+    for from mask_vals let mv {
+        if mv ≺ 0.5 {
+            clipped ← clipped + 1
+        }
+    }
+
+    mut list<f64> wq_ref ← []
+    mut list<f64> mask_ref ← []
+
+    for exclusive 960 let k {
+        for exclusive 160 let g {
+            mut f64 amax ← 0.0
+
+            for exclusive 16 let j {
+                let f64 av ← wm_f64(k, g * 16 + j).abs()
+
+                if av ≻ amax {
+                    amax ← av
+                }
+            }
+
+            let f64 s ← amax * 0.125
+            let f64 limit ← s * 7.0
+
+            for exclusive 16 let j {
+                let f64 v ← wm_f64(k, g * 16 + j)
+                wq_ref.append(quant_level_f64(v, s))
+
+                if v.abs() ≤ limit {
+                    mask_ref.append(1.0)
+                }
+                else {
+                    mask_ref.append(0.0)
+                }
+            }
+        }
+    }
+
+    mut int bad_dx ← 0
+
+    for exclusive 8 let sample {
+        let int t ← sample * 32
+
+        for exclusive 960 let k {
+            mut f64 want ← 0.0
+            let int w_row ← k * 2560
+
+            for exclusive 2560 let col {
+                want ← want + dy_f64(t, col) * wq_ref[w_row + col]
+            }
+
+            bad_dx ← bad_dx + outside(dx_vals[t * 960 + k] ↦ f64, want)
+        }
+    }
+
+    mut int bad_dw ← 0
+
+    for exclusive 8 let sample {
+        let int k ← sample * 120
+        let int w_row ← k * 2560
+
+        for exclusive 2560 let col {
+            mut f64 want ← 0.0
+
+            if mask_ref[w_row + col] ≻ 0.5 {
+                for exclusive 256 let t {
+                    want ← want + x_f64(t, k) * dy_f64(t, col)
+                }
+            }
+
+            bad_dw ← bad_dw + outside(dw_vals[w_row + col] ↦ f64, want)
+        }
+    }
+
+    print "unit qat-ste-linear"
+    print "flops_per_unit 2519040000"
+    print "bytes_per_unit 24248320"
+    print "clipped_weights §"(clipped)
+    print "dx_checksum §"(weigh(dx, 2048.0))
+    print "dw_master_checksum §"(weigh(dw_master, 64.0))
+    print "dx_sample_outside_tolerance §"(bad_dx)
+    print "dw_sample_outside_tolerance §"(bad_dw)
+}
+
++++ faber test
+test "symmetric 4-bit quantization clamps and rounds to even" {
+    assert quant_level_f64(0.0, 0.25) ≡ 0.0
+    assert quant_level_f64(0.625, 0.25) ≡ 0.5
+    assert quant_level_f64(2.5, 0.25) ≡ 1.75
+    assert quant_level_f64(-2.5, 0.25) ≡ -1.75
+    assert outside(nan, 0.0) ≡ 1
+    assert outside(∞, 1.0) ≡ 1
+    assert outside(1.0, 1.0) ≡ 0
+}
+
++++ text stdout
+unit qat-ste-linear
+flops_per_unit 2519040000
+bytes_per_unit 24248320
+clipped_weights 353948
+dx_checksum 2928173
+dw_master_checksum -117285
+dx_sample_outside_tolerance 0
+dw_sample_outside_tolerance 0

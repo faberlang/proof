@@ -1,0 +1,1135 @@
++++ toml
+locale = "en"
+category = "training"
+summary = "3-pass shared-weight looped Inkling-2-Mini core with depthwise AttnRes and cross-pass tanh forget/gain controller, using explicit hand-written BPTT-in-depth backward kernels accumulating dW = dW_pass2 + dW_pass1 + dW_pass0 across all 3 passes, verified against host f64 BPTT and central finite differences."
+work = "N 3-pass looped-block forward + hand BPTT backward units over [16, 32] tokens with shared [32, 64]/[64, 32] MLP, [32, 32] controllers, [32] RMSNorm, and [32, 3] AttnRes queries (1.85 MFLOP per unit)"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: 3-pass shared-weight looped middle core + depthwise AttnRes backward, written by hand.
+#
+#   faber run --device metal training/looped-layer-backward-hand/main.fab -- <n>
+#
+# Twin of looped-layer-backward-ad over the exact same Inkling-2-Mini 3-pass looped core
+# (`PhysicalLayer != Visit`) + depthwise AttnRes architecture:
+#   T = 16 tokens, D = 32 hidden width, H = 64 MLP width, 3 visits sharing ONE weight set:
+#     gamma    : [32]      shared RMSNorm scale (eps = 1e-5; 12 accumulations across 3 passes)
+#     q_res    : [32, 3]   shared depthwise AttnRes query vectors (9 accumulations)
+#     w_forget : [32, 32]  shared cross-pass tanh forget controller weight (3 accumulations)
+#     w_gain   : [32, 32]  shared cross-pass tanh gain controller weight (3 accumulations)
+#     w1       : [32, 64]  shared MLP up projection (3 accumulations)
+#     w2       : [64, 32]  shared MLP down projection (3 accumulations)
+#
+# Hand-written BPTT-in-depth advantages over -ad:
+#   1. Native device `v.tanh()` in both forward (`ctrl_blend_fwd_lane`) and backward
+#      (`ctrl_blend_bwd_lane`), avoiding -ad's `(exp(z) - exp(-z)) ⊘ (exp(z) + exp(-z))`
+#      workaround for AIR's missing `"tanh"` intrinsic.
+#   2. Fused depthwise AttnRes forward (`attnres_fwd_lane`: score + 3-way softmax + weighted sum
+#      in 1 launch) and fused AttnRes backward (`attnres_bwd_lane` + `attnres_dq_lane`), with
+#      zero mask/broadcast selector matrices (`m0/m1/m2`, `p0/p1/p2`).
+#   3. Reuses forward saved activations (`inv_rms`, `alpha`, `z1`, `fz`, `gz`) directly in
+#      backward without recomputing forward passes (avoiding `radix#2641` recomputation).
+#   4. Fused residual + RMSNorm backward and explicit `dW = dW_pass2 + dW_pass1 + dW_pass0`
+#      accumulation into one shared physical gradient bundle.
+#
+# Work accounting per unit (identical to looped-layer-backward-ad):
+#   Semantic matmul FLOPs (forward + backward across 3 passes) = 1,852,416
+#
+# Out-of-place contract & oracle: identical to looped-layer-backward-ad; stdout is identical
+# for n = 1 and n = 2, and all 8 gradient tensors match host f64 BPTT (itself verified against
+# central finite differences in `+++ faber test`).
+
+class SharedWeights {
+    let tensor<f32, [32]> gamma
+    let tensor<f32, [32, 3]> q_res
+    let tensor<f32, [32, 32]> w_forget
+    let tensor<f32, [32, 32]> w_gain
+    let tensor<f32, [32, 64]> w1
+    let tensor<f32, [64, 32]> w2
+}
+
+class SharedGrads {
+    mut tensor<f32, [32]> d_gamma
+    mut tensor<f32, [32, 3]> d_q_res
+    mut tensor<f32, [32, 32]> d_w_forget
+    mut tensor<f32, [32, 32]> d_w_gain
+    mut tensor<f32, [32, 64]> d_w1
+    mut tensor<f32, [64, 32]> d_w2
+}
+
+class PassCache {
+    mut tensor<f32, [16, 32]> rn0
+    mut tensor<f32, [16, 32]> rn1
+    mut tensor<f32, [16, 32]> rn2
+    mut tensor<f32, [16]> inv_r0
+    mut tensor<f32, [16]> inv_r1
+    mut tensor<f32, [16]> inv_r2
+    mut tensor<f32, [16, 3]> alpha
+    mut tensor<f32, [16, 32]> cur
+    mut tensor<f32, [16, 32]> fz
+    mut tensor<f32, [16, 32]> gz
+    mut tensor<f32, [16, 32]> state
+    mut tensor<f32, [16]> inv_rs
+    mut tensor<f32, [16, 32]> nh
+    mut tensor<f32, [16, 64]> z1
+    mut tensor<f32, [16, 64]> h
+    mut tensor<f32, [16, 32]> out
+}
+
+class BwdScratch {
+    mut tensor<f32, [32, 64]> w2_t
+    mut tensor<f32, [64, 16]> h_t
+    mut tensor<f32, [16, 64]> dh
+    mut tensor<f32, [16, 64]> dz1
+    mut tensor<f32, [64, 32]> dw2_p
+    mut tensor<f32, [64, 32]> w1_t
+    mut tensor<f32, [32, 16]> nh_t
+    mut tensor<f32, [16, 32]> dnh
+    mut tensor<f32, [32, 64]> dw1_p
+    mut tensor<f32, [16, 32]> d_state
+    mut tensor<f32, [16, 32]> d_cur
+    mut tensor<f32, [16, 32]> d_fz
+    mut tensor<f32, [16, 32]> d_gz
+    mut tensor<f32, [32, 32]> wf_t
+    mut tensor<f32, [32, 32]> wg_t
+    mut tensor<f32, [32, 16]> cur_t
+    mut tensor<f32, [32, 16]> msg_t
+    mut tensor<f32, [16, 32]> d_cur_wf
+    mut tensor<f32, [16, 32]> d_msg_wg
+    mut tensor<f32, [32, 32]> dwf_p
+    mut tensor<f32, [32, 32]> dwg_p
+    mut tensor<f32, [16, 3]> ds
+    mut tensor<f32, [16, 32]> d_rn0
+    mut tensor<f32, [16, 32]> d_rn1
+    mut tensor<f32, [16, 32]> d_rn2
+}
+
+# --- Initialization kernels ---
+
+@ public
+kernel fill_inputs(mut tensor<f32, [16, 32]> prelude, mut tensor<f32, [16, 32]> b0, mut tensor<f32, [16, 32]> dy) → void {
+    for from prelude at [t, d] thread lane {
+        prelude[[t, d]] ← (((t * 7 + d * 3 + 1) % 11 - 5) ↦ f32) * 0.125
+        b0[[t, d]] ← (((t * 5 + d * 11 + 2) % 9 - 4) ↦ f32) * 0.125
+        dy[[t, d]] ← (((t * 5 + d * 13 + 3) % 9 - 4) ↦ f32) * 0.125
+    }
+}
+
+@ public
+kernel fill_gamma(mut tensor<f32, [32]> g) → void {
+    for from g at [d] thread lane {
+        g[[d]] ← 1.0 + (((d * 5 + 2) % 7 - 3) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_qres(mut tensor<f32, [32, 3]> q) → void {
+    for from q at [d, k] thread lane {
+        let i32 di ← d
+        let i32 ki ← k
+        q[[d, k]] ← (((di * 3 + ki * 7 + 1) % 9 ↦ f32) - 4.0) * 0.0625
+    }
+}
+
+@ public
+kernel fill_ctrl(mut tensor<f32, [32, 32]> wf, mut tensor<f32, [32, 32]> wg) → void {
+    for from wf at [i, j] thread lane {
+        wf[[i, j]] ← (((i * 7 + j * 5 + 3) % 11 - 5) ↦ f32) * 0.03125
+        wg[[i, j]] ← (((i * 11 + j * 3 + 1) % 11 - 5) ↦ f32) * 0.03125
+    }
+}
+
+@ public
+kernel fill_w1(mut tensor<f32, [32, 64]> w1) → void {
+    for from w1 at [i, j] thread lane {
+        w1[[i, j]] ← (((i * 5 + j * 7 + 2) % 13 - 6) ↦ f32) * 0.03125
+    }
+}
+
+@ public
+kernel fill_w2(mut tensor<f32, [64, 32]> w2) → void {
+    for from w2 at [i, j] thread lane {
+        w2[[i, j]] ← (((i * 3 + j * 11 + 4) % 13 - 6) ↦ f32) * 0.03125
+    }
+}
+
+# --- Hand-written forward & backward device kernels ---
+
+@ public
+kernel rmsnorm_inv_r(tensor<f32, [16, 32]> x, mut tensor<f32, [16]> inv_r) → void {
+    for from inv_r at [t] thread lane {
+        mut f32 ss ← 0.0
+
+        for exclusive 32 let d {
+            let f32 v ← x[[t, d]]
+            ss ← ss + v * v
+        }
+
+        inv_r[[t]] ← 1.0 / (ss * 0.03125 + 0.00001).sqrt()
+    }
+}
+
+@ public
+kernel rmsnorm_apply(tensor<f32, [16, 32]> x, tensor<f32, [16]> inv_r, tensor<f32, [32]> gamma, mut tensor<f32, [16, 32]> out) → void {
+    for from out at [t, d] thread lane {
+        out[[t, d]] ← x[[t, d]] * inv_r[[t]] * gamma[[d]]
+    }
+}
+
+@ public
+kernel attnres_softmax_lane(tensor<f32, [16, 32]> rn0, tensor<f32, [16, 32]> rn1, tensor<f32, [16, 32]> rn2, tensor<f32, [32, 3]> q, mut tensor<f32, [16, 3]> alpha) → void {
+    for from alpha at [t, c] thread lane {
+        mut f32 s0 ← 0.0
+        mut f32 s1 ← 0.0
+        mut f32 s2 ← 0.0
+
+        for exclusive 32 let d {
+            s0 ← s0 + rn0[[t, d]] * q[[d, 0]]
+            s1 ← s1 + rn1[[t, d]] * q[[d, 1]]
+            s2 ← s2 + rn2[[t, d]] * q[[d, 2]]
+        }
+
+        mut f32 mx ← s0
+
+        if s1 ≻ mx {
+            mx ← s1
+        }
+
+        if s2 ≻ mx {
+            mx ← s2
+        }
+
+        let f32 e0 ← (s0 - mx).exp()
+        let f32 e1 ← (s1 - mx).exp()
+        let f32 e2 ← (s2 - mx).exp()
+        let f32 inv ← 1.0 / (e0 + e1 + e2)
+        mut f32 w ← e0 * inv
+
+        if c ≡ 1 {
+            w ← e1 * inv
+        }
+        elif c ≡ 2 {
+            w ← e2 * inv
+        }
+
+        alpha[[t, c]] ← w
+    }
+}
+
+@ public
+kernel attnres_mix_lane(tensor<f32, [16, 3]> alpha, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> b1, tensor<f32, [16, 32]> b2, mut tensor<f32, [16, 32]> cur) → void {
+    for from cur at [t, d] thread lane {
+        cur[[t, d]] ← alpha[[t, 0]] * b0[[t, d]] + alpha[[t, 1]] * b1[[t, d]] + alpha[[t, 2]] * b2[[t, d]]
+    }
+}
+
+@ public
+kernel ctrl_blend_fwd_lane(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> fz, tensor<f32, [16, 32]> gz, mut tensor<f32, [16, 32]> state) → void {
+    for from state at [t, d] thread lane {
+        let f32 fg ← fz[[t, d]].tanh()
+        let f32 gg ← gz[[t, d]].tanh()
+        state[[t, d]] ← (1.0 - fg) * cur[[t, d]] + gg * msg[[t, d]]
+    }
+}
+
+@ public
+kernel silu_fwd_lane(tensor<f32, [16, 64]> z, mut tensor<f32, [16, 64]> h) → void {
+    for from h at [t, j] thread lane {
+        let f32 v ← z[[t, j]]
+        h[[t, j]] ← v / (1.0 + (-v).exp())
+    }
+}
+
+@ public
+kernel silu_bwd_lane(tensor<f32, [16, 64]> z, tensor<f32, [16, 64]> dh, mut tensor<f32, [16, 64]> dz) → void {
+    for from dz at [t, j] thread lane {
+        let f32 v ← z[[t, j]]
+        let f32 sig ← 1.0 / (1.0 + (-v).exp())
+        dz[[t, j]] ← dh[[t, j]] * sig * (1.0 + v * (1.0 - sig))
+    }
+}
+
+@ public
+kernel rmsnorm_dx_accum(tensor<f32, [16, 32]> x, tensor<f32, [16]> inv_r, tensor<f32, [32]> gamma, tensor<f32, [16, 32]> dy, mut tensor<f32, [16, 32]> dx_acc) → void {
+    for from dx_acc at [t, d] thread lane let prev {
+        mut f32 dot ← 0.0
+
+        for exclusive 32 let j {
+            dot ← dot + dy[[t, j]] * gamma[[j]] * x[[t, j]]
+        }
+
+        let f32 r ← inv_r[[t]]
+        dx_acc[[t, d]] ← prev + dy[[t, d]] * gamma[[d]] * r - x[[t, d]] * r * r * r * dot * 0.03125
+    }
+}
+
+@ public
+kernel rmsnorm_dg_accum(tensor<f32, [16, 32]> x, tensor<f32, [16]> inv_r, tensor<f32, [16, 32]> dy, mut tensor<f32, [32]> dg_acc) → void {
+    for from dg_acc at [d] thread lane let prev {
+        mut f32 acc ← 0.0
+
+        for exclusive 16 let t {
+            acc ← acc + dy[[t, d]] * x[[t, d]] * inv_r[[t]]
+        }
+
+        dg_acc[[d]] ← prev + acc
+    }
+}
+
+@ public
+kernel ctrl_blend_bwd_lane(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> fz, tensor<f32, [16, 32]> gz, tensor<f32, [16, 32]> d_state, mut tensor<f32, [16, 32]> d_cur, mut tensor<f32, [16, 32]> d_msg_acc, mut tensor<f32, [16, 32]> d_fz, mut tensor<f32, [16, 32]> d_gz) → void {
+    for from d_cur at [t, d] thread lane {
+        let f32 ds ← d_state[[t, d]]
+        let f32 fg ← fz[[t, d]].tanh()
+        let f32 gg ← gz[[t, d]].tanh()
+        d_cur[[t, d]] ← ds * (1.0 - fg)
+        d_msg_acc[[t, d]] ← d_msg_acc[[t, d]] + ds * gg
+        d_fz[[t, d]] ← -ds * cur[[t, d]] * (1.0 - fg * fg)
+        d_gz[[t, d]] ← ds * msg[[t, d]] * (1.0 - gg * gg)
+    }
+}
+
+@ public
+kernel attnres_bwd_ds_lane(tensor<f32, [16, 3]> alpha, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> b1, tensor<f32, [16, 32]> b2, tensor<f32, [16, 32]> d_cur, mut tensor<f32, [16, 3]> ds) → void {
+    for from ds at [t, c] thread lane {
+        mut f32 da0 ← 0.0
+        mut f32 da1 ← 0.0
+        mut f32 da2 ← 0.0
+
+        for exclusive 32 let d {
+            let f32 dc ← d_cur[[t, d]]
+            da0 ← da0 + dc * b0[[t, d]]
+            da1 ← da1 + dc * b1[[t, d]]
+            da2 ← da2 + dc * b2[[t, d]]
+        }
+
+        let f32 a0 ← alpha[[t, 0]]
+        let f32 a1 ← alpha[[t, 1]]
+        let f32 a2 ← alpha[[t, 2]]
+        let f32 dot ← a0 * da0 + a1 * da1 + a2 * da2
+        mut f32 out ← a0 * (da0 - dot)
+
+        if c ≡ 1 {
+            out ← a1 * (da1 - dot)
+        }
+        elif c ≡ 2 {
+            out ← a2 * (da2 - dot)
+        }
+
+        ds[[t, c]] ← out
+    }
+}
+
+@ public
+kernel attnres_bwd_inputs_lane(tensor<f32, [16, 3]> alpha, tensor<f32, [16, 3]> ds, tensor<f32, [32, 3]> q, tensor<f32, [16, 32]> d_cur, mut tensor<f32, [16, 32]> d_b0_acc, mut tensor<f32, [16, 32]> d_b1_acc, mut tensor<f32, [16, 32]> d_b2_acc, mut tensor<f32, [16, 32]> d_rn0, mut tensor<f32, [16, 32]> d_rn1, mut tensor<f32, [16, 32]> d_rn2) → void {
+    for from d_rn0 at [t, d] thread lane {
+        let f32 dc ← d_cur[[t, d]]
+        d_b0_acc[[t, d]] ← d_b0_acc[[t, d]] + dc * alpha[[t, 0]]
+        d_b1_acc[[t, d]] ← d_b1_acc[[t, d]] + dc * alpha[[t, 1]]
+        d_b2_acc[[t, d]] ← d_b2_acc[[t, d]] + dc * alpha[[t, 2]]
+        d_rn0[[t, d]] ← ds[[t, 0]] * q[[d, 0]]
+        d_rn1[[t, d]] ← ds[[t, 1]] * q[[d, 1]]
+        d_rn2[[t, d]] ← ds[[t, 2]] * q[[d, 2]]
+    }
+}
+
+@ public
+kernel attnres_dq_accum(tensor<f32, [16, 32]> rn0, tensor<f32, [16, 32]> rn1, tensor<f32, [16, 32]> rn2, tensor<f32, [16, 3]> ds, mut tensor<f32, [32, 3]> dq_acc) → void {
+    for from dq_acc at [d, c] thread lane let prev {
+        mut f32 acc ← 0.0
+
+        for exclusive 16 let t {
+            mut f32 rn ← rn0[[t, d]]
+
+            if c ≡ 1 {
+                rn ← rn1[[t, d]]
+            }
+            elif c ≡ 2 {
+                rn ← rn2[[t, d]]
+            }
+
+            acc ← acc + rn * ds[[t, c]]
+        }
+
+        dq_acc[[d, c]] ← prev + acc
+    }
+}
+
+@ public
+kernel matmul_into<size M, size K, size N>(tensor<f32, [M, K]> a, tensor<f32, [K, N]> b, mut tensor<f32, [M, N]> c) → void {
+    c ⇇ a · b
+}
+
+@ public
+kernel transpose_into<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [C, R]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[c, r]]
+    }
+}
+
+@ public
+kernel zero_1d_32(mut tensor<f32, [32]> x) → void {
+    for from x at [i] thread lane {
+        x[[i]] ← 0.0
+    }
+}
+
+@ public
+kernel zero_2d<size R, size C>(mut tensor<f32, [R, C]> x) → void {
+    for from x at [r, c] thread lane {
+        x[[r, c]] ← 0.0
+    }
+}
+
+@ public
+kernel copy_2d<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
+    for from dst at [r, c] thread lane {
+        dst[[r, c]] ← src[[r, c]]
+    }
+}
+
+@ public
+kernel add_into_2d<size R, size C>(mut tensor<f32, [R, C]> acc, tensor<f32, [R, C]> delta) → void {
+    for from acc at [r, c] thread lane let v {
+        acc[[r, c]] ← v + delta[[r, c]]
+    }
+}
+
+@ public
+kernel add_two_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, mut tensor<f32, [R, C]> out) → void {
+    for from out at [r, c] thread lane {
+        out[[r, c]] ← a[[r, c]] + b[[r, c]]
+    }
+}
+
+# --- Forward & explicit hand BPTT pass drivers ---
+
+fn make_cache() → PassCache {
+    let tensor<f32, [16, 32]> rn0 ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> rn1 ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> rn2 ← tf32[16, 32] {}
+    let tensor<f32, [16]> inv_r0 ← tf32[16] {}
+    let tensor<f32, [16]> inv_r1 ← tf32[16] {}
+    let tensor<f32, [16]> inv_r2 ← tf32[16] {}
+    let tensor<f32, [16, 3]> alpha ← tf32[16, 3] {}
+    let tensor<f32, [16, 32]> cur ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> fz ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> gz ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> state ← tf32[16, 32] {}
+    let tensor<f32, [16]> inv_rs ← tf32[16] {}
+    let tensor<f32, [16, 32]> nh ← tf32[16, 32] {}
+    let tensor<f32, [16, 64]> z1 ← tf32[16, 64] {}
+    let tensor<f32, [16, 64]> h ← tf32[16, 64] {}
+    let tensor<f32, [16, 32]> out ← tf32[16, 32] {}
+    return PassCache { rn0 = rn0, rn1 = rn1, rn2 = rn2, inv_r0 = inv_r0, inv_r1 = inv_r1, inv_r2 = inv_r2, alpha = alpha, cur = cur, fz = fz, gz = gz, state = state, inv_rs = inv_rs, nh = nh, z1 = z1, h = h, out = out }
+}
+
+fn make_bwd_scratch() → BwdScratch {
+    let tensor<f32, [32, 64]> w2_t ← tf32[32, 64] {}
+    let tensor<f32, [64, 16]> h_t ← tf32[64, 16] {}
+    let tensor<f32, [16, 64]> dh ← tf32[16, 64] {}
+    let tensor<f32, [16, 64]> dz1 ← tf32[16, 64] {}
+    let tensor<f32, [64, 32]> dw2_p ← tf32[64, 32] {}
+    let tensor<f32, [64, 32]> w1_t ← tf32[64, 32] {}
+    let tensor<f32, [32, 16]> nh_t ← tf32[32, 16] {}
+    let tensor<f32, [16, 32]> dnh ← tf32[16, 32] {}
+    let tensor<f32, [32, 64]> dw1_p ← tf32[32, 64] {}
+    let tensor<f32, [16, 32]> d_state ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> d_cur ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> d_fz ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> d_gz ← tf32[16, 32] {}
+    let tensor<f32, [32, 32]> wf_t ← tf32[32, 32] {}
+    let tensor<f32, [32, 32]> wg_t ← tf32[32, 32] {}
+    let tensor<f32, [32, 16]> cur_t ← tf32[32, 16] {}
+    let tensor<f32, [32, 16]> msg_t ← tf32[32, 16] {}
+    let tensor<f32, [16, 32]> d_cur_wf ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> d_msg_wg ← tf32[16, 32] {}
+    let tensor<f32, [32, 32]> dwf_p ← tf32[32, 32] {}
+    let tensor<f32, [32, 32]> dwg_p ← tf32[32, 32] {}
+    let tensor<f32, [16, 3]> ds ← tf32[16, 3] {}
+    let tensor<f32, [16, 32]> d_rn0 ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> d_rn1 ← tf32[16, 32] {}
+    let tensor<f32, [16, 32]> d_rn2 ← tf32[16, 32] {}
+    return BwdScratch { w2_t = w2_t, h_t = h_t, dh = dh, dz1 = dz1, dw2_p = dw2_p, w1_t = w1_t, nh_t = nh_t, dnh = dnh, dw1_p = dw1_p, d_state = d_state, d_cur = d_cur, d_fz = d_fz, d_gz = d_gz, wf_t = wf_t, wg_t = wg_t, cur_t = cur_t, msg_t = msg_t, d_cur_wf = d_cur_wf, d_msg_wg = d_msg_wg, dwf_p = dwf_p, dwg_p = dwg_p, ds = ds, d_rn0 = d_rn0, d_rn1 = d_rn1, d_rn2 = d_rn2 }
+}
+
+fn forward_pass_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, tensor<f32, [16, 32]> bk1, tensor<f32, [16, 32]> msg, SharedWeights w, mut PassCache c) → void {
+    rmsnorm_inv_r(prelude, mut c.inv_r0)
+    rmsnorm_apply(prelude, c.inv_r0, w.gamma, mut c.rn0)
+    rmsnorm_inv_r(bk0, mut c.inv_r1)
+    rmsnorm_apply(bk0, c.inv_r1, w.gamma, mut c.rn1)
+    rmsnorm_inv_r(bk1, mut c.inv_r2)
+    rmsnorm_apply(bk1, c.inv_r2, w.gamma, mut c.rn2)
+    attnres_softmax_lane(c.rn0, c.rn1, c.rn2, w.q_res, mut c.alpha)
+    attnres_mix_lane(c.alpha, prelude, bk0, bk1, mut c.cur)
+    matmul_into(c.cur, w.w_forget, mut c.fz)
+    matmul_into(msg, w.w_gain, mut c.gz)
+    ctrl_blend_fwd_lane(c.cur, msg, c.fz, c.gz, mut c.state)
+    rmsnorm_inv_r(c.state, mut c.inv_rs)
+    rmsnorm_apply(c.state, c.inv_rs, w.gamma, mut c.nh)
+    matmul_into(c.nh, w.w1, mut c.z1)
+    silu_fwd_lane(c.z1, mut c.h)
+    mut tensor<f32, [16, 32]> delta ← tf32[16, 32] {}
+    matmul_into(c.h, w.w2, mut delta)
+    add_two_2d(c.state, delta, mut c.out)
+}
+
+fn backward_pass_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, tensor<f32, [16, 32]> bk1, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> d_out, SharedWeights w, PassCache c, mut BwdScratch sc, mut SharedGrads g, mut tensor<f32, [16, 32]> d_prelude_acc, mut tensor<f32, [16, 32]> d_bk0_acc, mut tensor<f32, [16, 32]> d_bk1_acc, mut tensor<f32, [16, 32]> d_msg_acc) → void {
+    # 3. Residual + MLP backward (accumulates into shared d_w2, d_w1, d_gamma)
+    matmul_into(d_out, sc.w2_t, mut sc.dh)
+    transpose_into(c.h, mut sc.h_t)
+    matmul_into(sc.h_t, d_out, mut sc.dw2_p)
+    add_into_2d(mut g.d_w2, sc.dw2_p)
+    silu_bwd_lane(c.z1, sc.dh, mut sc.dz1)
+    matmul_into(sc.dz1, sc.w1_t, mut sc.dnh)
+    transpose_into(c.nh, mut sc.nh_t)
+    matmul_into(sc.nh_t, sc.dz1, mut sc.dw1_p)
+    add_into_2d(mut g.d_w1, sc.dw1_p)
+    copy_2d(d_out, mut sc.d_state)
+    rmsnorm_dx_accum(c.state, c.inv_rs, w.gamma, sc.dnh, mut sc.d_state)
+    rmsnorm_dg_accum(c.state, c.inv_rs, sc.dnh, mut g.d_gamma)
+
+    # 2. Cross-pass tanh forget/gain controller backward (accumulates into shared d_w_forget, d_w_gain)
+    mut tensor<f32, [16, 32]> d_cur ← tf32[16, 32] {}
+    ctrl_blend_bwd_lane(c.cur, msg, c.fz, c.gz, sc.d_state, mut d_cur, mut d_msg_acc, mut sc.d_fz, mut sc.d_gz)
+    matmul_into(sc.d_fz, sc.wf_t, mut sc.d_cur_wf)
+    add_into_2d(mut d_cur, sc.d_cur_wf)
+    transpose_into(c.cur, mut sc.cur_t)
+    matmul_into(sc.cur_t, sc.d_fz, mut sc.dwf_p)
+    add_into_2d(mut g.d_w_forget, sc.dwf_p)
+    matmul_into(sc.d_gz, sc.wg_t, mut sc.d_msg_wg)
+    add_into_2d(mut d_msg_acc, sc.d_msg_wg)
+    transpose_into(msg, mut sc.msg_t)
+    matmul_into(sc.msg_t, sc.d_gz, mut sc.dwg_p)
+    add_into_2d(mut g.d_w_gain, sc.dwg_p)
+
+    # 1. Depthwise AttnRes backward (accumulates into shared d_q_res, d_gamma, and bank grads)
+    attnres_bwd_ds_lane(c.alpha, prelude, bk0, bk1, d_cur, mut sc.ds)
+    attnres_bwd_inputs_lane(c.alpha, sc.ds, w.q_res, d_cur, mut d_prelude_acc, mut d_bk0_acc, mut d_bk1_acc, mut sc.d_rn0, mut sc.d_rn1, mut sc.d_rn2)
+    attnres_dq_accum(c.rn0, c.rn1, c.rn2, sc.ds, mut g.d_q_res)
+    rmsnorm_dx_accum(prelude, c.inv_r0, w.gamma, sc.d_rn0, mut d_prelude_acc)
+    rmsnorm_dg_accum(prelude, c.inv_r0, sc.d_rn0, mut g.d_gamma)
+    rmsnorm_dx_accum(bk0, c.inv_r1, w.gamma, sc.d_rn1, mut d_bk0_acc)
+    rmsnorm_dg_accum(bk0, c.inv_r1, sc.d_rn1, mut g.d_gamma)
+    rmsnorm_dx_accum(bk1, c.inv_r2, w.gamma, sc.d_rn2, mut d_bk1_acc)
+    rmsnorm_dg_accum(bk1, c.inv_r2, sc.d_rn2, mut g.d_gamma)
+}
+
+fn run_step_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> dy, SharedWeights w, mut PassCache c0, mut PassCache c1, mut PassCache c2, mut BwdScratch sc, mut SharedGrads g, mut tensor<f32, [16, 32]> d_prelude, mut tensor<f32, [16, 32]> d_b0) → void {
+    # Forward: 3 passes sharing one physical weight set, distinct saved activations per pass
+    forward_pass_hand(prelude, b0, prelude, prelude, w, mut c0)
+    forward_pass_hand(prelude, prelude, c0.out, c0.out, w, mut c1)
+    forward_pass_hand(prelude, c0.out, c1.out, c1.out, w, mut c2)
+
+    # Pre-transpose shared weights once across all 3 backward passes
+    transpose_into(w.w2, mut sc.w2_t)
+    transpose_into(w.w1, mut sc.w1_t)
+    transpose_into(w.w_forget, mut sc.wf_t)
+    transpose_into(w.w_gain, mut sc.wg_t)
+
+    # Zero all shared gradient accumulators before BPTT-in-depth
+    zero_1d_32(mut g.d_gamma)
+    zero_2d(mut g.d_q_res)
+    zero_2d(mut g.d_w_forget)
+    zero_2d(mut g.d_w_gain)
+    zero_2d(mut g.d_w1)
+    zero_2d(mut g.d_w2)
+    zero_2d(mut d_prelude)
+    zero_2d(mut d_b0)
+    mut tensor<f32, [16, 32]> d_out0 ← tf32[16, 32] {}
+    mut tensor<f32, [16, 32]> d_out1 ← tf32[16, 32] {}
+    mut tensor<f32, [16, 32]> d_tmp0 ← tf32[16, 32] {}
+    mut tensor<f32, [16, 32]> d_tmp1 ← tf32[16, 32] {}
+
+    # Backward pass 2 -> accumulates into d_prelude, d_out0, d_out1, and SharedGrads
+    backward_pass_hand(prelude, c0.out, c1.out, c1.out, dy, w, c2, mut sc, mut g, mut d_prelude, mut d_out0, mut d_out1, mut d_tmp0)
+    add_into_2d(mut d_out1, d_tmp0)
+
+    # Backward pass 1 -> accumulates into d_prelude, d_out0, and SharedGrads
+    zero_2d(mut d_tmp0)
+    zero_2d(mut d_tmp1)
+    backward_pass_hand(prelude, prelude, c0.out, c0.out, d_out1, w, c1, mut sc, mut g, mut d_prelude, mut d_tmp0, mut d_out0, mut d_tmp1)
+    add_into_2d(mut d_prelude, d_tmp0)
+    add_into_2d(mut d_out0, d_tmp1)
+
+    # Backward pass 0 -> accumulates into d_prelude, d_b0, and SharedGrads
+    zero_2d(mut d_tmp0)
+    zero_2d(mut d_tmp1)
+    backward_pass_hand(prelude, b0, prelude, prelude, d_out0, w, c0, mut sc, mut g, mut d_prelude, mut d_b0, mut d_tmp0, mut d_tmp1)
+    add_into_2d(mut d_prelude, d_tmp0)
+    add_into_2d(mut d_prelude, d_tmp1)
+}
+
+# --- Independent host f64 analytic BPTT oracle (plus finite-difference self-test) ---
+
+@ public
+fn outside(f64 got, f64 want, f64 atol, f64 rtol) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ atol + rtol * want.abs() then return 1
+
+    return 0
+}
+
+fn zeros_f64(int count) → list<f64> {
+    mut list<f64> xs ← []
+
+    for exclusive count {
+        xs.append(0.0)
+    }
+
+    return xs
+}
+
+fn matmul_f64(list<f64> a, list<f64> b, int m, int k, int n) → list<f64> {
+    mut list<f64> c ← []
+
+    for exclusive m let i {
+        for exclusive n let j {
+            mut f64 s ← 0.0
+
+            for exclusive k let p {
+                s ← s + a[i * k + p] * b[p * n + j]
+            }
+
+            c.append(s)
+        }
+    }
+
+    return c
+}
+
+fn matmul_bwd_f64(list<f64> x, list<f64> w, list<f64> dy, int m, int k, int n, mut list<f64> dx, mut list<f64> dw) → void {
+    for exclusive m let i {
+        for exclusive k let p {
+            mut f64 s ← 0.0
+
+            for exclusive n let j {
+                s ← s + dy[i * n + j] * w[p * n + j]
+            }
+
+            dx[i * k + p] ← dx[i * k + p] + s
+        }
+    }
+
+    for exclusive k let p {
+        for exclusive n let j {
+            mut f64 s ← 0.0
+
+            for exclusive m let i {
+                s ← s + x[i * k + p] * dy[i * n + j]
+            }
+
+            dw[p * n + j] ← dw[p * n + j] + s
+        }
+    }
+}
+
+fn rmsnorm_f64(list<f64> x, list<f64> gamma, int rows, int cols) → list<f64> {
+    mut list<f64> out ← []
+
+    for exclusive rows let t {
+        mut f64 ss ← 0.0
+
+        for exclusive cols let d {
+            let f64 v ← x[t * cols + d]
+            ss ← ss + v * v
+        }
+
+        let f64 r ← 1.0 / (ss / (cols ↦ f64) + 0.00001).sqrt()
+
+        for exclusive cols let d {
+            out.append(x[t * cols + d] * r * gamma[d])
+        }
+    }
+
+    return out
+}
+
+fn rmsnorm_bwd_f64(list<f64> x, list<f64> gamma, list<f64> dy, int rows, int cols, mut list<f64> dx, mut list<f64> dg) → void {
+    for exclusive rows let t {
+        mut f64 ss ← 0.0
+        mut f64 dot ← 0.0
+
+        for exclusive cols let d {
+            let f64 xv ← x[t * cols + d]
+            ss ← ss + xv * xv
+            dot ← dot + dy[t * cols + d] * gamma[d] * xv
+        }
+
+        let f64 r ← 1.0 / (ss / (cols ↦ f64) + 0.00001).sqrt()
+        let f64 coeff ← r * r * r * dot / (cols ↦ f64)
+
+        for exclusive cols let d {
+            let int idx ← t * cols + d
+            dx[idx] ← dx[idx] + dy[idx] * gamma[d] * r - x[idx] * coeff
+            dg[d] ← dg[d] + dy[idx] * x[idx] * r
+        }
+    }
+}
+
+class HostWeights {
+    mut list<f64> gamma
+    mut list<f64> q_res
+    mut list<f64> w_forget
+    mut list<f64> w_gain
+    mut list<f64> w1
+    mut list<f64> w2
+}
+
+class HostGrads {
+    mut list<f64> d_gamma
+    mut list<f64> d_q_res
+    mut list<f64> d_w_forget
+    mut list<f64> d_w_gain
+    mut list<f64> d_w1
+    mut list<f64> d_w2
+    mut list<f64> d_prelude
+    mut list<f64> d_b0
+}
+
+class HostPass {
+    let list<f64> rn0
+    let list<f64> rn1
+    let list<f64> rn2
+    let list<f64> alpha
+    let list<f64> cur
+    let list<f64> fz
+    let list<f64> gz
+    let list<f64> state
+    let list<f64> nh
+    let list<f64> z1
+    let list<f64> h
+    let list<f64> out
+}
+
+fn host_forward_pass(list<f64> prelude, list<f64> bk0, list<f64> bk1, list<f64> msg, HostWeights w) → HostPass {
+    let list<f64> rn0 ← rmsnorm_f64(prelude, w.gamma, 16, 32)
+    let list<f64> rn1 ← rmsnorm_f64(bk0, w.gamma, 16, 32)
+    let list<f64> rn2 ← rmsnorm_f64(bk1, w.gamma, 16, 32)
+    mut list<f64> alpha ← []
+    mut list<f64> cur ← []
+
+    for exclusive 16 let t {
+        mut f64 s0 ← 0.0
+        mut f64 s1 ← 0.0
+        mut f64 s2 ← 0.0
+
+        for exclusive 32 let d {
+            s0 ← s0 + rn0[t * 32 + d] * w.q_res[d * 3 + 0]
+            s1 ← s1 + rn1[t * 32 + d] * w.q_res[d * 3 + 1]
+            s2 ← s2 + rn2[t * 32 + d] * w.q_res[d * 3 + 2]
+        }
+
+        mut f64 mx ← s0
+
+        if s1 ≻ mx {
+            mx ← s1
+        }
+
+        if s2 ≻ mx {
+            mx ← s2
+        }
+
+        let f64 e0 ← (s0 - mx).exp()
+        let f64 e1 ← (s1 - mx).exp()
+        let f64 e2 ← (s2 - mx).exp()
+        let f64 inv ← 1.0 / (e0 + e1 + e2)
+        let f64 a0 ← e0 * inv
+        let f64 a1 ← e1 * inv
+        let f64 a2 ← e2 * inv
+        alpha.append(a0)
+        alpha.append(a1)
+        alpha.append(a2)
+
+        for exclusive 32 let d {
+            let int idx ← t * 32 + d
+            cur.append(a0 * prelude[idx] + a1 * bk0[idx] + a2 * bk1[idx])
+        }
+    }
+
+    let list<f64> fz ← matmul_f64(cur, w.w_forget, 16, 32, 32)
+    let list<f64> gz ← matmul_f64(msg, w.w_gain, 16, 32, 32)
+    mut list<f64> state ← []
+
+    for exclusive 512 let i {
+        let f64 fg ← fz[i].tanh()
+        let f64 gg ← gz[i].tanh()
+        state.append((1.0 - fg) * cur[i] + gg * msg[i])
+    }
+
+    let list<f64> nh ← rmsnorm_f64(state, w.gamma, 16, 32)
+    let list<f64> z1 ← matmul_f64(nh, w.w1, 16, 32, 64)
+    mut list<f64> h ← []
+
+    for exclusive 1024 let i {
+        let f64 z ← z1[i]
+        let f64 sig ← 1.0 / (1.0 + (-z).exp())
+        h.append(z * sig)
+    }
+
+    let list<f64> delta ← matmul_f64(h, w.w2, 16, 64, 32)
+    mut list<f64> out ← []
+
+    for exclusive 512 let i {
+        out.append(state[i] + delta[i])
+    }
+
+    return HostPass { rn0 = rn0, rn1 = rn1, rn2 = rn2, alpha = alpha, cur = cur, fz = fz, gz = gz, state = state, nh = nh, z1 = z1, h = h, out = out }
+}
+
+fn host_bwd_attnres(list<f64> prelude, list<f64> bk0, list<f64> bk1, list<f64> d_cur, HostWeights w, HostPass p, mut HostGrads g, mut list<f64> d_prelude, mut list<f64> d_bk0, mut list<f64> d_bk1) → void {
+    mut list<f64> d_rn0 ← zeros_f64(512)
+    mut list<f64> d_rn1 ← zeros_f64(512)
+    mut list<f64> d_rn2 ← zeros_f64(512)
+
+    for exclusive 16 let t {
+        let f64 a0 ← p.alpha[t * 3 + 0]
+        let f64 a1 ← p.alpha[t * 3 + 1]
+        let f64 a2 ← p.alpha[t * 3 + 2]
+        mut f64 da0 ← 0.0
+        mut f64 da1 ← 0.0
+        mut f64 da2 ← 0.0
+
+        for exclusive 32 let d {
+            let int idx ← t * 32 + d
+            let f64 dc ← d_cur[idx]
+            da0 ← da0 + dc * prelude[idx]
+            da1 ← da1 + dc * bk0[idx]
+            da2 ← da2 + dc * bk1[idx]
+            d_prelude[idx] ← d_prelude[idx] + dc * a0
+            d_bk0[idx] ← d_bk0[idx] + dc * a1
+            d_bk1[idx] ← d_bk1[idx] + dc * a2
+        }
+
+        let f64 dot ← a0 * da0 + a1 * da1 + a2 * da2
+        let f64 ds0 ← a0 * (da0 - dot)
+        let f64 ds1 ← a1 * (da1 - dot)
+        let f64 ds2 ← a2 * (da2 - dot)
+
+        for exclusive 32 let d {
+            let int idx ← t * 32 + d
+            d_rn0[idx] ← ds0 * w.q_res[d * 3 + 0]
+            d_rn1[idx] ← ds1 * w.q_res[d * 3 + 1]
+            d_rn2[idx] ← ds2 * w.q_res[d * 3 + 2]
+            g.d_q_res[d * 3 + 0] ← g.d_q_res[d * 3 + 0] + p.rn0[idx] * ds0
+            g.d_q_res[d * 3 + 1] ← g.d_q_res[d * 3 + 1] + p.rn1[idx] * ds1
+            g.d_q_res[d * 3 + 2] ← g.d_q_res[d * 3 + 2] + p.rn2[idx] * ds2
+        }
+    }
+
+    rmsnorm_bwd_f64(prelude, w.gamma, d_rn0, 16, 32, mut d_prelude, mut g.d_gamma)
+    rmsnorm_bwd_f64(bk0, w.gamma, d_rn1, 16, 32, mut d_bk0, mut g.d_gamma)
+    rmsnorm_bwd_f64(bk1, w.gamma, d_rn2, 16, 32, mut d_bk1, mut g.d_gamma)
+}
+
+fn host_backward_pass(list<f64> prelude, list<f64> bk0, list<f64> bk1, list<f64> msg, list<f64> d_out, HostWeights w, HostPass p, mut HostGrads g, mut list<f64> d_prelude, mut list<f64> d_bk0, mut list<f64> d_bk1, mut list<f64> d_msg) → void {
+    mut list<f64> d_h ← zeros_f64(1024)
+    matmul_bwd_f64(p.h, w.w2, d_out, 16, 64, 32, mut d_h, mut g.d_w2)
+    mut list<f64> d_z1 ← []
+
+    for exclusive 1024 let i {
+        let f64 z ← p.z1[i]
+        let f64 sig ← 1.0 / (1.0 + (-z).exp())
+        let f64 dsilu ← sig * (1.0 + z * (1.0 - sig))
+        d_z1.append(d_h[i] * dsilu)
+    }
+
+    mut list<f64> d_nh ← zeros_f64(512)
+    matmul_bwd_f64(p.nh, w.w1, d_z1, 16, 32, 64, mut d_nh, mut g.d_w1)
+    mut list<f64> d_state ← []
+
+    for exclusive 512 let i {
+        d_state.append(d_out[i])
+    }
+
+    rmsnorm_bwd_f64(p.state, w.gamma, d_nh, 16, 32, mut d_state, mut g.d_gamma)
+    mut list<f64> d_cur ← zeros_f64(512)
+    mut list<f64> d_fz ← []
+    mut list<f64> d_gz ← []
+
+    for exclusive 512 let i {
+        let f64 ds ← d_state[i]
+        let f64 fg ← p.fz[i].tanh()
+        let f64 gg ← p.gz[i].tanh()
+        d_cur[i] ← ds * (1.0 - fg)
+        d_msg[i] ← d_msg[i] + ds * gg
+        d_fz.append(-ds * p.cur[i] * (1.0 - fg * fg))
+        d_gz.append(ds * msg[i] * (1.0 - gg * gg))
+    }
+
+    matmul_bwd_f64(p.cur, w.w_forget, d_fz, 16, 32, 32, mut d_cur, mut g.d_w_forget)
+    matmul_bwd_f64(msg, w.w_gain, d_gz, 16, 32, 32, mut d_msg, mut g.d_w_gain)
+    host_bwd_attnres(prelude, bk0, bk1, d_cur, w, p, mut g, mut d_prelude, mut d_bk0, mut d_bk1)
+}
+
+fn make_host_inputs() → list<list<f64>> {
+    mut list<f64> prelude ← []
+    mut list<f64> b0 ← []
+    mut list<f64> dy ← []
+
+    for exclusive 16 let t {
+        for exclusive 32 let d {
+            prelude.append((((t * 7 + d * 3 + 1) % 11 - 5) ↦ f64) * 0.125)
+            b0.append((((t * 5 + d * 11 + 2) % 9 - 4) ↦ f64) * 0.125)
+            dy.append((((t * 5 + d * 13 + 3) % 9 - 4) ↦ f64) * 0.125)
+        }
+    }
+
+    return [prelude, b0, dy]
+}
+
+fn make_host_weights() → HostWeights {
+    mut list<f64> gamma ← []
+
+    for exclusive 32 let d {
+        gamma.append(1.0 + (((d * 5 + 2) % 7 - 3) ↦ f64) * 0.0625)
+    }
+
+    mut list<f64> q_res ← []
+
+    for exclusive 32 let d {
+        for exclusive 3 let k {
+            q_res.append((((d * 3 + k * 7 + 1) % 9 - 4) ↦ f64) * 0.0625)
+        }
+    }
+
+    mut list<f64> wf ← []
+    mut list<f64> wg ← []
+
+    for exclusive 32 let i {
+        for exclusive 32 let j {
+            wf.append((((i * 7 + j * 5 + 3) % 11 - 5) ↦ f64) * 0.03125)
+            wg.append((((i * 11 + j * 3 + 1) % 11 - 5) ↦ f64) * 0.03125)
+        }
+    }
+
+    mut list<f64> w1 ← []
+
+    for exclusive 32 let i {
+        for exclusive 64 let j {
+            w1.append((((i * 5 + j * 7 + 2) % 13 - 6) ↦ f64) * 0.03125)
+        }
+    }
+
+    mut list<f64> w2 ← []
+
+    for exclusive 64 let i {
+        for exclusive 32 let j {
+            w2.append((((i * 3 + j * 11 + 4) % 13 - 6) ↦ f64) * 0.03125)
+        }
+    }
+
+    return HostWeights { gamma = gamma, q_res = q_res, w_forget = wf, w_gain = wg, w1 = w1, w2 = w2 }
+}
+
+fn host_loss(list<f64> prelude, list<f64> b0, list<f64> dy, HostWeights w) → f64 {
+    let HostPass p0 ← host_forward_pass(prelude, b0, prelude, prelude, w)
+    let HostPass p1 ← host_forward_pass(prelude, prelude, p0.out, p0.out, w)
+    let HostPass p2 ← host_forward_pass(prelude, p0.out, p1.out, p1.out, w)
+    mut f64 total ← 0.0
+
+    for exclusive 512 let i {
+        total ← total + p2.out[i] * dy[i]
+    }
+
+    return total
+}
+
+fn host_bptt_oracle(list<f64> prelude, list<f64> b0, list<f64> dy, HostWeights w) → HostGrads {
+    let HostPass p0 ← host_forward_pass(prelude, b0, prelude, prelude, w)
+    let HostPass p1 ← host_forward_pass(prelude, prelude, p0.out, p0.out, w)
+    let HostPass p2 ← host_forward_pass(prelude, p0.out, p1.out, p1.out, w)
+    mut HostGrads g ← HostGrads { d_gamma = zeros_f64(32), d_q_res = zeros_f64(96), d_w_forget = zeros_f64(1024), d_w_gain = zeros_f64(1024), d_w1 = zeros_f64(2048), d_w2 = zeros_f64(2048), d_prelude = zeros_f64(512), d_b0 = zeros_f64(512) }
+    mut list<f64> d_prelude ← zeros_f64(512)
+    mut list<f64> d_b0 ← zeros_f64(512)
+    mut list<f64> d_out0 ← zeros_f64(512)
+    mut list<f64> d_out1 ← zeros_f64(512)
+    mut list<f64> d_out1_msg ← zeros_f64(512)
+    host_backward_pass(prelude, p0.out, p1.out, p1.out, dy, w, p2, mut g, mut d_prelude, mut d_out0, mut d_out1, mut d_out1_msg)
+
+    for exclusive 512 let i {
+        d_out1[i] ← d_out1[i] + d_out1_msg[i]
+    }
+
+    mut list<f64> d_pre1 ← zeros_f64(512)
+    mut list<f64> d_out0_b1 ← zeros_f64(512)
+    mut list<f64> d_out0_msg ← zeros_f64(512)
+    host_backward_pass(prelude, prelude, p0.out, p0.out, d_out1, w, p1, mut g, mut d_prelude, mut d_pre1, mut d_out0_b1, mut d_out0_msg)
+
+    for exclusive 512 let i {
+        d_prelude[i] ← d_prelude[i] + d_pre1[i]
+        d_out0[i] ← d_out0[i] + d_out0_b1[i] + d_out0_msg[i]
+    }
+
+    mut list<f64> d_pre0_b1 ← zeros_f64(512)
+    mut list<f64> d_pre0_msg ← zeros_f64(512)
+    host_backward_pass(prelude, b0, prelude, prelude, d_out0, w, p0, mut g, mut d_prelude, mut d_b0, mut d_pre0_b1, mut d_pre0_msg)
+
+    for exclusive 512 let i {
+        d_prelude[i] ← d_prelude[i] + d_pre0_b1[i] + d_pre0_msg[i]
+    }
+
+    g.d_prelude ← d_prelude
+    g.d_b0 ← d_b0
+    return g
+}
+
+@ public
+fn oracle_fd_check() → int {
+    let list<list<f64>> ins ← make_host_inputs()
+    let list<f64> prelude ← ins[0]
+    let list<f64> b0 ← ins[1]
+    let list<f64> dy ← ins[2]
+    mut HostWeights w ← make_host_weights()
+    let HostGrads g ← host_bptt_oracle(prelude, b0, dy, w)
+    let f64 eps ← 0.00001
+    mut int bad ← 0
+
+    let f64 orig_g ← w.gamma[5]
+    w.gamma[5] ← orig_g + eps
+    let f64 lp_g ← host_loss(prelude, b0, dy, w)
+    w.gamma[5] ← orig_g - eps
+    let f64 lm_g ← host_loss(prelude, b0, dy, w)
+    w.gamma[5] ← orig_g
+    bad ← bad + outside(g.d_gamma[5], (lp_g - lm_g) / (2.0 * eps), 0.000001, 0.0001)
+
+    let f64 orig_q ← w.q_res[14]
+    w.q_res[14] ← orig_q + eps
+    let f64 lp_q ← host_loss(prelude, b0, dy, w)
+    w.q_res[14] ← orig_q - eps
+    let f64 lm_q ← host_loss(prelude, b0, dy, w)
+    w.q_res[14] ← orig_q
+    bad ← bad + outside(g.d_q_res[14], (lp_q - lm_q) / (2.0 * eps), 0.000001, 0.0001)
+
+    let f64 orig_wf ← w.w_forget[100]
+    w.w_forget[100] ← orig_wf + eps
+    let f64 lp_wf ← host_loss(prelude, b0, dy, w)
+    w.w_forget[100] ← orig_wf - eps
+    let f64 lm_wf ← host_loss(prelude, b0, dy, w)
+    w.w_forget[100] ← orig_wf
+    bad ← bad + outside(g.d_w_forget[100], (lp_wf - lm_wf) / (2.0 * eps), 0.000001, 0.0001)
+
+    let f64 orig_wg ← w.w_gain[200]
+    w.w_gain[200] ← orig_wg + eps
+    let f64 lp_wg ← host_loss(prelude, b0, dy, w)
+    w.w_gain[200] ← orig_wg - eps
+    let f64 lm_wg ← host_loss(prelude, b0, dy, w)
+    w.w_gain[200] ← orig_wg
+    bad ← bad + outside(g.d_w_gain[200], (lp_wg - lm_wg) / (2.0 * eps), 0.000001, 0.0001)
+
+    let f64 orig_w1 ← w.w1[300]
+    w.w1[300] ← orig_w1 + eps
+    let f64 lp_w1 ← host_loss(prelude, b0, dy, w)
+    w.w1[300] ← orig_w1 - eps
+    let f64 lm_w1 ← host_loss(prelude, b0, dy, w)
+    w.w1[300] ← orig_w1
+    bad ← bad + outside(g.d_w1[300], (lp_w1 - lm_w1) / (2.0 * eps), 0.000001, 0.0001)
+
+    let f64 orig_w2 ← w.w2[400]
+    w.w2[400] ← orig_w2 + eps
+    let f64 lp_w2 ← host_loss(prelude, b0, dy, w)
+    w.w2[400] ← orig_w2 - eps
+    let f64 lm_w2 ← host_loss(prelude, b0, dy, w)
+    w.w2[400] ← orig_w2
+    bad ← bad + outside(g.d_w2[400], (lp_w2 - lm_w2) / (2.0 * eps), 0.000001, 0.0001)
+
+    return bad
+}
+
+fn check_vec(list<f32> got, list<f64> want) → int {
+    mut int bad ← 0
+
+    for exclusive want.length() let i {
+        bad ← bad + outside(got[i] ↦ f64, want[i], 0.0001, 0.001)
+    }
+
+    return bad
+}
+
+@ cli { name = "looped-layer-backward-hand" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [16, 32]> prelude ← tf32[16, 32] {}
+    mut tensor<f32, [16, 32]> b0 ← tf32[16, 32] {}
+    mut tensor<f32, [16, 32]> dy ← tf32[16, 32] {}
+    fill_inputs(mut prelude, mut b0, mut dy)
+    mut tensor<f32, [32]> gamma ← tf32[32] {}
+    mut tensor<f32, [32, 3]> q_res ← tf32[32, 3] {}
+    mut tensor<f32, [32, 32]> w_forget ← tf32[32, 32] {}
+    mut tensor<f32, [32, 32]> w_gain ← tf32[32, 32] {}
+    mut tensor<f32, [32, 64]> w1 ← tf32[32, 64] {}
+    mut tensor<f32, [64, 32]> w2 ← tf32[64, 32] {}
+    fill_gamma(mut gamma)
+    fill_qres(mut q_res)
+    fill_ctrl(mut w_forget, mut w_gain)
+    fill_w1(mut w1)
+    fill_w2(mut w2)
+    let SharedWeights w ← SharedWeights { gamma = gamma, q_res = q_res, w_forget = w_forget, w_gain = w_gain, w1 = w1, w2 = w2 }
+    mut PassCache c0 ← make_cache()
+    mut PassCache c1 ← make_cache()
+    mut PassCache c2 ← make_cache()
+    mut BwdScratch sc ← make_bwd_scratch()
+    let tensor<f32, [32]> d_gamma ← tf32[32] {}
+    let tensor<f32, [32, 3]> d_q_res ← tf32[32, 3] {}
+    let tensor<f32, [32, 32]> d_w_forget ← tf32[32, 32] {}
+    let tensor<f32, [32, 32]> d_w_gain ← tf32[32, 32] {}
+    let tensor<f32, [32, 64]> d_w1 ← tf32[32, 64] {}
+    let tensor<f32, [64, 32]> d_w2 ← tf32[64, 32] {}
+    mut SharedGrads g ← SharedGrads { d_gamma = d_gamma, d_q_res = d_q_res, d_w_forget = d_w_forget, d_w_gain = d_w_gain, d_w1 = d_w1, d_w2 = d_w2 }
+    mut tensor<f32, [16, 32]> d_prelude ← tf32[16, 32] {}
+    mut tensor<f32, [16, 32]> d_b0 ← tf32[16, 32] {}
+
+    for exclusive n {
+        run_step_hand(prelude, b0, dy, w, mut c0, mut c1, mut c2, mut sc, mut g, mut d_prelude, mut d_b0)
+    }
+
+    let list<list<f64>> ins ← make_host_inputs()
+    let HostWeights hw ← make_host_weights()
+    let HostGrads want ← host_bptt_oracle(ins[0], ins[1], ins[2], hw)
+
+    print "unit looped-layer-backward"
+    print "flops_per_unit 1852416"
+    print "d_gamma_outside_tolerance §"(check_vec(g.d_gamma.flatten(), want.d_gamma))
+    print "d_q_res_outside_tolerance §"(check_vec(g.d_q_res.flatten(), want.d_q_res))
+    print "d_w_forget_outside_tolerance §"(check_vec(g.d_w_forget.flatten(), want.d_w_forget))
+    print "d_w_gain_outside_tolerance §"(check_vec(g.d_w_gain.flatten(), want.d_w_gain))
+    print "d_w1_outside_tolerance §"(check_vec(g.d_w1.flatten(), want.d_w1))
+    print "d_w2_outside_tolerance §"(check_vec(g.d_w2.flatten(), want.d_w2))
+    print "d_prelude_outside_tolerance §"(check_vec(d_prelude.flatten(), want.d_prelude))
+    print "d_b0_outside_tolerance §"(check_vec(d_b0.flatten(), want.d_b0))
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.0001, 0.001) ≡ 1
+    assert outside(∞, 1.0, 0.0001, 0.001) ≡ 1
+    assert outside(-∞, 1.0, 0.0001, 0.001) ≡ 1
+    assert outside(1.0, nan, 0.0001, 0.001) ≡ 1
+    assert outside(1.0, 1.0, 0.0001, 0.001) ≡ 0
+    assert outside(1.0, 0.0, 0.0001, 0.001) ≡ 1
+}
+
+test "host f64 BPTT oracle matches central finite differences on all 6 shared weights" {
+    assert oracle_fd_check() ≡ 0
+}
+
++++ text stdout
+unit looped-layer-backward
+flops_per_unit 1852416
+d_gamma_outside_tolerance 0
+d_q_res_outside_tolerance 0
+d_w_forget_outside_tolerance 0
+d_w_gain_outside_tolerance 0
+d_w1_outside_tolerance 0
+d_w2_outside_tolerance 0
+d_prelude_outside_tolerance 0
+d_b0_outside_tolerance 0

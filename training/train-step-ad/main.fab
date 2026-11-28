@@ -1,0 +1,1341 @@
++++ toml
+locale = "en"
+category = "training"
+summary = "End-to-end L = 2 decoder language-model training step (one-hot embedding, 2 SmolLM2-ratio decoder layers, final RMSNorm, tied lm_head, masked next-token cross-entropy, composed `@ radix backward` AD companions with tied-weight gradient accumulation, global L2 gradient clipping, out-of-place AdamW), verified by host f64 loss, full directional FD check, dedicated tied-embedding FD check, global norm check, and AdamW oracle."
+work = "N complete 2-layer LM AD training steps at T = 16 (14 active), V = 128, D = 48, 3 Q / 1 KV heads of 16, F = 128 (5.49 MFLOP each)"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: end-to-end L-layer LM training step, from AD.
+#
+#   faber run --device metal training/train-step-ad/main.fab -- <n>
+#
+# Twin of train-step-hand: identical L = 2 SmolLM2-ratio geometry (T = 16 with
+# 14 active targets, V = 128, D = 48, 3 Q / 1 KV heads of 16, F = 128), identical
+# closed-form tokens/weights/moments, identical global-norm clipping and
+# out-of-place AdamW, identical host f64 loss and directional/tied FD oracles,
+# and identical stdout.
+#
+# Form: every differentiable LM stage is written as a forward kernel under
+# `@ radix { lane = "air" }` with `@ radix backward`, and the step chains the
+# compiler-generated companions:
+#   - `embed`        -> `embed_backward`        (`onehot · table`)
+#   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
+#   - `projection`   -> `projection_backward`   (`x · w`, generic over M, K, N;
+#                                                used for all 14 layer projections
+#                                                AND the tied lm_head `hn · E^T`)
+#   - `rope_q` / `rope_k` -> `rope_q_backward` / `rope_k_backward`
+#   - `attend_group` -> `attend_group_backward` (`(q · kt * 0.25 + m).softmax() · v`)
+#   - `swiglu`       -> `swiglu_backward`       (`g.silu() ⊙ u`)
+# Tied weight gradient accumulation explicitly sums `dE_unembed` (from the tied
+# `lm_head` `projection_backward`) and `dE_embed` (from `embed_backward`).
+#
+# Compiler gaps documented (why modular AD companions + lane cross-entropy/clip):
+#   1. `logits.cross_entropy(oh)` backward companion fails KIR lowering on both
+#      CPU and Metal with: `E_DEVICE_UNSUPPORTED: a row operation inside a
+#      larger kernel body (source function ce_bwd)`, and does not accept a
+#      per-token loss mask. Masked next-token cross-entropy and its logit
+#      gradient therefore use two small lane kernels.
+#   2. `table.gather(ids)` backward generates `TensorScatterAdd`, which has no
+#      CPU/Metal KIR lowering yet, so embedding AD uses `onehot · table`
+#      (matching embedding-backward-ad).
+#   3. Monolithic multi-stage `@ radix backward` kernels hit the same compiler
+#      gaps documented in train-layer-ad (radix-types TypeId ICE on large
+#      signatures; KIR `an axis reduction whose result is not of the reduced
+#      shape` when composing `rms_norm` with `silu`/`·`; KIR `a kernel body that
+#      is not one operation` when `k.transpose()` appears inside `attend_group`).
+#
+# Floor: compute (5,491,200 useful FLOPs per unit, matching train-step-hand).
+
+const size L = 2
+
+const size T = 16
+
+const size V = 128
+
+const size D = 48
+
+const size KV = 16
+
+const size F = 128
+
+@ radix { lane = "air" }
+@ radix backward "embed_backward"
+@ public
+kernel embed(tensor<f32, [16, 128]> onehot, tensor<f32, [128, 48]> table) → tensor<f32, [16, 48]> {
+    return onehot · table
+}
+
+@ radix { lane = "air" }
+@ radix backward "rmsnorm_backward"
+@ public
+kernel rmsnorm(tensor<f32, [16, 48]> x, tensor<f32, [48]> gamma) → tensor<f32, [16, 48]> {
+    return x.rms_norm(axis 1, 1e-5, gamma)
+}
+
+@ radix { lane = "air" }
+@ radix backward "projection_backward"
+@ public
+kernel projection<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [K, N]> w) → tensor<f32, [M, N]> {
+    return x · w
+}
+
+@ radix { lane = "air" }
+@ radix backward "rope_q_backward"
+@ public
+kernel rope_q(tensor<f32, [16, 48]> x, tensor<f32, [48, 48]> p, tensor<f32, [16, 48]> c, tensor<f32, [16, 48]> s) → tensor<f32, [16, 48]> {
+    return x ⊙ c + x · p ⊙ s
+}
+
+@ radix { lane = "air" }
+@ radix backward "rope_k_backward"
+@ public
+kernel rope_k(tensor<f32, [16, 16]> x, tensor<f32, [16, 16]> p, tensor<f32, [16, 16]> c, tensor<f32, [16, 16]> s) → tensor<f32, [16, 16]> {
+    return x ⊙ c + x · p ⊙ s
+}
+
+@ radix { lane = "air" }
+@ radix backward "attend_group_backward"
+@ public
+kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f32, [16, 16]> v, tensor<f32, [48, 16]> m) → tensor<f32, [48, 16]> {
+    let _ s ← q · kt
+    let _ w ← s * 0.25 + m
+    let _ p ← w.softmax()
+    return p · v
+}
+
+@ radix { lane = "air" }
+@ radix backward "swiglu_backward"
+@ public
+kernel swiglu(tensor<f32, [16, 128]> g, tensor<f32, [16, 128]> u) → tensor<f32, [16, 128]> {
+    return g.silu() ⊙ u
+}
+
+fn nil() → void {
+    pass
+}
+
+fn theta(int t, int p) → f64 {
+    return (t ↦ f64) * (-((p ↦ f64) / 8.0) * 11.512925464970229).exp()
+}
+
+fn cos_table() → tensor<f32, [16, 8]> {
+    mut list<f32> vals ← []
+
+    for exclusive 16 let t {
+        for exclusive 8 let p {
+            vals.append(theta(t, p).cos() ↦ f32)
+        }
+    }
+
+    return vals ↦ tensor<f32, [16, 8]> ⊥ empty
+}
+
+fn sin_table() → tensor<f32, [16, 8]> {
+    mut list<f32> vals ← []
+
+    for exclusive 16 let t {
+        for exclusive 8 let p {
+            vals.append(theta(t, p).sin() ↦ f32)
+        }
+    }
+
+    return vals ↦ tensor<f32, [16, 8]> ⊥ empty
+}
+
+fn input_tok(int t) → int {
+    return (t * 5 + t / 4 * 3 + 7) % 11 * 11 + 3
+}
+
+fn target_tok(int t) → int {
+    return (t * 17 + 29) % 128
+}
+
+@ public
+kernel fill_tokens(mut tensor<i32, [16]> inp, mut tensor<i32, [16]> tgt, mut tensor<f32, [16]> msk) → void {
+    for from inp at [t] thread lane let old {
+        let i32 ti ← t
+        inp[[t]] ← (ti * 5 + ti / 4 * 3 + 7) % 11 * 11 + 3
+        tgt[[t]] ← (ti * 17 + 29) % 128
+
+        if ti ≺ 14 {
+            msk[[t]] ← 1.0
+        }
+        else {
+            msk[[t]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel fill_onehot(tensor<i32, [16]> inp, mut tensor<f32, [16, 128]> oh) → void {
+    for from oh at [t, v] thread lane let old {
+        if v ≅ inp[[t]] {
+            oh[[t, v]] ← 1.0
+        }
+        else {
+            oh[[t, v]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel fill_gamma(mut tensor<f32, [48]> g, i32 seed) → void {
+    for from g at [j] thread lane let old {
+        let i32 ji ← j
+        g[[j]] ← 1.0 + (((ji * 5 + seed * 3 + 1) % 7 ↦ f32) - 3.0) * 0.0625
+    }
+}
+
+@ public
+kernel fill_mat<size R, size C>(mut tensor<f32, [R, C]> w, i32 seed) → void {
+    for from w at [r, c] thread lane let old {
+        let i32 ri ← r
+        let i32 ci ← c
+        w[[r, c]] ← (((ri * 7 + ci * 3 + seed * 5 + 1) % 11 ↦ f32) - 5.0) * 0.0625
+    }
+}
+
+@ public
+kernel fill_m1<size N>(mut tensor<f32, [N]> m, i32 seed) → void {
+    for from m at [j] thread lane let old {
+        let i32 ji ← j
+        m[[j]] ← (((ji * 3 + seed) % 5 ↦ f32) - 2.0) * 0.015625
+    }
+}
+
+@ public
+kernel fill_v1<size N>(mut tensor<f32, [N]> v, i32 seed) → void {
+    for from v at [j] thread lane let old {
+        let i32 ji ← j
+        v[[j]] ← (((ji * 7 + seed) % 7 + 1) ↦ f32) * 0.0078125
+    }
+}
+
+@ public
+kernel fill_m2<size R, size C>(mut tensor<f32, [R, C]> m, i32 seed) → void {
+    for from m at [r, c] thread lane let old {
+        let i32 ri ← r
+        let i32 ci ← c
+        m[[r, c]] ← (((ri * 3 + ci * 7 + seed) % 5 ↦ f32) - 2.0) * 0.015625
+    }
+}
+
+@ public
+kernel fill_v2<size R, size C>(mut tensor<f32, [R, C]> v, i32 seed) → void {
+    for from v at [r, c] thread lane let old {
+        let i32 ri ← r
+        let i32 ci ← c
+        v[[r, c]] ← (((ri * 11 + ci + seed * 2) % 7 + 1) ↦ f32) * 0.0078125
+    }
+}
+
+@ public
+kernel fill_perm<size C>(mut tensor<f32, [C, C]> p) → void {
+    for from p at [i, j] thread lane let old {
+        if i ≡ j - j % 16 + (j % 16 + 8) % 16 {
+            p[[i, j]] ← 1.0
+        }
+        else {
+            p[[i, j]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel widen_cos<size C>(tensor<f32, [16, 8]> cs, mut tensor<f32, [16, C]> cw) → void {
+    for from cw at [t, c] thread lane let old {
+        cw[[t, c]] ← cs[[t, c % 8]]
+    }
+}
+
+@ public
+kernel widen_sin<size C>(tensor<f32, [16, 8]> sn, mut tensor<f32, [16, C]> sw) → void {
+    for from sw at [t, c] thread lane let old {
+        if c % 16 ≺ 8 {
+            sw[[t, c]] ← -sn[[t, c % 8]]
+        }
+        else {
+            sw[[t, c]] ← sn[[t, c % 8]]
+        }
+    }
+}
+
+@ public
+kernel fill_mask(mut tensor<f32, [48, 16]> m) → void {
+    for from m at [r, c] thread lane let old {
+        if c ≤ r % 16 {
+            m[[r, c]] ← 0.0
+        }
+        else {
+            m[[r, c]] ← -3.0e38
+        }
+    }
+}
+
+@ public
+kernel pack_q(tensor<f32, [16, 48]> q, mut tensor<f32, [48, 16]> qg) → void {
+    for from qg at [r, d] thread lane let old {
+        let i32 h ← r / 16
+        let i32 t ← r % 16
+        qg[[r, d]] ← q[[t, h * 16 + d]]
+    }
+}
+
+@ public
+kernel unpack_o(tensor<f32, [48, 16]> og, mut tensor<f32, [16, 48]> o) → void {
+    for from o at [t, c] thread lane let old {
+        let i32 h ← c / 16
+        let i32 d ← c % 16
+        o[[t, c]] ← og[[h * 16 + t, d]]
+    }
+}
+
+@ public
+kernel transpose_2d<size A, size B>(tensor<f32, [A, B]> src, mut tensor<f32, [B, A]> dst) → void {
+    for from dst at [r, c] thread lane let old {
+        dst[[r, c]] ← src[[c, r]]
+    }
+}
+
+@ public
+kernel add_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, mut tensor<f32, [R, C]> out) → void {
+    for from out at [r, c] thread lane let old {
+        out[[r, c]] ← a[[r, c]] + b[[r, c]]
+    }
+}
+
+@ public
+kernel add3_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, tensor<f32, [R, C]> z, mut tensor<f32, [R, C]> out) → void {
+    for from out at [r, c] thread lane let old {
+        out[[r, c]] ← a[[r, c]] + b[[r, c]] + z[[r, c]]
+    }
+}
+
+@ public
+kernel ce_row_stats(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32, [16]> msk, mut tensor<f32, [16]> lse, mut tensor<f32, [16]> row_loss) → void {
+    for from lse at [t] thread lane let old {
+        mut f32 m ← lg[[t, 0]]
+
+        for exclusive 128 let v {
+            if lg[[t, v]] ≻ m {
+                m ← lg[[t, v]]
+            }
+        }
+
+        mut f32 total ← 0.0
+
+        for exclusive 128 let v {
+            total ← total + (lg[[t, v]] - m).exp()
+        }
+
+        let f32 lv ← m + total.ln()
+        lse[[t]] ← lv
+        row_loss[[t]] ← msk[[t]] * (lv - lg[[t, tgt[[t]]]])
+    }
+}
+
+@ public
+kernel ce_logit_grad(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32, [16]> msk, tensor<f32, [16]> lse, mut tensor<f32, [16, 128]> dl) → void {
+    for from dl at [t, v] thread lane let old {
+        mut f32 hit ← 0.0
+
+        if v ≅ tgt[[t]] {
+            hit ← 1.0
+        }
+
+        dl[[t, v]] ← msk[[t]] * ((lg[[t, v]] - lse[[t]]).exp() - hit) / 14.0
+    }
+}
+
+@ public
+kernel sq_sum_1d<size N>(tensor<f32, [N]> g, mut tensor<f32, [1]> out) → void {
+    for from out at [z] thread lane let old {
+        mut f32 acc ← 0.0
+
+        for exclusive N let j {
+            let f32 v ← g[[j]]
+            acc ← acc + v * v
+        }
+
+        out[[z]] ← acc
+    }
+}
+
+@ public
+kernel sq_sum_2d<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [R]> row_sq) → void {
+    for from row_sq at [r] thread lane let old {
+        mut f32 acc ← 0.0
+
+        for exclusive C let c {
+            let f32 v ← g[[r, c]]
+            acc ← acc + v * v
+        }
+
+        row_sq[[r]] ← acc
+    }
+}
+
+@ public
+kernel sum_vec<size N>(tensor<f32, [N]> v, mut tensor<f32, [1]> out) → void {
+    for from out at [z] thread lane let old {
+        mut f32 acc ← 0.0
+
+        for exclusive N let j {
+            acc ← acc + v[[j]]
+        }
+
+        out[[z]] ← acc
+    }
+}
+
+@ public
+kernel clip_finish(tensor<f32, [2]> dom, tensor<f32, [1]> s0, tensor<f32, [1]> s1, tensor<f32, [1]> s2, tensor<f32, [1]> s3, tensor<f32, [1]> s4, tensor<f32, [1]> s5, tensor<f32, [1]> s6, tensor<f32, [1]> s7, tensor<f32, [1]> s8, tensor<f32, [1]> s9, tensor<f32, [1]> s10, tensor<f32, [1]> s11, tensor<f32, [1]> s12, tensor<f32, [1]> s13, tensor<f32, [1]> s14, tensor<f32, [1]> s15, tensor<f32, [1]> s16, tensor<f32, [1]> s17, tensor<f32, [1]> s18, tensor<f32, [1]> s19, mut tensor<f32, [2]> ns, f32 limit) → void {
+    for from dom at [z] thread lane let e {
+        let f32 total ← s0[[0]] + s1[[0]] + s2[[0]] + s3[[0]] + s4[[0]] + s5[[0]] + s6[[0]] + s7[[0]] + s8[[0]] + s9[[0]] + s10[[0]] + s11[[0]] + s12[[0]] + s13[[0]] + s14[[0]] + s15[[0]] + s16[[0]] + s17[[0]] + s18[[0]] + s19[[0]]
+        let f32 norm ← total.sqrt()
+        mut f32 scale ← 1.0
+
+        if norm ≻ limit {
+            scale ← limit / norm
+        }
+
+        ns[[z]] ← norm
+
+        if z ≡ 1 {
+            ns[[z]] ← scale
+        }
+    }
+}
+
+@ public
+kernel adamw_clip_1d<size N>(tensor<f32, [N]> p, tensor<f32, [N]> g, tensor<f32, [N]> m, tensor<f32, [N]> v, tensor<f32, [2]> ns, mut tensor<f32, [N]> pn, mut tensor<f32, [N]> mn, mut tensor<f32, [N]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from pn at [j] thread lane let old {
+        let f32 gi ← g[[j]] * ns[[1]]
+        let f32 mi ← m[[j]] * b1 + gi * omb1
+        let f32 vi ← v[[j]] * b2 + gi * gi * omb2
+        mn[[j]] ← mi
+        vn[[j]] ← vi
+        pn[[j]] ← p[[j]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+    }
+}
+
+@ public
+kernel adamw_clip_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, tensor<f32, [2]> ns, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from pn at [r, c] thread lane let old {
+        let f32 gi ← g[[r, c]] * ns[[1]]
+        let f32 mi ← m[[r, c]] * b1 + gi * omb1
+        let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
+        mn[[r, c]] ← mi
+        vn[[r, c]] ← vi
+        pn[[r, c]] ← p[[r, c]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+    }
+}
+
+fn dir_1d(int j, int seed) → f64 {
+    return (((j * 3 + seed * 7 + 1) % 7 ↦ f64) - 3.0) * 0.25
+}
+
+fn dir_2d(int r, int c, int seed) → f64 {
+    return (((r * 5 + c * 7 + seed * 3 + 1) % 9 ↦ f64) - 4.0) * 0.25
+}
+
+fn host_rmsnorm(list<f64> x, list<f64> g) → list<f64> {
+    mut list<f64> out ← []
+
+    for exclusive 16 let t {
+        mut f64 ss ← 0.0
+
+        for exclusive 48 let j {
+            let f64 v ← x[t * 48 + j]
+            ss ← ss + v * v
+        }
+
+        let f64 r ← 1.0 / (ss / 48.0 + 0.00001).sqrt()
+
+        for exclusive 48 let j {
+            out.append(x[t * 48 + j] * r * g[j])
+        }
+    }
+
+    return out
+}
+
+fn host_mm(list<f64> a, list<f64> b, int M, int K, int N) → list<f64> {
+    mut list<f64> out ← []
+
+    for exclusive M let r {
+        for exclusive N let c {
+            mut f64 acc ← 0.0
+
+            for exclusive K let k {
+                acc ← acc + a[r * K + k] * b[k * N + c]
+            }
+
+            out.append(acc)
+        }
+    }
+
+    return out
+}
+
+fn host_rope(list<f64> x, int C) → list<f64> {
+    mut list<f64> out ← []
+
+    for exclusive 16 let t {
+        for exclusive C let c {
+            let int j ← c % 16
+            let int p ← j % 8
+            let f64 a ← theta(t, p)
+
+            if j ≺ 8 {
+                out.append(x[t * C + c] * a.cos() - x[t * C + c + 8] * a.sin())
+            }
+            else {
+                out.append(x[t * C + c] * a.cos() + x[t * C + c - 8] * a.sin())
+            }
+        }
+    }
+
+    return out
+}
+
+fn host_gqa(list<f64> qr, list<f64> kr, list<f64> v) → list<f64> {
+    mut list<f64> out ← []
+
+    for exclusive 768 let idx {
+        out.append(0.0)
+    }
+
+    for exclusive 3 let h {
+        let int qbase ← h * 16
+
+        for exclusive 16 let i {
+            mut list<f64> sc ← []
+            mut f64 top ← -1.0e300
+
+            for exclusive i + 1 let j {
+                mut f64 acc ← 0.0
+
+                for exclusive 16 let d {
+                    acc ← acc + qr[i * 48 + qbase + d] * kr[j * 16 + d]
+                }
+
+                let f64 sv ← acc * 0.25
+                sc.append(sv)
+
+                if sv ≻ top {
+                    top ← sv
+                }
+            }
+
+            mut f64 total ← 0.0
+
+            for exclusive i + 1 let j {
+                let f64 w ← (sc[j] - top).exp()
+                sc[j] ← w
+                total ← total + w
+            }
+
+            for exclusive 16 let d {
+                mut f64 acc ← 0.0
+
+                for exclusive i + 1 let j {
+                    acc ← acc + sc[j] / total * v[j * 16 + d]
+                }
+
+                out[i * 48 + qbase + d] ← acc
+            }
+        }
+    }
+
+    return out
+}
+
+fn host_build_gamma(int seed, f64 eps) → list<f64> {
+    mut list<f64> g ← []
+
+    for exclusive 48 let j {
+        let f64 base ← 1.0 + (((j * 5 + seed * 3 + 1) % 7 ↦ f64) - 3.0) * 0.0625
+        g.append(base + eps * dir_1d(j, seed))
+    }
+
+    return g
+}
+
+fn host_build_mat(int R, int C, int seed, f64 eps) → list<f64> {
+    mut list<f64> w ← []
+
+    for exclusive R let r {
+        for exclusive C let c {
+            let f64 base ← (((r * 7 + c * 3 + seed * 5 + 1) % 11 ↦ f64) - 5.0) * 0.0625
+            w.append(base + eps * dir_2d(r, c, seed))
+        }
+    }
+
+    return w
+}
+
+fn host_decoder_layer(list<f64> x, int base_seed, f64 eps) → list<f64> {
+    let list<f64> g1 ← host_build_gamma(base_seed + 1, eps)
+    let list<f64> wq ← host_build_mat(48, 48, base_seed + 1, eps)
+    let list<f64> wk ← host_build_mat(48, 16, base_seed + 2, eps)
+    let list<f64> wv ← host_build_mat(48, 16, base_seed + 3, eps)
+    let list<f64> wo ← host_build_mat(48, 48, base_seed + 4, eps)
+    let list<f64> g2 ← host_build_gamma(base_seed + 2, eps)
+    let list<f64> wg ← host_build_mat(48, 128, base_seed + 5, eps)
+    let list<f64> wu ← host_build_mat(48, 128, base_seed + 6, eps)
+    let list<f64> wd ← host_build_mat(128, 48, base_seed + 7, eps)
+    let list<f64> xn1 ← host_rmsnorm(x, g1)
+    let list<f64> qr ← host_rope(host_mm(xn1, wq, 16, 48, 48), 48)
+    let list<f64> kr ← host_rope(host_mm(xn1, wk, 16, 48, 16), 16)
+    let list<f64> v ← host_mm(xn1, wv, 16, 48, 16)
+    let list<f64> o ← host_gqa(qr, kr, v)
+    let list<f64> o_proj ← host_mm(o, wo, 16, 48, 48)
+    mut list<f64> h1 ← []
+
+    for exclusive 768 let idx {
+        h1.append(x[idx] + o_proj[idx])
+    }
+
+    let list<f64> xn2 ← host_rmsnorm(h1, g2)
+    let list<f64> gate ← host_mm(xn2, wg, 16, 48, 128)
+    let list<f64> up ← host_mm(xn2, wu, 16, 48, 128)
+    mut list<f64> act ← []
+
+    for exclusive 2048 let idx {
+        let f64 gv ← gate[idx]
+        let f64 s ← 1.0 / (1.0 + (-gv).exp())
+        act.append(gv * s * up[idx])
+    }
+
+    let list<f64> down ← host_mm(act, wd, 16, 128, 48)
+    mut list<f64> y ← []
+
+    for exclusive 768 let idx {
+        y.append(h1[idx] + down[idx])
+    }
+
+    return y
+}
+
+fn host_step_loss(f64 eps_emb, f64 eps_rest) → f64 {
+    let list<f64> emb ← host_build_mat(128, 48, 1, eps_emb)
+    mut list<f64> x0 ← []
+
+    for exclusive 16 let t {
+        let int tok ← input_tok(t)
+
+        for exclusive 48 let c {
+            x0.append(emb[tok * 48 + c])
+        }
+    }
+
+    let list<f64> h1 ← host_decoder_layer(x0, 10, eps_rest)
+    let list<f64> h2 ← host_decoder_layer(h1, 20, eps_rest)
+    let list<f64> gf ← host_build_gamma(30, eps_rest)
+    let list<f64> hn ← host_rmsnorm(h2, gf)
+    mut f64 loss ← 0.0
+
+    for exclusive 14 let t {
+        mut list<f64> row ← []
+        mut f64 top ← -1.0e300
+
+        for exclusive 128 let v {
+            mut f64 acc ← 0.0
+
+            for exclusive 48 let c {
+                acc ← acc + hn[t * 48 + c] * emb[v * 48 + c]
+            }
+
+            row.append(acc)
+
+            if acc ≻ top {
+                top ← acc
+            }
+        }
+
+        mut f64 total ← 0.0
+
+        for exclusive 128 let v {
+            total ← total + (row[v] - top).exp()
+        }
+
+        let int tgt ← target_tok(t)
+        loss ← loss + (top + total.ln() - row[tgt])
+    }
+
+    return loss / 14.0
+}
+
+fn dot_1d(list<f32> grad, int seed) → f64 {
+    mut f64 acc ← 0.0
+
+    for exclusive 48 let j {
+        acc ← acc + (grad[j] ↦ f64) * dir_1d(j, seed)
+    }
+
+    return acc
+}
+
+fn dot_2d(list<f32> grad, int R, int C, int seed) → f64 {
+    mut f64 acc ← 0.0
+
+    for exclusive R let r {
+        for exclusive C let c {
+            acc ← acc + (grad[r * C + c] ↦ f64) * dir_2d(r, c, seed)
+        }
+    }
+
+    return acc
+}
+
+fn sq_list(list<f32> xs) → f64 {
+    mut f64 acc ← 0.0
+
+    for from xs let v {
+        let f64 x ← v ↦ f64
+        acc ← acc + x * x
+    }
+
+    return acc
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + rel * want.abs() then return 1
+
+    return 0
+}
+
+fn check_adamw_1d(list<f32> g, list<f32> pn, f64 scale, int seed) → int {
+    mut int bad ← 0
+
+    for exclusive 48 let j {
+        let f64 p ← 1.0 + (((j * 5 + seed * 3 + 1) % 7 ↦ f64) - 3.0) * 0.0625
+        let f64 m ← (((j * 3 + seed) % 5 ↦ f64) - 2.0) * 0.015625
+        let f64 v ← (((j * 7 + seed) % 7 + 1) ↦ f64) * 0.0078125
+        let f64 gv ← (g[j] ↦ f64) * scale
+        let f64 mn ← 0.9 * m + 0.1 * gv
+        let f64 vn ← 0.999 * v + 0.001 * gv * gv
+        let f64 want ← p * 0.99999 - 0.001 * (mn / 0.6513215599) / ((vn / 0.00995511979025179).sqrt() + 1.0e-8)
+        bad ← bad + outside(pn[j] ↦ f64, want, 0.00001, 0.00001)
+    }
+
+    return bad
+}
+
+fn check_adamw_2d(list<f32> g, list<f32> pn, f64 scale, int R, int C, int seed) → int {
+    mut int bad ← 0
+
+    for exclusive R let r {
+        for exclusive C let c {
+            let int idx ← r * C + c
+            let f64 p ← (((r * 7 + c * 3 + seed * 5 + 1) % 11 ↦ f64) - 5.0) * 0.0625
+            let f64 m ← (((r * 3 + c * 7 + seed) % 5 ↦ f64) - 2.0) * 0.015625
+            let f64 v ← (((r * 11 + c + seed * 2) % 7 + 1) ↦ f64) * 0.0078125
+            let f64 gv ← (g[idx] ↦ f64) * scale
+            let f64 mn ← 0.9 * m + 0.1 * gv
+            let f64 vn ← 0.999 * v + 0.001 * gv * gv
+            let f64 want ← p * 0.99999 - 0.001 * (mn / 0.6513215599) / ((vn / 0.00995511979025179).sqrt() + 1.0e-8)
+            bad ← bad + outside(pn[idx] ↦ f64, want, 0.00001, 0.00001)
+        }
+    }
+
+    return bad
+}
+
+@ cli { name = "train-step-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let f32 lr ← 0.001
+    let f32 decay ← 0.99999
+    let f32 b1 ← 0.9
+    let f32 omb1 ← 0.1
+    let f32 b2 ← 0.999
+    let f32 omb2 ← 0.001
+    let f32 eps ← 1.0e-8
+    let f32 bc1 ← 0.6513215599
+    let f32 bc2 ← 0.00995511979025179
+    let f32 clip_limit ← 0.5
+    let tensor<f32, [16, 8]> cs ← cos_table()
+    let tensor<f32, [16, 8]> sn ← sin_table()
+    mut tensor<f32, [48, 48]> perm_q ← empty
+    mut tensor<f32, [16, 16]> perm_k ← empty
+    mut tensor<f32, [16, 48]> cq ← empty
+    mut tensor<f32, [16, 48]> sq ← empty
+    mut tensor<f32, [16, 16]> ck ← empty
+    mut tensor<f32, [16, 16]> sk ← empty
+    mut tensor<f32, [48, 16]> mask ← empty
+    fill_perm(mut perm_q)
+    fill_perm(mut perm_k)
+    widen_cos(cs, mut cq)
+    widen_sin(sn, mut sq)
+    widen_cos(cs, mut ck)
+    widen_sin(sn, mut sk)
+    fill_mask(mut mask)
+    mut tensor<i32, [16]> inp ← empty
+    mut tensor<i32, [16]> tgt ← empty
+    mut tensor<f32, [16]> msk ← empty
+    mut tensor<f32, [16, 128]> onehot ← empty
+    fill_tokens(mut inp, mut tgt, mut msk)
+    fill_onehot(inp, mut onehot)
+    mut tensor<f32, [128, 48]> emb ← empty
+    mut tensor<f32, [48]> l0_g1 ← empty
+    mut tensor<f32, [48, 48]> l0_wq ← empty
+    mut tensor<f32, [48, 16]> l0_wk ← empty
+    mut tensor<f32, [48, 16]> l0_wv ← empty
+    mut tensor<f32, [48, 48]> l0_wo ← empty
+    mut tensor<f32, [48]> l0_g2 ← empty
+    mut tensor<f32, [48, 128]> l0_wg ← empty
+    mut tensor<f32, [48, 128]> l0_wu ← empty
+    mut tensor<f32, [128, 48]> l0_wd ← empty
+    mut tensor<f32, [48]> l1_g1 ← empty
+    mut tensor<f32, [48, 48]> l1_wq ← empty
+    mut tensor<f32, [48, 16]> l1_wk ← empty
+    mut tensor<f32, [48, 16]> l1_wv ← empty
+    mut tensor<f32, [48, 48]> l1_wo ← empty
+    mut tensor<f32, [48]> l1_g2 ← empty
+    mut tensor<f32, [48, 128]> l1_wg ← empty
+    mut tensor<f32, [48, 128]> l1_wu ← empty
+    mut tensor<f32, [128, 48]> l1_wd ← empty
+    mut tensor<f32, [48]> gf ← empty
+    fill_mat(mut emb, 1)
+    fill_gamma(mut l0_g1, 11)
+    fill_mat(mut l0_wq, 11)
+    fill_mat(mut l0_wk, 12)
+    fill_mat(mut l0_wv, 13)
+    fill_mat(mut l0_wo, 14)
+    fill_gamma(mut l0_g2, 12)
+    fill_mat(mut l0_wg, 15)
+    fill_mat(mut l0_wu, 16)
+    fill_mat(mut l0_wd, 17)
+    fill_gamma(mut l1_g1, 21)
+    fill_mat(mut l1_wq, 21)
+    fill_mat(mut l1_wk, 22)
+    fill_mat(mut l1_wv, 23)
+    fill_mat(mut l1_wo, 24)
+    fill_gamma(mut l1_g2, 22)
+    fill_mat(mut l1_wg, 25)
+    fill_mat(mut l1_wu, 26)
+    fill_mat(mut l1_wd, 27)
+    fill_gamma(mut gf, 30)
+    mut tensor<f32, [128, 48]> m_emb ← empty
+    mut tensor<f32, [128, 48]> v_emb ← empty
+    mut tensor<f32, [48]> m_l0_g1 ← empty
+    mut tensor<f32, [48]> v_l0_g1 ← empty
+    mut tensor<f32, [48, 48]> m_l0_wq ← empty
+    mut tensor<f32, [48, 48]> v_l0_wq ← empty
+    mut tensor<f32, [48, 16]> m_l0_wk ← empty
+    mut tensor<f32, [48, 16]> v_l0_wk ← empty
+    mut tensor<f32, [48, 16]> m_l0_wv ← empty
+    mut tensor<f32, [48, 16]> v_l0_wv ← empty
+    mut tensor<f32, [48, 48]> m_l0_wo ← empty
+    mut tensor<f32, [48, 48]> v_l0_wo ← empty
+    mut tensor<f32, [48]> m_l0_g2 ← empty
+    mut tensor<f32, [48]> v_l0_g2 ← empty
+    mut tensor<f32, [48, 128]> m_l0_wg ← empty
+    mut tensor<f32, [48, 128]> v_l0_wg ← empty
+    mut tensor<f32, [48, 128]> m_l0_wu ← empty
+    mut tensor<f32, [48, 128]> v_l0_wu ← empty
+    mut tensor<f32, [128, 48]> m_l0_wd ← empty
+    mut tensor<f32, [128, 48]> v_l0_wd ← empty
+    mut tensor<f32, [48]> m_l1_g1 ← empty
+    mut tensor<f32, [48]> v_l1_g1 ← empty
+    mut tensor<f32, [48, 48]> m_l1_wq ← empty
+    mut tensor<f32, [48, 48]> v_l1_wq ← empty
+    mut tensor<f32, [48, 16]> m_l1_wk ← empty
+    mut tensor<f32, [48, 16]> v_l1_wk ← empty
+    mut tensor<f32, [48, 16]> m_l1_wv ← empty
+    mut tensor<f32, [48, 16]> v_l1_wv ← empty
+    mut tensor<f32, [48, 48]> m_l1_wo ← empty
+    mut tensor<f32, [48, 48]> v_l1_wo ← empty
+    mut tensor<f32, [48]> m_l1_g2 ← empty
+    mut tensor<f32, [48]> v_l1_g2 ← empty
+    mut tensor<f32, [48, 128]> m_l1_wg ← empty
+    mut tensor<f32, [48, 128]> v_l1_wg ← empty
+    mut tensor<f32, [48, 128]> m_l1_wu ← empty
+    mut tensor<f32, [48, 128]> v_l1_wu ← empty
+    mut tensor<f32, [128, 48]> m_l1_wd ← empty
+    mut tensor<f32, [128, 48]> v_l1_wd ← empty
+    mut tensor<f32, [48]> m_gf ← empty
+    mut tensor<f32, [48]> v_gf ← empty
+    fill_m2(mut m_emb, 1)
+    fill_v2(mut v_emb, 1)
+    fill_m1(mut m_l0_g1, 11)
+    fill_v1(mut v_l0_g1, 11)
+    fill_m2(mut m_l0_wq, 11)
+    fill_v2(mut v_l0_wq, 11)
+    fill_m2(mut m_l0_wk, 12)
+    fill_v2(mut v_l0_wk, 12)
+    fill_m2(mut m_l0_wv, 13)
+    fill_v2(mut v_l0_wv, 13)
+    fill_m2(mut m_l0_wo, 14)
+    fill_v2(mut v_l0_wo, 14)
+    fill_m1(mut m_l0_g2, 12)
+    fill_v1(mut v_l0_g2, 12)
+    fill_m2(mut m_l0_wg, 15)
+    fill_v2(mut v_l0_wg, 15)
+    fill_m2(mut m_l0_wu, 16)
+    fill_v2(mut v_l0_wu, 16)
+    fill_m2(mut m_l0_wd, 17)
+    fill_v2(mut v_l0_wd, 17)
+    fill_m1(mut m_l1_g1, 21)
+    fill_v1(mut v_l1_g1, 21)
+    fill_m2(mut m_l1_wq, 21)
+    fill_v2(mut v_l1_wq, 21)
+    fill_m2(mut m_l1_wk, 22)
+    fill_v2(mut v_l1_wk, 22)
+    fill_m2(mut m_l1_wv, 23)
+    fill_v2(mut v_l1_wv, 23)
+    fill_m2(mut m_l1_wo, 24)
+    fill_v2(mut v_l1_wo, 24)
+    fill_m1(mut m_l1_g2, 22)
+    fill_v1(mut v_l1_g2, 22)
+    fill_m2(mut m_l1_wg, 25)
+    fill_v2(mut v_l1_wg, 25)
+    fill_m2(mut m_l1_wu, 26)
+    fill_v2(mut v_l1_wu, 26)
+    fill_m2(mut m_l1_wd, 27)
+    fill_v2(mut v_l1_wd, 27)
+    fill_m1(mut m_gf, 30)
+    fill_v1(mut v_gf, 30)
+    mut tensor<f32, [48, 16]> l0_qg ← empty
+    mut tensor<f32, [16, 16]> l0_kt ← empty
+    mut tensor<f32, [16, 48]> l0_o ← empty
+    mut tensor<f32, [16, 48]> l0_h1 ← empty
+    mut tensor<f32, [16, 48]> h1 ← empty
+    mut tensor<f32, [48, 16]> l1_qg ← empty
+    mut tensor<f32, [16, 16]> l1_kt ← empty
+    mut tensor<f32, [16, 48]> l1_o ← empty
+    mut tensor<f32, [16, 48]> l1_h1 ← empty
+    mut tensor<f32, [16, 48]> h2 ← empty
+    mut tensor<f32, [48, 128]> emb_t ← empty
+    mut tensor<f32, [16]> lse ← empty
+    mut tensor<f32, [16]> row_loss ← empty
+    mut tensor<f32, [16, 128]> dlogits ← empty
+    mut tensor<f32, [128, 48]> de_unembed ← empty
+    mut tensor<f32, [128, 48]> de_embed ← empty
+    mut tensor<f32, [128, 48]> de_total ← empty
+    mut tensor<f32, [48]> dgf ← empty
+    mut tensor<f32, [16, 48]> dxn2 ← empty
+    mut tensor<f32, [16, 48]> dh1_l ← empty
+    mut tensor<f32, [48, 16]> dog ← empty
+    mut tensor<f32, [16, 48]> dqr ← empty
+    mut tensor<f32, [16, 16]> dkr ← empty
+    mut tensor<f32, [16, 48]> dxn1 ← empty
+    mut tensor<f32, [16, 48]> dh1 ← empty
+    mut tensor<f32, [16, 48]> dx0 ← empty
+    mut tensor<f32, [48]> dl0_g1 ← empty
+    mut tensor<f32, [48, 48]> dl0_wq ← empty
+    mut tensor<f32, [48, 16]> dl0_wk ← empty
+    mut tensor<f32, [48, 16]> dl0_wv ← empty
+    mut tensor<f32, [48, 48]> dl0_wo ← empty
+    mut tensor<f32, [48]> dl0_g2 ← empty
+    mut tensor<f32, [48, 128]> dl0_wg ← empty
+    mut tensor<f32, [48, 128]> dl0_wu ← empty
+    mut tensor<f32, [128, 48]> dl0_wd ← empty
+    mut tensor<f32, [48]> dl1_g1 ← empty
+    mut tensor<f32, [48, 48]> dl1_wq ← empty
+    mut tensor<f32, [48, 16]> dl1_wk ← empty
+    mut tensor<f32, [48, 16]> dl1_wv ← empty
+    mut tensor<f32, [48, 48]> dl1_wo ← empty
+    mut tensor<f32, [48]> dl1_g2 ← empty
+    mut tensor<f32, [48, 128]> dl1_wg ← empty
+    mut tensor<f32, [48, 128]> dl1_wu ← empty
+    mut tensor<f32, [128, 48]> dl1_wd ← empty
+    mut tensor<f32, [128]> rs128 ← empty
+    mut tensor<f32, [48]> rs48 ← empty
+    mut tensor<f32, [1]> s0 ← empty
+    mut tensor<f32, [1]> s1 ← empty
+    mut tensor<f32, [1]> s2 ← empty
+    mut tensor<f32, [1]> s3 ← empty
+    mut tensor<f32, [1]> s4 ← empty
+    mut tensor<f32, [1]> s5 ← empty
+    mut tensor<f32, [1]> s6 ← empty
+    mut tensor<f32, [1]> s7 ← empty
+    mut tensor<f32, [1]> s8 ← empty
+    mut tensor<f32, [1]> s9 ← empty
+    mut tensor<f32, [1]> s10 ← empty
+    mut tensor<f32, [1]> s11 ← empty
+    mut tensor<f32, [1]> s12 ← empty
+    mut tensor<f32, [1]> s13 ← empty
+    mut tensor<f32, [1]> s14 ← empty
+    mut tensor<f32, [1]> s15 ← empty
+    mut tensor<f32, [1]> s16 ← empty
+    mut tensor<f32, [1]> s17 ← empty
+    mut tensor<f32, [1]> s18 ← empty
+    mut tensor<f32, [1]> s19 ← empty
+    let tensor<f32, [2]> dom2 ← empty
+    mut tensor<f32, [2]> ns ← empty
+    mut tensor<f32, [128, 48]> pn_emb ← empty
+    mut tensor<f32, [128, 48]> mn_emb ← empty
+    mut tensor<f32, [128, 48]> vn_emb ← empty
+    mut tensor<f32, [48]> pn_l0_g1 ← empty
+    mut tensor<f32, [48]> mn_l0_g1 ← empty
+    mut tensor<f32, [48]> vn_l0_g1 ← empty
+    mut tensor<f32, [48, 48]> pn_l0_wq ← empty
+    mut tensor<f32, [48, 48]> mn_l0_wq ← empty
+    mut tensor<f32, [48, 48]> vn_l0_wq ← empty
+    mut tensor<f32, [48, 16]> pn_l0_wk ← empty
+    mut tensor<f32, [48, 16]> mn_l0_wk ← empty
+    mut tensor<f32, [48, 16]> vn_l0_wk ← empty
+    mut tensor<f32, [48, 16]> pn_l0_wv ← empty
+    mut tensor<f32, [48, 16]> mn_l0_wv ← empty
+    mut tensor<f32, [48, 16]> vn_l0_wv ← empty
+    mut tensor<f32, [48, 48]> pn_l0_wo ← empty
+    mut tensor<f32, [48, 48]> mn_l0_wo ← empty
+    mut tensor<f32, [48, 48]> vn_l0_wo ← empty
+    mut tensor<f32, [48]> pn_l0_g2 ← empty
+    mut tensor<f32, [48]> mn_l0_g2 ← empty
+    mut tensor<f32, [48]> vn_l0_g2 ← empty
+    mut tensor<f32, [48, 128]> pn_l0_wg ← empty
+    mut tensor<f32, [48, 128]> mn_l0_wg ← empty
+    mut tensor<f32, [48, 128]> vn_l0_wg ← empty
+    mut tensor<f32, [48, 128]> pn_l0_wu ← empty
+    mut tensor<f32, [48, 128]> mn_l0_wu ← empty
+    mut tensor<f32, [48, 128]> vn_l0_wu ← empty
+    mut tensor<f32, [128, 48]> pn_l0_wd ← empty
+    mut tensor<f32, [128, 48]> mn_l0_wd ← empty
+    mut tensor<f32, [128, 48]> vn_l0_wd ← empty
+    mut tensor<f32, [48]> pn_l1_g1 ← empty
+    mut tensor<f32, [48]> mn_l1_g1 ← empty
+    mut tensor<f32, [48]> vn_l1_g1 ← empty
+    mut tensor<f32, [48, 48]> pn_l1_wq ← empty
+    mut tensor<f32, [48, 48]> mn_l1_wq ← empty
+    mut tensor<f32, [48, 48]> vn_l1_wq ← empty
+    mut tensor<f32, [48, 16]> pn_l1_wk ← empty
+    mut tensor<f32, [48, 16]> mn_l1_wk ← empty
+    mut tensor<f32, [48, 16]> vn_l1_wk ← empty
+    mut tensor<f32, [48, 16]> pn_l1_wv ← empty
+    mut tensor<f32, [48, 16]> mn_l1_wv ← empty
+    mut tensor<f32, [48, 16]> vn_l1_wv ← empty
+    mut tensor<f32, [48, 48]> pn_l1_wo ← empty
+    mut tensor<f32, [48, 48]> mn_l1_wo ← empty
+    mut tensor<f32, [48, 48]> vn_l1_wo ← empty
+    mut tensor<f32, [48]> pn_l1_g2 ← empty
+    mut tensor<f32, [48]> mn_l1_g2 ← empty
+    mut tensor<f32, [48]> vn_l1_g2 ← empty
+    mut tensor<f32, [48, 128]> pn_l1_wg ← empty
+    mut tensor<f32, [48, 128]> mn_l1_wg ← empty
+    mut tensor<f32, [48, 128]> vn_l1_wg ← empty
+    mut tensor<f32, [48, 128]> pn_l1_wu ← empty
+    mut tensor<f32, [48, 128]> mn_l1_wu ← empty
+    mut tensor<f32, [48, 128]> vn_l1_wu ← empty
+    mut tensor<f32, [128, 48]> pn_l1_wd ← empty
+    mut tensor<f32, [128, 48]> mn_l1_wd ← empty
+    mut tensor<f32, [128, 48]> vn_l1_wd ← empty
+    mut tensor<f32, [48]> pn_gf ← empty
+    mut tensor<f32, [48]> mn_gf ← empty
+    mut tensor<f32, [48]> vn_gf ← empty
+
+    for exclusive n let step {
+        let _ x0 ← embed(onehot, emb)
+        let _ l0_xn1 ← rmsnorm(x0, l0_g1)
+        let _ l0_q ← projection(l0_xn1, l0_wq)
+        let _ l0_k ← projection(l0_xn1, l0_wk)
+        let _ l0_v ← projection(l0_xn1, l0_wv)
+        let _ l0_qr ← rope_q(l0_q, perm_q, cq, sq)
+        let _ l0_kr ← rope_k(l0_k, perm_k, ck, sk)
+        pack_q(l0_qr, mut l0_qg)
+        transpose_2d(l0_kr, mut l0_kt)
+        let _ l0_og ← attend_group(l0_qg, l0_kt, l0_v, mask)
+        unpack_o(l0_og, mut l0_o)
+        let _ l0_op ← projection(l0_o, l0_wo)
+        add_2d(x0, l0_op, mut l0_h1)
+        let _ l0_xn2 ← rmsnorm(l0_h1, l0_g2)
+        let _ l0_gate ← projection(l0_xn2, l0_wg)
+        let _ l0_up ← projection(l0_xn2, l0_wu)
+        let _ l0_act ← swiglu(l0_gate, l0_up)
+        let _ l0_down ← projection(l0_act, l0_wd)
+        add_2d(l0_h1, l0_down, mut h1)
+        let _ l1_xn1 ← rmsnorm(h1, l1_g1)
+        let _ l1_q ← projection(l1_xn1, l1_wq)
+        let _ l1_k ← projection(l1_xn1, l1_wk)
+        let _ l1_v ← projection(l1_xn1, l1_wv)
+        let _ l1_qr ← rope_q(l1_q, perm_q, cq, sq)
+        let _ l1_kr ← rope_k(l1_k, perm_k, ck, sk)
+        pack_q(l1_qr, mut l1_qg)
+        transpose_2d(l1_kr, mut l1_kt)
+        let _ l1_og ← attend_group(l1_qg, l1_kt, l1_v, mask)
+        unpack_o(l1_og, mut l1_o)
+        let _ l1_op ← projection(l1_o, l1_wo)
+        add_2d(h1, l1_op, mut l1_h1)
+        let _ l1_xn2 ← rmsnorm(l1_h1, l1_g2)
+        let _ l1_gate ← projection(l1_xn2, l1_wg)
+        let _ l1_up ← projection(l1_xn2, l1_wu)
+        let _ l1_act ← swiglu(l1_gate, l1_up)
+        let _ l1_down ← projection(l1_act, l1_wd)
+        add_2d(l1_h1, l1_down, mut h2)
+        let _ hn ← rmsnorm(h2, gf)
+        transpose_2d(emb, mut emb_t)
+        let _ logits ← projection(hn, emb_t)
+        ce_row_stats(logits, tgt, msk, mut lse, mut row_loss)
+        ce_logit_grad(logits, tgt, msk, lse, mut dlogits)
+        let _ r_head ← projection_backward(hn, emb_t, nil(), dlogits)
+        let [dhn, de_t] ← r_head
+        transpose_2d(de_t, mut de_unembed)
+        let _ r_rnf ← rmsnorm_backward(h2, gf, nil(), dhn)
+        let [dh2, g_gf] ← r_rnf
+        dgf ← g_gf
+        let _ r1_down ← projection_backward(l1_act, l1_wd, nil(), dh2)
+        let [d1_act, g1_wd] ← r1_down
+        dl1_wd ← g1_wd
+        let _ r1_swi ← swiglu_backward(l1_gate, l1_up, nil(), d1_act)
+        let [d1_gate, d1_up] ← r1_swi
+        let _ r1_wg ← projection_backward(l1_xn2, l1_wg, nil(), d1_gate)
+        let [d1_xn2_g, g1_wg] ← r1_wg
+        dl1_wg ← g1_wg
+        let _ r1_wu ← projection_backward(l1_xn2, l1_wu, nil(), d1_up)
+        let [d1_xn2_u, g1_wu] ← r1_wu
+        dl1_wu ← g1_wu
+        add_2d(d1_xn2_g, d1_xn2_u, mut dxn2)
+        let _ r1_rn2 ← rmsnorm_backward(l1_h1, l1_g2, nil(), dxn2)
+        let [d1_h1_mlp, g1_g2] ← r1_rn2
+        dl1_g2 ← g1_g2
+        add_2d(dh2, d1_h1_mlp, mut dh1_l)
+        let _ r1_wo ← projection_backward(l1_o, l1_wo, nil(), dh1_l)
+        let [d1_o, g1_wo] ← r1_wo
+        dl1_wo ← g1_wo
+        pack_q(d1_o, mut dog)
+        let _ r1_ag ← attend_group_backward(l1_qg, l1_kt, l1_v, mask, nil(), dog)
+        let [d1_qg, d1_kt, d1_v, ?] ← r1_ag
+        unpack_o(d1_qg, mut dqr)
+        transpose_2d(d1_kt, mut dkr)
+        let _ r1_rq ← rope_q_backward(l1_q, perm_q, cq, sq, nil(), dqr)
+        let [d1_q, ?, ?, ?] ← r1_rq
+        let _ r1_rk ← rope_k_backward(l1_k, perm_k, ck, sk, nil(), dkr)
+        let [d1_k, ?, ?, ?] ← r1_rk
+        let _ r1_wq ← projection_backward(l1_xn1, l1_wq, nil(), d1_q)
+        let [d1_xn1_q, g1_wq] ← r1_wq
+        dl1_wq ← g1_wq
+        let _ r1_wk ← projection_backward(l1_xn1, l1_wk, nil(), d1_k)
+        let [d1_xn1_k, g1_wk] ← r1_wk
+        dl1_wk ← g1_wk
+        let _ r1_wv ← projection_backward(l1_xn1, l1_wv, nil(), d1_v)
+        let [d1_xn1_v, g1_wv] ← r1_wv
+        dl1_wv ← g1_wv
+        add3_2d(d1_xn1_q, d1_xn1_k, d1_xn1_v, mut dxn1)
+        let _ r1_rn1 ← rmsnorm_backward(h1, l1_g1, nil(), dxn1)
+        let [d1_x_norm, g1_g1] ← r1_rn1
+        dl1_g1 ← g1_g1
+        add_2d(dh1_l, d1_x_norm, mut dh1)
+        let _ r0_down ← projection_backward(l0_act, l0_wd, nil(), dh1)
+        let [d0_act, g0_wd] ← r0_down
+        dl0_wd ← g0_wd
+        let _ r0_swi ← swiglu_backward(l0_gate, l0_up, nil(), d0_act)
+        let [d0_gate, d0_up] ← r0_swi
+        let _ r0_wg ← projection_backward(l0_xn2, l0_wg, nil(), d0_gate)
+        let [d0_xn2_g, g0_wg] ← r0_wg
+        dl0_wg ← g0_wg
+        let _ r0_wu ← projection_backward(l0_xn2, l0_wu, nil(), d0_up)
+        let [d0_xn2_u, g0_wu] ← r0_wu
+        dl0_wu ← g0_wu
+        add_2d(d0_xn2_g, d0_xn2_u, mut dxn2)
+        let _ r0_rn2 ← rmsnorm_backward(l0_h1, l0_g2, nil(), dxn2)
+        let [d0_h1_mlp, g0_g2] ← r0_rn2
+        dl0_g2 ← g0_g2
+        add_2d(dh1, d0_h1_mlp, mut dh1_l)
+        let _ r0_wo ← projection_backward(l0_o, l0_wo, nil(), dh1_l)
+        let [d0_o, g0_wo] ← r0_wo
+        dl0_wo ← g0_wo
+        pack_q(d0_o, mut dog)
+        let _ r0_ag ← attend_group_backward(l0_qg, l0_kt, l0_v, mask, nil(), dog)
+        let [d0_qg, d0_kt, d0_v, ?] ← r0_ag
+        unpack_o(d0_qg, mut dqr)
+        transpose_2d(d0_kt, mut dkr)
+        let _ r0_rq ← rope_q_backward(l0_q, perm_q, cq, sq, nil(), dqr)
+        let [d0_q, ?, ?, ?] ← r0_rq
+        let _ r0_rk ← rope_k_backward(l0_k, perm_k, ck, sk, nil(), dkr)
+        let [d0_k, ?, ?, ?] ← r0_rk
+        let _ r0_wq ← projection_backward(l0_xn1, l0_wq, nil(), d0_q)
+        let [d0_xn1_q, g0_wq] ← r0_wq
+        dl0_wq ← g0_wq
+        let _ r0_wk ← projection_backward(l0_xn1, l0_wk, nil(), d0_k)
+        let [d0_xn1_k, g0_wk] ← r0_wk
+        dl0_wk ← g0_wk
+        let _ r0_wv ← projection_backward(l0_xn1, l0_wv, nil(), d0_v)
+        let [d0_xn1_v, g0_wv] ← r0_wv
+        dl0_wv ← g0_wv
+        add3_2d(d0_xn1_q, d0_xn1_k, d0_xn1_v, mut dxn1)
+        let _ r0_rn1 ← rmsnorm_backward(x0, l0_g1, nil(), dxn1)
+        let [d0_x_norm, g0_g1] ← r0_rn1
+        dl0_g1 ← g0_g1
+        add_2d(dh1_l, d0_x_norm, mut dx0)
+        let _ r_emb ← embed_backward(onehot, emb, nil(), dx0)
+        let [?, g_emb] ← r_emb
+        de_embed ← g_emb
+        add_2d(de_unembed, de_embed, mut de_total)
+        sq_sum_2d(de_total, mut rs128)
+        sum_vec(rs128, mut s0)
+        sq_sum_1d(dl0_g1, mut s1)
+        sq_sum_2d(dl0_wq, mut rs48)
+        sum_vec(rs48, mut s2)
+        sq_sum_2d(dl0_wk, mut rs48)
+        sum_vec(rs48, mut s3)
+        sq_sum_2d(dl0_wv, mut rs48)
+        sum_vec(rs48, mut s4)
+        sq_sum_2d(dl0_wo, mut rs48)
+        sum_vec(rs48, mut s5)
+        sq_sum_1d(dl0_g2, mut s6)
+        sq_sum_2d(dl0_wg, mut rs48)
+        sum_vec(rs48, mut s7)
+        sq_sum_2d(dl0_wu, mut rs48)
+        sum_vec(rs48, mut s8)
+        sq_sum_2d(dl0_wd, mut rs128)
+        sum_vec(rs128, mut s9)
+        sq_sum_1d(dl1_g1, mut s10)
+        sq_sum_2d(dl1_wq, mut rs48)
+        sum_vec(rs48, mut s11)
+        sq_sum_2d(dl1_wk, mut rs48)
+        sum_vec(rs48, mut s12)
+        sq_sum_2d(dl1_wv, mut rs48)
+        sum_vec(rs48, mut s13)
+        sq_sum_2d(dl1_wo, mut rs48)
+        sum_vec(rs48, mut s14)
+        sq_sum_1d(dl1_g2, mut s15)
+        sq_sum_2d(dl1_wg, mut rs48)
+        sum_vec(rs48, mut s16)
+        sq_sum_2d(dl1_wu, mut rs48)
+        sum_vec(rs48, mut s17)
+        sq_sum_2d(dl1_wd, mut rs128)
+        sum_vec(rs128, mut s18)
+        sq_sum_1d(dgf, mut s19)
+        clip_finish(dom2, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, mut ns, clip_limit)
+        adamw_clip_2d(emb, de_total, m_emb, v_emb, ns, mut pn_emb, mut mn_emb, mut vn_emb, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_1d(l0_g1, dl0_g1, m_l0_g1, v_l0_g1, ns, mut pn_l0_g1, mut mn_l0_g1, mut vn_l0_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l0_wq, dl0_wq, m_l0_wq, v_l0_wq, ns, mut pn_l0_wq, mut mn_l0_wq, mut vn_l0_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l0_wk, dl0_wk, m_l0_wk, v_l0_wk, ns, mut pn_l0_wk, mut mn_l0_wk, mut vn_l0_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l0_wv, dl0_wv, m_l0_wv, v_l0_wv, ns, mut pn_l0_wv, mut mn_l0_wv, mut vn_l0_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l0_wo, dl0_wo, m_l0_wo, v_l0_wo, ns, mut pn_l0_wo, mut mn_l0_wo, mut vn_l0_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_1d(l0_g2, dl0_g2, m_l0_g2, v_l0_g2, ns, mut pn_l0_g2, mut mn_l0_g2, mut vn_l0_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l0_wg, dl0_wg, m_l0_wg, v_l0_wg, ns, mut pn_l0_wg, mut mn_l0_wg, mut vn_l0_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l0_wu, dl0_wu, m_l0_wu, v_l0_wu, ns, mut pn_l0_wu, mut mn_l0_wu, mut vn_l0_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l0_wd, dl0_wd, m_l0_wd, v_l0_wd, ns, mut pn_l0_wd, mut mn_l0_wd, mut vn_l0_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_1d(l1_g1, dl1_g1, m_l1_g1, v_l1_g1, ns, mut pn_l1_g1, mut mn_l1_g1, mut vn_l1_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l1_wq, dl1_wq, m_l1_wq, v_l1_wq, ns, mut pn_l1_wq, mut mn_l1_wq, mut vn_l1_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l1_wk, dl1_wk, m_l1_wk, v_l1_wk, ns, mut pn_l1_wk, mut mn_l1_wk, mut vn_l1_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l1_wv, dl1_wv, m_l1_wv, v_l1_wv, ns, mut pn_l1_wv, mut mn_l1_wv, mut vn_l1_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l1_wo, dl1_wo, m_l1_wo, v_l1_wo, ns, mut pn_l1_wo, mut mn_l1_wo, mut vn_l1_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_1d(l1_g2, dl1_g2, m_l1_g2, v_l1_g2, ns, mut pn_l1_g2, mut mn_l1_g2, mut vn_l1_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l1_wg, dl1_wg, m_l1_wg, v_l1_wg, ns, mut pn_l1_wg, mut mn_l1_wg, mut vn_l1_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l1_wu, dl1_wu, m_l1_wu, v_l1_wu, ns, mut pn_l1_wu, mut mn_l1_wu, mut vn_l1_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_2d(l1_wd, dl1_wd, m_l1_wd, v_l1_wd, ns, mut pn_l1_wd, mut mn_l1_wd, mut vn_l1_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        adamw_clip_1d(gf, dgf, m_gf, v_gf, ns, mut pn_gf, mut mn_gf, mut vn_gf, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+    }
+
+    let list<f32> rl_list ← row_loss.flatten()
+    mut f64 loss_sum ← 0.0
+
+    for exclusive 16 let t {
+        loss_sum ← loss_sum + (rl_list[t] ↦ f64)
+    }
+
+    let f64 dev_loss ← loss_sum / 14.0
+    let f64 ref_loss ← host_step_loss(0.0, 0.0)
+    let f64 fd_eps ← 1.0e-6
+    let f64 fd_all ← (host_step_loss(fd_eps, fd_eps) - host_step_loss(-fd_eps, -fd_eps)) / (2.0 * fd_eps)
+    let f64 fd_tied ← (host_step_loss(fd_eps, 0.0) - host_step_loss(-fd_eps, 0.0)) / (2.0 * fd_eps)
+    let list<f32> f_de ← de_total.flatten()
+    let list<f32> f_de_emb ← de_embed.flatten()
+    let list<f32> f_de_unemb ← de_unembed.flatten()
+    let list<f32> f_l0_g1 ← dl0_g1.flatten()
+    let list<f32> f_l0_wq ← dl0_wq.flatten()
+    let list<f32> f_l0_wk ← dl0_wk.flatten()
+    let list<f32> f_l0_wv ← dl0_wv.flatten()
+    let list<f32> f_l0_wo ← dl0_wo.flatten()
+    let list<f32> f_l0_g2 ← dl0_g2.flatten()
+    let list<f32> f_l0_wg ← dl0_wg.flatten()
+    let list<f32> f_l0_wu ← dl0_wu.flatten()
+    let list<f32> f_l0_wd ← dl0_wd.flatten()
+    let list<f32> f_l1_g1 ← dl1_g1.flatten()
+    let list<f32> f_l1_wq ← dl1_wq.flatten()
+    let list<f32> f_l1_wk ← dl1_wk.flatten()
+    let list<f32> f_l1_wv ← dl1_wv.flatten()
+    let list<f32> f_l1_wo ← dl1_wo.flatten()
+    let list<f32> f_l1_g2 ← dl1_g2.flatten()
+    let list<f32> f_l1_wg ← dl1_wg.flatten()
+    let list<f32> f_l1_wu ← dl1_wu.flatten()
+    let list<f32> f_l1_wd ← dl1_wd.flatten()
+    let list<f32> f_gf ← dgf.flatten()
+    let f64 tied_dir ← dot_2d(f_de, 128, 48, 1)
+    let f64 emb_only_dir ← dot_2d(f_de_emb, 128, 48, 1)
+    let f64 unemb_only_dir ← dot_2d(f_de_unemb, 128, 48, 1)
+    let f64 l0_dir ← dot_1d(f_l0_g1, 11) + dot_2d(f_l0_wq, 48, 48, 11) + dot_2d(f_l0_wk, 48, 16, 12) + dot_2d(f_l0_wv, 48, 16, 13) + dot_2d(f_l0_wo, 48, 48, 14) + dot_1d(f_l0_g2, 12) + dot_2d(f_l0_wg, 48, 128, 15) + dot_2d(f_l0_wu, 48, 128, 16) + dot_2d(f_l0_wd, 128, 48, 17)
+    let f64 l1_dir ← dot_1d(f_l1_g1, 21) + dot_2d(f_l1_wq, 48, 48, 21) + dot_2d(f_l1_wk, 48, 16, 22) + dot_2d(f_l1_wv, 48, 16, 23) + dot_2d(f_l1_wo, 48, 48, 24) + dot_1d(f_l1_g2, 22) + dot_2d(f_l1_wg, 48, 128, 25) + dot_2d(f_l1_wu, 48, 128, 26) + dot_2d(f_l1_wd, 128, 48, 27)
+    let f64 dev_all ← tied_dir + l0_dir + l1_dir + dot_1d(f_gf, 30)
+    let f64 host_sq ← sq_list(f_de) + sq_list(f_l0_g1) + sq_list(f_l0_wq) + sq_list(f_l0_wk) + sq_list(f_l0_wv) + sq_list(f_l0_wo) + sq_list(f_l0_g2) + sq_list(f_l0_wg) + sq_list(f_l0_wu) + sq_list(f_l0_wd) + sq_list(f_l1_g1) + sq_list(f_l1_wq) + sq_list(f_l1_wk) + sq_list(f_l1_wv) + sq_list(f_l1_wo) + sq_list(f_l1_g2) + sq_list(f_l1_wg) + sq_list(f_l1_wu) + sq_list(f_l1_wd) + sq_list(f_gf)
+    let f64 want_norm ← host_sq.sqrt()
+    mut f64 want_scale ← 1.0
+
+    if want_norm ≻ 0.5 {
+        want_scale ← 0.5 / want_norm
+    }
+
+    let list<f32> nsh ← ns.flatten()
+    let f64 dev_norm ← nsh[0] ↦ f64
+    let f64 dev_scale ← nsh[1] ↦ f64
+    mut int clipped ← 0
+
+    if dev_norm ≻ 0.5 {
+        clipped ← 1
+    }
+
+    mut int tied_both_active ← 0
+
+    if emb_only_dir.abs() ≻ 0.001 and unemb_only_dir.abs() ≻ 0.001 {
+        tied_both_active ← 1
+    }
+
+    let int bad_adamw_l0 ← check_adamw_1d(f_l0_g1, pn_l0_g1.flatten(), want_scale, 11) + check_adamw_2d(f_l0_wq, pn_l0_wq.flatten(), want_scale, 48, 48, 11) + check_adamw_2d(f_l0_wk, pn_l0_wk.flatten(), want_scale, 48, 16, 12) + check_adamw_2d(f_l0_wv, pn_l0_wv.flatten(), want_scale, 48, 16, 13) + check_adamw_2d(f_l0_wo, pn_l0_wo.flatten(), want_scale, 48, 48, 14) + check_adamw_1d(f_l0_g2, pn_l0_g2.flatten(), want_scale, 12) + check_adamw_2d(f_l0_wg, pn_l0_wg.flatten(), want_scale, 48, 128, 15) + check_adamw_2d(f_l0_wu, pn_l0_wu.flatten(), want_scale, 48, 128, 16) + check_adamw_2d(f_l0_wd, pn_l0_wd.flatten(), want_scale, 128, 48, 17)
+    let int bad_adamw_l1 ← check_adamw_1d(f_l1_g1, pn_l1_g1.flatten(), want_scale, 21) + check_adamw_2d(f_l1_wq, pn_l1_wq.flatten(), want_scale, 48, 48, 21) + check_adamw_2d(f_l1_wk, pn_l1_wk.flatten(), want_scale, 48, 16, 22) + check_adamw_2d(f_l1_wv, pn_l1_wv.flatten(), want_scale, 48, 16, 23) + check_adamw_2d(f_l1_wo, pn_l1_wo.flatten(), want_scale, 48, 48, 24) + check_adamw_1d(f_l1_g2, pn_l1_g2.flatten(), want_scale, 22) + check_adamw_2d(f_l1_wg, pn_l1_wg.flatten(), want_scale, 48, 128, 25) + check_adamw_2d(f_l1_wu, pn_l1_wu.flatten(), want_scale, 48, 128, 26) + check_adamw_2d(f_l1_wd, pn_l1_wd.flatten(), want_scale, 128, 48, 27)
+    let int bad_adamw ← check_adamw_2d(f_de, pn_emb.flatten(), want_scale, 128, 48, 1) + bad_adamw_l0 + bad_adamw_l1 + check_adamw_1d(f_gf, pn_gf.flatten(), want_scale, 30)
+    print "unit train-step"
+    print "flops_per_unit 5491200"
+    print "loss_e4 §"(dev_loss * 10000.0 ↦ int via half_even ⊥ 0)
+    print "dir_grad_e4 §"(dev_all * 10000.0 ↦ int via half_even ⊥ 0)
+    print "tied_grad_e4 §"(tied_dir * 10000.0 ↦ int via half_even ⊥ 0)
+    print "clipped §"(clipped)
+    print "tied_both_active §"(tied_both_active)
+    print "loss_outside_tolerance §"(outside(dev_loss, ref_loss, 0.0001, 0.0001))
+    print "fd_grad_outside_tolerance §"(outside(dev_all, fd_all, 0.0001, 0.0005))
+    print "tied_grad_outside_tolerance §"(outside(tied_dir, fd_tied, 0.0001, 0.0005))
+    print "norm_outside_tolerance §"(outside(dev_norm, want_norm, 0.00001, 0.00005))
+    print "scale_outside_tolerance §"(outside(dev_scale, want_scale, 0.00001, 0.00005))
+    print "adamw_outside_tolerance §"(bad_adamw)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.0001, 0.0001) ≡ 1
+    assert outside(∞, 1.0, 0.0001, 0.0001) ≡ 1
+    assert outside(-∞, 1.0, 0.0001, 0.0001) ≡ 1
+    assert outside(1.0, nan, 0.0001, 0.0001) ≡ 1
+    assert outside(1.0, 1.0, 0.0001, 0.0001) ≡ 0
+    assert outside(1.0, 0.0, 0.0001, 0.0001) ≡ 1
+}
+
++++ text stdout
+unit train-step
+flops_per_unit 5491200
+loss_e4 75801
+dir_grad_e4 -37017
+tied_grad_e4 25888
+clipped 1
+tied_both_active 1
+loss_outside_tolerance 0
+fd_grad_outside_tolerance 0
+tied_grad_outside_tolerance 0
+norm_outside_tolerance 0
+scale_outside_tolerance 0
+adamw_outside_tolerance 0

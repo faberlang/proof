@@ -1,0 +1,66 @@
++++ toml
+locale = "en"
+category = "workload"
+origin = "bench-gpu/numba-integer-dot, bench-gpu/numpy-float-dot"
+summary = "Repeated integer and f64 dot products over generated vectors, with one element of each vector changed between repeats."
+work = "6,800 repeats of two 1,000-element dot products"
+
++++ faber
+fn int_dot(list<int> a, list<int> b) → int {
+    mut int total ← 0
+
+    for exclusive a.length() let i {
+        total ← total + a[i] * b[i]
+    }
+
+    return total
+}
+
+fn float_dot(list<f64> a, list<f64> b) → f64 {
+    mut f64 total ← 0.0
+
+    for exclusive a.length() let i {
+        total ← total + a[i] * b[i]
+    }
+
+    return total
+}
+
+main {
+    let int n ← 1000
+    mut int seed ← 11
+    mut list<int> ia ← []
+    mut list<int> ib ← []
+    mut list<f64> fa ← []
+    mut list<f64> fb ← []
+
+    for exclusive n let i {
+        seed ← seed * 48271 % 2147483647
+        let int x ← seed % 2001 - 1000
+        seed ← seed * 48271 % 2147483647
+        let int y ← seed % 2001 - 1000
+        ia.append(x)
+        ib.append(y)
+        fa.append((x ↦ f64) ÷ 1000.0)
+        fb.append((y ↦ f64) ÷ 1000.0)
+    }
+
+    mut int int_sum ← 0
+    mut f64 float_sum ← 0.0
+
+    for exclusive 6800 let rep {
+        let int k ← rep % n
+        ia[k] ← ia[k] + 1
+        fa[k] ← fa[k] + 0.001
+        int_sum ← int_sum + int_dot(ia, ib)
+        float_sum ← float_sum + float_dot(fa, fb)
+    }
+
+    print int_sum
+    let int scaled ← float_sum * 1000.0 ↦ int via floor
+    print scaled
+}
+
++++ text stdout
+34117570377
+34117570

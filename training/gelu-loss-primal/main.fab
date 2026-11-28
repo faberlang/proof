@@ -1,0 +1,36 @@
++++ toml
+locale = "en"
+category = "loss"
+summary = "A GELU scalar loss has a generated backward companion, while the primal alone runs on clif-jit."
+work = "One four-element GELU loss evaluation"
+
+[case]
+args = []
+
++++ faber
+@ radix { lane = "air" }
+@ radix backward "loss_backward"
+@ public
+fn loss(tensor<f32, [4]> x) → f32 {
+    return x.gelu().mean()
+}
+
+fn gelu_reference(f64 x) → f64 {
+    return 0.5 * x * (1.0 + ((2.0 / 3.141592653589793).sqrt() * (x + 0.044715 * x * x * x)).tanh())
+}
+
+main {
+    let tensor<f32, [4]> x ← [-1.5, -0.25, 0.5, 1.25] ↦ tensor<f32, [4]>
+    let f32 got ← loss(x)
+    let f64 want ← (gelu_reference(-1.5) + gelu_reference(-0.25) + gelu_reference(0.5) + gelu_reference(1.25)) / 4.0
+    mut int bad ← 0
+
+    if ((got ↦ f64) - want).abs() ≻ 0.000001 {
+        bad ← 1
+    }
+
+    print "loss_outside_tolerance §"(bad)
+}
+
++++ text stdout
+loss_outside_tolerance 0

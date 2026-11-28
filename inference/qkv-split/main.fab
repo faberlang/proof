@@ -1,0 +1,131 @@
++++ toml
+locale = "en"
+category = "gemv"
+summary = "q, k and v in Gradus's hand-fused split-K form: one partial-sum launch over all three matrices, then a sum."
+work = "N q/k/v steps; 6.1 MB of weights each"
+
+[case]
+args = ["2"]
+
++++ faber
+# Inference rung: the q/k/v step as Gradus hand-fuses it.
+#
+#   faber run --device metal inference/qkv-split/main.fab -- <n>
+#
+# The q, k and v projections of one SmolLM2-360M layer from one input: q is
+# [960, 960], k and v [320, 960], 6.1 MB of f32 weights. qkv-glyph, qkv-split and
+# qkv-stacked compute the same numbers in three forms and share one oracle
+# (reference.py in qkv-glyph); the gap between them is launch count alone.
+# Weights are small dyadic values, so every output is exact under any summation
+# order; each output prints its row-weighted checksum.
+#
+# `gradus:decode_step.qkv_part` without its folded RMSNorm: lanes [row, p] over the
+# 1600 stacked rows, each summing every 64th product of its row's matrix, then a
+# launch adding the 64 partials. Two launches.
+
+@ kernel
+@ public
+fn fill2<size N, size K>(mut tensor<f32, [N, K]> w) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ kernel
+@ public
+fn fill1<size K>(mut tensor<f32, [K]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ kernel
+@ public
+fn qkv_part<size R, size P, size D, size QD, size KVD>(tensor<f32, [D]> qx, tensor<f32, [QD, D]> qwq, tensor<f32, [KVD, D]> qwk, tensor<f32, [KVD, D]> qwv, mut tensor<f32, [R, P]> qpo) → void {
+    for from qpo at [i, p] thread lane let e {
+        if R ≡ QD + KVD + KVD {
+            mut f32 acc ← 0.0
+            mut i32 k ← p
+
+            if i ≺ QD {
+                while k ≺ D {
+                    acc ← acc + qwq[[i, k]] * qx[[k]]
+                    k ← k + P
+                }
+            }
+            elif i ≺ QD + KVD {
+                while k ≺ D {
+                    acc ← acc + qwk[[i - QD, k]] * qx[[k]]
+                    k ← k + P
+                }
+            }
+            else {
+                while k ≺ D {
+                    acc ← acc + qwv[[i - QD - KVD, k]] * qx[[k]]
+                    k ← k + P
+                }
+            }
+
+            qpo[[i, p]] ← acc
+        }
+    }
+}
+
+@ kernel
+@ public
+fn qkv_fin<size R, size P>(tensor<f32, [R, P]> qfp, mut tensor<f32, [R]> qfo) → void {
+    for from qfo at [j] thread lane let e {
+        mut f32 own ← 0.0
+
+        for exclusive P let q {
+            own ← own + qfp[[j, q]]
+        }
+
+        qfo[[j]] ← own
+    }
+}
+
+fn weigh_section(tensor<f32, [1600]> y, int start, int rows) → int {
+    mut int total ← 0
+
+    for exclusive rows let i {
+        total ← total + (y[[start + i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+@ cli { name = "qkv-split" }
+@ operand { type = int, binding = n }
+main args args {
+    mut tensor<f32, [960, 960]> wq ← tf32[960, 960] {}
+    mut tensor<f32, [320, 960]> wk ← tf32[320, 960] {}
+    mut tensor<f32, [320, 960]> wv ← tf32[320, 960] {}
+    mut tensor<f32, [960]> x ← tf32[960] {}
+    fill2(mut wq)
+    fill2(mut wk)
+    fill2(mut wv)
+    fill1(mut x)
+    mut tensor<f32, [1600, 64]> part ← tf32[1600, 64] {}
+    mut tensor<f32, [1600]> y ← tf32[1600] {}
+
+    for exclusive args.n let step {
+        qkv_part(x, wq, wk, wv, mut part)
+        qkv_fin(part, mut y)
+    }
+
+    print "unit qkv"
+    print "bytes_per_unit 6154240"
+    print "flops_per_unit 3072000"
+    print "q §"(weigh_section(y, 0, 960))
+    print "k §"(weigh_section(y, 960, 320))
+    print "v §"(weigh_section(y, 1280, 320))
+}
+
++++ text stdout
+unit qkv
+bytes_per_unit 6154240
+flops_per_unit 3072000
+q 1149
+k 7783
+v 7783
