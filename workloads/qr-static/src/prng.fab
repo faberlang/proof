@@ -1,0 +1,59 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./sha256"
+
+fn rotl(b64 x, int n) → b64 {
+    return x ⇐ n ∨ x ⇒ 64 - n
+}
+
+@ public
+fn seed(string key) → list<b64> {
+    let list<b8> bytes ← sha256.digest(key)
+    mut list<b64> state ← empty
+
+    for exclusive 4 let i {
+        mut b64 word ← 0 ∷ u64 ↦ b64
+
+        for exclusive 8 let j {
+            word ← word ∨ (((bytes[i * 8 + j] ↦ u8) ↦ u64) ↦ b64) ⇐ j * 8
+        }
+
+        state.append(word)
+    }
+
+    return state
+}
+
+@ public
+fn next(mut list<b64> state) → u64 {
+    # Each donor wrapping multiplication is a distinct bounded store.
+    let wrapping<u64> times5 ← ((state[1] ↦ u64) ↦ wrapping<u64>) * 5
+    let b64 rotated ← rotl((times5 ↦ u64) ↦ b64, 7)
+    let wrapping<u64> result ← ((rotated ↦ u64) ↦ wrapping<u64>) * 9
+    let b64 t ← state[1] ⇐ 17
+    state[2] ← state[2] ⊻ state[0]
+    state[3] ← state[3] ⊻ state[1]
+    state[1] ← state[1] ⊻ state[2]
+    state[0] ← state[0] ⊻ state[3]
+    state[2] ← state[2] ⊻ t
+    state[3] ← rotl(state[3], 45)
+    return result ↦ u64
+}
+
+@ public
+fn uniform(mut list<b64> state) → f32 {
+    let u64 raw ← next(mut state)
+    let f32 top ← (((raw ↦ b64) ⇒ 40) ↦ u64) ↦ f32
+    return top / 16777216.0
+}
+
+@ public
+fn range(mut list<b64> state, f32 lo, f32 hi) → f32 {
+    let f32 value ← uniform(mut state)
+    # Rust f32 rounds both operations before the final addition.
+    let f32 span ← hi - lo
+    let f32 scaled ← value * span
+    return lo + scaled
+}

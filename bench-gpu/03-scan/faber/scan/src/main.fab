@@ -1,0 +1,102 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+
+import from "norma:time"
+
+# Input fill, on the device. x(i) is 0, 1 or 2 with a mean below one half, so
+# every prefix sum is a whole number below 2^24 and the f32 scan is exact in any
+# association order.
+@ kernel
+@ public
+fn fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
+    for from dom at [i] thread lane let z {
+        let i32 ii ← i
+        mut f32 v ← 0.0
+
+        if ii % 3 ≡ 0 {
+            v ← v + 1.0
+        }
+
+        if ii % 7 ≡ 0 {
+            v ← v + 1.0
+        }
+
+        x[[i]] ← v
+    }
+}
+
+@ kernel
+@ public
+fn prefix<size N>(tensor<f32, [N]> xs) → tensor<f32, [N]> {
+    return scan via sum from xs at [i] order asc thread lane let v {
+        return v
+    }
+}
+
+@ kernel
+@ public
+fn probe<size N>(tensor<f32, [N]> y, mut tensor<f32, [1]> r) → void {
+    r[0] ← y[[0]]
+}
+
+@ cli { name = "gpu-perf-scan" }
+@ operand { type = string, binding = out }
+@ operand { type = int, binding = reps }
+@ operand { type = int, binding = windows }
+@ operand { type = int, binding = warmup }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let size N ← n
+    let tensor<f32, [size N]> dom ← tf32[size N] {}
+    mut tensor<f32, [size N]> x ← tf32[size N] {}
+    mut tensor<f32, [1]> r ← tf32[1] {}
+    fill(dom, mut x)
+
+    let int first_start ← time.monotonic()
+    mut tensor<f32, [size N]> y ← prefix(x)
+    probe(y, mut r)
+    mut f32 sentinel ← r[0]
+    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+
+    do all {
+        for exclusive args.warmup let q {
+            y ← prefix(x)
+        }
+
+        probe(y, mut r)
+    }
+    catch err {
+        print "gpu-perf: kernel failure during warmup"
+    }
+
+    sentinel ← sentinel + r[0]
+
+    for exclusive args.windows let q {
+        let int start ← time.monotonic()
+
+        do all {
+            for exclusive args.reps let t {
+                y ← prefix(x)
+            }
+
+            probe(y, mut r)
+        }
+        catch err {
+            print "gpu-perf: kernel failure during a window"
+        }
+
+        sentinel ← sentinel + r[0]
+        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+    }
+
+    print "scan: sentinel " + (sentinel ↦ string)
+
+    if args.out ≢ "-" {
+        let list<f32> flat ← y.flatten()
+        fs.write_bytes(args.out, flat ↦ list<b8> via le)
+    }
+}

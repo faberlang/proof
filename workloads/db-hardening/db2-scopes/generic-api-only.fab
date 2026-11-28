@@ -1,0 +1,45 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:db"
+
+import from "norma:value"
+
+import from "norma:process"
+
+class Holder<T> {
+    let T value
+}
+
+union Wrapped {
+    Held {
+        db.Transaction value
+    }
+}
+
+main {
+    do {
+        let db.Connection connection ← db.open(":memory:")
+        connection.execute("CREATE TABLE sample (value INTEGER)", [])
+
+        {
+            let db.Transaction transaction ← connection.begin("Immediate")
+            let Holder<db.Transaction> holder ← Holder { value = transaction }
+            let Wrapped wrapped ← variant Held { value = transaction }
+            let db.PreparedWrite writer ← transaction.prepare("INSERT INTO sample VALUES (?1)")
+            writer.execute([1 ↦ value])
+        }
+
+        {
+            let db.Transaction next ← connection.begin("Immediate")
+            next.rollback()
+        }
+
+        print "released"
+    }
+    catch fault {
+        print fault.kind
+        process.exit_process(1)
+    }
+}

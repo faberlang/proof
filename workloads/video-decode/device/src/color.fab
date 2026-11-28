@@ -1,0 +1,51 @@
++++ toml
+locale = "en"
+
++++ faber
+# YCbCr to RGB, libjpeg's table-driven integer conversion (jdcolor.c ycc_rgb_convert).
+# FIX(x) = floor(x * 2^16 + 0.5); every `⇒ 16` is a flooring shift on a possibly
+# negative sum. The clamp to 0..255 is the store into a saturating byte.
+
+const int SCALEBITS = 16
+
+const int ONE_HALF = 32768
+
+const int FIX_1_40200 = 91881
+
+const int FIX_1_77200 = 116130
+
+const int FIX_0_71414 = 46802
+
+const int FIX_0_34414 = 22554
+
+@ public
+class ColorTables {
+    mut list<int> cr_r
+    mut list<int> cb_b
+    mut list<int> cr_g
+    mut list<int> cb_g
+}
+
+@ public
+fn color_tables() → ColorTables {
+    mut list<int> cr_r ← empty
+    mut list<int> cb_b ← empty
+    mut list<int> cr_g ← empty
+    mut list<int> cb_g ← empty
+
+    for exclusive 256 let i {
+        let int x ← i - 128
+        cr_r.append(FIX_1_40200 * x + ONE_HALF ⇒ SCALEBITS)
+        cb_b.append(FIX_1_77200 * x + ONE_HALF ⇒ SCALEBITS)
+        cr_g.append((0 - FIX_0_71414) * x)
+        cb_g.append((0 - FIX_0_34414) * x + ONE_HALF)
+    }
+
+    return ColorTables { cr_r = cr_r, cb_b = cb_b, cr_g = cr_g, cb_g = cb_g }
+}
+
+# The green offset: one floor shift of the summed terms.
+@ public
+fn green_offset(mut ColorTables t, int cb, int cr) → int {
+    return t.cb_g[cb] + t.cr_g[cr] ⇒ SCALEBITS
+}

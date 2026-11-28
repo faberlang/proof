@@ -1,0 +1,317 @@
++++ toml
+locale = "en"
+
++++ faber
+# cad-slicer — Faber STL -> G-code slicer (acceptance spike).
+#
+#   cad-slicer input.stl output.gcode [workers]
+#   cad-slicer input.stl layer dump-chain     (debug surface)
+#
+# workers = 0 or absent runs the serial path; workers >= 1 runs chain, path
+# and emit per layer as native conversation jobs, batched and joined in layer
+# order, so every worker count emits the same G-code. Stage clocks are
+# monotonic and feed the measurement harness.
+#
+# Oracle (acceptance): this case's oracle is NOT stdout — it is the emitted
+# G-code (byte compare; fixtures/cube-20.stl slices to 1714 lines,
+# workers 0 or N emit the same G-code). Stdout mixes one deterministic
+# counts line with monotonic stage clocks (`stage_seconds`/`total_seconds`,
+# measurements, not oracle material), so no exact stdout section can
+# attach; need filed (timing-free mode or a file oracle). Invocation:
+#     faber run --device cpu workloads/cad-slicer
+#     -- workloads/cad-slicer/fixtures/cube-20.stl OUT.gcode
+
+import from "norma:fault"
+
+import from "norma:fs"
+
+import from "norma:text"
+
+import from "norma:time"
+
+import from "./chain"
+
+import from "./emit"
+
+import from "./geom"
+
+import from "./path"
+
+import from "./settings"
+
+import from "./stl"
+
+fn seconds(int ns) → f64 {
+    return (ns ↦ f64) / 1000000000.0
+}
+
+fn string_ints(string s) → list<int> {
+    let list<b8> bs ← text.encode(s)
+    mut list<int> out ← empty
+
+    for from bs let b {
+        out.append((b ↦ u8) ↦ int)
+    }
+
+    return out
+}
+
+fn ints_string(list<int> xs) → string {
+    mut list<b8> bs ← empty
+
+    for from xs let x {
+        bs.append((x ↦ u8 ⊥ 0) ↦ b8)
+    }
+
+    return text.decode(bs) ⊥ ""
+}
+
+# One layer job crosses the native conversation boundary as ints:
+# [k, z, cursor_x, cursor_y, n, then per segment x1 y1 x2 y2, e1 length and
+# bytes, e2 length and bytes]. The reply is [cursor_x, cursor_y, contours,
+# dropped, then one joined G-code block as length and bytes].
+@ answer 'cad-slicer:layer'
+fn layer_job(list<int> job) → list<int> {
+    let int k ← job[0]
+    let i64 z ← job[1] ↦ i64
+    let emit.Cursor cursor ← emit.Cursor { x = job[2] ↦ i64, y = job[3] ↦ i64 }
+    let int n ← job[4]
+    mut list<geom.Segment> segs ← empty
+    mut int at ← 5
+
+    for exclusive n let s {
+        let i64 x1 ← job[at] ↦ i64
+        let i64 y1 ← job[at + 1] ↦ i64
+        let i64 x2 ← job[at + 2] ↦ i64
+        let i64 y2 ← job[at + 3] ↦ i64
+        let int l1 ← job[at + 4]
+        mut list<int> b1 ← empty
+
+        for range at + 5 ‥ at + 5 + l1 let i {
+            b1.append(job[i])
+        }
+
+        let int l2 ← job[at + 5 + l1]
+        mut list<int> b2 ← empty
+
+        for range at + 6 + l1 ‥ at + 6 + l1 + l2 let i {
+            b2.append(job[i])
+        }
+
+        at ← at + 6 + l1 + l2
+        segs.append(geom.Segment { x1 = x1, y1 = y1, x2 = x2, y2 = y2, e1 = ints_string(b1), e2 = ints_string(b2) })
+    }
+
+    let chain.ChainResult ch ← chain.chain_layer(segs)
+    let list<chain.Contour> perims ← path.inset_all(ch.contours, settings.HALF_WIDTH_UM)
+    let list<geom.Segment> fill ← path.infill(perims, path.bounds(perims))
+    let emit.LayerGcode stepped ← emit.emit_layer(k, z, perims, fill, cursor)
+    mut list<int> reply ← [stepped.cursor.x ↦ int, stepped.cursor.y ↦ int, ch.contours.length(), ch.dropped_segments]
+    let list<int> block ← string_ints(text.join(stepped.lines, "\n"))
+    reply.append(block.length())
+
+    for from block let value {
+        reply.append(value)
+    }
+
+    return reply
+}
+
+fn layer_job_for(int k, i64 z, emit.Cursor cursor, list<geom.Segment> segs) → list<int> {
+    mut list<int> job ← [k, z ↦ int, cursor.x ↦ int, cursor.y ↦ int, segs.length()]
+
+    for from segs let s {
+        job.append(s.x1 ↦ int)
+        job.append(s.y1 ↦ int)
+        job.append(s.x2 ↦ int)
+        job.append(s.y2 ↦ int)
+        let list<int> e1 ← string_ints(s.e1)
+        job.append(e1.length())
+
+        for from e1 let value {
+            job.append(value)
+        }
+
+        let list<int> e2 ← string_ints(s.e2)
+        job.append(e2.length())
+
+        for from e2 let value {
+            job.append(value)
+        }
+    }
+
+    return job
+}
+
+fn dump_chain(string input_path, string layer_arg) → void ⇥ fault.IoFault {
+    # Debug surface: print the chained contours of one layer.
+    let stl.Mesh mesh ← stl.load(input_path)
+    let list<i64> planes ← geom.layer_planes(mesh)
+    let int layer ← layer_arg ↦ int ⊥ 0
+    let list<list<geom.Segment>> all ← geom.slice_all(mesh, planes)
+    let list<geom.Segment> segs ← all[layer]
+    let chain.ChainResult ch ← chain.chain_layer(segs)
+    print "segments § contours § dropped §"(segs.length(), ch.contours.length(), ch.dropped_segments)
+    let list<chain.Contour> perims ← path.inset_all(ch.contours, settings.HALF_WIDTH_UM)
+
+    for from perims let c {
+        print "inset vertices § area2 §"(c.xs.length(), c.area2)
+
+        for exclusive c.xs.length() let i {
+            print "§ §"((c.xs[i] ↦ f64) / 1000.0 ¶ ".3", (c.ys[i] ↦ f64) / 1000.0 ¶ ".3")
+        }
+    }
+
+    for from ch.contours let c {
+        print "contour vertices § area2 §"(c.xs.length(), c.area2)
+
+        for exclusive c.xs.length() let i {
+            print "§ §"((c.xs[i] ↦ f64) / 1000.0 ¶ ".3", (c.ys[i] ↦ f64) / 1000.0 ¶ ".3")
+        }
+    }
+}
+
+main args args {
+    if args.length() ≡ 3 and args[2] ≡ "dump-chain" {
+        dump_chain(args[0], args[1])
+    }
+    else {
+        guard {
+            if args.length() ≢ 2 and args.length() ≢ 3 {
+                panic "usage: cad-slicer input.stl output.gcode [workers] | input.stl layer dump-chain"
+            }
+        }
+
+        let string input_path ← args[0]
+        let string output_path ← args[1]
+        let int workers ← args.length() ≡ 3 ✓ (args[2] ↦ int ⊥ 0) ✗ 0
+
+        if workers ≺ 0 or workers ≻ 18 {
+            panic "workers must be between 0 (serial) and 18"
+        }
+
+        let int t_read ← time.monotonic()
+        let stl.Mesh mesh ← stl.load(input_path)
+        let int t_decoded ← time.monotonic()
+
+        let list<i64> planes ← geom.layer_planes(mesh)
+        # incremental file writes: accumulating every line and joining once is
+        # quadratic in the emitted size (GAPS finding on string concatenation)
+        fs.write_file(output_path, text.join(emit.header(planes.length()), "\n") + "\n")
+
+        mut int total_segments ← 0
+        mut int total_contours ← 0
+        mut int dropped_segments ← 0
+        mut int slice_ns ← 0
+        mut int chain_ns ← 0
+        mut int path_ns ← 0
+        mut int emit_ns ← 0
+        mut emit.Cursor cursor ← emit.Cursor { x = 0, y = 0 }
+        # drop to bed: arrange semantics print from z=0 whatever the mesh offset
+        let i64 zdrop ← mesh.min_z
+        let int t0 ← time.monotonic()
+        let list<list<geom.Segment>> all ← geom.slice_all(mesh, planes)
+        let int t1 ← time.monotonic()
+        slice_ns ← t1 - t0
+
+        if workers ≡ 0 {
+            for exclusive planes.length() let k {
+                let i64 z ← planes[k] - zdrop
+                let list<geom.Segment> segs ← all[k]
+                let int c0 ← time.monotonic()
+                let chain.ChainResult ch ← chain.chain_layer(segs)
+                let int c1 ← time.monotonic()
+                let list<chain.Contour> perims ← path.inset_all(ch.contours, settings.HALF_WIDTH_UM)
+                let list<geom.Segment> fill ← path.infill(perims, path.bounds(perims))
+                let int c2 ← time.monotonic()
+                let emit.LayerGcode stepped ← emit.emit_layer(k, z, perims, fill, cursor)
+                let int c3 ← time.monotonic()
+
+                do {
+                    fs.append(output_path, text.join(stepped.lines, "\n") + "\n")
+                }
+                catch err {
+                    panic "cad-slicer: layer append failed"
+                }
+
+                cursor ← stepped.cursor
+                total_segments ← total_segments + segs.length()
+                total_contours ← total_contours + ch.contours.length()
+                dropped_segments ← dropped_segments + ch.dropped_segments
+                chain_ns ← chain_ns + c1 - c0
+                path_ns ← path_ns + c2 - c1
+                emit_ns ← emit_ns + c3 - c2
+            }
+        }
+        else {
+            # conversation path: dispatch `workers` layer jobs, join in order, so
+            # the emitted G-code is identical to the serial path
+            let int layers ← planes.length()
+            let int t_par0 ← time.monotonic()
+            mut int first ← 0
+
+            while first ≺ layers {
+                let int end ← (first + workers).minimum(layers)
+                mut list<channel<list<int>, list<int>>> pending ← empty
+
+                for range first ‥ end let k {
+                    let i64 z ← planes[k] - zdrop
+                    let list<int> job ← layer_job_for(k, z, cursor, all[k])
+                    let channel<list<int>, list<int>> next ← call 'cad-slicer:layer' (job)
+                    pending.append(next)
+                    total_segments ← total_segments + all[k].length()
+                }
+
+                for exclusive pending.length() let slot {
+                    let channel<list<int>, list<int>> item ← pending[slot]
+                    let frame<list<int>> ∪ none result ← item.receive<list<int>>().get()
+
+                    # narrow by binding: the ! definite-access marker was dropped
+                    # by the Rust lowering in this context (GAPS finding)
+                    if result ≡ null {
+                        panic "layer job ended without a reply"
+                    }
+
+                    let frame<list<int>> got ← result
+                    let list<int> reply ← got.data
+                    cursor ← emit.Cursor { x = reply[0] ↦ i64, y = reply[1] ↦ i64 }
+                    total_contours ← total_contours + reply[2]
+                    dropped_segments ← dropped_segments + reply[3]
+                    let int blen ← reply[4]
+                    mut list<int> block ← empty
+
+                    for range 5 ‥ 5 + blen let i {
+                        block.append(reply[i])
+                    }
+
+                    do {
+                        fs.append(output_path, ints_string(block) + "\n")
+                    }
+                    catch err {
+                        panic "cad-slicer: layer append failed"
+                    }
+                }
+
+                first ← end
+            }
+
+            let int t_par1 ← time.monotonic()
+            chain_ns ← t_par1 - t1
+        }
+
+        let int t_sliced ← time.monotonic()
+
+        do {
+            fs.append(output_path, text.join(emit.footer(), "\n") + "\n")
+        }
+        catch err {
+            panic "cad-slicer: footer append failed"
+        }
+
+        let int t_written ← time.monotonic()
+
+        print "triangles § layers § segments § contours § dropped_open_segments § workers §"(mesh.triangles, planes.length(), total_segments, total_contours, dropped_segments, workers)
+        print "stage_seconds decode § slice § chain § path § emit § write §"(seconds(t_decoded - t_read), seconds(slice_ns), seconds(chain_ns), seconds(path_ns), seconds(emit_ns), seconds(t_written - t_sliced))
+        print "total_seconds §"(seconds(t_written - t_read))
+    }
+}

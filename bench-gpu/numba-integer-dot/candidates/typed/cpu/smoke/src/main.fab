@@ -1,0 +1,89 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+import from "norma:process"
+import from "norma:time"
+
+@ kernel
+@ public
+fn dot_kernel(
+    tensor<i32, [4, 33]> values,
+    tensor<i32, [33]> vector,
+    mut tensor<i64, [4]> output
+) → void {
+    for exclusive 4 let row {
+        mut i64 total ← 0
+
+        for exclusive 33 let col {
+            total ← total + (values[[row, col]] ↦ i64) * (vector[col] ↦ i64)
+        }
+
+        output[row] ← total
+    }
+}
+
+fn dot_rows(
+    tensor<i32, [4, 33]> values,
+    tensor<i32, [33]> vector
+) → list<i64> {
+    mut tensor<i64, [4]> output ← empty
+
+    do device {
+        dot_kernel(values, vector, mut output)
+    }
+    catch error {
+        panic "device dot failed: §"(error)
+    }
+
+    return output.flatten()
+}
+
+main {
+    let list<string> args ← process.argv()
+    let string path ← args[0]
+    let int windows ← (args.get(1) coalesce "0") ↦ int
+
+    if windows ≺ 0 or windows ≻ 1000 {
+        panic "windows must be between zero and 1000"
+    }
+
+    let list<string> lines ← fs.read_lines(path)
+    let int batch ← lines[0] ↦ int
+    let int length ← lines[1] ↦ int
+
+    if batch ≢ 4 or length ≢ 33 {
+        panic "input dimensions do not match this typed package"
+    }
+
+    mut list<i32> vector_values ← empty
+    mut list<i32> matrix_values ← empty
+
+    for exclusive 33 let col {
+        vector_values.append(lines[col + 2] ↦ i32)
+    }
+
+    for exclusive 132 let index {
+        matrix_values.append(lines[index + 33 + 2] ↦ i32)
+    }
+
+    let tensor<i32, [4, 33]> matrix ← matrix_values ↦ tensor<i32, [4, 33]>
+    let tensor<i32, [33]> vector ← vector_values ↦ tensor<i32, [33]>
+    let list<i64> results ← dot_rows(matrix, vector)
+
+    for from results let result {
+        print result
+    }
+
+    for exclusive windows let window {
+        let int start ← time.monotonic()
+        let list<i64> output ← dot_rows(matrix, vector)
+        let int end ← time.monotonic()
+        print "SAMPLE," + "§"(end - start)
+
+        for from output let result {
+            print result
+        }
+    }
+}

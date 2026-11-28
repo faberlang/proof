@@ -1,0 +1,169 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+# Diffusion1d, primary Faber implementation (scenario: numba-diffusion1d).
+#
+# What this is: one complete 1D three-point diffusion solve over an integer
+# field — allocation, deterministic initialization, every timestep with its
+# exact per-step sum, and final-field materialization belong to one solve;
+# printing and independent checking happen after timing. This is the 1D
+# sibling of numba-heat2d with the neighbor reads written as shift views
+# (PATTERNS.md P5): `u.shift([-1]).edge<clamp>()` bound before the loop and
+# read at the lane's own coordinate — not bracket neighbor reads.
+#
+# Recurrence (Jacobi 3-point, the 1D sibling of heat2d's four-neighbor
+# average): with zero boundaries kept at every step,
+#     v[i] = (u[i-1] + u[i+1]) / 2        (integer floor division)
+# The field is initialized to u0[i] = (31·i + 7·i² + 19) mod 256 on interior
+# cells; values stay in [0, 255] by induction (two neighbors sum to ≤ 510),
+# so i32 never overflows and every output is an exact integer. The per-step
+# sum is the whole-tensor library fold `v.sum() ↦ i64` (P10): boundaries are
+# zero, so the whole-tensor sum equals the interior sum, and its value is
+# bounded by 255·n ≤ 2^25 — proven to fit the i32 fold before the widening
+# store (P12/P13: the declared bound makes the check unnecessary).
+#
+# What the scenario tests: how efficiently this Faber application delivers
+# the solve against the idiomatic serial Numba baseline (see the scenario
+# README for the contract, budgets and receipts). Per-step totals plus the
+# complete final field are printed so every cell and every step is
+# observable. A fused-update/sum Numba baseline is a permitted schedule
+# difference recorded in the README; this implementation runs the stencil
+# pass and the sum fold as two passes per step.
+#
+# Oracle: the `+++ text stdout` section above the program is the exact output
+# of the reference invocation
+#     faber run . -- 9 4
+# (9 cells, 4 steps, no samples). With a third argument (samples N) the
+# program prints wall-clock timings per sample before the outputs; timings
+# are measurements, not oracle material. Independent checking against the
+# Numba baseline is the scenario checker's job, per the README.
+fn initialize<size n>(mut tensor<i32, [n]> field) → void {
+    for from field at [i] thread lane let current {
+        if i ≡ 0 or i ≡ n - 1 {
+            field[[i]] ← 0
+        }
+        else {
+            field[[i]] ← (31 * i + 7 * i * i + 19) % 256
+        }
+    }
+}
+
+fn advance<size n>(tensor<i32, [n]> source, mut tensor<i32, [n]> destination) → void {
+    let tensor<i32, [n]> west ← source.shift([-1]).edge<clamp>()
+    let tensor<i32, [n]> east ← source.shift([1]).edge<clamp>()
+
+    for from source at [i] thread lane let center {
+        if i ≡ 0 or i ≡ n - 1 {
+            destination[[i]] ← 0
+        }
+        else {
+            destination[[i]] ← (west[[i]] + east[[i]]) / 2
+        }
+    }
+}
+
+fn solve(int cells, int steps, mut list<i64> output) → void {
+    let int length ← cells
+    mut tensor<i32, [size length]> a ← ti32[size length] {}
+    mut tensor<i32, [size length]> b ← ti32[size length] {}
+    initialize(mut a)
+    mut int step ← 0
+
+    while step ≺ steps {
+        if step % 2 ≡ 0 {
+            advance(a, mut b)
+            output.append(b.sum() ↦ i64)
+        }
+        else {
+            advance(b, mut a)
+            output.append(a.sum() ↦ i64)
+        }
+
+        step ← step + 1
+    }
+
+    if steps % 2 ≡ 0 {
+        for from a at [i] let value {
+            output.append(value ↦ i64)
+        }
+    }
+    else {
+        for from b at [i] let value {
+            output.append(value ↦ i64)
+        }
+    }
+}
+
+main args argv {
+    if argv.length() ≺ 2 {
+        panic "expected cells steps [samples]"
+    }
+
+    if argv.length() ≻ 3 {
+        panic "too many arguments"
+    }
+
+    let int cells ← argv[0] ↦ int ⊥ 0
+    let int steps ← argv[1] ↦ int ⊥ (-1)
+    let int samples ← argv.get(2) coalesce "0" ↦ int ⊥ (-1)
+
+    if cells ≺ 3 {
+        panic "cells must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    if samples ≡ 0 {
+        mut list<i64> output ← []
+        solve(cells, steps, mut output)
+
+        for from output let value {
+            print value
+        }
+    }
+    else {
+        # Sample zero is the cold first call, excluded from warm ratios.
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            mut list<i64> output ← []
+            solve(cells, steps, mut output)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+
+            for from output let value {
+                print value
+            }
+        }
+    }
+}
+
++++ text stdout
+894
+817
+766
+693
+0
+45
+110
+103
+172
+94
+133
+36
+0

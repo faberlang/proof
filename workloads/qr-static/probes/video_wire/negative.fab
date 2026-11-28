@@ -1,0 +1,52 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./video_wire" let wire
+
+import from "./tile_types"
+
+@ cli { name = "video-wire-negative" }
+@ operand { type = string, binding = mode }
+main args args {
+    let tile_types.Config config ← tile_types.profile()
+    mut list<b8> header ← wire.header(config, 1)
+
+    if args.mode ≡ "header-truncated" {
+        print wire.block_count(header[0 ‥ 55], config)
+    }
+    elif args.mode ≡ "profile" {
+        header[8] ← 164 ∷ u8 ↦ b8
+        print wire.block_count(header, config)
+    }
+    elif args.mode ≡ "block-limit" {
+        header[44] ← 65 ∷ u8 ↦ b8
+        print wire.block_count(header, config)
+    }
+    elif args.mode ≡ "session" {
+        header[48] ← 2 ∷ u8 ↦ b8
+        print wire.block_count(header, config)
+    }
+    elif args.mode ≡ "manifest-hash" {
+        mut list<b8> protected ← wire.manifest(|01 02 03|)
+        protected[44] ← 4 ∷ u8 ↦ b8
+        print wire.original(protected, 284, 1)
+    }
+    elif args.mode ≡ "manifest-length" {
+        mut list<b8> protected ← wire.manifest(|01 02 03|)
+        protected[4] ← 4 ∷ u8 ↦ b8
+        print wire.original(protected, 284, 1)
+    }
+    elif args.mode ≡ "sample-nan" {
+        print wire.unpack_samples(|00 00 c0 7f|, 1)
+    }
+    elif args.mode ≡ "sample-infinity" {
+        print wire.unpack_samples(|00 00 80 7f|, 1)
+    }
+    else {
+        panic "unknown negative probe"
+    }
+
+    # Exit successfully if the invalid input was accepted, so the driver detects it.
+    print "INVALID_ACCEPTED"
+}

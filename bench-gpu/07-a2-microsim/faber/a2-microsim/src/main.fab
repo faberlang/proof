@@ -1,0 +1,173 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+
+import from "norma:time"
+
+# A2-shape microsim: the launch structure of the A2 flood solver without its
+# physics. One step is five launches with no host read between steps:
+#   advance      one sequential lane: dt from the previous maximum (device clock)
+#   stage1       neighbour-read stencil, state -> stage
+#   stage2       neighbour-read stencil, stage -> state, in place
+#   wave_speed   grid max reduction (two launches) written into the clock
+# The state is a heat-equation field; dt falls as the maximum rises, so each
+# step depends on a device reduction of the step before. Clock: [0] dt, [1] max.
+
+@ kernel
+@ public
+fn fill<size H, size W>(tensor<f32, [H, W]> dom, mut tensor<f32, [H, W]> u) → void {
+    for from dom at [i, j] thread lane let z {
+        let i32 ii ← i
+        let i32 jj ← j
+        u[[i, j]] ← ((ii * 7 + jj * 3) % 16 ↦ f32) * 0.0625
+    }
+}
+
+@ kernel
+fn laplace<size H, size W>(tensor<f32, [H, W]> s, i32 x, i32 y, i32 xl, i32 xr, i32 yu, i32 yd) → f32 {
+    return s[[y, xl]] + s[[y, xr]] + s[[yu, x]] + s[[yd, x]] - 4.0 * s[[y, x]]
+}
+
+@ kernel
+@ public
+fn advance(tensor<f32, [4]> seed, mut tensor<f32, [4]> clock) → void {
+    clock[0] ← 0.2 - 0.1 * clock[1]
+}
+
+@ kernel
+@ public
+fn stage1<size H, size W>(tensor<f32, [H, W]> u, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> stage, i32 h, i32 w) → void {
+    let f32 dt ← clock[0]
+
+    for from u at [i, j] thread lane let c {
+        let i32 ii ← i
+        let i32 jj ← j
+        let i32 xl ← (jj - 1).maximum(0)
+        let i32 xr ← (jj + 1).minimum(w.maximum(1) - 1)
+        let i32 yu ← (ii - 1).maximum(0)
+        let i32 yd ← (ii + 1).minimum(h.maximum(1) - 1)
+        stage[[i, j]] ← c + dt * laplace(u, jj, ii, xl, xr, yu, yd)
+    }
+}
+
+@ kernel
+@ public
+fn stage2<size H, size W>(tensor<f32, [H, W]> stage, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> u, i32 h, i32 w) → void {
+    let f32 dt ← clock[0]
+
+    for from stage at [i, j] thread lane let s {
+        let i32 ii ← i
+        let i32 jj ← j
+        let i32 xl ← (jj - 1).maximum(0)
+        let i32 xr ← (jj + 1).minimum(w.maximum(1) - 1)
+        let i32 yu ← (ii - 1).maximum(0)
+        let i32 yd ← (ii + 1).minimum(h.maximum(1) - 1)
+        let f32 u0 ← u[[i, j]]
+        u[[i, j]] ← 0.5 * (u0 + s + dt * laplace(stage, jj, ii, xl, xr, yu, yd))
+    }
+}
+
+@ kernel
+@ public
+fn wave_speed<size H, size W>(tensor<f32, [H, W]> u, mut tensor<f32, [4]> clock) → void {
+    clock[1] ← reduce via max from u at [i, j] thread lane let v {
+        return v
+    } coalesce 0.0
+}
+
+@ cli { name = "gpu-perf-a2-microsim" }
+@ operand { type = string, binding = out }
+@ operand { type = int, binding = reps }
+@ operand { type = int, binding = windows }
+@ operand { type = int, binding = warmup }
+@ operand { type = int, binding = h }
+@ operand { type = int, binding = w }
+@ operand { type = int, binding = steps }
+main args args {
+    let int h ← args.h
+    let int w ← args.w
+    let int steps ← args.steps
+    let size H ← h
+    let size W ← w
+    let i32 hh ← h ↦ i32
+    let i32 ww ← w ↦ i32
+    let tensor<f32, [size H, size W]> dom ← tf32[size H, size W] {}
+    mut tensor<f32, [size H, size W]> u ← tf32[size H, size W] {}
+    mut tensor<f32, [size H, size W]> stage ← tf32[size H, size W] {}
+    let tensor<f32, [4]> seed ← tf32[4] {}
+    mut tensor<f32, [4]> clock ← tf32[4] {}
+
+    let int first_start ← time.monotonic()
+
+    do all {
+        fill(dom, mut u)
+        wave_speed(u, mut clock)
+
+        for exclusive steps let k {
+            advance(seed, mut clock)
+            stage1(u, clock, mut stage, hh, ww)
+            stage2(stage, clock, mut u, hh, ww)
+            wave_speed(u, mut clock)
+        }
+    }
+    catch err {
+        print "gpu-perf: kernel failure during the first rep"
+    }
+
+    mut f32 sentinel ← clock[0] + clock[1]
+    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+
+    for exclusive args.warmup let q {
+        do all {
+            fill(dom, mut u)
+            wave_speed(u, mut clock)
+
+            for exclusive steps let k {
+                advance(seed, mut clock)
+                stage1(u, clock, mut stage, hh, ww)
+                stage2(stage, clock, mut u, hh, ww)
+                wave_speed(u, mut clock)
+            }
+        }
+        catch err {
+            print "gpu-perf: kernel failure during warmup"
+        }
+    }
+
+    sentinel ← sentinel + clock[0] + clock[1]
+
+    for exclusive args.windows let q {
+        let int start ← time.monotonic()
+
+        do all {
+            for exclusive args.reps let t {
+                fill(dom, mut u)
+                wave_speed(u, mut clock)
+
+                for exclusive steps let k {
+                    advance(seed, mut clock)
+                    stage1(u, clock, mut stage, hh, ww)
+                    stage2(stage, clock, mut u, hh, ww)
+                    wave_speed(u, mut clock)
+                }
+            }
+        }
+        catch err {
+            print "gpu-perf: kernel failure during a window"
+        }
+
+        sentinel ← sentinel + clock[0] + clock[1]
+        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+    }
+
+    print "a2-microsim: dt " + (clock[0] ↦ string) + " max " + (clock[1] ↦ string) + " sentinel " + (sentinel ↦ string)
+
+    if args.out ≢ "-" {
+        mut list<f32> both ← u.flatten()
+        both.append(clock[0])
+        both.append(clock[1])
+        fs.write_bytes(args.out, both ↦ list<b8> via le)
+    }
+}

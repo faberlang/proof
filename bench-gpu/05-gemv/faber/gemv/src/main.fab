@@ -1,0 +1,107 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+
+import from "norma:time"
+
+# Operand fills, on the device. W(i, j) is a multiple of 1/4 and x(j) a
+# multiple of 1/8 of small magnitude, so every product and every partial sum
+# is an exact f32 and the result does not depend on the summation order.
+@ kernel
+@ public
+fn fill_w<size M, size K>(tensor<f32, [M, K]> dom, mut tensor<f32, [M, K]> w) → void {
+    for from dom at [i, j] thread lane let z {
+        let i32 ii ← i
+        let i32 jj ← j
+        w[[i, j]] ← ((ii * 7 + jj * 3) % 11 ↦ f32) * 0.25 - 1.0
+    }
+}
+
+@ kernel
+@ public
+fn fill_x<size K>(tensor<f32, [K]> dom, mut tensor<f32, [K]> x) → void {
+    for from dom at [j] thread lane let z {
+        let i32 jj ← j
+        x[[j]] ← ((jj * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ kernel
+@ public
+fn gemv<size M, size K>(tensor<f32, [M, K]> w, tensor<f32, [K]> x, mut tensor<f32, [M]> y) → void {
+    y ⇇ w · x
+}
+
+@ kernel
+@ public
+fn probe<size M>(tensor<f32, [M]> y, mut tensor<f32, [1]> r) → void {
+    r[0] ← y[[0]]
+}
+
+@ cli { name = "gpu-perf-gemv" }
+@ operand { type = string, binding = out }
+@ operand { type = int, binding = reps }
+@ operand { type = int, binding = windows }
+@ operand { type = int, binding = warmup }
+@ operand { type = int, binding = m }
+@ operand { type = int, binding = k }
+main args args {
+    let int m ← args.m
+    let int k ← args.k
+    let size M ← m
+    let size K ← k
+    let tensor<f32, [size M, size K]> wdom ← tf32[size M, size K] {}
+    let tensor<f32, [size K]> xdom ← tf32[size K] {}
+    mut tensor<f32, [size M, size K]> w ← tf32[size M, size K] {}
+    mut tensor<f32, [size K]> x ← tf32[size K] {}
+    mut tensor<f32, [size M]> y ← tf32[size M] {}
+    mut tensor<f32, [1]> r ← tf32[1] {}
+    fill_w(wdom, mut w)
+    fill_x(xdom, mut x)
+
+    let int first_start ← time.monotonic()
+    gemv(w, x, mut y)
+    probe(y, mut r)
+    mut f32 sentinel ← r[0]
+    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+
+    do all {
+        for exclusive args.warmup let q {
+            gemv(w, x, mut y)
+        }
+
+        probe(y, mut r)
+    }
+    catch err {
+        print "gpu-perf: kernel failure during warmup"
+    }
+
+    sentinel ← sentinel + r[0]
+
+    for exclusive args.windows let q {
+        let int start ← time.monotonic()
+
+        do all {
+            for exclusive args.reps let t {
+                gemv(w, x, mut y)
+            }
+
+            probe(y, mut r)
+        }
+        catch err {
+            print "gpu-perf: kernel failure during a window"
+        }
+
+        sentinel ← sentinel + r[0]
+        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+    }
+
+    print "gemv: sentinel " + (sentinel ↦ string)
+
+    if args.out ≢ "-" {
+        let list<f32> flat ← y.flatten()
+        fs.write_bytes(args.out, flat ↦ list<b8> via le)
+    }
+}

@@ -1,0 +1,96 @@
++++ toml
+locale = "en"
+
++++ faber
+# SHA-256 single-shot seeding, matching the donor's big-endian digest.
+fn rotr(b32 x, int n) → b32 {
+    return x ⇒ n ∨ x ⇐ 32 - n
+}
+
+fn add(b32 x, b32 y) → b32 {
+    return ((((x ↦ u32) ↦ u64) + ((y ↦ u32) ↦ u64)) % 4294967296 ↦ u32) ↦ b32
+}
+
+@ public
+fn digest(string key) → list<b8> {
+    return digest_bytes(key ↦ list<b8>)
+}
+
+@ public
+fn digest_bytes(list<b8> input) → list<b8> {
+    mut list<b8> bytes ← copy input
+    let int bit_length ← bytes.length() * 8
+    bytes.append(128 ∷ u8 ↦ b8)
+
+    while bytes.length() % 64 ≢ 56 {
+        bytes.append(0 ∷ u8 ↦ b8)
+    }
+
+    for exclusive 8 let i {
+        bytes.append(((bit_length ⇒ (7 - i) * 8) % 256 ↦ u8) ↦ b8)
+    }
+
+    let list<b32> k ← [1116352408 ∷ u32 ↦ b32, 1899447441 ∷ u32 ↦ b32, 3049323471 ∷ u32 ↦ b32, 3921009573 ∷ u32 ↦ b32, 961987163 ∷ u32 ↦ b32, 1508970993 ∷ u32 ↦ b32, 2453635748 ∷ u32 ↦ b32, 2870763221 ∷ u32 ↦ b32, 3624381080 ∷ u32 ↦ b32, 310598401 ∷ u32 ↦ b32, 607225278 ∷ u32 ↦ b32, 1426881987 ∷ u32 ↦ b32, 1925078388 ∷ u32 ↦ b32, 2162078206 ∷ u32 ↦ b32, 2614888103 ∷ u32 ↦ b32, 3248222580 ∷ u32 ↦ b32, 3835390401 ∷ u32 ↦ b32, 4022224774 ∷ u32 ↦ b32, 264347078 ∷ u32 ↦ b32, 604807628 ∷ u32 ↦ b32, 770255983 ∷ u32 ↦ b32, 1249150122 ∷ u32 ↦ b32, 1555081692 ∷ u32 ↦ b32, 1996064986 ∷ u32 ↦ b32, 2554220882 ∷ u32 ↦ b32, 2821834349 ∷ u32 ↦ b32, 2952996808 ∷ u32 ↦ b32, 3210313671 ∷ u32 ↦ b32, 3336571891 ∷ u32 ↦ b32, 3584528711 ∷ u32 ↦ b32, 113926993 ∷ u32 ↦ b32, 338241895 ∷ u32 ↦ b32, 666307205 ∷ u32 ↦ b32, 773529912 ∷ u32 ↦ b32, 1294757372 ∷ u32 ↦ b32, 1396182291 ∷ u32 ↦ b32, 1695183700 ∷ u32 ↦ b32, 1986661051 ∷ u32 ↦ b32, 2177026350 ∷ u32 ↦ b32, 2456956037 ∷ u32 ↦ b32, 2730485921 ∷ u32 ↦ b32, 2820302411 ∷ u32 ↦ b32, 3259730800 ∷ u32 ↦ b32, 3345764771 ∷ u32 ↦ b32, 3516065817 ∷ u32 ↦ b32, 3600352804 ∷ u32 ↦ b32, 4094571909 ∷ u32 ↦ b32, 275423344 ∷ u32 ↦ b32, 430227734 ∷ u32 ↦ b32, 506948616 ∷ u32 ↦ b32, 659060556 ∷ u32 ↦ b32, 883997877 ∷ u32 ↦ b32, 958139571 ∷ u32 ↦ b32, 1322822218 ∷ u32 ↦ b32, 1537002063 ∷ u32 ↦ b32, 1747873779 ∷ u32 ↦ b32, 1955562222 ∷ u32 ↦ b32, 2024104815 ∷ u32 ↦ b32, 2227730452 ∷ u32 ↦ b32, 2361852424 ∷ u32 ↦ b32, 2428436474 ∷ u32 ↦ b32, 2756734187 ∷ u32 ↦ b32, 3204031479 ∷ u32 ↦ b32, 3329325298 ∷ u32 ↦ b32]
+    mut list<b32> h ← [1779033703 ∷ u32 ↦ b32, 3144134277 ∷ u32 ↦ b32, 1013904242 ∷ u32 ↦ b32, 2773480762 ∷ u32 ↦ b32, 1359893119 ∷ u32 ↦ b32, 2600822924 ∷ u32 ↦ b32, 528734635 ∷ u32 ↦ b32, 1541459225 ∷ u32 ↦ b32]
+    mut int offset ← 0
+
+    while offset ≺ bytes.length() {
+        mut list<b32> w ← empty
+
+        for exclusive 16 let i {
+            let int j ← offset + i * 4
+            w.append((((bytes[j] ↦ u8) ↦ u32) ↦ b32) ⇐ 24 ∨ (((bytes[j + 1] ↦ u8) ↦ u32) ↦ b32) ⇐ 16 ∨ (((bytes[j + 2] ↦ u8) ↦ u32) ↦ b32) ⇐ 8 ∨ (((bytes[j + 3] ↦ u8) ↦ u32) ↦ b32))
+        }
+
+        for range 16 ‥ 64 let i {
+            let b32 s0 ← rotr(w[i - 15], 7) ⊻ rotr(w[i - 15], 18) ⊻ w[i - 15] ⇒ 3
+            let b32 s1 ← rotr(w[i - 2], 17) ⊻ rotr(w[i - 2], 19) ⊻ w[i - 2] ⇒ 10
+            w.append(add(add(add(w[i - 16], s0), w[i - 7]), s1))
+        }
+
+        mut b32 a ← h[0]
+        mut b32 b ← h[1]
+        mut b32 c ← h[2]
+        mut b32 d ← h[3]
+        mut b32 e ← h[4]
+        mut b32 f ← h[5]
+        mut b32 g ← h[6]
+        mut b32 hh ← h[7]
+
+        for exclusive 64 let i {
+            let b32 s1 ← rotr(e, 6) ⊻ rotr(e, 11) ⊻ rotr(e, 25)
+            let b32 ch ← e ∧ f ⊻ ¬ e ∧ g
+            let b32 t1 ← add(add(add(add(hh, s1), ch), k[i]), w[i])
+            let b32 s0 ← rotr(a, 2) ⊻ rotr(a, 13) ⊻ rotr(a, 22)
+            let b32 maj ← a ∧ b ⊻ a ∧ c ⊻ b ∧ c
+            let b32 t2 ← add(s0, maj)
+            hh ← g
+            g ← f
+            f ← e
+            e ← add(d, t1)
+            d ← c
+            c ← b
+            b ← a
+            a ← add(t1, t2)
+        }
+
+        let list<b32> v ← [a, b, c, d, e, f, g, hh]
+
+        for exclusive 8 let i {
+            h[i] ← add(h[i], v[i])
+        }
+
+        offset ← offset + 64
+    }
+
+    mut list<b8> result ← empty
+
+    for from h let word {
+        for exclusive 4 let i {
+            let u8 byte ← (word ⇒ (3 - i) * 8 ∧ (255 ∷ u32 ↦ b32)) ↦ u32
+            result.append(byte ↦ b8)
+        }
+    }
+
+    return result
+}

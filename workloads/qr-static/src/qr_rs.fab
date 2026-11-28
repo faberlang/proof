@@ -1,0 +1,200 @@
++++ toml
+locale = "en"
+
++++ faber
+# Port source: qrstatic 19ecca086726d58848f7ec84be7fc74d29d72a22, qr/reed_solomon.rs, qr/gf256.rs.
+# QR GF(256), polynomial 0x11d. Constant-first locator/evaluator polynomials.
+import from "./qr"
+
+fn zeros(int count) → list<int> {
+    mut list<int> out ← empty
+
+    for exclusive count let i {
+        out.append(0)
+    }
+
+    return out
+}
+
+fn alpha(int power) → int {
+    mut int out ← 1
+    let int count ← power % 255
+
+    for exclusive count let i {
+        out ← qr.gf_mul(out, 2)
+    }
+
+    return out
+}
+
+fn divide(int a, int b) → int {
+    # b is nonzero at every call site. Fermat inverse in GF(256).
+    mut int inverse ← 1
+    mut int base ← b
+    mut int power ← 254
+
+    while power ≻ 0 {
+        if power % 2 ≡ 1 {
+            inverse ← qr.gf_mul(inverse, base)
+        }
+
+        base ← qr.gf_mul(base, base)
+        power ← power / 2
+    }
+
+    return qr.gf_mul(a, inverse)
+}
+
+fn evaluate(list<int> polynomial, int x) → int {
+    mut int result ← 0
+    mut int i ← polynomial.length() - 1
+
+    while i ≥ 0 {
+        result ← qr.gf_mul(result, x) ⊻ polynomial[i]
+        i ← i - 1
+    }
+
+    return result
+}
+
+fn syndromes(list<int> received, int ec) → list<int> {
+    mut list<int> out ← empty
+
+    for exclusive ec let i {
+        let int x ← alpha(i)
+        mut int value ← 0
+
+        for from received let byte {
+            value ← qr.gf_mul(value, x) ⊻ byte
+        }
+
+        out.append(value)
+    }
+
+    return out
+}
+
+fn all_zero(list<int> values) → bool {
+    for from values let v {
+        if v ≢ 0 then return false
+    }
+
+    return true
+}
+
+fn locator(list<int> synd, int ec) → list<int> {
+    mut list<int> c ← zeros(ec + 1)
+    mut list<int> b ← zeros(ec + 1)
+    c[0] ← 1
+    b[0] ← 1
+    mut int degree ← 0
+    mut int shift ← 1
+    mut int previous ← 1
+
+    for exclusive ec let n {
+        mut int delta ← synd[n]
+
+        for range 1 ‥ degree + 1 let j {
+            delta ← delta ⊻ qr.gf_mul(c[j], synd[n - j])
+        }
+
+        if delta ≡ 0 {
+            shift ← shift + 1
+        }
+        else {
+            let list<int> old ← copy c
+            let int factor ← divide(delta, previous)
+
+            for range shift ‥ ec + 1 let j {
+                c[j] ← c[j] ⊻ qr.gf_mul(factor, b[j - shift])
+            }
+
+            if 2 * degree ≤ n {
+                degree ← n + 1 - degree
+                b ← copy old
+                previous ← delta
+                shift ← 1
+            }
+            else {
+                shift ← shift + 1
+            }
+        }
+    }
+
+    mut list<int> out ← empty
+
+    for exclusive degree + 1 let i {
+        out.append(c[i])
+    }
+
+    return out
+}
+
+@ public
+fn decode(list<int> received, int ec) → list<int> ∪ none {
+    let int n ← received.length()
+
+    if ec ≤ 0 or ec ≥ n or n ≻ 255 then return null
+
+    for from received let v {
+        if v ≺ 0 or v ≻ 255 then return null
+    }
+
+    let list<int> synd ← syndromes(received, ec)
+    mut list<int> corrected ← copy received
+
+    if not all_zero(synd) {
+        let list<int> sigma ← locator(synd, ec)
+
+        if (sigma.length() - 1) * 2 ≻ ec then return null
+
+        mut list<int> positions ← empty
+
+        for exclusive n let j {
+            if evaluate(sigma, alpha((255 - j % 255) % 255)) ≡ 0 {
+                positions.append(n - 1 - j)
+            }
+        }
+
+        if positions.length() ≢ sigma.length() - 1 then return null
+
+        mut list<int> omega ← zeros(ec)
+
+        for exclusive ec let i {
+            for exclusive sigma.length() let j {
+                if i ≥ j {
+                    omega[i] ← omega[i] ⊻ qr.gf_mul(synd[i - j], sigma[j])
+                }
+            }
+        }
+
+        mut list<int> derivative ← zeros(sigma.length())
+
+        for range 1 ‥ sigma.length() let i {
+            if i % 2 ≡ 1 {
+                derivative[i - 1] ← sigma[i]
+            }
+        }
+
+        for from positions let pos {
+            let int degree ← n - 1 - pos
+            let int inverse ← alpha((255 - degree % 255) % 255)
+            let int denominator ← evaluate(derivative, inverse)
+
+            if denominator ≡ 0 then return null
+
+            let int magnitude ← qr.gf_mul(alpha(degree % 255), divide(evaluate(omega, inverse), denominator))
+            corrected[pos] ← corrected[pos] ⊻ magnitude
+        }
+
+        if not all_zero(syndromes(corrected, ec)) then return null
+    }
+
+    mut list<int> data ← empty
+
+    for exclusive n - ec let i {
+        data.append(corrected[i])
+    }
+
+    return data
+}

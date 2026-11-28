@@ -1,0 +1,383 @@
++++ toml
+locale = "en"
+
++++ faber
+# Contour chaining: oriented segments -> closed loops with exact signed areas.
+#
+# Stage 1 (merge_facades): a wall quad's two triangles both cut the facet's
+# plane line, leaving a junction point on the shared slanted diagonal that is
+# sub-grid off the line through the pair's far endpoints. Fusing those
+# junctions — same nonzero edge provenance on both sides, plus the sub-grid
+# distance check — removes the artifact at every layer height. Exact mesh-xy
+# endpoints (vertical edges, plane-touching vertices) carry provenance 0 and
+# never fuse, so real corners survive even when neighbouring kinks sit
+# micrometres away.
+#
+# Stage 2 (chain_layer): endpoints meet by exact integer equality (grid
+# cells); each end instance is encoded as segment_index * 2 + side. A walk
+# leaves a junction through an unused START end, so directed segments join
+# head to tail.
+
+import from "norma:math"
+
+import from "norma:text"
+
+import from "./geom"
+
+@ public
+class Contour {
+    let list<i64> xs
+    let list<i64> ys
+    # signed double area: > 0 outer (CCW), < 0 hole (CW)
+    let i64 area2
+    let int segments
+}
+
+@ public
+class ChainResult {
+    let list<Contour> contours
+    # segments not on any closed loop
+    let int dropped_segments
+}
+
+fn end_key(i64 x, i64 y) → string {
+    return "§,§"(x, y)
+}
+
+@ public
+fn area2(list<i64> xs, list<i64> ys) → i64 {
+    mut i64 sum ← 0
+    let int n ← xs.length()
+
+    for exclusive n let i {
+        let int j ← (i + 1) % n
+        sum ← sum + xs[i] * ys[j] - xs[j] * ys[i]
+    }
+
+    return sum
+}
+
+# The junction index is a sorted list of "x,y:code" strings (code zero-padded
+# to seven digits so equal keys stay adjacent and ordered). A binary search
+# per lookup replaces a map: genus mutation through a let binding lowers to
+# by-value moves on the Rust target and does not compile (GAPS finding), and
+# the sorted block is cheaper than a tree of string keys anyway.
+
+fn pad7(int code) → string {
+    mut string s ← "§"(code)
+
+    while s.length() ≺ 7 {
+        s ← "0" + s
+    }
+
+    return s
+}
+
+fn entry_key(string entry) → string {
+    return text.split_n(entry, ":", 2)[0]
+}
+
+fn entry_code(string entry) → int {
+    return text.split_n(entry, ":", 2)[1] ↦ int ⊥ (-1)
+}
+
+fn ends_entries(list<geom.Segment> segs) → list<string> {
+    mut list<string> entries ← empty
+
+    for exclusive segs.length() let i {
+        let geom.Segment s ← segs[i]
+        entries.append("§:§"(end_key(s.x1, s.y1), pad7(i * 2)))
+        entries.append("§:§"(end_key(s.x2, s.y2), pad7(i * 2 + 1)))
+    }
+
+    return sort via asc from entries
+}
+
+@ public
+fn merge_facades(list<geom.Segment> segs) → list<geom.Segment> {
+    let list<string> ends ← ends_entries(segs)
+    mut list<bool> alive ← empty
+
+    for exclusive segs.length() let i {
+        alive.append(true)
+    }
+
+    mut list<geom.Segment> out ← empty
+
+    for exclusive segs.length() let i {
+        guard {
+            if alive[i] ≡ false {
+                continue
+            }
+        }
+
+        alive[i] ← false
+        let geom.Segment first ← segs[i]
+        mut i64 sx ← first.x1
+        mut i64 sy ← first.y1
+        mut i64 ex ← first.x2
+        mut i64 ey ← first.y2
+        mut string se ← first.e1
+        mut string ee ← first.e2
+        mut int piece ← i
+        # consume fusible neighbours on both sides: a lower-indexed neighbour
+        # may already have been walked and emitted otherwise
+        mut bool back ← true
+
+        while back {
+            back ← false
+            let string bkey ← end_key(sx, sy)
+            let string bprobe ← bkey + ":"
+            mut int blo ← 0
+            mut int bhi ← ends.length()
+
+            while blo ≺ bhi {
+                let int bmid ← (blo + bhi) / 2
+
+                if ends[bmid] ≺ bprobe {
+                    blo ← bmid + 1
+                }
+                else {
+                    bhi ← bmid
+                }
+            }
+
+            mut list<int> bcodes ← empty
+            mut int bci ← blo
+
+            while bci ≺ ends.length() and entry_key(ends[bci]) ≡ bkey {
+                bcodes.append(entry_code(ends[bci]))
+                bci ← bci + 1
+            }
+
+            if bcodes.length() ≡ 2 {
+                mut int cand ← -1
+
+                for from bcodes let code {
+                    if code ≢ piece * 2 and code % 2 ≡ 1 {
+                        cand ← code / 2
+                    }
+                }
+
+                if cand ≢ -1 and alive[cand] {
+                    let geom.Segment prev ← segs[cand]
+                    # inline near_line (same GAPS finding as the forward site)
+                    let i64 ux ← sx - prev.x1
+                    let i64 uy ← sy - prev.y1
+                    let i64 wx ← ex - prev.x1
+                    let i64 wy ← ey - prev.y1
+                    let i64 cross ← ux * wy - uy * wx
+                    let i64 w2 ← wx * wx + wy * wy
+                    let f64 distance ← (cross ↦ f64) / math.sqrt(w2 ↦ f64)
+
+                    if prev.e2 ≢ "" and prev.e2 ≡ se and distance ≺ 2.0 and distance ≻ -2.0 {
+                        alive[cand] ← false
+                        sx ← prev.x1
+                        sy ← prev.y1
+                        se ← prev.e1
+                        piece ← cand
+                        back ← true
+                    }
+                }
+            }
+        }
+
+        mut bool extending ← true
+
+        while extending {
+            extending ← false
+            # inlined block_codes: the container argument cloned the sorted
+            # list per lookup on the Rust target (GAPS finding)
+            let string key ← end_key(ex, ey)
+            let string probe ← key + ":"
+            mut int lo ← 0
+            mut int hi ← ends.length()
+
+            while lo ≺ hi {
+                let int mid ← (lo + hi) / 2
+
+                if ends[mid] ≺ probe {
+                    lo ← mid + 1
+                }
+                else {
+                    hi ← mid
+                }
+            }
+
+            mut list<int> codes ← empty
+            mut int ci ← lo
+
+            while ci ≺ ends.length() and entry_key(ends[ci]) ≡ key {
+                codes.append(entry_code(ends[ci]))
+                ci ← ci + 1
+            }
+
+            if codes.length() ≡ 2 {
+                # the tail's own END plus exactly one candidate START
+                mut int cand ← -1
+
+                for from codes let code {
+                    if code ≢ piece * 2 + 1 and code % 2 ≡ 0 {
+                        cand ← code / 2
+                    }
+                }
+
+                if cand ≢ -1 and alive[cand] {
+                    let geom.Segment next ← segs[cand]
+                    # inline near_line: the Rust backend wraps helper
+                    # parameters in a spurious unwrap (GAPS finding)
+                    let i64 ux ← ex - sx
+                    let i64 uy ← ey - sy
+                    let i64 wx ← next.x2 - sx
+                    let i64 wy ← next.y2 - sy
+                    let i64 cross ← ux * wy - uy * wx
+                    let i64 w2 ← wx * wx + wy * wy
+                    let f64 distance ← (cross ↦ f64) / math.sqrt(w2 ↦ f64)
+
+                    if next.e1 ≢ "" and next.e1 ≡ ee and distance ≺ 2.0 and distance ≻ -2.0 {
+                        alive[cand] ← false
+                        ex ← next.x2
+                        ey ← next.y2
+                        ee ← next.e2
+                        piece ← cand
+                        extending ← true
+                    }
+                }
+            }
+        }
+
+        out.append(geom.Segment { x1 = sx, y1 = sy, x2 = ex, y2 = ey, e1 = se, e2 = ee })
+    }
+
+    return out
+}
+
+fn next_start(list<int> codes, list<bool> used, int current) → int {
+    # first unused START end at the junction, skipping the current segment
+    mut int next ← -1
+
+    for from codes let code {
+        if next ≺ 0 and code % 2 ≡ 0 and code / 2 ≢ current {
+            let int cand ← code / 2
+
+            if used[cand] ≡ false {
+                next ← cand
+            }
+        }
+    }
+
+    return next
+}
+
+@ public
+@ public
+fn chain_layer(list<geom.Segment> raw) → ChainResult {
+    let list<geom.Segment> segs ← merge_facades(raw)
+    let list<string> ends ← ends_entries(segs)
+    mut list<bool> used ← empty
+
+    for exclusive segs.length() let i {
+        used.append(false)
+    }
+
+    mut list<Contour> contours ← empty
+    mut int chained ← 0
+
+    for exclusive segs.length() let start {
+        guard {
+            if used[start] {
+                continue
+            }
+        }
+
+        let geom.Segment first ← segs[start]
+        used[start] ← true
+        mut list<i64> xs ← empty
+        mut list<i64> ys ← empty
+        xs.append(first.x1)
+        ys.append(first.y1)
+        mut i64 cx ← first.x2
+        mut i64 cy ← first.y2
+        mut int count ← 1
+        mut int at ← start
+        mut bool closed ← false
+
+        while true {
+            guard {
+                if cx ≡ first.x1 and cy ≡ first.y1 {
+                    closed ← true
+                    break
+                }
+            }
+
+            let string wkey ← end_key(cx, cy)
+            let string wprobe ← wkey + ":"
+            mut int wlo ← 0
+            mut int whi ← ends.length()
+
+            while wlo ≺ whi {
+                let int wmid ← (wlo + whi) / 2
+
+                if ends[wmid] ≺ wprobe {
+                    wlo ← wmid + 1
+                }
+                else {
+                    whi ← wmid
+                }
+            }
+
+            mut list<int> codes ← empty
+            mut int wci ← wlo
+
+            while wci ≺ ends.length() and entry_key(ends[wci]) ≡ wkey {
+                codes.append(entry_code(ends[wci]))
+                wci ← wci + 1
+            }
+
+            mut int next ← -1
+
+            if codes.length() ≻ 0 {
+                next ← next_start(codes, used, at)
+            }
+
+            guard {
+                if next ≺ 0 {
+                    break
+                }
+            }
+
+            used[next] ← true
+            xs.append(cx)
+            ys.append(cy)
+            let geom.Segment s ← segs[next]
+            cx ← s.x2
+            cy ← s.y2
+            count ← count + 1
+            at ← next
+        }
+
+        if closed and xs.length() ≻ 2 {
+            mut list<i64> fx ← empty
+            mut list<i64> fy ← empty
+            let int n ← xs.length()
+
+            for exclusive n let i {
+                let int j ← (i + 1) % n
+
+                # drop exact duplicate consecutive vertices (zero-length edges
+                # would make the inset normal 0/0)
+                if xs[i] ≢ xs[j] or ys[i] ≢ ys[j] {
+                    fx.append(xs[i])
+                    fy.append(ys[i])
+                }
+            }
+
+            if fx.length() ≻ 2 and area2(fx, fy) ≢ 0 {
+                contours.append(Contour { xs = fx, ys = fy, area2 = area2(fx, fy), segments = count })
+                chained ← chained + count
+            }
+        }
+    }
+
+    return ChainResult { contours = contours, dropped_segments = segs.length() - chained }
+}

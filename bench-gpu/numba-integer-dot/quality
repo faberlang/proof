@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Bounded scenario-local quality receipt helper; never changes product sources."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+from common import integration_identity
+
+ROOT = Path(__file__).resolve().parents[3]
+OUT = ROOT / "target/performance/numba-integer-dot"
+COMMANDS = {
+    "build": ["cargo", "build", "-p", "faber"],
+    "release": ["cargo", "build", "--release", "-p", "faber"],
+    "format": ["cargo", "fmt", "--all", "--", "--check"],
+    "stage1": ["./scripta/test", "--stage", "1"],
+    "stage2": ["./scripta/test", "--stage", "2"],
+    "pedantic": ["./scripta/test", "--pedantic"],
+}
+
+
+def stage1_parts():
+    static = (ROOT / "scripta/check-static-gates").read_text()
+    static = static.replace('cd "$(dirname "$0")/.."', '')
+    # check-static-gates runs each gate as `gate <command>` and ends with `gate_report`, which
+    # sets the status: the first part ends with its own report, so its failures still fail it.
+    cut = static.index("gate python3 scripta/check-no-key-material-test.py")
+    header = static[:static.index("gate ./scripta/check-radix-self-contained\n", static.index("set -uo"))]
+    ladder = (ROOT / "scripta/test").read_text()
+    formatter = ladder[ladder.index("run_workspace_formatter() {"):ladder.index("run_stage_2_lint() {")]
+    return {
+        "stage1a": ["bash", "-c", static[:cut] + "gate_report\n"],
+        "stage1b": ["bash", "-c", header + static[cut:]],
+        "stage1fmt": ["bash", "-c", 'set -euo pipefail\nROOT="$PWD"\n' + formatter + "\nrun_workspace_formatter"],
+    }
+
+
+COMMANDS.update(stage1_parts())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gate", choices=COMMANDS)
+    parser.add_argument("--seconds", type=int, default=280)
+    args = parser.parse_args()
+    if not 1 <= args.seconds < 300:
+        parser.error("each command must be bounded below five minutes")
+    OUT.mkdir(parents=True, exist_ok=True)
+    stamp = time.time_ns()
+    log_path = OUT / f"{args.gate}-{stamp}.log"
+    env = dict(os.environ, PATH="/opt/homebrew/bin:" + os.environ["PATH"])
+    start = time.monotonic()
+    with log_path.open("w") as log:
+        child = subprocess.Popen(COMMANDS[args.gate], cwd=ROOT, env=env, stdout=log,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            status = child.wait(timeout=args.seconds)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.wait()
+            status = "timeout"
+    identity = integration_identity()
+    receipt = {"command": COMMANDS[args.gate], "status": status,
+               "elapsed_seconds": time.monotonic() - start,
+               "timeout_seconds": args.seconds, "log": str(log_path.relative_to(ROOT)),
+               **identity}
+    log_path.with_suffix(".json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps(receipt, indent=2))
+    raise SystemExit(0 if status == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

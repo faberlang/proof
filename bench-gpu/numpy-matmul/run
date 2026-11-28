@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+export PYTHONDONTWRITEBYTECODE=1
+export UV_CACHE_DIR="$ROOT/target/performance/numpy-matmul/uv-cache"
+export UV_PYTHON_INSTALL_DIR="$ROOT/target/performance/numpy-matmul/python"
+export UV_PROJECT_ENVIRONMENT="$ROOT/target/performance/numpy-matmul/venv"
+# A one-thread dimension, not a claim about the fastest BLAS configuration.
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export VECLIB_MAXIMUM_THREADS=1 BLIS_NUM_THREADS=1
+cd "$ROOT"
+if [ ! -x target/debug/faber ]; then
+    echo "Build this checkout first: cargo build -p faber --locked" >&2
+    exit 1
+fi
+exec uv run --locked --project bench-gpu/numpy-matmul/baseline --python 3.12.12 python bench-gpu/numpy-matmul/verify.py "$@"

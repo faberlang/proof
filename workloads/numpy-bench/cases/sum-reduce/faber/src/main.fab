@@ -1,0 +1,92 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case sum-reduce: the sum of 10^8 f32.
+#
+#   main <data-dir> <reps> <mode>      mode: host (host reductions) | kernel (a device `reduce via sum … thread lane`)
+#
+# TIME is the f32 reduction (host: the tensor `sum()`; kernel: the device reduction).  In host mode
+# TIMEN is an f64-accumulator fold on the host (`reduce via sum` over elements converted to f64).
+# Reads <data-dir>/sum-reduce-x.f32 and prints marked lines:
+#   IO,<s>  TIME,<rep>,<s>  TIMEN,<rep>,<s>  S,0,<f32 sum>  SN,0,<f64-accumulated sum>
+# The data is read as a 100000 x 1000 tensor (row-major, the same 10^8 values) because the bulk
+# byte decode takes literal extents only (the harness rewrites both extents to 64 for the short
+# runner sanity run).  The kernel mode is the device reduction a 1-D sum cannot be: one lane per row
+# writes a row partial sum, the host adds the partials.
+import from "norma:fs"
+
+import from "norma:time"
+
+import from "norma:process"
+
+fn sum_host(tensor<f32, [100000, 1000]> x) → f32 {
+    return x.sum()
+}
+
+fn sum_host64(tensor<f32, [100000, 1000]> x) → f64 {
+    return reduce via sum from x at [i, j] let v {
+        return v ↦ f64
+    }
+}
+
+@ public
+kernel rowsum(tensor<f32, [100000, 1000]> x, tensor<f32, [100000]> dom, mut tensor<f32, [100000]> out) → void {
+    for from dom at [i] thread lane let o {
+        mut f32 acc ← 0.0
+
+        for exclusive 1000 let j {
+            acc ← acc + x[[i, j]]
+        }
+
+        out[[i]] ← acc
+    }
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+main {
+    let list<string> argv ← process.argv()
+    let string dir ← argv.get(0) coalesce "."
+    let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
+    let string mode ← argv.get(2) coalesce "host"
+    let int i0 ← time.monotonic()
+    let list<b8> raw ← fs.read_bytes(dir + "/sum-reduce-x.f32")
+    let tensor<f32, [100000, 1000]> x ← raw ↦ tensor<f32, [100000, 1000]> via le
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut f32 s ← 0.0
+    mut f64 sn ← 0.0
+    let tensor<f32, [100000]> dom ← tf32[100000] {}
+    mut tensor<f32, [100000]> part ← tf32[100000] {}
+
+    for exclusive reps let r {
+        let int t0 ← time.monotonic()
+
+        if mode ≡ "kernel" {
+            rowsum(x, dom, mut part)
+            s ← part.sum()
+        }
+        else {
+            s ← sum_host(x)
+        }
+
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    if mode ≢ "kernel" {
+        for exclusive reps let r {
+            let int t0 ← time.monotonic()
+            sn ← sum_host64(x)
+            let int t1 ← time.monotonic()
+            print "TIMEN," + "§"(r) + "," + secs(t0, t1)
+        }
+
+        print "SN,0," + "§"(sn)
+    }
+
+    print "S,0," + "§"(s)
+}

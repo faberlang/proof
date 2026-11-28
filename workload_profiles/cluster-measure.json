@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "workload_id": "cluster-measure",
+  "route": "source",
+  "summary": "Measurement run for the cluster work: build faber in release mode from one shipped commit, record GPU topology plus a PyTorch link probe (peer access, host/device and device-to-device copy bandwidth, launch+sync latency, a 96-byte cross-GPU round trip), then time CUDA cases on every GPU (CUDA_VISIBLE_DEVICES=<ordinal>) with faber --stats-file, each compared with the case's oracle (the two a2-stencil cases judge their own values against an independent f64 reference within a derived error budget and print the same verdict on every device, so their oracle is the stored verdict; for the others a CPU run made on the operator's machine, none on the pod; using the declared exact/route rules). Then each case again as ONE process spanning N physical GPUs (faber run --device cuda --partitions N --stats-file, no GPU pin) for every listed N the pod has GPUs for; the program output must agree by route across N and with the per-GPU run, and the span stats (syncs, avoidable[]) are recorded. Spanned gates default to route agreement; deterministic=true additionally requests byte identity with N=1. Receipts name the checks.",
+  "gpu_count": {
+    "min": 1,
+    "max": 8,
+    "default": 2
+  },
+  "expected_runtime_minutes": 30,
+  "max_runtime_minutes": 45,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the cloud GPU playbook proved with SSH (Ubuntu 24.04, CUDA 12.8.1); the nvidia/cuda devel image published no SSH port on run md3j-p1-20260822T224405Z",
+  "cloud_type": "SECURE",
+  "container_disk_gb": 80,
+  "driver_floor_major": 570,
+  "toolchain": {
+    "rustup_version": "1.28.2",
+    "rust_toolchain": "1.99.1",
+    "apt_packages": [
+      "build-essential",
+      "ca-certificates",
+      "curl",
+      "pkg-config",
+      "clang-18",
+      "llvm-18"
+    ],
+    "clang_version": "18.1.3",
+    "llvm_bindir": "/usr/lib/llvm-18/bin",
+    "note": "Ubuntu 24.04 clang 18.1.3 is the PTX compiler the earlier CUDA runner receipt ran (the retired NVVM lane's PTX compiler); rust 1.99.1 is the laptop toolchain that builds this tree"
+  },
+  "build_argv": [
+    "cargo",
+    "build",
+    "-p",
+    "faber",
+    "--locked",
+    "--release"
+  ],
+  "subject_device": "cuda",
+  "case_timeout_s": 300,
+  "record_stats": true,
+  "link_probe": true,
+  "spanned": {
+    "partitions": [
+      1,
+      2,
+      4,
+      8
+    ]
+  },
+  "cases": [
+    {
+      "id": "a2-stencil",
+      "package": "corpus/device/a2-flood-stencil",
+      "args": [],
+      "compare": "exact",
+      "oracle": "expected"
+    },
+    {
+      "id": "a2-stencil-loop",
+      "package": "corpus/device/a2-flood-stencil",
+      "args": [
+        "loop"
+      ],
+      "compare": "exact",
+      "oracle": "expected"
+    },
+    {
+      "id": "rank1-copy-262144",
+      "package": "corpus/device/c4-rank1-lane",
+      "args": [
+        "262144"
+      ],
+      "compare": "exact"
+    },
+    {
+      "id": "grid-reduce-600x500",
+      "package": "corpus/device/c4-grid-reduce",
+      "args": [
+        "600",
+        "500"
+      ],
+      "compare": "route",
+      "route_f32": {
+        "3": [
+          1799995
+        ]
+      }
+    },
+    {
+      "id": "grouped-reduce",
+      "package": "corpus/device/c4-grouped-reduce",
+      "args": [],
+      "compare": "route",
+      "oracle": "expected",
+      "route_f32": {
+        "0": [
+          3,
+          12,
+          5,
+          0
+        ]
+      }
+    },
+    {
+      "id": "scan-device",
+      "package": "corpus/device/c4-scan-device",
+      "args": [],
+      "compare": "exact"
+    },
+    {
+      "id": "scan-reverse-span",
+      "package": "corpus/device/c4-scan-reverse-span",
+      "args": [],
+      "compare": "exact"
+    }
+  ],
+  "later": [],
+  "deterministic": false
+}

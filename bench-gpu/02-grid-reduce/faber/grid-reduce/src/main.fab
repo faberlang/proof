@@ -1,0 +1,105 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+
+import from "norma:time"
+
+# Grid fill, on the device. Cell (i, j) is a small whole number on one cell in
+# thirteen and zero elsewhere, with one planted maximum. Every partial sum is a
+# whole number below 2^24, so the f32 sum is exact in any association order.
+@ kernel
+@ public
+fn fill<size R, size C>(tensor<f32, [R, C]> dom, mut tensor<f32, [R, C]> src, i32 pr, i32 pc) → void {
+    for from dom at [i, j] thread lane let z {
+        let i32 ii ← i
+        let i32 jj ← j
+
+        if ii ≡ pr and jj ≡ pc {
+            src[[i, j]] ← 1000.0
+        }
+        elif (ii * 7 + jj * 3) % 13 ≡ 0 {
+            src[[i, j]] ← ((ii + jj) % 5 + 1) ↦ f32
+        }
+        else {
+            src[[i, j]] ← 0.0
+        }
+    }
+}
+
+@ kernel
+@ public
+fn grid_max<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [2]> out) → void {
+    out[0] ← reduce via max from src at [i, j] thread lane let v {
+        return v
+    } coalesce 0.0
+}
+
+@ kernel
+@ public
+fn grid_sum<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [2]> out) → void {
+    out[1] ← reduce via sum from src at [i, j] thread lane let v {
+        return v
+    }
+}
+
+@ cli { name = "gpu-perf-grid-reduce" }
+@ operand { type = string, binding = out }
+@ operand { type = int, binding = reps }
+@ operand { type = int, binding = windows }
+@ operand { type = int, binding = warmup }
+@ operand { type = int, binding = rows }
+@ operand { type = int, binding = cols }
+main args args {
+    let int rows ← args.rows
+    let int cols ← args.cols
+    let size R ← rows
+    let size C ← cols
+    let tensor<f32, [size R, size C]> dom ← tf32[size R, size C] {}
+    mut tensor<f32, [size R, size C]> src ← tf32[size R, size C] {}
+    mut tensor<f32, [2]> res ← tf32[2] {}
+    fill(dom, mut src, rows * 3 / 4 ↦ i32, cols / 3 ↦ i32)
+
+    let int first_start ← time.monotonic()
+    grid_max(src, mut res)
+    grid_sum(src, mut res)
+    mut f32 sentinel ← res[0] + res[1]
+    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+
+    do all {
+        for exclusive args.warmup let w {
+            grid_max(src, mut res)
+            grid_sum(src, mut res)
+        }
+    }
+    catch err {
+        print "gpu-perf: kernel failure during warmup"
+    }
+
+    sentinel ← sentinel + res[0] + res[1]
+
+    for exclusive args.windows let w {
+        let int start ← time.monotonic()
+
+        do all {
+            for exclusive args.reps let k {
+                grid_max(src, mut res)
+                grid_sum(src, mut res)
+            }
+        }
+        catch err {
+            print "gpu-perf: kernel failure during a window"
+        }
+
+        sentinel ← sentinel + res[0] + res[1]
+        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+    }
+
+    print "grid-reduce: max " + (res[0] ↦ string) + " sum " + (res[1] ↦ string) + " sentinel " + (sentinel ↦ string)
+
+    if args.out ≢ "-" {
+        let list<f32> flat ← res.flatten()
+        fs.write_bytes(args.out, flat ↦ list<b8> via le)
+    }
+}

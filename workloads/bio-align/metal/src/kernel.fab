@@ -1,0 +1,68 @@
++++ toml
+locale = "en"
+
++++ faber
+# Smith-Waterman affine local alignment on the device, workload (b), as an anti-diagonal
+# wavefront: one launch per diagonal d, one lane per (pair, query row). The planned form,
+# one lane per pair with its rolling row in lane scratch, is refused by the compiler
+# (failures/sw_kernel_lane_per_pair.fab: SEM010 filum_independence_unproven,
+# write_not_own_coordinate), so every lane writes only its own [k, i] coordinate of the
+# new diagonal and reads the previous two diagonals.
+#
+# Row i of a lane is query residue i + 1; its column on diagonal d is j = d - (i + 1). A lane
+# outside the matrix writes 0 everywhere, which is also the boundary value (H, E and F of
+# a boundary cell are all <= 0, and the local score clamps at 0).
+# The integer envelope: the kernel analysis cannot see that H, E and F stay within a few
+# thousand, so every tensor read is bounded inline before arithmetic (as the drone kernel
+# does); a helper function does not carry the bound.
+@ public
+kernel wave<size N>(tensor<i32, [N, 300]> q, tensor<i32, [300]> rfs, tensor<i32, [400]> sub, i32 d, tensor<i32, [N, 300]> h1, tensor<i32, [N, 300]> h2, tensor<i32, [N, 300]> e1, tensor<i32, [N, 300]> f1, mut tensor<i32, [N, 300]> h0, mut tensor<i32, [N, 300]> e0, mut tensor<i32, [N, 300]> f0, mut tensor<i32, [N, 300]> best) → void {
+    for from h0 at [k, i] thread lane let old {
+        let i32 dc ← d.maximum(0).minimum(1000)
+        let i32 j ← dc - i - 1
+        mut i32 hv ← 0
+        mut i32 ev ← 0
+        mut i32 fv ← 0
+
+        if j ≥ 1 and j ≤ 300 {
+            mut i32 up ← 0
+            mut i32 fup ← 0
+            mut i32 dg ← 0
+
+            if i ≻ 0 {
+                up ← h1[[k, i - 1]].maximum(-100).minimum(1000000)
+                fup ← f1[[k, i - 1]].maximum(-100).minimum(1000000)
+                dg ← h2[[k, i - 1]].maximum(-100).minimum(1000000)
+            }
+
+            ev ← (h1[[k, i]].maximum(-100).minimum(1000000) - 11).maximum(e1[[k, i]].maximum(-100).minimum(1000000) - 1)
+            fv ← (up - 11).maximum(fup - 1)
+            let i32 row ← q[[k, i]].maximum(0).minimum(19) * 20
+            let i32 col ← rfs[j - 1].maximum(0).minimum(19)
+            hv ← dg + sub[row + col].maximum(-100).minimum(1000000)
+            hv ← hv.maximum(ev)
+            hv ← hv.maximum(fv)
+            hv ← hv.maximum(0)
+        }
+
+        h0[[k, i]] ← hv
+        e0[[k, i]] ← ev
+        f0[[k, i]] ← fv
+        best[[k, i]] ← best[[k, i]].maximum(-100).minimum(1000000).maximum(hv)
+    }
+}
+
+# Per-pair maximum of the per-cell running best.
+@ public
+kernel row_max<size N>(tensor<i32, [N, 300]> best, mut tensor<i32, [N]> out) → void {
+    for from out at [k] thread lane let old {
+        mut i32 m ← 0
+        let i32 hi ← 300
+
+        for exclusive hi let i {
+            m ← m.maximum(best[[k, i]].maximum(-100).minimum(1000000))
+        }
+
+        out[[k]] ← m.maximum(0).minimum(1000000)
+    }
+}

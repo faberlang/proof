@@ -1,0 +1,222 @@
++++ toml
+locale = "en"
+
++++ faber
+# Heat2d, primary Faber implementation (scenario: numba-heat2d).
+#
+# What this is: one complete 2D five-point heat solve over integer tensors —
+# allocation, deterministic seeded initialization ((r*17 + c*31 + r*c*7 + 19) % 256),
+# every timestep, and result materialization belong to one solve; printing and
+# independent checking happen after timing.
+#
+# What the scenario tests: how efficiently this Faber application delivers the
+# solve against the idiomatic Numba baseline (see the scenario README for the
+# contract, budgets and receipts). Per-step totals plus the full final field are
+# printed so every cell and every step is observable: a wrong initializer,
+# boundary or stencil order cannot produce the expected output.
+#
+# Oracle: the `+++ text stdout` section at the bottom of this file is the exact
+# output of the reference invocation
+#     faber run . -- 8 8 4
+# (rows 8, cols 8, steps 4, no samples; an accidental duplicate second copy of
+# that identical 8x8x4 stdout block left by commit cf92f4cdf7 was removed so
+# `faber corpus` does not reject the file with `duplicate section +++ text stdout`).
+# With a fourth argument (samples N) the program prints wall-clock timings per
+# sample before the outputs; timings are measurements, not oracle material.
+# Independent checking against the Numba baseline is the scenario checker's job,
+# per the README.
+import from "norma:time"
+
+# Allocation, initialization, all timesteps and result materialization belong
+# to one solve. Printing and independent checking happen after timing.
+@ public
+fn solve(int rows, int cols, int steps, mut list<int> output) → void {
+    let int height ← rows
+    let int width ← cols
+    mut ti32[size height, size width] a ← empty
+    mut ti32[size height, size width] b ← empty
+
+    for range 1 ‥ rows - 1 let r {
+        for range 1 ‥ cols - 1 let c {
+            a[[r, c]] ← (r * 17 + c * 31 + r * c * 7 + 19) % 256
+        }
+    }
+
+    mut int step ← 0
+
+    while step ≺ steps {
+        mut int total ← 0
+
+        for range 1 ‥ rows - 1 let r {
+            for range 1 ‥ cols - 1 let c {
+                let int value ← a[[r - 1, c]] + a[[r + 1, c]] + a[[r, c - 1]] + a[[r, c + 1]]
+                let i32 cell ← value / 4
+                b[[r, c]] ← cell
+                total ← total + cell
+            }
+        }
+
+        output.append(total)
+        mut ti32[size height, size width] old ← a
+        a ← b
+        b ← old
+        step ← step + 1
+    }
+
+    for exclusive rows let r {
+        for exclusive cols let c {
+            output.append(a[[r, c]] ↦ int)
+        }
+    }
+}
+
+main args argv {
+    if argv.length() ≺ 3 {
+        panic "expected rows cols steps [samples]"
+    }
+
+    if argv.length() ≻ 4 {
+        panic "too many arguments"
+    }
+
+    let int rows ← argv[0] ↦ int ⊥ 0
+    let int cols ← argv[1] ↦ int ⊥ 0
+    let int steps ← argv[2] ↦ int ⊥ (-1)
+    let int samples ← argv.get(3) coalesce "0" ↦ int ⊥ (-1)
+
+    if rows ≺ 3 {
+        panic "rows must be at least 3"
+    }
+
+    if cols ≺ 3 {
+        panic "cols must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    if samples ≡ 0 {
+        mut list<int> output ← []
+        solve(rows, cols, steps, mut output)
+
+        for from output let value {
+            print value
+        }
+    }
+    else {
+        # Sample zero is the cold first call, excluded from warm ratios.
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            mut list<int> output ← []
+            solve(rows, cols, steps, mut output)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+
+            for from output let value {
+                print value
+            }
+        }
+    }
+}
+
++++ faber test
+# Reference pins for the 8x8x4 scenario and the 3x3 zero-interior property,
+# run against the same `solve` the benchmark times. The 8x8x4 oracle below
+# (`+++ text stdout`) records the full run output this section's first test
+# pins at its checkpoints.
+test "8x8x4 reference: 4 step totals then 64 cells, first 3951, final 2608" {
+    mut list<int> out ← []
+    solve(8, 8, 4, mut out)
+    assert out.length() ≡ 68
+    assert out[0] ≡ 3951
+    assert out[3] ≡ 2608
+}
+
+test "3x3 zero-interior: the single interior cell settles to zero" {
+    mut list<int> out ← []
+    solve(3, 3, 4, mut out)
+    assert out.length() ≡ 4 + 9
+    assert out[4 + 1 * 3 + 1] ≡ 0
+}
+
++++ text stdout
+3951
+3395
+2963
+2608
+0
+0
+0
+0
+0
+0
+0
+0
+0
+34
+50
+75
+47
+61
+19
+0
+0
+52
+102
+88
+121
+60
+56
+0
+0
+68
+97
+136
+93
+109
+46
+0
+0
+64
+106
+107
+121
+89
+59
+0
+0
+48
+91
+94
+98
+81
+56
+0
+0
+36
+43
+63
+52
+58
+28
+0
+0
+0
+0
+0
+0
+0
+0
+0

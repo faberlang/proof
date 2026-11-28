@@ -1,0 +1,73 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+
+import from "norma:process"
+
+import from "norma:time"
+
+fn dot_rows(tensor<i32, [16, 8191]> values, tensor<i32, [8191]> vector) → list<i64> {
+    mut list<i64> results ← empty
+
+    for exclusive 16 let row {
+        mut i64 total ← 0
+
+        for exclusive 8191 let col {
+            total ← total + values[[row, col]] * vector[col]
+        }
+
+        results.append(total)
+    }
+
+    return results
+}
+
+main {
+    let list<string> args ← process.argv()
+    let string path ← args[0]
+    let int windows ← args.get(1) coalesce "0" ↦ int
+
+    if windows ≺ 0 or windows ≻ 1000 {
+        panic "windows must be between zero and 1000"
+    }
+
+    let list<string> lines ← fs.read_lines(path)
+    let int batch ← lines[0] ↦ int
+    let int length ← lines[1] ↦ int
+
+    if batch ≢ 16 or length ≢ 8191 {
+        panic "input dimensions do not match this typed package"
+    }
+
+    mut list<i32> vector_values ← empty
+    mut list<i32> matrix_values ← empty
+
+    for exclusive 8191 let col {
+        vector_values.append(lines[col + 2] ↦ i32)
+    }
+
+    for exclusive 131056 let index {
+        matrix_values.append(lines[index + 8191 + 2] ↦ i32)
+    }
+
+    let tensor<i32, [16, 8191]> matrix ← matrix_values ↦ tensor<i32, [16, 8191]>
+    let tensor<i32, [8191]> vector ← vector_values ↦ tensor<i32, [8191]>
+    let list<i64> results ← dot_rows(matrix, vector)
+
+    for from results let result {
+        print result
+    }
+
+    for exclusive windows let window {
+        let int start ← time.monotonic()
+        let list<i64> output ← dot_rows(matrix, vector)
+        let int end ← time.monotonic()
+        print "SAMPLE," + "§"(end - start)
+
+        for from output let result {
+            print result
+        }
+    }
+}

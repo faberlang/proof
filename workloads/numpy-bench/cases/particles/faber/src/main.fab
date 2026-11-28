@@ -1,0 +1,83 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case particles: 128 independent particles, 100000 velocity-Verlet steps (dt = 2^-10)
+# in a harmonic well a = k * (0.5 - x) with reflecting walls at 0 and 1.  One lane per particle with
+# the time loop inside the lane (on the host targets the same function is an ordinary loop).
+#
+#   main <data-dir> <reps>
+#
+# Reads <data-dir>/particles-{x0,v0,k}.f32 and prints marked lines:
+#   IO,<seconds>   TIME,<rep>,<seconds>   SX,<index>,<x>   SV,<index>,<v>   (all 128 particles)
+# The step count 100000 is a literal; the harness rewrites it for the short runner sanity run.
+import from "norma:fs"
+
+import from "norma:time"
+
+import from "norma:process"
+
+@ public
+kernel simulate(tensor<f32, [128]> x0, tensor<f32, [128]> v0, tensor<f32, [128]> k, mut tensor<f32, [128]> xo, mut tensor<f32, [128]> vo) → void {
+    for from x0 at [p] thread lane let xs {
+        mut f32 x ← xs
+        mut f32 v ← v0[[p]]
+        let f32 kp ← k[[p]]
+
+        for exclusive 100000 let s {
+            let f32 a ← kp * (0.5 - x)
+            x ← x + v * 0.0009765625 + a * 4.76837158203125e-7
+            let f32 a2 ← kp * (0.5 - x)
+            v ← v + (a + a2) * 0.00048828125
+
+            if x ≺ 0.0 {
+                x ← -x
+                v ← -v
+            }
+            elif x ≻ 1.0 {
+                x ← 2.0 - x
+                v ← -v
+            }
+        }
+
+        xo[[p]] ← x
+        vo[[p]] ← v
+    }
+}
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+main {
+    let list<string> argv ← process.argv()
+    let string dir ← argv.get(0) coalesce "."
+    let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
+    let int i0 ← time.monotonic()
+    let list<b8> raw_x0 ← fs.read_bytes(dir + "/particles-x0.f32")
+    let tensor<f32, [128]> x0 ← raw_x0 ↦ tensor<f32, [128]> via le
+    let list<b8> raw_v0 ← fs.read_bytes(dir + "/particles-v0.f32")
+    let tensor<f32, [128]> v0 ← raw_v0 ↦ tensor<f32, [128]> via le
+    let list<b8> raw_k ← fs.read_bytes(dir + "/particles-k.f32")
+    let tensor<f32, [128]> k ← raw_k ↦ tensor<f32, [128]> via le
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut tensor<f32, [128]> xo ← tf32[128] {}
+    mut tensor<f32, [128]> vo ← tf32[128] {}
+    mut f32 touch ← 0.0
+
+    for exclusive reps let r {
+        let int t0 ← time.monotonic()
+        simulate(x0, v0, k, mut xo, mut vo)
+        touch ← xo[[0]] + vo[[0]]
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    print "TOUCH," + "§"(touch)
+
+    for exclusive 128 let p {
+        print "SX," + "§"(p) + "," + "§"(xo[[p]])
+        print "SV," + "§"(p) + "," + "§"(vo[[p]])
+    }
+}

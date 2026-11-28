@@ -1,0 +1,414 @@
+{
+  "schema_version": 1,
+  "route": "python",
+  "gpu_count": 1,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the drone-sweep receipt (receipts/cuda-2026-10-28) ran on: Ubuntu 24.04, CUDA 12.8.1, torch 2.8.0; no nvcc (the expert kernel is compiled by NVRTC through CuPy)",
+  "cloud_type": "SECURE",
+  "driver_floor_major": 570,
+  "python": "python3",
+  "workdir": "simulations/drone-mission/bench",
+  "workload_id": "drone-bench-compile",
+  "summary": "Step 4 of the drone-mission workload, part B: does torch.compile close the natural-path gap, on one CUDA GPU. On the same card, times natural PyTorch (f32) and the hand-written CUDA kernel (also with --use_fast_math, whose answers are reported not gated) as baselines, then the same sweep under torch.compile: fullgraph (does it trace), default, max-autotune, and the loop-body-compiled variant (default, reduce-overhead, max-autotune-no-cudagraphs and max-autotune; the data-dependent loop stays in Python; the CUDA-graph modes clone the loop state per step). Each compile attempt is bounded and may fail or time out: that is a recorded result (STATUS), not a workload failure. Wrong answers are a failure: 0 search differences, 0 flips, 0 error-code differences wherever a variant produces answers.",
+  "expected_runtime_minutes": 24,
+  "max_runtime_minutes": 30,
+  "proof_timeout_s": 1650,
+  "container_disk_gb": 40,
+  "source_paths": [
+    "simulations/drone-mission/bench",
+    "simulations/drone-mission"
+  ],
+  "steps": [
+    {
+      "id": "setup",
+      "argv": [
+        "pod_setup.py",
+        "../../..",
+        "/workspace/bench-tools",
+        "gcc,cupy"
+      ],
+      "timeout_s": 150,
+      "checks": [
+        {
+          "id": "cupy-smoke",
+          "pattern": "^CUPY_SMOKE ok",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "expert",
+      "argv": [
+        "expert_cuda.py",
+        "--reps",
+        "5",
+        "--fmad",
+        "true"
+      ],
+      "timeout_s": 100,
+      "checks": [
+        {
+          "id": "timed-expert-grid",
+          "pattern": "^RESULT variant=expert mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-expert-bisect",
+          "pattern": "^RESULT variant=expert mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-expert-fused-bisect",
+          "pattern": "^RESULT variant=expert-fused mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-expert-grid",
+          "pattern": "^VERIFY variant=expert mode=grid search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 972,
+            "4": 0
+          }
+        },
+        {
+          "id": "verify-expert-bisect",
+          "pattern": "^VERIFY variant=expert mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "verify-expert-fused-bisect",
+          "pattern": "^VERIFY variant=expert-fused mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "status",
+          "pattern": "^STATUS variant=expert state=ok",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "expert-fastmath",
+      "argv": [
+        "expert_cuda.py",
+        "--reps",
+        "5",
+        "--fastmath"
+      ],
+      "timeout_s": 90,
+      "checks": [
+        {
+          "id": "timed-grid",
+          "pattern": "^RESULT variant=expert-fastmath mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-bisect",
+          "pattern": "^RESULT variant=expert-fastmath mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-fused",
+          "pattern": "^RESULT variant=expert-fused-fastmath mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-recorded",
+          "pattern": "^VERIFY variant=expert(-fused)?-fastmath mode=",
+          "count": 3
+        },
+        {
+          "id": "status",
+          "pattern": "^STATUS variant=expert-fastmath state=ok",
+          "count": 1
+        }
+      ],
+      "note": "the fast-math answers are reported, not gated: the question is how much faster and whether it stays right"
+    },
+    {
+      "id": "natural-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "natural",
+        "--reps",
+        "5",
+        "--timeout",
+        "270"
+      ],
+      "timeout_s": 300,
+      "checks": [
+        {
+          "id": "timed-natural-f32-grid",
+          "pattern": "^RESULT variant=natural-f32 mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-natural-f32-grid",
+          "pattern": "^VERIFY variant=natural-f32 mode=grid search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 972,
+            "4": 0
+          }
+        },
+        {
+          "id": "timed-natural-f32-bisect",
+          "pattern": "^RESULT variant=natural-f32 mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-natural-f32-bisect",
+          "pattern": "^VERIFY variant=natural-f32 mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "status-natural-f32",
+          "pattern": "^STATUS variant=natural-f32 state=ok",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "compile-fullgraph-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "compile-fullgraph",
+        "--reps",
+        "5",
+        "--timeout",
+        "80",
+        "--grid-only"
+      ],
+      "timeout_s": 90,
+      "checks": [
+        {
+          "id": "status-compile-fullgraph-f32",
+          "pattern": "^STATUS variant=compile-fullgraph-f32 state=(ok|failed|timeout)",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "compile-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "compile",
+        "--reps",
+        "5",
+        "--timeout",
+        "180"
+      ],
+      "timeout_s": 200,
+      "checks": [
+        {
+          "id": "status-compile-f32",
+          "pattern": "^STATUS variant=compile-f32 state=(ok|failed|timeout)",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "compile-step-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "compile-step",
+        "--reps",
+        "5",
+        "--timeout",
+        "100"
+      ],
+      "timeout_s": 120,
+      "checks": [
+        {
+          "id": "status-compile-step-f32",
+          "pattern": "^STATUS variant=compile-step-f32 state=(ok|failed|timeout)",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "compile-step-reduce-overhead-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "compile-step-reduce-overhead",
+        "--reps",
+        "5",
+        "--timeout",
+        "130"
+      ],
+      "timeout_s": 150,
+      "checks": [
+        {
+          "id": "status-compile-step-reduce-overhead-f32",
+          "pattern": "^STATUS variant=compile-step-reduce-overhead-f32 state=(ok|failed|timeout)",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "compile-step-autotune-nograph-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "compile-step-autotune-nograph",
+        "--reps",
+        "5",
+        "--timeout",
+        "130"
+      ],
+      "timeout_s": 150,
+      "checks": [
+        {
+          "id": "status-compile-step-autotune-nograph-f32",
+          "pattern": "^STATUS variant=compile-step-autotune-nograph-f32 state=(ok|failed|timeout)",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "compile-step-autotune-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "compile-step-autotune",
+        "--reps",
+        "5",
+        "--timeout",
+        "130"
+      ],
+      "timeout_s": 150,
+      "checks": [
+        {
+          "id": "status-compile-step-autotune-f32",
+          "pattern": "^STATUS variant=compile-step-autotune-f32 state=(ok|failed|timeout)",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "compile-autotune-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "compile-autotune",
+        "--reps",
+        "5",
+        "--timeout",
+        "130"
+      ],
+      "timeout_s": 150,
+      "checks": [
+        {
+          "id": "status-compile-autotune-f32",
+          "pattern": "^STATUS variant=compile-autotune-f32 state=(ok|failed|timeout)",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    }
+  ]
+}

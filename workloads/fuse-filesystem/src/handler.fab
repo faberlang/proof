@@ -1,0 +1,1023 @@
++++ toml
+locale = "en"
+
++++ faber
+# Directory-backed operation set for the FUSE spike.
+#
+# Daemon protocol: a request is [operation, a, b, c, payload...] with the
+# per-operation field meanings below. The daemon opens the conversation with
+# [request, state] and the reply item is [answer, new_state], where an answer
+# is [errno, result, payload...]. Faber owns every policy decision here —
+# request validation, the inode/handle tables inside `state`, path resolution,
+# lookup/forget accounting and error choice; native performs the mechanical
+# file effects and merely stores the opaque state between requests.
+#
+# state layout: [next_id, *records] with one id counter shared by inodes,
+# file handles and directory handles so ids never collide; records run from
+# index 1 to the end of the list.
+#   inode record:       [1, ino, kind, nlookup, live, path_len, *path]
+#   file-handle record: [2, handle, ino]
+#   dir-handle record:  [3, dir_handle, ino]
+# kind is 1 directory, 2 file; live is 0 for an unlinked inode still pinned by
+# references; paths carry no leading slash (the root path is empty).
+#
+# Operations (a failed operation answers [errno, 0]):
+#    1 create     a=parent b=mode c=name len     → handle; words [ino, size, uid, gid, mode]
+#    2 read       a=handle b=offset c=size       → count; data bytes
+#    3 write      a=handle b=offset c=byte count → count
+#    4 release    a=handle                       → 0
+#    5 getattr    a=ino                          → size; words [uid, gid, mode]
+#    6 open       a=ino                          → handle
+#    7 root stat  (no fields)                    → 0
+#    8 forget     a=ino b=count                  → 0
+#    9 chown      a=ino b=uid c=gid              → 0
+#   10 lookup     a=parent c=name len            → ino; words [size, uid, gid, mode]
+#   11 mkdir      a=parent b=mode c=name len     → ino; words [size, uid, gid, mode]
+#   12 unlink     a=parent c=name len            → 0
+#   13 rename     a=old parent b=new parent c=old name len, payload=old+new → 0
+#   14 rmdir      a=parent c=name len            → 0
+#   15 truncate   a=ino b=size                   → 0
+#   16 opendir    a=ino                          → dir handle
+#   17 readdir    a=dir handle b=offset c=cap    → count; words [dir ino, parent ino, per entry: ino, name len, name, kind]
+#   18 releasedir a=dir handle                   → 0
+#   19 stats      (no fields)                    → 0; words [inodes, file handles, dir handles]
+#   20 shutdown   (no fields)                    → 0; clears bookkeeping and native descriptors
+#   21 fsync      a=file handle b=datasync (0/1)  → 0
+#   22 fsyncdir   a=directory handle b=datasync (0/1) → 0 (always full directory sync)
+# Word payloads travel as integer words on the C wire; only read data (2) is a
+# byte payload. Everything unlisted answers ENOSYS.
+const int MAX_IO = 1048576
+
+const int MAX_NAME = 255
+
+const int MAX_BATCH = 128
+
+const int MAX_MODE = 4095
+
+const int MAX_OWNER = 4294967294
+
+const int E_NOENT = 2
+
+const int E_BADF = 9
+
+const int E_EXIST = 17
+
+const int E_NOTDIR = 20
+
+const int E_ISDIR = 21
+
+const int E_INVAL = 22
+
+const int E_NOSYS = 38
+
+const int E_NOTEMPTY = 39
+
+const int KIND_DIR = 1
+
+const int KIND_FILE = 2
+
+const int TAG_INODE = 1
+
+const int TAG_HANDLE = 2
+
+const int TAG_DIRHANDLE = 3
+
+const int SLASH = 47
+
+fn initial_state() → list<int> {
+    # Id counter 2 and one record: the root inode 1, a directory with the
+    # kernel's initial lookup reference, linked, with the empty path.
+    return [2, 1, 1, 1, 1, 1, 0]
+}
+
+fn rec_len(list<int> s, int i) → int {
+    # [tag, id, ref, nlookup, live, path_len, *path] for inodes; 3 otherwise
+    if s[i] ≡ TAG_INODE then return 6 + s[i + 5]
+
+    return 3
+}
+
+fn find_rec(list<int> s, int tag, int key) → int {
+    mut int i ← 1
+    let int end ← s.length()
+
+    while i ≺ end {
+        if s[i] ≡ tag and s[i + 1] ≡ key then return i
+
+        i ← i + rec_len(s, i)
+    }
+
+    return -1
+}
+
+fn add_rec(list<int> s, list<int> rec, int next_id) → list<int> {
+    mut list<int> out ← [next_id]
+
+    if s.length() ≻ 1 {
+        out.extend(s[1 ‥ s.length()])
+    }
+
+    out.extend(rec)
+    return out
+}
+
+fn drop_rec(list<int> s, int i) → list<int> {
+    let int end ← i + rec_len(s, i)
+    mut list<int> out ← [s[0]]
+
+    if i ≻ 1 {
+        out.extend(s[1 ‥ i])
+    }
+
+    if end ≺ s.length() {
+        out.extend(s[end ‥ s.length()])
+    }
+
+    return out
+}
+
+fn replace_rec(list<int> s, int i, list<int> rec) → list<int> {
+    # The record length is read before the replacement lands, so the tail is
+    # cut at the old record's end.
+    let int end ← i + rec_len(s, i)
+    mut list<int> out ← [s[0]]
+
+    if i ≻ 1 {
+        out.extend(s[1 ‥ i])
+    }
+
+    out.extend(rec)
+
+    if end ≺ s.length() {
+        out.extend(s[end ‥ s.length()])
+    }
+
+    return out
+}
+
+fn refers(list<int> s, int tag, int ino) → bool {
+    # does any handle record of `tag` reference this inode
+    mut int i ← 1
+    let int end ← s.length()
+
+    while i ≺ end {
+        if s[i] ≡ tag and s[i + 2] ≡ ino then return true
+
+        i ← i + rec_len(s, i)
+    }
+
+    return false
+}
+
+fn rebuild_inode(list<int> s, int i, int nlookup, int live, list<int> path) → list<int> {
+    # keep ino and kind; take the new lookup count, live flag and path
+    mut list<int> rec ← [TAG_INODE, s[i + 1], s[i + 2], nlookup, live, path.length()]
+
+    if path.length() ≻ 0 {
+        rec.extend(path)
+    }
+
+    return replace_rec(s, i, rec)
+}
+
+fn reap_inode(list<int> s, int ino) → list<int> {
+    # An inode record survives while the kernel still counts lookups or any
+    # handle pins it; everything else is dropped at the first chance.
+    let int i ← find_rec(s, TAG_INODE, ino)
+
+    if i ≺ 0 then return s
+
+    if s[i + 3] ≻ 0 then return s
+
+    if refers(s, TAG_HANDLE, ino) then return s
+
+    if refers(s, TAG_DIRHANDLE, ino) then return s
+
+    return drop_rec(s, i)
+}
+
+fn bump_lookup(list<int> s, int ino, int delta) → list<int> {
+    let int i ← find_rec(s, TAG_INODE, ino)
+
+    if i ≺ 0 then return s
+
+    mut int total ← s[i + 3] + delta
+
+    if total ≺ 0 {
+        total ← 0
+    }
+
+    mut list<int> path ← empty
+    let int n ← s[i + 5]
+
+    if n ≻ 0 {
+        path ← s[i + 6 ‥ i + 6 + n]
+    }
+
+    return reap_inode(rebuild_inode(s, i, total, s[i + 4], path), ino)
+}
+
+fn inode_kind(list<int> s, int ino) → int {
+    let int i ← find_rec(s, TAG_INODE, ino)
+
+    if i ≺ 0 then return 0
+
+    return s[i + 2]
+}
+
+fn inode_linked(list<int> s, int ino) → int {
+    let int i ← find_rec(s, TAG_INODE, ino)
+
+    if i ≺ 0 then return 0
+
+    return s[i + 4]
+}
+
+fn inode_path(list<int> s, int ino) → list<int> {
+    # meaningful only while linked; the root path is the empty list
+    let int i ← find_rec(s, TAG_INODE, ino)
+
+    if i ≺ 0 then return empty
+
+    let int n ← s[i + 5]
+
+    if n ≡ 0 then return empty
+
+    return s[i + 6 ‥ i + 6 + n]
+}
+
+fn same_path(list<int> s, int i, list<int> path) → bool {
+    # does the inode record at i carry exactly this path
+    let int n ← s[i + 5]
+
+    if n ≢ path.length() then return false
+
+    for exclusive n let k {
+        if s[i + 6 + k] ≢ path[k] then return false
+    }
+
+    return true
+}
+
+fn find_live_by_path(list<int> s, list<int> path) → int {
+    mut int i ← 1
+    let int end ← s.length()
+
+    while i ≺ end {
+        if s[i] ≡ TAG_INODE and s[i + 4] ≡ 1 and same_path(s, i, path) then return s[i + 1]
+
+        i ← i + rec_len(s, i)
+    }
+
+    return -1
+}
+
+fn child_path(list<int> path, list<int> name) → list<int> {
+    if path.length() ≡ 0 then return name
+
+    mut list<int> out ← empty
+    out.extend(path)
+    out.append(SLASH)
+    out.extend(name)
+    return out
+}
+
+fn parent_path(list<int> path) → list<int> {
+    # the containing directory's path: everything before the last component
+    mut int cut ← 0
+
+    for exclusive path.length() let k {
+        if path[k] ≡ SLASH {
+            cut ← k
+        }
+    }
+
+    if cut ≡ 0 then return empty
+
+    return path[0 ‥ cut]
+}
+
+fn first_handle_for(list<int> s, int ino) → int {
+    mut int i ← 1
+    let int end ← s.length()
+
+    while i ≺ end {
+        if s[i] ≡ TAG_HANDLE and s[i + 2] ≡ ino then return i
+
+        i ← i + rec_len(s, i)
+    }
+
+    return -1
+}
+
+fn parent_dir_error(list<int> s, int ino) → int {
+    # children resolve under `ino`; it must be a linked directory
+    if find_rec(s, TAG_INODE, ino) ≺ 0 then return E_NOENT
+
+    if inode_linked(s, ino) ≢ 1 then return E_NOENT
+
+    if inode_kind(s, ino) ≢ KIND_DIR then return E_NOTDIR
+
+    return 0
+}
+
+fn name_bytes_error(list<int> req, int start, int count) → int {
+    # `count` payload bytes at `start` must form one path component
+    for exclusive count let k {
+        let int ch ← req[start + k]
+
+        if ch ≺ 1 or ch ≻ 255 or ch ≡ SLASH then return E_INVAL
+    }
+
+    return 0
+}
+
+fn name_error(list<int> req, int start, int count) → int {
+    # one path component: 1..255 bytes, no NUL, no slash, payload ends with it
+    if count ≺ 1 or count ≻ MAX_NAME then return E_INVAL
+
+    if req.length() ≢ start + count then return E_INVAL
+
+    return name_bytes_error(req, start, count)
+}
+
+fn effect(list<int> req) → list<int> ⇥ any {
+    # one structured reply frame from the backing effect dispatcher
+    let value reply ← call 'fuse-spike:backing' (req) ↦ value
+    return reply ↦ list<int>
+}
+
+fn do_read(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_HANDLE, req[1]) ≺ 0 then return [[E_BADF, 0], state]
+
+    let list<int> reply ← effect([102, req[1], req[2], req[3]])
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    mut list<int> answer ← [0, reply[1]]
+
+    if reply.length() ≻ 2 {
+        answer.extend(reply[2 ‥ reply.length()])
+    }
+
+    return [answer, state]
+}
+
+fn do_write(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_HANDLE, req[1]) ≺ 0 then return [[E_BADF, 0], state]
+
+    mut list<int> eff ← [103, req[1], req[2], req[3]]
+    eff.extend(req[4 ‥ req.length()])
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, reply[1]], state]
+}
+
+fn do_create(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int perr ← parent_dir_error(state, req[1])
+
+    if perr ≢ 0 then return [[perr, 0], state]
+
+    let list<int> path ← child_path(inode_path(state, req[1]), req[4 ‥ req.length()])
+
+    if find_live_by_path(state, path) ≥ 0 then return [[E_EXIST, 0], state]
+
+    let int ino ← state[0]
+    let int handle ← ino + 1
+    mut list<int> eff ← [101, handle, 1, req[2]]
+    eff.extend(path)
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    # the entry reply carries an implicit kernel lookup reference
+    mut list<int> rec ← [TAG_INODE, ino, KIND_FILE, 1, 1, path.length()]
+    rec.extend(path)
+    let list<int> grown ← add_rec(state, rec, handle)
+    let list<int> next ← add_rec(grown, [TAG_HANDLE, handle, ino], handle + 1)
+    return [[0, handle, ino, reply[1], reply[2], reply[3], reply[4]], next]
+}
+
+fn do_open(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_INODE, req[1]) ≺ 0 then return [[E_NOENT, 0], state]
+
+    if inode_linked(state, req[1]) ≢ 1 then return [[E_NOENT, 0], state]
+
+    if inode_kind(state, req[1]) ≢ KIND_FILE then return [[E_ISDIR, 0], state]
+
+    let int handle ← state[0]
+    mut list<int> eff ← [101, handle, 0, 0]
+    eff.extend(inode_path(state, req[1]))
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, handle], add_rec(state, [TAG_HANDLE, handle, req[1]], handle + 1)]
+}
+
+fn do_release(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int i ← find_rec(state, TAG_HANDLE, req[1])
+
+    if i ≺ 0 then return [[E_BADF, 0], state]
+
+    let int ino ← state[i + 2]
+    let list<int> reply ← effect([104, req[1], 0, 0])
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], reap_inode(drop_rec(state, i), ino)]
+}
+
+fn do_getattr(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_INODE, req[1]) ≺ 0 then return [[E_NOENT, 0], state]
+
+    if inode_linked(state, req[1]) ≡ 1 {
+        mut list<int> eff ← [105, 0, 0, 0]
+        eff.extend(inode_path(state, req[1]))
+        let list<int> reply ← effect(eff)
+
+        if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+        return [[0, reply[1], reply[2], reply[3], reply[4]], state]
+    }
+
+    # unlinked: answer through a handle that still pins the inode
+    let int i ← first_handle_for(state, req[1])
+
+    if i ≺ 0 then return [[E_NOENT, 0], state]
+
+    let list<int> reply ← effect([106, state[i + 1], 0, 0])
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, reply[1], reply[2], reply[3], reply[4]], state]
+}
+
+fn do_forget(list<int> req, list<int> state) → list<list<int>> {
+    # forgetting an unknown inode is not an error; the kernel knows why
+    if find_rec(state, TAG_INODE, req[1]) ≺ 0 then return [[0, 0], state]
+
+    return [[0, 0], bump_lookup(state, req[1], -req[2])]
+}
+
+fn do_chown(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if inode_linked(state, req[1]) ≢ 1 then return [[E_NOENT, 0], state]
+
+    mut list<int> eff ← [107, req[2], req[3], 0]
+    eff.extend(inode_path(state, req[1]))
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], state]
+}
+
+fn do_lookup(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int perr ← parent_dir_error(state, req[1])
+
+    if perr ≢ 0 then return [[perr, 0], state]
+
+    let list<int> path ← child_path(inode_path(state, req[1]), req[4 ‥ req.length()])
+    mut list<int> eff ← [105, 0, 0, 0]
+    eff.extend(path)
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    let int known ← find_live_by_path(state, path)
+
+    if known ≥ 0 then return [[0, known, reply[1], reply[2], reply[3], reply[4]], bump_lookup(state, known, 1)]
+
+    # a first lookup mints the inode; the kind comes from the backing stat
+    let int ino ← state[0]
+    mut list<int> rec ← [TAG_INODE, ino, reply[5], 1, 1, path.length()]
+    rec.extend(path)
+    return [[0, ino, reply[1], reply[2], reply[3], reply[4]], add_rec(state, rec, ino + 1)]
+}
+
+fn do_mkdir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int perr ← parent_dir_error(state, req[1])
+
+    if perr ≢ 0 then return [[perr, 0], state]
+
+    let list<int> path ← child_path(inode_path(state, req[1]), req[4 ‥ req.length()])
+
+    if find_live_by_path(state, path) ≥ 0 then return [[E_EXIST, 0], state]
+
+    let int ino ← state[0]
+    mut list<int> eff ← [108, req[2], 0, 0]
+    eff.extend(path)
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    mut list<int> rec ← [TAG_INODE, ino, KIND_DIR, 1, 1, path.length()]
+    rec.extend(path)
+    return [[0, ino, reply[1], reply[2], reply[3], reply[4]], add_rec(state, rec, ino + 1)]
+}
+
+fn detach_path(list<int> s, list<int> path) → list<int> {
+    # an unlink/rmdir/rename-over destination: the name is gone; the record
+    # stays only while references still pin it
+    mut int i ← 1
+    let int end ← s.length()
+
+    while i ≺ end {
+        if s[i] ≡ TAG_INODE and s[i + 4] ≡ 1 and same_path(s, i, path) {
+            let int ino ← s[i + 1]
+            return reap_inode(rebuild_inode(s, i, s[i + 3], 0, empty), ino)
+        }
+
+        i ← i + rec_len(s, i)
+    }
+
+    return s
+}
+
+fn relink_path(list<int> s, list<int> old_path, list<int> new_path) → list<int> {
+    mut int i ← 1
+    let int end ← s.length()
+
+    while i ≺ end {
+        if s[i] ≡ TAG_INODE and s[i + 4] ≡ 1 and same_path(s, i, old_path) then return rebuild_inode(s, i, s[i + 3], 1, new_path)
+
+        i ← i + rec_len(s, i)
+    }
+
+    return s
+}
+
+fn do_unlink(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int perr ← parent_dir_error(state, req[1])
+
+    if perr ≢ 0 then return [[perr, 0], state]
+
+    let list<int> path ← child_path(inode_path(state, req[1]), req[4 ‥ req.length()])
+    mut list<int> eff ← [109, 0, 0, 0]
+    eff.extend(path)
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], detach_path(state, path)]
+}
+
+fn do_rename(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int perr ← parent_dir_error(state, req[1])
+
+    if perr ≢ 0 then return [[perr, 0], state]
+
+    let int qerr ← parent_dir_error(state, req[2])
+
+    if qerr ≢ 0 then return [[qerr, 0], state]
+
+    let list<int> old_path ← child_path(inode_path(state, req[1]), req[4 ‥ 4 + req[3]])
+    let list<int> new_path ← child_path(inode_path(state, req[2]), req[4 + req[3] ‥ req.length()])
+    mut list<int> eff ← [110, old_path.length(), 0, 0]
+    eff.extend(old_path)
+    eff.extend(new_path)
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    # a destination that existed is detached; the source record moves
+    return [[0, 0], relink_path(detach_path(state, new_path), old_path, new_path)]
+}
+
+fn do_rmdir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int perr ← parent_dir_error(state, req[1])
+
+    if perr ≢ 0 then return [[perr, 0], state]
+
+    let list<int> path ← child_path(inode_path(state, req[1]), req[4 ‥ req.length()])
+    mut list<int> eff ← [111, 0, 0, 0]
+    eff.extend(path)
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], detach_path(state, path)]
+}
+
+fn do_truncate(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_INODE, req[1]) ≺ 0 then return [[E_NOENT, 0], state]
+
+    if inode_linked(state, req[1]) ≡ 1 {
+        mut list<int> eff ← [112, 0, req[2], 1]
+        eff.extend(inode_path(state, req[1]))
+        let list<int> reply ← effect(eff)
+
+        if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+        return [[0, 0], state]
+    }
+
+    # an unlinked inode truncates through a handle that still pins it
+    let int i ← first_handle_for(state, req[1])
+
+    if i ≺ 0 then return [[E_NOENT, 0], state]
+
+    let list<int> reply ← effect([112, state[i + 1], req[2], 0])
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], state]
+}
+
+fn do_opendir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_INODE, req[1]) ≺ 0 then return [[E_NOENT, 0], state]
+
+    if inode_linked(state, req[1]) ≢ 1 then return [[E_NOENT, 0], state]
+
+    if inode_kind(state, req[1]) ≢ KIND_DIR then return [[E_NOTDIR, 0], state]
+
+    let int dir ← state[0]
+    mut list<int> eff ← [114, dir, 0, 0]
+    eff.extend(inode_path(state, req[1]))
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, dir], add_rec(state, [TAG_DIRHANDLE, dir, req[1]], dir + 1)]
+}
+
+fn do_readdir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int i ← find_rec(state, TAG_DIRHANDLE, req[1])
+
+    if i ≺ 0 then return [[E_BADF, 0], state]
+
+    let int ino ← state[i + 2]
+
+    if inode_linked(state, ino) ≢ 1 then return [[E_NOENT, 0], state]
+
+    let list<int> path ← inode_path(state, ino)
+    mut list<int> eff ← [113, 0, 0, 0]
+    eff.extend(path)
+    let list<int> reply ← effect(eff)
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    # reply: [errno, count, per entry: name_len, *name, kind]; the daemon
+    # continues from `offset` and takes at most `cap` entries. `offset` counts
+    # children only (the kernel's "."/".." are adapter-side): offset 10 after
+    # ten children answers the eleventh onward
+    mut int count ← reply[1] - req[2]
+
+    if count ≺ 0 {
+        count ← 0
+    }
+
+    if count ≻ req[3] {
+        count ← req[3]
+    }
+
+    # the adapter needs this directory's inode for "." and its parent's for ".."
+    mut int parent ← find_live_by_path(state, parent_path(path))
+
+    if parent ≺ 0 {
+        parent ← 0
+    }
+
+    mut list<int> answer ← [0, count, ino, parent]
+    mut int at ← 2
+    mut int index ← 0
+    mut int taken ← 0
+
+    while index ≺ reply[1] and taken ≺ count {
+        let int n ← reply[at]
+
+        if index ≥ req[2] {
+            # report the child's inode when the table knows it, 0 otherwise:
+            # entries never looked up hold no kernel reference to leak
+            let int known ← find_live_by_path(state, child_path(path, reply[at + 1 ‥ at + 1 + n]))
+
+            if known ≥ 0 {
+                answer.append(known)
+            }
+            else {
+                answer.append(0)
+            }
+
+            answer.append(n)
+            answer.extend(reply[at + 1 ‥ at + 1 + n])
+            answer.append(reply[at + 1 + n])
+            taken ← taken + 1
+        }
+
+        at ← at + 2 + n
+        index ← index + 1
+    }
+
+    return [answer, state]
+}
+
+fn do_releasedir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    let int i ← find_rec(state, TAG_DIRHANDLE, req[1])
+
+    if i ≺ 0 then return [[E_BADF, 0], state]
+
+    let int ino ← state[i + 2]
+    let list<int> reply ← effect([115, req[1], 0, 0])
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], reap_inode(drop_rec(state, i), ino)]
+}
+
+fn do_sync_file(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_HANDLE, req[1]) ≺ 0 then return [[E_BADF, 0], state]
+
+    let list<int> reply ← effect([116, req[1], req[2], 0])
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], state]
+}
+
+fn do_sync_dir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if find_rec(state, TAG_DIRHANDLE, req[1]) ≺ 0 then return [[E_BADF, 0], state]
+
+    # Directory fsync always requests full metadata synchronization; the
+    # datasync bit is validated but does not weaken the directory obligation.
+    let list<int> reply ← effect([117, req[1], 0, 0])
+
+    if reply[0] ≢ 0 then return [[reply[0], 0], state]
+
+    return [[0, 0], state]
+}
+
+fn do_stats(list<int> state) → list<list<int>> {
+    mut int inodes ← 0
+    mut int files ← 0
+    mut int dirs ← 0
+    mut int i ← 1
+    let int end ← state.length()
+
+    while i ≺ end {
+        if state[i] ≡ TAG_INODE {
+            inodes ← inodes + 1
+        }
+
+        if state[i] ≡ TAG_HANDLE {
+            files ← files + 1
+        }
+
+        if state[i] ≡ TAG_DIRHANDLE {
+            dirs ← dirs + 1
+        }
+
+        i ← i + rec_len(state, i)
+    }
+
+    return [[0, 0, inodes, files, dirs], state]
+}
+
+fn do_shutdown(list<int> state) → list<list<int>> ⇥ any {
+    # The kernel may retain handles without sending RELEASE/RELEASEDIR at
+    # unmount. Close every native descriptor before clearing Faber's records.
+    mut int i ← 1
+
+    while i ≺ state.length() {
+        if state[i] ≡ TAG_HANDLE {
+            let list<int> reply ← effect([104, state[i + 1], 0, 0])
+
+            if reply[0] ≢ 0 then return [[reply[0], 0], state]
+        }
+
+        if state[i] ≡ TAG_DIRHANDLE {
+            let list<int> reply ← effect([115, state[i + 1], 0, 0])
+
+            if reply[0] ≢ 0 then return [[reply[0], 0], state]
+        }
+
+        i ← i + rec_len(state, i)
+    }
+
+    return [[0, 0], [2]]
+}
+
+fn byte_payload_error(list<int> req) → int {
+    for range 4 ‥ req.length() let i {
+        if req[i] ≺ 0 or req[i] ≻ 255 then return E_INVAL
+    }
+
+    return 0
+}
+
+fn name_op_error(list<int> req) → int {
+    if req[1] ≺ 1 then return E_INVAL
+
+    return name_error(req, 4, req[3])
+}
+
+fn fixed_error(list<int> req, int min_id) → int {
+    # a four-word request with no payload and an id field at least `min_id`
+    if req.length() ≢ 4 or req[3] ≢ 0 then return E_INVAL
+
+    if req[1] ≺ min_id then return E_INVAL
+
+    return 0
+}
+
+fn io_request_error(list<int> req) → int {
+    # operations 1..6
+    let int op ← req[0]
+
+    if op ≡ 2 {
+        if req.length() ≢ 4 then return E_INVAL
+
+        return 0
+    }
+
+    if op ≡ 3 {
+        if req.length() ≢ 4 + req[3] then return E_INVAL
+
+        return byte_payload_error(req)
+    }
+
+    if op ≡ 1 or op ≡ 11 then return create_error(req)
+
+    return fixed_error(req, 1)
+}
+
+fn create_error(list<int> req) → int {
+    # create and mkdir: a parent id, a mode and one name component
+    if req[1] ≺ 1 then return E_INVAL
+
+    if req[2] ≻ MAX_MODE then return E_INVAL
+
+    return name_error(req, 4, req[3])
+}
+
+fn forget_error(list<int> req) → int {
+    let int err ← fixed_error(req, 1)
+
+    if err ≢ 0 then return err
+
+    if req[2] ≺ 1 then return E_INVAL
+
+    return 0
+}
+
+fn chown_error(list<int> req) → int {
+    # chown carries both owner ids as value words: b is the uid and c is the
+    # gid, so c is not a zero payload-length word here (header_error still
+    # rejects negative ids before this runs)
+    if req.length() ≢ 4 then return E_INVAL
+
+    if req[1] ≺ 1 then return E_INVAL
+
+    if req[2] ≻ MAX_OWNER or req[3] ≻ MAX_OWNER then return E_INVAL
+
+    return 0
+}
+
+fn metadata_request_error(list<int> req) → int {
+    # operations 8..15
+    let int op ← req[0]
+
+    if op ≡ 8 then return forget_error(req)
+
+    if op ≡ 9 then return chown_error(req)
+
+    if op ≡ 10 or op ≡ 12 or op ≡ 14 then return name_op_error(req)
+
+    if op ≡ 11 then return create_error(req)
+
+    if op ≡ 13 then return rename_error(req)
+
+    return fixed_error(req, 1)
+}
+
+fn rename_error(list<int> req) → int {
+    # two parent ids and two name components, old length first
+    if req[1] ≺ 1 or req[2] ≺ 1 or req[3] ≺ 1 or req[3] ≻ MAX_NAME then return E_INVAL
+
+    let int fresh ← req.length() - 4 - req[3]
+
+    if fresh ≺ 1 or fresh ≻ MAX_NAME then return E_INVAL
+
+    let int err ← name_bytes_error(req, 4, req[3])
+
+    if err ≢ 0 then return err
+
+    return name_bytes_error(req, 4 + req[3], fresh)
+}
+
+fn readdir_error(list<int> req) → int {
+    if req.length() ≢ 4 then return E_INVAL
+
+    if req[1] ≺ 1 or req[3] ≺ 1 or req[3] ≻ MAX_BATCH then return E_INVAL
+
+    return 0
+}
+
+fn sync_error(list<int> req) → int {
+    # fsync/fsyncdir: a live handle, optional datasync bit, no payload
+    if req.length() ≢ 4 or req[1] ≺ 1 or req[3] ≢ 0 then return E_INVAL
+
+    if req[2] ≢ 0 and req[2] ≢ 1 then return E_INVAL
+
+    return 0
+}
+
+fn header_error(list<int> req) → int {
+    if req.length() ≺ 4 then return E_INVAL
+
+    if req[2] ≺ 0 or req[3] ≺ 0 or req[3] ≻ MAX_IO then return E_INVAL
+
+    return 0
+}
+
+fn request_error(list<int> req) → int {
+    let int head ← header_error(req)
+
+    if head ≢ 0 then return head
+
+    let int op ← req[0]
+
+    if op ≺ 1 or op ≻ 22 then return E_NOSYS
+
+    if op ≤ 6 then return io_request_error(req)
+
+    if op ≡ 7 or op ≡ 19 or op ≡ 20 then return fixed_error(req, 0)
+
+    if op ≡ 21 or op ≡ 22 then return sync_error(req)
+
+    if op ≤ 15 then return metadata_request_error(req)
+
+    if op ≡ 17 then return readdir_error(req)
+
+    return fixed_error(req, 1)
+}
+
+fn route_io(int op, list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if op ≡ 1 then return do_create(req, state)
+
+    if op ≡ 2 then return do_read(req, state)
+
+    if op ≡ 3 then return do_write(req, state)
+
+    if op ≡ 4 then return do_release(req, state)
+
+    if op ≡ 5 then return do_getattr(req, state)
+
+    return do_open(req, state)
+}
+
+fn route_metadata(int op, list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if op ≡ 8 then return do_forget(req, state)
+
+    if op ≡ 9 then return do_chown(req, state)
+
+    if op ≡ 10 then return do_lookup(req, state)
+
+    if op ≡ 11 then return do_mkdir(req, state)
+
+    if op ≡ 12 then return do_unlink(req, state)
+
+    if op ≡ 13 then return do_rename(req, state)
+
+    if op ≡ 14 then return do_rmdir(req, state)
+
+    return do_truncate(req, state)
+}
+
+fn route_directory(int op, list<int> req, list<int> state) → list<list<int>> ⇥ any {
+    if op ≡ 16 then return do_opendir(req, state)
+
+    if op ≡ 17 then return do_readdir(req, state)
+
+    return do_releasedir(req, state)
+}
+
+@ answer 'fuse-spike:request'
+fn dispatch_request(list<list<int>> frame) → list<list<int>> ⇥ any {
+    if frame.length() ≢ 2 then return [[E_INVAL, 0], initial_state()]
+
+    let list<int> req ← frame[0]
+    let list<int> state ← frame[1]
+    let int error ← request_error(req)
+
+    if error ≢ 0 then return [[error, 0], state]
+
+    let int op ← req[0]
+
+    if op ≤ 6 then return route_io(op, req, state)
+
+    if op ≡ 7 then return [[0, 0], state]
+
+    if op ≤ 15 then return route_metadata(op, req, state)
+
+    if op ≤ 18 then return route_directory(op, req, state)
+
+    if op ≡ 19 then return do_stats(state)
+
+    if op ≡ 20 then return do_shutdown(state)
+
+    if op ≡ 21 then return do_sync_file(req, state)
+
+    return do_sync_dir(req, state)
+}

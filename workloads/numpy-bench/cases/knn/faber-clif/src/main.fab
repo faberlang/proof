@@ -1,0 +1,197 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case knn, list variant (Cranelift, and the same source built for the rust target): the
+# same brute-force search over a flat list<f32> of 20000 x 16 points, a loop over queries.  The points
+# are generated in the program: nbcommon.uniform(20000 * 16, 91, 0).
+import from "norma:time"
+
+const int NQ = 20000
+
+const int REPS = 3
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn gen_p() → list<f32> {
+    let int salt ← 91 * 2654435761 ∧ 4294967295
+    mut list<f32> out ← []
+
+    for exclusive NQ * 16 let i {
+        out.append((((hash32(i ⊻ salt) ⇒ 8) - 8388608) ↦ f32) * 1.1920928955078125e-7)
+    }
+
+    return out
+}
+
+fn knn(list<f32> p, mut list<i32> o) → void {
+    for exclusive NQ let q {
+        mut f32 b0 ← 1.0e30
+        mut f32 b1 ← 1.0e30
+        mut f32 b2 ← 1.0e30
+        mut f32 b3 ← 1.0e30
+        mut f32 b4 ← 1.0e30
+        mut f32 b5 ← 1.0e30
+        mut f32 b6 ← 1.0e30
+        mut f32 b7 ← 1.0e30
+        mut i32 i0 ← -1
+        mut i32 i1 ← -1
+        mut i32 i2 ← -1
+        mut i32 i3 ← -1
+        mut i32 i4 ← -1
+        mut i32 i5 ← -1
+        mut i32 i6 ← -1
+        mut i32 i7 ← -1
+        let int qb ← q * 16
+
+        for exclusive NQ let j {
+            if j ≢ q {
+                let int jb ← j * 16
+                mut f32 s ← 0.0
+
+                for exclusive 16 let c {
+                    let f32 t ← p[jb + c] - p[qb + c]
+                    s ← s + t * t
+                }
+
+                if s ≺ b7 {
+                    mut f32 cd ← s
+                    mut i32 ci ← j ↦ i32 ⊥ 0
+
+                    if cd ≺ b0 {
+                        let f32 td ← b0
+                        let i32 ti ← i0
+                        b0 ← cd
+                        i0 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b1 {
+                        let f32 td ← b1
+                        let i32 ti ← i1
+                        b1 ← cd
+                        i1 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b2 {
+                        let f32 td ← b2
+                        let i32 ti ← i2
+                        b2 ← cd
+                        i2 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b3 {
+                        let f32 td ← b3
+                        let i32 ti ← i3
+                        b3 ← cd
+                        i3 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b4 {
+                        let f32 td ← b4
+                        let i32 ti ← i4
+                        b4 ← cd
+                        i4 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b5 {
+                        let f32 td ← b5
+                        let i32 ti ← i5
+                        b5 ← cd
+                        i5 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b6 {
+                        let f32 td ← b6
+                        let i32 ti ← i6
+                        b6 ← cd
+                        i6 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+
+                    if cd ≺ b7 {
+                        let f32 td ← b7
+                        let i32 ti ← i7
+                        b7 ← cd
+                        i7 ← ci
+                        cd ← td
+                        ci ← ti
+                    }
+                }
+            }
+        }
+
+        o[q * 8] ← i0
+        o[q * 8 + 1] ← i1
+        o[q * 8 + 2] ← i2
+        o[q * 8 + 3] ← i3
+        o[q * 8 + 4] ← i4
+        o[q * 8 + 5] ← i5
+        o[q * 8 + 6] ← i6
+        o[q * 8 + 7] ← i7
+    }
+}
+
+fn emit_row(list<i32> o, int q) → void {
+    for exclusive 8 let t {
+        print "Q," + "§"(q * 8 + t) + "," + "§"(o[q * 8 + t])
+    }
+}
+
+main {
+    let int i0 ← time.monotonic()
+    let list<f32> p ← gen_p()
+    mut list<i32> o ← []
+
+    for exclusive NQ * 8 let k {
+        o.append(0)
+    }
+
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+
+    for exclusive REPS let r {
+        let int t0 ← time.monotonic()
+        knn(p, mut o)
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    for exclusive NQ let q {
+        if q % 97 ≡ 0 or q ≡ NQ - 1 {
+            emit_row(o, q)
+        }
+    }
+}

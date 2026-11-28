@@ -1,0 +1,86 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case big-add, Cranelift variant: list<f32> and scalar loops, because the clif
+# target rejects tensors (clif-policy "device value"), has no fs leaf, and no argv.  The inputs
+# are generated in the program with the same integer hash as nbcommon.py (generation is the IO
+# line, outside the timed region).  REPS is rewritten by the harness.
+import from "norma:time"
+
+const int NN = 100000000
+
+const int REPS = 6
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+# Input element i of stream s: ((hash32(i xor salt(s)) >> 8) - 2^23) * scale; exact in f32 (nbcommon.uniform).
+fn gen(int n, int stream, f32 scale) → list<f32> {
+    let int salt ← stream * 2654435761 ∧ 4294967295
+    mut list<f32> out ← []
+
+    for exclusive n let i {
+        let int h ← hash32(i ⊻ salt)
+        out.append((((h ⇒ 8) - 8388608) ↦ f32) * scale)
+    }
+
+    return out
+}
+
+fn emit_samples(string tag, list<f32> o) → void {
+    for exclusive 8 let k {
+        print tag + "," + "§"(k) + "," + "§"(o[k])
+        print tag + "," + "§"(NN - 8 + k) + "," + "§"(o[NN - 8 + k])
+    }
+
+    for range 1 ‥ 64 let k {
+        print tag + "," + "§"(k * (NN / 64)) + "," + "§"(o[k * (NN / 64)])
+    }
+
+    for exclusive 64 let k {
+        let int i ← hash32(k + 12345) % NN
+        print tag + "," + "§"(i) + "," + "§"(o[i])
+    }
+}
+
+main {
+    let int i0 ← time.monotonic()
+    let list<f32> a ← gen(NN, 1, 2.384185791015625e-7)
+    let list<f32> b ← gen(NN, 2, 2.384185791015625e-7)
+    mut list<f32> o ← copy a
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+
+    for exclusive REPS let r {
+        let int t0 ← time.monotonic()
+
+        for exclusive NN let i {
+            o[i] ← a[i] + b[i]
+        }
+
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    emit_samples("S", o)
+}

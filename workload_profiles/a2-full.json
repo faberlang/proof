@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "workload_id": "a2-full",
+  "route": "source",
+  "summary": "The full A2 flood solve (simulations/a2-flood, 109,185 steps, 1227 x 1132) on every GPU of one multi-GPU pod, then spanned across them. Per GPU, pinned with CUDA_VISIBLE_DEVICES=<ordinal>: a clean timed run with faber --stats-file, then the reduced-grid oracle.sh crosscheck on that GPU, then the same solve under the cutime.c CUDA-event shim for per-kernel GPU time; the depth outputs are compared byte for byte across the GPUs and against the pinned donor reference with compare.py plus max, RMS and p99 error. There is no reference-device run of the full solve (too slow). Spanned (the cuda-partitions row): for each listed N the pod has GPUs for, one process over N physical GPUs (faber run --device cuda --partitions N --stats-file, no GPU pin): a 2000-step probe (the same package with only STEPS rewritten, so the span tables survive a cut-off full solve), the oracle.sh crosscheck at N, then the full solve; every output must agree by route with N = 1 and with the per-GPU run on gpu0, and the span stats (syncs, avoidable[]) are recorded. Spanned gates default to route agreement; deterministic=true additionally requests byte identity with N=1. Receipts name the checks.",
+  "gpu_count": {
+    "min": 1,
+    "max": 8,
+    "default": 4
+  },
+  "expected_runtime_minutes": 25,
+  "max_runtime_minutes": 60,
+  "proof_timeout_s": 3000,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the cloud GPU playbook proved with SSH (Ubuntu 24.04, CUDA 12.8.1); its CUDA toolkit supplies nvvm/libdevice/libdevice.10.bc, which the A2 f32 math needs",
+  "cloud_type": "SECURE",
+  "container_disk_gb": 80,
+  "driver_floor_major": 570,
+  "toolchain": {
+    "rustup_version": "1.28.2",
+    "rust_toolchain": "1.99.1",
+    "apt_packages": [
+      "build-essential",
+      "ca-certificates",
+      "curl",
+      "pkg-config",
+      "clang-18",
+      "llvm-18",
+      "nodejs"
+    ],
+    "clang_version": "18.1.3",
+    "llvm_bindir": "/usr/lib/llvm-18/bin",
+    "note": "same pins as cluster-measure; nodejs runs the oracle's independent f64 port (crosscheck/ref.js), build-essential builds the cutime.c shim"
+  },
+  "build_argv": [
+    "cargo",
+    "build",
+    "-p",
+    "faber",
+    "--locked",
+    "--release"
+  ],
+  "subject_device": "cuda",
+  "case_timeout_s": 300,
+  "record_stats": true,
+  "link_probe": true,
+  "cases": [],
+  "solves": [
+    {
+      "id": "a2-full",
+      "package": "simulations/a2-flood",
+      "inputs": "simulations/a2-flood/reference/inputs",
+      "output_name": "depth.f32",
+      "expect_output_bytes": 5555856,
+      "reference": "simulations/a2-flood/reference/depth.f32",
+      "compare_script": "simulations/a2-flood/compare.py",
+      "timeout_s": 900,
+      "oracle": {
+        "script": "simulations/a2-flood/crosscheck/oracle.sh",
+        "args": [
+          "8",
+          "20",
+          "1.5",
+          "0.5"
+        ],
+        "timeout_s": 600
+      },
+      "shim": {
+        "source": "cutime.c",
+        "timeout_s": 1500
+      },
+      "spanned": {
+        "partitions": [
+          1,
+          2,
+          4,
+          8
+        ],
+        "steps": 109185,
+        "timeout_s": 2400,
+        "oracle_timeout_s": 240,
+        "probe": {
+          "steps": 2000,
+          "timeout_s": 240
+        }
+      }
+    }
+  ],
+  "later": [],
+  "deterministic": false
+}

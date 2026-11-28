@@ -1,0 +1,90 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs" let fs
+import from "./tile_types" let tile_types
+import from "./tiled" let tiled
+import from "./video_wire" let wire
+
+@ cli "qr-static-video"
+@ operand string mode
+@ operand string input
+@ operand string key
+@ operand string output
+main args args {
+    let tile_types.Config config ← tile_types.profile()
+    let int capacity ← tiled.capacity(config)
+
+    if capacity ≢ 284 then panic "unexpected tiled capacity"
+
+    let int sample_count ← wire.samples(config)
+    let int window_bytes ← sample_count * 4
+    # lstat bounds are checked before any file read or sample allocation.
+    let fs.FileStatus status ← fs.stat(args.input)
+
+    if not fs.is_regular(args.input) or status.is_directory or status.is_symlink then panic "input must be a regular file"
+
+    if args.mode ≡ "encode" {
+        if status.byte_length ≺ 0 or status.byte_length ≻ wire.MAX_BLOCKS * capacity - wire.MANIFEST_BYTES then panic "original exceeds 64-window capacity"
+
+        let list<b8> original ← fs.read_bytes(args.input)
+
+        if original.length() ≢ status.byte_length then panic "input changed during read"
+
+        let list<b8> payload ← wire.manifest(original)
+        let int count ← (payload.length() + capacity - 1) / capacity
+        mut list<b8> raw ← wire.header(config, count)
+
+        for exclusive count let index {
+            let int start ← index * capacity
+            let int end ← start + capacity ≺ payload.length() ✓ start + capacity ✗ payload.length()
+            mut list<b8> chunk ← copy payload[start ‥ end]
+            let tile_types.Block block ← tile_types.Block { session_id = 1, index = index, count = count, payload = chunk }
+            let list<f32> frames ← tiled.encode(config, args.key, block)
+            wire.pack_samples(mut raw, frames, sample_count)
+        }
+
+        fs.write_bytes(args.output, raw)
+    }
+    elif args.mode ≡ "decode" {
+        if status.byte_length ≺ wire.HEADER_BYTES or status.byte_length ≻ wire.HEADER_BYTES + wire.MAX_BLOCKS * window_bytes then panic "QTV1 file size limit"
+
+        let list<b8> header ← fs.read_range(args.input, 0, wire.HEADER_BYTES)
+        let int count ← wire.block_count(header, config)
+
+        if status.byte_length ≢ wire.HEADER_BYTES + count * window_bytes then panic "QTV1 missing or trailing window bytes"
+
+        mut list<b8> payload ← empty
+
+        for exclusive count let index {
+            let list<b8> raw ← fs.read_range(args.input, wire.HEADER_BYTES + index * window_bytes, window_bytes)
+            let list<f32> frames ← wire.unpack_samples(raw, sample_count)
+            let tile_types.Block ∪ none recovered ← tiled.decode(config, args.key, frames)
+
+            if recovered ≡ null then panic "tiled window decode failed"
+
+            let tile_types.Block block ← recovered
+
+            if block.session_id ≢ 1 or block.index ≢ index or block.count ≢ count then panic "tiled window session/index/count mismatch"
+
+            if block.payload.length() ≺ 1 or block.payload.length() ≻ capacity then panic "tiled payload length"
+
+            if index + 1 ≺ count and block.payload.length() ≢ capacity then panic "short nonfinal tiled payload"
+
+            payload.extend(block.payload)
+        }
+
+        let list<b8> original ← wire.original(payload, capacity, count)
+
+        if original.length() ≡ 0 {
+            fs.write_file_durably(args.output, "")
+        }
+        else {
+            fs.write_bytes_durably(args.output, original)
+        }
+    }
+    else {
+        panic "mode must be encode or decode"
+    }
+}

@@ -1,0 +1,381 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./tile_types" let types
+
+import from "./tile_fec" let fec
+
+import from "./qr"
+
+import from "./qr_decode"
+
+import from "./temporal"
+
+import from "./prng"
+
+@ public
+fn crc32(list<b8> bytes) → u32 {
+    mut b32 crc ← 4294967295 ∷ u32 ↦ b32
+
+    for from bytes let byte {
+        crc ← crc ⊻ (((byte ↦ u8) ↦ u32) ↦ b32)
+
+        for exclusive 8 let i {
+            let bool low ← crc ∧ (1 ∷ u32 ↦ b32) ≢ (0 ∷ u32 ↦ b32)
+            crc ← crc ⇒ 1
+
+            if low {
+                crc ← crc ⊻ (3988292384 ∷ u32 ↦ b32)
+            }
+        }
+    }
+
+    return ¬ crc ↦ u32
+}
+
+@ public
+fn shard_width(types.Config config) → int {
+    if config.qr_version ≺ 1 or config.qr_version ≻ 6 then return 0
+
+    let list<int> sizes ← [5, 12, 22, 32, 42, 56]
+    return sizes[config.qr_version - 1]
+}
+
+@ public
+fn capacity(types.Config config) → int {
+    if config.width ≤ 0 or config.height ≤ 0 or config.qr_version ≺ 1 or config.qr_version ≻ 6 then return 0
+
+    if config.data_shards ≤ 0 or config.parity_shards ≺ 0 or config.data_shards + config.parity_shards ≻ 255 then return 0
+
+    if config.nframes ≺ 4 or config.nframes % 2 ≢ 0 or config.noise ≺ 0.0 or config.amplitude ≤ 0.0 or config.threshold ≤ 0.0 then return 0
+
+    let int side ← 17 + 4 * config.qr_version
+    let int groups ← config.width / side * (config.height / side) / (config.data_shards + config.parity_shards)
+    let int width ← shard_width(config)
+
+    if groups ≺ 2 or config.data_shards * width ≺ 24 then return 0
+
+    return (groups - 1) * config.data_shards * width - 4
+}
+
+# Each tile holds the round-robin assignment ordinal, or -1 when inactive.
+@ public
+fn assignments(types.Config config, string key) → list<int> {
+    let int side ← 17 + 4 * config.qr_version
+    let int total ← config.width / side * (config.height / side)
+    let int active ← total / (config.data_shards + config.parity_shards) * (config.data_shards + config.parity_shards)
+    mut list<int> indices ← empty
+    mut list<int> out ← empty
+
+    for exclusive total let i {
+        indices.append(i)
+        out.append(-1)
+    }
+
+    mut list<b64> rng ← prng.seed("qrstatic:temporal:v1:tiled:scatter:§"(key))
+    mut int i ← total - 1
+
+    while i ≻ 0 {
+        let u64 raw ← prng.next(mut rng)
+        let u64 modulus ← i + 1
+        let int j ← raw % modulus
+        let int old ← indices[i]
+        indices[i] ← indices[j]
+        indices[j] ← old
+        i ← i - 1
+    }
+
+    for exclusive active let j {
+        out[indices[j]] ← j
+    }
+
+    return out
+}
+
+fn append_le(mut list<b8> bytes, u64 value, int n) → void {
+    let b64 bits ← value ↦ b64
+
+    for exclusive n let i {
+        bytes.append((((bits ⇒ 8 * i) ↦ u64) % 256 ↦ u8) ↦ b8)
+    }
+}
+
+fn read_le(list<b8> bytes, int offset, int n) → u64 {
+    mut b64 value ← 0 ∷ u64 ↦ b64
+
+    for exclusive n let i {
+        value ← value ∨ (((bytes[offset + i] ↦ u8) ↦ u64) ↦ b64) ⇐ 8 * i
+    }
+
+    return value ↦ u64
+}
+
+fn zeros(int n) → list<b8> {
+    mut list<b8> out ← empty
+
+    for exclusive n let i {
+        out.append(0 ∷ u8 ↦ b8)
+    }
+
+    return out
+}
+
+fn group_bytes(types.Config config, types.Block block) → list<b8> {
+    let int width ← shard_width(config)
+    let int side ← 17 + 4 * config.qr_version
+    let int groups ← config.width / side * (config.height / side) / (config.data_shards + config.parity_shards)
+    let int group_capacity ← config.data_shards * width
+    mut list<b8> control ← empty
+    append_le(mut control, block.session_id, 8)
+    append_le(mut control, block.index ↦ u64 ⊥ 0, 4)
+    append_le(mut control, block.count ↦ u64 ⊥ 0, 4)
+    append_le(mut control, block.payload.length() ↦ u64 ⊥ 0, 4)
+    append_le(mut control, crc32(block.payload) ↦ u64, 4)
+    mut list<b8> framed ← empty
+    append_le(mut framed, block.payload.length() ↦ u64 ⊥ 0, 4)
+
+    for from block.payload let byte {
+        framed.append(byte)
+    }
+
+    mut list<b8> out ← empty
+
+    for exclusive groups let g {
+        mut list<b8> input ← zeros(group_capacity)
+
+        for exclusive group_capacity let i {
+            if g ≡ 0 {
+                if i ≺ control.length() {
+                    input[i] ← control[i]
+                }
+            }
+            else {
+                let int pos ← (g - 1) * group_capacity + i
+
+                if pos ≺ framed.length() {
+                    input[i] ← framed[pos]
+                }
+            }
+        }
+
+        let list<b8> shards ← fec.encode(input, config.data_shards, config.parity_shards, width)
+
+        for from shards let byte {
+            out.append(byte)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn encode(types.Config config, string key, types.Block block) → list<f32> {
+    if capacity(config) ≤ 0 {
+        panic "invalid tiled configuration"
+    }
+
+    if block.count ≤ 0 or block.index ≺ 0 or block.index ≥ block.count or block.payload.length() ≻ capacity(config) {
+        panic "invalid tiled block"
+    }
+
+    let int side ← 17 + 4 * config.qr_version
+    let int tiles_x ← config.width / side
+    let int groups ← tiles_x * (config.height / side) / (config.data_shards + config.parity_shards)
+    let int width ← shard_width(config)
+    let int pixels ← config.width * config.height
+    let list<int> assign ← assignments(config, key)
+    let list<b8> shards ← group_bytes(config, block)
+    mut list<f32> out ← empty
+
+    for exclusive config.nframes let frame {
+        mut list<b64> rng ← prng.seed("qrstatic:temporal:v1:tiled:deadzone:§:frame:§"(key, frame))
+
+        for exclusive pixels let i {
+            out.append(prng.range(mut rng, -config.noise, config.noise))
+        }
+    }
+
+    for exclusive assign.length() let tile {
+        if assign[tile] ≥ 0 {
+            let int group ← assign[tile] % groups
+            let int shard ← assign[tile] / groups
+            let int start ← (group * (config.data_shards + config.parity_shards) + shard) * width
+            mut list<b8> data ← empty
+
+            for exclusive width let i {
+                data.append(shards[start + i])
+            }
+
+            mut list<b8> raw ← empty
+            append_le(mut raw, (crc32(data) ↦ u64) % 65536, 2)
+
+            for from data let byte {
+                raw.append(byte)
+            }
+
+            let qr.Qr grid ← qr.encode(raw)
+            let string tile_key ← "§:tile:§"(key, tile)
+            let list<f32> frames ← temporal.encode(grid.cells, grid.size, tile_key, side, side, config.nframes, config.noise, config.amplitude)
+            let int ox ← tile % tiles_x * side
+            let int oy ← tile / tiles_x * side
+
+            for exclusive config.nframes let frame {
+                for exclusive side let r {
+                    for exclusive side let c {
+                        out[frame * pixels + (oy + r) * config.width + ox + c] ← frames[frame * side * side + r * side + c]
+                    }
+                }
+            }
+        }
+    }
+
+    return out
+}
+
+fn decode_tile(types.Config config, string key, list<f32> frames, int tile) → list<b8> ∪ none {
+    let int side ← 17 + 4 * config.qr_version
+    let int cells ← side * side
+    let int tiles_x ← config.width / side
+    let int ox ← tile % tiles_x * side
+    let int oy ← tile / tiles_x * side
+    let string tile_key ← "§:tile:§"(key, tile)
+    let list<f32> chips ← temporal.schedule(tile_key, side, side, config.nframes)
+    mut list<f32> field ← empty
+
+    for exclusive cells let i {
+        field.append(0.0)
+    }
+
+    for exclusive config.nframes let frame {
+        let list<int> perm ← temporal.permutation(tile_key, frame, side, side)
+
+        for exclusive cells let logical {
+            let int physical ← perm[logical]
+            let int index ← frame * config.width * config.height + (oy + physical / side) * config.width + ox + physical % side
+            let f32 sample ← frames[index]
+
+            # Reject NaNs and infinities before any sign/QR interpretation.
+            if not (sample ≥ -3.4028234e38 and sample ≤ 3.4028234e38) then return null
+
+            let f32 product ← sample * chips[frame * cells + logical]
+            field[logical] ← field[logical] + product
+        }
+    }
+
+    mut f32 total ← 0.0
+    mut list<int> signs ← empty
+
+    for from field let value {
+        let f32 absolute ← value ≺ 0.0 ✓ -value ✗ value
+        total ← total + absolute
+        signs.append(value ≺ 0.0 ✓ 1 ✗ 0)
+    }
+
+    let f32 denominator ← cells ↦ f32
+    let f32 score ← total / denominator
+
+    if score ≺ config.threshold then return null
+
+    let list<b8> ∪ none decoded ← qr_decode.decode(signs, side)
+
+    if decoded ≡ null then return null
+
+    let list<b8> raw ← decoded coalesce zeros(0)
+
+    if raw.length() ≢ shard_width(config) + 2 then return null
+
+    mut list<b8> data ← empty
+
+    for range 2 ‥ raw.length() let i {
+        data.append(raw[i])
+    }
+
+    if read_le(raw, 0, 2) ≢ ((crc32(data) ↦ u64) % 65536 ↦ u64) then return null
+
+    return data
+}
+
+@ public
+fn decode(types.Config config, string key, list<f32> frames) → types.Block ∪ none {
+    if capacity(config) ≤ 0 then return null
+
+    if frames.length() ≢ config.width * config.height * config.nframes then return null
+
+    let int side ← 17 + 4 * config.qr_version
+    let int group_size ← config.data_shards + config.parity_shards
+    let int groups ← config.width / side * (config.height / side) / group_size
+    let int width ← shard_width(config)
+    let list<int> assign ← assignments(config, key)
+    mut list<b8> slots ← zeros(groups * group_size * width)
+    mut list<int> present ← fec.zeros(groups * group_size)
+
+    for exclusive assign.length() let tile {
+        if assign[tile] ≥ 0 {
+            let list<b8> ∪ none recovered ← decode_tile(config, key, frames, tile)
+
+            if recovered ≢ null {
+                let list<b8> data ← recovered coalesce zeros(0)
+                let int g ← assign[tile] % groups
+                let int s ← assign[tile] / groups
+                present[g * group_size + s] ← 1
+
+                for exclusive width let i {
+                    slots[(g * group_size + s) * width + i] ← data[i]
+                }
+            }
+        }
+    }
+
+    mut list<b8> control ← empty
+    mut list<b8> payload ← empty
+
+    for exclusive groups let g {
+        mut list<b8> group_slots ← empty
+        mut list<int> group_present ← empty
+
+        for exclusive group_size let s {
+            group_present.append(present[g * group_size + s])
+
+            for exclusive width let i {
+                group_slots.append(slots[(g * group_size + s) * width + i])
+            }
+        }
+
+        let list<b8> ∪ none recovered ← fec.recover(group_slots, group_present, config.data_shards, config.parity_shards, width)
+
+        if recovered ≡ null then return null
+
+        let list<b8> data ← recovered coalesce zeros(0)
+
+        if g ≡ 0 {
+            for from data let byte {
+                control.append(byte)
+            }
+        }
+        else {
+            for from data let byte {
+                payload.append(byte)
+            }
+        }
+    }
+
+    let u64 session ← read_le(control, 0, 8)
+    let int index ← read_le(control, 8, 4) ↦ int ⊥ (-1)
+    let int count ← read_le(control, 12, 4) ↦ int ⊥ (-1)
+    let int length ← read_le(control, 16, 4) ↦ int ⊥ (-1)
+    let u32 expected ← read_le(control, 20, 4) ↦ u32 ⊥ 0
+    let int framed_length ← read_le(payload, 0, 4) ↦ int ⊥ (-1)
+
+    if count ≤ 0 or index ≥ count or length ≢ framed_length or length ≻ payload.length() - 4 then return null
+
+    mut list<b8> out ← empty
+
+    for exclusive length let i {
+        out.append(payload[4 + i])
+    }
+
+    if crc32(out) ≢ expected then return null
+
+    return types.Block { session_id = session, index = index, count = count, payload = out }
+}

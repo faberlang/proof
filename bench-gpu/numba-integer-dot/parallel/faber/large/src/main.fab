@@ -1,0 +1,82 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+
+import from "norma:process"
+
+import from "norma:time"
+
+@ kernel
+@ public
+fn multiply(tensor<i32, [64, 131072]> matrix, tensor<i32, [131072]> vector, mut tensor<i64, [64, 131072]> products) → void {
+    for from matrix at [row, col] thread lane let x {
+        products[[row, col]] ← x * vector[[col]]
+    }
+}
+
+@ kernel
+@ public
+fn sum_rows(tensor<i64, [64, 131072]> products, mut tensor<i64, [64]> sums) → void {
+    let tensor<i64, [64]> row_sums ← reduce via sum from products at [row, col] per row thread lane let value {
+        return value
+    }
+    sums ⇇ row_sums
+}
+
+fn dot_rows(tensor<i32, [64, 131072]> matrix, tensor<i32, [131072]> vector) → list<i64> {
+    # Empty tensors are zero initialized; the tail padding stays neutral for the row sum.
+    mut tensor<i64, [64, 131072]> products ← empty
+    mut tensor<i64, [64]> sums ← empty
+
+    do device {
+        multiply(matrix, vector, mut products)
+        sum_rows(products, mut sums)
+    }
+    catch error {
+        panic "cpu dot failed: §"(error)
+    }
+
+    return sums.flatten()
+}
+
+main {
+    let list<string> args ← process.argv()
+    let string directory ← args[0]
+    let int windows ← args.get(1) coalesce "0" ↦ int
+
+    if windows ≺ 0 or windows ≻ 1000 {
+        panic "windows must be between zero and 1000"
+    }
+
+    let list<string> shape ← fs.read_lines(directory + "/shape.txt")
+    let int batch ← shape[0] ↦ int
+    let int length ← shape[1] ↦ int
+
+    if batch ≢ 64 or length ≢ 131072 {
+        panic "input dimensions do not match this static package"
+    }
+
+    let list<b8> raw_matrix ← fs.read_bytes(directory + "/a.i32")
+    let list<b8> raw_vector ← fs.read_bytes(directory + "/b.i32")
+    let tensor<i32, [64, 131072]> matrix ← raw_matrix ↦ tensor<i32, [64, 131072]> via le
+    let tensor<i32, [131072]> vector ← raw_vector ↦ tensor<i32, [131072]> via le
+
+    let list<i64> results ← dot_rows(matrix, vector)
+
+    for from results let result {
+        print result
+    }
+
+    for exclusive windows let window {
+        let int start ← time.monotonic()
+        let list<i64> output ← dot_rows(matrix, vector)
+        let int end ← time.monotonic()
+        print "SAMPLE," + "§"(end - start)
+
+        for from output let result {
+            print result
+        }
+    }
+}

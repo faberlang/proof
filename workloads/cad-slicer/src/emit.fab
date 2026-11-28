@@ -1,0 +1,111 @@
++++ toml
+locale = "en"
+
++++ faber
+# G-code emission: per-layer toolpaths -> Marlin-flavour text (absolute XYZ,
+# relative E). Coordinates print with 3 decimals, extrusion with 5.
+
+import from "norma:math"
+
+import from "./chain"
+
+import from "./geom"
+
+import from "./settings"
+
+fn fmt_mm(i64 um) → string {
+    return (um ↦ f64) / 1000.0 ¶ ".3"
+}
+
+fn fmt_e(f64 e) → string {
+    return e ¶ ".5"
+}
+
+fn extrusion(i64 dx_um, i64 dy_um) → f64 {
+    let f64 dx ← (dx_um ↦ f64) / 1000.0
+    let f64 dy ← (dy_um ↦ f64) / 1000.0
+    let f64 length ← math.sqrt(dx * dx + dy * dy)
+    return length * settings.WIDTH * settings.LAYER / settings.FILAMENT_AREA
+}
+
+@ public
+fn header(int layers) → list<string> {
+    mut list<string> lines ← empty
+    lines.append("; cad-slicer spike (Faber)")
+    lines.append("; layer_height = §"(settings.LAYER ¶ ".2"))
+    lines.append("; line_width = §"(settings.WIDTH ¶ ".2"))
+    lines.append("; total layer number: §"(layers))
+    lines.append("G21")
+    lines.append("G90")
+    lines.append("M83")
+    lines.append("M140 S§"(settings.BED_TEMP ¶ ".0"))
+    lines.append("M104 S§"(settings.NOZZLE_TEMP ¶ ".0"))
+    lines.append("M190 S§"(settings.BED_TEMP ¶ ".0"))
+    lines.append("M109 S§"(settings.NOZZLE_TEMP ¶ ".0"))
+    return lines
+}
+
+@ public
+fn footer() → list<string> {
+    mut list<string> lines ← empty
+    lines.append("M104 S0")
+    lines.append("M140 S0")
+    lines.append("; cad-slicer end")
+    return lines
+}
+
+@ public
+class Cursor {
+    # last position, grid units
+    let i64 x
+    let i64 y
+}
+
+@ public
+class LayerGcode {
+    let list<string> lines
+    let Cursor cursor
+}
+
+@ public
+fn emit_layer(int index, i64 z, list<chain.Contour> loops, list<geom.Segment> fill, Cursor cur) → LayerGcode {
+    mut list<string> lines ← empty
+    mut i64 px ← cur.x
+    mut i64 py ← cur.y
+    lines.append(";LAYER:§"(index))
+    lines.append("G0 Z§ F§"(fmt_mm(z), settings.TRAVEL_FEED))
+    lines.append(";TYPE:OuterWall")
+
+    for from loops let c {
+        let int n ← c.xs.length()
+
+        if n ≺ 3 {
+            continue
+        }
+
+        # travel to the loop start, print around, close the loop
+        lines.append("G0 X§ Y§ F§"(fmt_mm(c.xs[0]), fmt_mm(c.ys[0]), settings.TRAVEL_FEED))
+        px ← c.xs[0]
+        py ← c.ys[0]
+
+        for exclusive n let i {
+            let int j ← (i + 1) % n
+            let i64 ex ← c.xs[j]
+            let i64 ey ← c.ys[j]
+            lines.append("G1 X§ Y§ E§ F§"(fmt_mm(ex), fmt_mm(ey), fmt_e(extrusion(ex - px, ey - py)), settings.PERIMETER_FEED))
+            px ← ex
+            py ← ey
+        }
+    }
+
+    lines.append(";TYPE:SparseInfill")
+
+    for from fill let s {
+        lines.append("G0 X§ Y§ F§"(fmt_mm(s.x1), fmt_mm(s.y1), settings.TRAVEL_FEED))
+        lines.append("G1 X§ Y§ E§ F§"(fmt_mm(s.x2), fmt_mm(s.y2), fmt_e(extrusion(s.x2 - s.x1, s.y2 - s.y1)), settings.INFILL_FEED))
+        px ← s.x2
+        py ← s.y2
+    }
+
+    return LayerGcode { lines = lines, cursor = Cursor { x = px, y = py } }
+}

@@ -1,0 +1,78 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case sort, Cranelift variant: list<f32> input generated in the program
+# (nbcommon.uniform(n, 71, 2)); each rep sorts a fresh copy in place with xs.sort().
+import from "norma:time"
+
+const int NN = 10000000
+
+const int REPS = 4
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn gen_x() → list<f32> {
+    let int salt1 ← 71 * 2654435761 ∧ 4294967295
+    mut list<f32> out ← []
+
+    for exclusive NN let i {
+        out.append((((hash32(i ⊻ salt1) ⇒ 8) - 8388608) ↦ f32) * 4.76837158203125e-7)
+    }
+
+    return out
+}
+
+fn emit_samples(list<f32> o) → void {
+    for exclusive 8 let k {
+        print "S," + "§"(k) + "," + "§"(o[k])
+        print "S," + "§"(NN - 8 + k) + "," + "§"(o[NN - 8 + k])
+    }
+
+    for range 1 ‥ 64 let k {
+        print "S," + "§"(k * (NN / 64)) + "," + "§"(o[k * (NN / 64)])
+    }
+
+    for exclusive 64 let k {
+        let int i ← hash32(k + 12345) % NN
+        print "S," + "§"(i) + "," + "§"(o[i])
+    }
+}
+
+main {
+    let int i0 ← time.monotonic()
+    let list<f32> x ← gen_x()
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+    mut list<f32> ys ← []
+
+    for exclusive REPS let r {
+        let int t0 ← time.monotonic()
+        ys ← copy x
+        ys.sort()
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    emit_samples(ys)
+}

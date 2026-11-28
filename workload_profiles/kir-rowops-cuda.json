@@ -1,0 +1,214 @@
+{
+  "schema_version": 1,
+  "workload_id": "kir-rowops-cuda",
+  "route": "source",
+  "summary": "Build faber on the pod from one shipped commit and run the row-statistics corpus cases (softmax, causal softmax, RMS norm, layer norm) on every GPU in the box. Each case checks itself against its own f64 reference, and its expected stdout, read on the pod from the pinned commit, is the oracle: no interpreter and no other device runs. A case naming kir_classes must show, in its stats file, a KIR launch through each named class program; the others run lane kernels only and guard against regressions there.",
+  "gpu_count": {
+    "min": 1,
+    "max": 4,
+    "default": 2
+  },
+  "expected_runtime_minutes": 25,
+  "max_runtime_minutes": 40,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the cloud GPU playbook proved with SSH (Ubuntu 24.04, CUDA 12.8.1); the nvidia/cuda devel image published no SSH port on run md3j-p1-20260822T224405Z",
+  "cloud_type": "SECURE",
+  "container_disk_gb": 80,
+  "driver_floor_major": 570,
+  "toolchain": {
+    "rustup_version": "1.28.2",
+    "rust_toolchain": "1.99.1",
+    "apt_packages": [
+      "build-essential",
+      "ca-certificates",
+      "curl",
+      "pkg-config",
+      "clang-18",
+      "llvm-18"
+    ],
+    "clang_version": "18.1.3",
+    "llvm_bindir": "/usr/lib/llvm-18/bin",
+    "note": "Ubuntu 24.04 clang 18.1.3 is the PTX compiler the earlier CUDA runner receipt ran (the retired NVVM lane's PTX compiler); rust 1.99.1 is the laptop toolchain that builds this tree"
+  },
+  "build_argv": [
+    "cargo",
+    "build",
+    "-p",
+    "faber",
+    "--locked"
+  ],
+  "subject_device": "cuda",
+  "case_timeout_s": 300,
+  "cases": [
+    {
+      "id": "row-norm-literal",
+      "package": "corpus/behavior/row-norm-literal-shape/rms-layer-softmax-at-literal-shapes",
+      "args": [],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "row-softmax-copy-into",
+      "package": "corpus/behavior/copy-into/a-kernel-copies-a-row-softmax-into-its-mut-output",
+      "args": [],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow",
+        "standard"
+      ]
+    },
+    {
+      "id": "softmax-decode-form0",
+      "package": "inference/softmax-decode",
+      "args": [
+        "2",
+        "64",
+        "0"
+      ],
+      "compare": "exact",
+      "oracle": "expected"
+    },
+    {
+      "id": "softmax-decode-form1",
+      "package": "inference/softmax-decode",
+      "args": [
+        "2",
+        "64",
+        "1"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "softmax-decode-form2",
+      "package": "inference/softmax-decode",
+      "args": [
+        "2",
+        "64",
+        "2"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "softmax-decode-form3",
+      "package": "inference/softmax-decode",
+      "args": [
+        "2",
+        "64",
+        "3"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "decode-layer",
+      "package": "inference/decode-layer",
+      "args": [
+        "2",
+        "64"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "decode-token",
+      "package": "inference/decode-token",
+      "args": [
+        "1",
+        "64",
+        "0"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "prefill-layer",
+      "package": "inference/prefill-layer",
+      "args": [
+        "1",
+        "64",
+        "0"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "softmax-wide-lane",
+      "package": "training/softmax-wide-lane",
+      "args": [
+        "2"
+      ],
+      "compare": "exact",
+      "oracle": "expected"
+    },
+    {
+      "id": "softmax-wide-expr",
+      "package": "training/softmax-wide-expr",
+      "args": [
+        "2"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "standard"
+      ]
+    },
+    {
+      "id": "softmax-backward-hand",
+      "package": "training/softmax-backward-hand",
+      "args": [
+        "2"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    },
+    {
+      "id": "cross-entropy-hand",
+      "package": "training/cross-entropy-hand",
+      "args": [
+        "2"
+      ],
+      "compare": "exact",
+      "oracle": "expected"
+    },
+    {
+      "id": "attention-forward-expr",
+      "package": "training/attention-forward-expr",
+      "args": [
+        "2"
+      ],
+      "compare": "exact",
+      "oracle": "expected",
+      "kir_classes": [
+        "narrow"
+      ]
+    }
+  ],
+  "oracle_note": "unused: every case's oracle is its expected stdout (\"oracle\": \"expected\")"
+}

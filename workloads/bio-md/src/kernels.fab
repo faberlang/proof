@@ -1,0 +1,173 @@
++++ toml
+locale = "en"
+
++++ faber
+# Molecular-dynamics trajectory analysis, device kernels (f32: f64 is a refused kernel value,
+# SEM008 nucleum_f64).
+#
+#   rmsd_lanes      one lane per frame: RMSD against the centred frame 0 by QCP
+#   rg_lanes        one lane per frame: radius of gyration
+#   contacts_lanes  one lane per pair (i, j), i < j < C: the number of frames within 8 A
+#
+# The count is an f32 (exact to 2^24 frames); plain i32 counters are not proven in range by the
+# compiler, while wrapping<i32> counters can be converted back for integer or f32 output on Metal.
+# The QCP routine is the f32 twin of host.fab's qcp_rmsd (same expression order).
+kernel qcp32(f32 sxx, f32 sxy, f32 sxz, f32 syx, f32 syy, f32 syz, f32 szx, f32 szy, f32 szz, f32 e0, f32 n) → f32 {
+    let f32 sxx2 ← sxx * sxx
+    let f32 syy2 ← syy * syy
+    let f32 szz2 ← szz * szz
+    let f32 sxy2 ← sxy * sxy
+    let f32 syz2 ← syz * syz
+    let f32 sxz2 ← sxz * sxz
+    let f32 syx2 ← syx * syx
+    let f32 szy2 ← szy * szy
+    let f32 szx2 ← szx * szx
+    let f32 syzszymsyyszz2 ← 2.0 * (syz * szy - syy * szz)
+    let f32 sxx2syy2szz2syz2szy2 ← syy2 + szz2 - sxx2 + syz2 + szy2
+    let f32 c2 ← -2.0 * (sxx2 + syy2 + szz2 + sxy2 + syx2 + sxz2 + szx2 + syz2 + szy2)
+    let f32 c1 ← 8.0 * (sxx * syz * szy + syy * szx * sxz + szz * sxy * syx - sxx * syy * szz - syz * szx * sxy - szy * syx * sxz)
+    let f32 sxzpszx ← sxz + szx
+    let f32 syzpszy ← syz + szy
+    let f32 sxypsyx ← sxy + syx
+    let f32 syzmszy ← syz - szy
+    let f32 sxzmszx ← sxz - szx
+    let f32 sxymsyx ← sxy - syx
+    let f32 sxxpsyy ← sxx + syy
+    let f32 sxxmsyy ← sxx - syy
+    let f32 sxy2sxz2syx2szx2 ← sxy2 + sxz2 - syx2 - szx2
+    let f32 c0 ← sxy2sxz2syx2szx2 * sxy2sxz2syx2szx2 + (sxx2syy2szz2syz2szy2 + syzszymsyyszz2) * (sxx2syy2szz2syz2szy2 - syzszymsyyszz2) + (0.0 - sxzpszx * syzmszy + sxymsyx * (sxxmsyy - szz)) * (0.0 - sxzmszx * syzpszy + sxymsyx * (sxxmsyy + szz)) + (0.0 - sxzpszx * syzpszy - sxypsyx * (sxxpsyy - szz)) * (0.0 - sxzmszx * syzmszy - sxypsyx * (sxxpsyy + szz)) + (sxypsyx * syzpszy + sxzpszx * (sxxmsyy + szz)) * (0.0 - sxymsyx * syzmszy + sxzpszx * (sxxpsyy + szz)) + (sxypsyx * syzmszy + sxzmszx * (sxxmsyy - szz)) * (0.0 - sxymsyx * syzpszy + sxzmszx * (sxxpsyy - szz))
+    mut f32 lam ← e0
+    mut i32 it ← 0
+    mut i32 going ← 1
+
+    while going ≡ 1 and it ≺ 30 {
+        let f32 old ← lam
+        let f32 x2 ← lam * lam
+        let f32 b ← (x2 + c2) * lam
+        let f32 a ← b + c1
+        lam ← lam - (a * lam + c0) / (2.0 * x2 * lam + b + a)
+        mut f32 step ← lam - old
+
+        if step ≺ 0.0 {
+            step ← 0.0 - step
+        }
+
+        if step ≺ 5.0e-7 * lam {
+            going ← 0
+        }
+
+        it ← it + 1
+    }
+
+    let f32 v ← 2.0 * (e0 - lam) / n
+
+    if v ≤ 0.0 then return 0.0
+
+    return v.sqrt()
+}
+
+@ public
+kernel rmsd_lanes<size F, size N>(tensor<i32, [F]> frames, tensor<f32, [F, N, 3]> x, tensor<f32, [N, 3]> ref, tensor<f32, [2]> gn, mut tensor<f32, [F]> out) → void {
+    for from frames at [t] thread lane let fr {
+        let f32 g1 ← gn[[0]]
+        let f32 n ← gn[[1]]
+        mut f32 cx ← 0.0
+        mut f32 cy ← 0.0
+        mut f32 cz ← 0.0
+
+        for exclusive N let i {
+            cx ← cx + x[[t, i, 0]]
+            cy ← cy + x[[t, i, 1]]
+            cz ← cz + x[[t, i, 2]]
+        }
+
+        cx ← cx / n
+        cy ← cy / n
+        cz ← cz / n
+        mut f32 sxx ← 0.0
+        mut f32 sxy ← 0.0
+        mut f32 sxz ← 0.0
+        mut f32 syx ← 0.0
+        mut f32 syy ← 0.0
+        mut f32 syz ← 0.0
+        mut f32 szx ← 0.0
+        mut f32 szy ← 0.0
+        mut f32 szz ← 0.0
+        mut f32 g2 ← 0.0
+
+        for exclusive N let i {
+            let f32 p0 ← x[[t, i, 0]] - cx
+            let f32 p1 ← x[[t, i, 1]] - cy
+            let f32 p2 ← x[[t, i, 2]] - cz
+            let f32 r0 ← ref[[i, 0]]
+            let f32 r1 ← ref[[i, 1]]
+            let f32 r2 ← ref[[i, 2]]
+            g2 ← g2 + p0 * p0 + p1 * p1 + p2 * p2
+            sxx ← sxx + p0 * r0
+            sxy ← sxy + p0 * r1
+            sxz ← sxz + p0 * r2
+            syx ← syx + p1 * r0
+            syy ← syy + p1 * r1
+            syz ← syz + p1 * r2
+            szx ← szx + p2 * r0
+            szy ← szy + p2 * r1
+            szz ← szz + p2 * r2
+        }
+
+        out[[t]] ← qcp32(sxx, sxy, sxz, syx, syy, syz, szx, szy, szz, 0.5 * (g1 + g2), n)
+    }
+}
+
+@ public
+kernel rg_lanes<size F, size N>(tensor<i32, [F]> frames, tensor<f32, [F, N, 3]> x, tensor<f32, [2]> gn, mut tensor<f32, [F]> out) → void {
+    for from frames at [t] thread lane let fr {
+        let f32 n ← gn[[1]]
+        mut f32 cx ← 0.0
+        mut f32 cy ← 0.0
+        mut f32 cz ← 0.0
+
+        for exclusive N let i {
+            cx ← cx + x[[t, i, 0]]
+            cy ← cy + x[[t, i, 1]]
+            cz ← cz + x[[t, i, 2]]
+        }
+
+        cx ← cx / n
+        cy ← cy / n
+        cz ← cz / n
+        mut f32 s ← 0.0
+
+        for exclusive N let i {
+            let f32 a ← x[[t, i, 0]] - cx
+            let f32 b ← x[[t, i, 1]] - cy
+            let f32 c ← x[[t, i, 2]] - cz
+            s ← s + a * a + b * b + c * c
+        }
+
+        out[[t]] ← (s / n).sqrt()
+    }
+}
+
+@ public
+kernel contacts_lanes<size F, size N, size C>(tensor<i32, [C, C]> grid, tensor<f32, [F, N, 3]> x, mut tensor<f32, [C, C]> out) → void {
+    for from grid at [i, j] thread lane let g {
+        if j ≤ i {
+            out[[i, j]] ← 0.0
+            continue
+        }
+
+        mut f32 cnt ← 0.0
+
+        for exclusive F let t {
+            let f32 dx ← x[[t, i, 0]] - x[[t, j, 0]]
+            let f32 dy ← x[[t, i, 1]] - x[[t, j, 1]]
+            let f32 dz ← x[[t, i, 2]] - x[[t, j, 2]]
+
+            if dx * dx + dy * dy + dz * dz ≤ 64.0 {
+                cnt ← cnt + 1.0
+            }
+        }
+
+        out[[i, j]] ← cnt
+    }
+}

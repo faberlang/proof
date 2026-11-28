@@ -1,0 +1,362 @@
+{
+  "schema_version": 1,
+  "route": "python",
+  "gpu_count": 1,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the drone-sweep receipt (receipts/cuda-2026-10-28) ran on: Ubuntu 24.04, CUDA 12.8.1, torch 2.8.0; no nvcc (the expert kernel is compiled by NVRTC through CuPy)",
+  "cloud_type": "SECURE",
+  "driver_floor_major": 570,
+  "python": "python3",
+  "workdir": "simulations/drone-mission/bench",
+  "workload_id": "drone-bench",
+  "summary": "Step 4 of the drone-mission workload, part A: the natural-path gap on one CUDA GPU. Builds faber (release) on the pod from one shipped commit, then times the same 972-scenario sweep and 12-search bisection four ways on the same card: natural PyTorch (reference/sweep_torch.py as written; f32, and f64 labelled), the hand-written CUDA kernel (bench/drone_sweep.cu through CuPy/NVRTC; also with FMA contraction off, and with the bisection fused into one launch), and Faber's device sweep (src/sweep.fab, --device cuda). All f32 except the labelled f64 run. Each timed warm: the first call (context, compile, module build) is reported separately and 5 timed runs follow. Every variant is verified against the scalar float64 reference: 0 differences in the 12 search answers, 0 pass/fail flips of 972 scenarios, 0 error-code differences. The torch.compile variants are part B (drone-bench-compile).",
+  "expected_runtime_minutes": 22,
+  "max_runtime_minutes": 30,
+  "proof_timeout_s": 1650,
+  "container_disk_gb": 60,
+  "source_paths": [
+    "."
+  ],
+  "steps": [
+    {
+      "id": "setup",
+      "argv": [
+        "pod_setup.py",
+        "../../..",
+        "/workspace/bench-tools",
+        "apt,rustup,cupy,faber"
+      ],
+      "timeout_s": 600,
+      "checks": [
+        {
+          "id": "faber-built",
+          "pattern": "^BOOTSTRAP_BUILD faber ",
+          "count": 1
+        },
+        {
+          "id": "cupy-smoke",
+          "pattern": "^CUPY_SMOKE ok",
+          "count": 1
+        }
+      ]
+    },
+    {
+      "id": "expert",
+      "argv": [
+        "expert_cuda.py",
+        "--reps",
+        "5",
+        "--fmad",
+        "true"
+      ],
+      "timeout_s": 100,
+      "checks": [
+        {
+          "id": "timed-expert-grid",
+          "pattern": "^RESULT variant=expert mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-expert-bisect",
+          "pattern": "^RESULT variant=expert mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-expert-fused-bisect",
+          "pattern": "^RESULT variant=expert-fused mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-expert-grid",
+          "pattern": "^VERIFY variant=expert mode=grid search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 972,
+            "4": 0
+          }
+        },
+        {
+          "id": "verify-expert-bisect",
+          "pattern": "^VERIFY variant=expert mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "verify-expert-fused-bisect",
+          "pattern": "^VERIFY variant=expert-fused mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "status",
+          "pattern": "^STATUS variant=expert state=ok",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "expert-nofma",
+      "argv": [
+        "expert_cuda.py",
+        "--reps",
+        "5",
+        "--fmad",
+        "false"
+      ],
+      "timeout_s": 60,
+      "checks": [
+        {
+          "id": "timed-expert-nofma-grid",
+          "pattern": "^RESULT variant=expert-nofma mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-expert-nofma-bisect",
+          "pattern": "^RESULT variant=expert-nofma mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-expert-fused-nofma-bisect",
+          "pattern": "^RESULT variant=expert-fused-nofma mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-expert-nofma-grid",
+          "pattern": "^VERIFY variant=expert-nofma mode=grid search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 972,
+            "4": 0
+          }
+        },
+        {
+          "id": "verify-expert-nofma-bisect",
+          "pattern": "^VERIFY variant=expert-nofma mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "verify-expert-fused-nofma-bisect",
+          "pattern": "^VERIFY variant=expert-fused-nofma mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "status",
+          "pattern": "^STATUS variant=expert-nofma state=ok",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "faber-cuda",
+      "argv": [
+        "bench_faber.py",
+        "--faber",
+        "../../../target/release/faber",
+        "--device",
+        "cuda",
+        "--reps",
+        "6"
+      ],
+      "timeout_s": 150,
+      "checks": [
+        {
+          "id": "timed-faber-grid",
+          "pattern": "^RESULT variant=faber mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "timed-faber-bisect",
+          "pattern": "^RESULT variant=faber mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-faber-grid",
+          "pattern": "^VERIFY variant=faber mode=grid search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 972,
+            "4": 0
+          }
+        },
+        {
+          "id": "verify-faber-bisect",
+          "pattern": "^VERIFY variant=faber mode=bisect search_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0
+          }
+        },
+        {
+          "id": "status",
+          "pattern": "^STATUS variant=faber state=ok",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "natural-f32",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f32",
+        "--variant",
+        "natural",
+        "--reps",
+        "5",
+        "--timeout",
+        "300"
+      ],
+      "timeout_s": 330,
+      "checks": [
+        {
+          "id": "timed-natural-f32-grid",
+          "pattern": "^RESULT variant=natural-f32 mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-natural-f32-grid",
+          "pattern": "^VERIFY variant=natural-f32 mode=grid search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 972,
+            "4": 0
+          }
+        },
+        {
+          "id": "timed-natural-f32-bisect",
+          "pattern": "^RESULT variant=natural-f32 mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-natural-f32-bisect",
+          "pattern": "^VERIFY variant=natural-f32 mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "status-natural-f32",
+          "pattern": "^STATUS variant=natural-f32 state=ok",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    },
+    {
+      "id": "natural-f64",
+      "argv": [
+        "bench_torch.py",
+        "--device",
+        "cuda",
+        "--dtype",
+        "f64",
+        "--variant",
+        "natural",
+        "--reps",
+        "5",
+        "--timeout",
+        "360"
+      ],
+      "timeout_s": 390,
+      "checks": [
+        {
+          "id": "timed-natural-f64-grid",
+          "pattern": "^RESULT variant=natural-f64 mode=grid n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-natural-f64-grid",
+          "pattern": "^VERIFY variant=natural-f64 mode=grid search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 972,
+            "4": 0
+          }
+        },
+        {
+          "id": "timed-natural-f64-bisect",
+          "pattern": "^RESULT variant=natural-f64 mode=bisect n=5 median_ms=",
+          "count": 1
+        },
+        {
+          "id": "verify-natural-f64-bisect",
+          "pattern": "^VERIFY variant=natural-f64 mode=bisect search_diffs=(\\d+) flips=(\\d+) of=(\\d+) code_diffs=(\\d+)$",
+          "count": 1,
+          "groups": {
+            "1": 0,
+            "2": 0,
+            "3": 12,
+            "4": 0
+          }
+        },
+        {
+          "id": "status-natural-f64",
+          "pattern": "^STATUS variant=natural-f64 state=ok",
+          "count": 1
+        }
+      ],
+      "forbid": [
+        "^VERIFY .* search_diffs=[1-9]",
+        "^VERIFY .* flips=[1-9]",
+        "^VERIFY .* code_diffs=[1-9]"
+      ]
+    }
+  ]
+}

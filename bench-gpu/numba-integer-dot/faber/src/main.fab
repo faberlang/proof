@@ -1,0 +1,62 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:fs"
+
+import from "norma:process"
+
+import from "norma:time"
+
+fn dot_rows(list<i32> values, int batch, int length) → list<i64> {
+    mut list<i64> results ← empty
+
+    for exclusive batch let row {
+        mut i64 total ← 0
+
+        for exclusive length let col {
+            total ← total + (values[length + row * length + col] ↦ i64) * (values[col] ↦ i64)
+        }
+
+        results.append(total)
+    }
+
+    return results
+}
+
+main {
+    let list<string> args ← process.argv()
+    let string path ← args[0]
+    let int windows ← args.get(1) coalesce "0" ↦ int
+
+    if windows ≺ 0 or windows ≻ 1000 {
+        panic "windows must be between zero and 1000"
+    }
+
+    let list<string> lines ← fs.read_lines(path)
+    let int batch ← lines[0] ↦ int
+    let int length ← lines[1] ↦ int
+    mut list<i32> values ← empty
+
+    for range 2 ‥ lines.length() let i {
+        values.append(lines[i] ↦ i32)
+    }
+
+    # The initial call warms up and is consumed outside every timed interval.
+    let list<i64> results ← dot_rows(values, batch, length)
+
+    for from results let result {
+        print result
+    }
+
+    for exclusive windows let window {
+        let int start ← time.monotonic()
+        let list<i64> output ← dot_rows(values, batch, length)
+        let int end ← time.monotonic()
+        print "SAMPLE," + "§"(end - start)
+
+        for from output let result {
+            print result
+        }
+    }
+}

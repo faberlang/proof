@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Build a scenario package with the optimized Rust backend into this checkout's target/."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+from common import OUT, ROOT, SCENARIO, run, sha, probe
+
+BUILD_TIMEOUT_SECONDS = 180
+
+
+def source_paths(package):
+    manifest = package / "faber.toml"
+    source = package / "src"
+    if not manifest.is_file() or manifest.is_symlink():
+        raise ValueError(f"package manifest is missing or not a regular file: {manifest}")
+    if not source.is_dir() or source.is_symlink():
+        raise ValueError(f"package source directory is missing or not a directory: {source}")
+    paths = [manifest]
+    for path in sorted(source.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"package source contains a symlink: {path}")
+        if path.is_file():
+            paths.append(path)
+        elif not path.is_dir():
+            raise ValueError(f"package source contains a non-file entry: {path}")
+    return paths
+
+
+def source_hashes(package):
+    return {str(path.relative_to(package)): sha(path) for path in source_paths(package)}
+
+
+def source_tree_hash(hashes):
+    digest = hashlib.sha256()
+    for path, file_hash in sorted(hashes.items()):
+        digest.update(path.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(file_hash.encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def package_name(manifest):
+    text = manifest.read_text(encoding="utf-8")
+    section = re.search(r"(?ms)^\[package\]\s*(.*?)(?=^\[|\Z)", text)
+    if section is None:
+        raise ValueError(f"manifest has no [package] table: {manifest}")
+    match = re.search(r"(?m)^\s*name\s*=\s*(['\"])([^'\"]+)\1\s*(?:#.*)?$", section.group(1))
+    if match is None:
+        raise ValueError(f"manifest [package] table has no simple name: {manifest}")
+    return match.group(2)
+
+
+def copy_source_package(package, destination):
+    destination.mkdir(parents=True, exist_ok=False)
+    shutil.copy2(package / "faber.toml", destination / "faber.toml")
+    shutil.copytree(package / "src", destination / "src", copy_function=shutil.copy2)
+
+
+def rust_hashes(source_copy):
+    generated_root = source_copy / "target" / "faber" / "src"
+    if not generated_root.is_dir():
+        return {}
+    return {
+        str(path.relative_to(source_copy)): sha(path)
+        for path in sorted(generated_root.rglob("*.rs"))
+        if path.is_file()
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--package",
+        type=Path,
+        default=SCENARIO / "faber",
+        help="scenario package to compile (default: the main Faber package)",
+    )
+    args = parser.parse_args()
+
+    scenario_root = SCENARIO.resolve()
+    package = args.package.resolve()
+    try:
+        package.relative_to(scenario_root)
+    except ValueError:
+        parser.error("package must resolve inside bench-gpu/numba-integer-dot")
+    if not package.is_dir():
+        parser.error(f"package directory does not exist: {package}")
+
+    compiler = ROOT / "target" / "release" / "faber"
+    if not compiler.is_file():
+        parser.error(f"release Faber compiler is missing: {compiler}")
+    try:
+        original_hashes = source_hashes(package)
+        name = package_name(package / "faber.toml")
+    except ValueError as error:
+        parser.error(str(error))
+
+    build_id = str(time.time_ns())
+    build_root = OUT / "rust-build" / build_id
+    source_copy = build_root / "source"
+    build_root.mkdir(parents=True, exist_ok=False)
+    copy_source_package(package, source_copy)
+    copied_hashes = source_hashes(source_copy)
+    if original_hashes != copied_hashes:
+        raise RuntimeError("copied package source hashes differ from the selected scenario package")
+
+    command = [str(compiler), "build", str(source_copy), "--target", "rust", "--release"]
+    # The CLI otherwise unpacks embedded runtime sources in the user cache.
+    build_env = dict(os.environ, XDG_CACHE_HOME=str(OUT / "cache"))
+    log_path = build_root / "build.log"
+    started = time.monotonic()
+    exit_code = None
+    status = "spawn-error"
+    error = None
+    with log_path.open("w", encoding="utf-8") as log:
+        try:
+            run(command, env=build_env, stdout=log, stderr=subprocess.STDOUT, timeout=BUILD_TIMEOUT_SECONDS)
+            exit_code = 0
+            status = "built"
+        except subprocess.CalledProcessError as failure:
+            exit_code = failure.returncode
+            status = "command-failed"
+            error = str(failure)
+        except subprocess.TimeoutExpired as failure:
+            status = "timeout"
+            error = str(failure)
+        except OSError as failure:
+            error = str(failure)
+    elapsed = time.monotonic() - started
+
+    generated = source_copy / "target" / "faber"
+    cargo_manifest = generated / "Cargo.toml"
+    cargo_lock = generated / "Cargo.lock"
+    binary = source_copy / "target" / "release" / name
+    if status == "built" and not binary.is_file():
+        status = "missing-artifact"
+        error = f"build succeeded but expected binary is missing: {binary}"
+    rust_files = rust_hashes(source_copy)
+    receipt = {
+        "schema_version": 1,
+        "scenario": "numba-integer-dot",
+        "package_name": name,
+        "package_path": str(package.relative_to(ROOT)),
+        "copied_package_path": str(source_copy.relative_to(ROOT)),
+        "compiler_path": str(compiler.relative_to(ROOT)),
+        "compiler_sha256": sha(compiler),
+        "source_file_sha256": original_hashes,
+        "source_tree_sha256": source_tree_hash(original_hashes),
+        "generated_rust_sha256": rust_files,
+        "generated_cargo_manifest_sha256": sha(cargo_manifest) if cargo_manifest.is_file() else None,
+        "generated_cargo_lock_sha256": sha(cargo_lock) if cargo_lock.is_file() else None,
+        "build_command": command,
+        "build_environment": {"XDG_CACHE_HOME": str((OUT / "cache").relative_to(ROOT))},
+        "rustc_version": probe(["rustc", "--version", "--verbose"]),
+        "cargo_version": probe(["cargo", "--version"]),
+        "build_timeout_seconds": BUILD_TIMEOUT_SECONDS,
+        "build_elapsed_seconds": round(elapsed, 6),
+        "build_status": status,
+        "build_exit_code": exit_code,
+        "build_error": error,
+        "build_log": str(log_path.relative_to(ROOT)),
+        "artifact_path": str(binary.relative_to(ROOT)),
+        "artifact_sha256": sha(binary) if binary.is_file() else None,
+        "artifact_size_bytes": binary.stat().st_size if binary.is_file() else None,
+    }
+    receipt_path = build_root / "receipt.json"
+    receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    if status != "built" or not binary.is_file():
+        print(f"Rust build failed; receipt: {receipt_path}", file=sys.stderr)
+        return 1
+    print(binary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

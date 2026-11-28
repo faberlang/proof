@@ -1,0 +1,91 @@
++++ toml
+locale = "en"
+
++++ faber
+type Dimension = trapping<i64, 1 … 2048>
+
+type RepeatCount = trapping<i64, 1 … 10000>
+
+type WindowCount = trapping<i64, 1 … 20>
+
+type InputCount = trapping<i64, 1 … 4194304>
+
+type ParkMillerState = trapping<i64, 0 ‥ 2147483647>
+
+type ParkMillerSeed = trapping<i64, 1 … 2147483646>
+
+import from "norma:process"
+
+import from "norma:time"
+
+fn inputs(InputCount count, ParkMillerSeed seed) → list<f32> {
+    mut list<f32> values ← empty
+    let int count_limit ← count
+    mut ParkMillerState state ← seed
+
+    for exclusive count_limit {
+        state ← state * 48271 % 2147483647
+        values.append(((state % 33 - 16) ↦ f32) / 16.0)
+    }
+
+    return values
+}
+
+@ kernel
+@ public
+fn matmul<size M, size K, size N>(tensor<f32, [M, K]> left, tensor<f32, [K, N]> right, mut tensor<f32, [M, N]> output) → void {
+    for from output at [i, j] thread lane {
+        mut f32 accumulator ← 0.0
+
+        for exclusive K let k {
+            accumulator ← accumulator + left[[i, k]] * right[[k, j]]
+        }
+
+        output[[i, j]] ← accumulator
+    }
+}
+
+fn solve<size M, size K, size N>(tensor<f32, [M, K]> left, tensor<f32, [K, N]> right) → tensor<f32, [M, N]> {
+    mut tensor<f32, [M, N]> output ← tf32[M, N] {}
+    matmul(left, right, mut output)
+    return output
+}
+
+main {
+    let list<string> args ← process.argv()
+    let Dimension m ← args.get(0) coalesce "64" ↦ int ⊥ (-1)
+    let Dimension k ← args.get(1) coalesce "16" ↦ int ⊥ (-1)
+    let Dimension n ← args.get(2) coalesce "64" ↦ int ⊥ (-1)
+    let RepeatCount repeats ← args.get(3) coalesce "5" ↦ int ⊥ (-1)
+    let WindowCount windows ← args.get(4) coalesce "3" ↦ int ⊥ (-1)
+    let list<f32> left_values ← inputs(m * k, 104729)
+    let list<f32> right_values ← inputs(k * n, 130363)
+    let tensor<f32, [size m, size k]> left ← left_values ↦ tensor<f32, [size m, size k]>
+    let tensor<f32, [size k, size n]> right ← right_values ↦ tensor<f32, [size k, size n]>
+    let int first_started ← time.monotonic()
+    let tensor<f32, [size m, size n]> first_output ← solve(left, right)
+    let int first_matmul_ns ← time.monotonic() - first_started
+    mut f64 token ← first_output.get([0, 0]) ↦ f64
+    print "matmul-parallel-v1"
+    print first_matmul_ns
+    let int window_count ← windows
+    let int repeat_count ← repeats
+
+    for exclusive window_count let window_index {
+        let int started ← time.monotonic()
+
+        for exclusive repeat_count let repeat_index {
+            let tensor<f32, [size m, size n]> output ← solve(left, right)
+            token ← token + (output.get([0, 0]) ↦ f64)
+
+            if repeat_index + 1 ≡ repeat_count {
+                print time.monotonic() - started
+
+                if window_index + 1 ≡ window_count {
+                    print token
+                    print output.flatten()
+                }
+            }
+        }
+    }
+}

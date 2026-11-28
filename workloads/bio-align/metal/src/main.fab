@@ -1,0 +1,95 @@
++++ toml
+locale = "en"
+
++++ faber
+# Workload (b) on the device (Metal): the anti-diagonal wavefront of kernel.fab.
+#
+#   faber run --device metal workloads/bio-align/metal
+#
+# The timed region is the 599 diagonal launches, the per-pair maximum kernel and the readback
+# of the first score. Output as src/bench_b.fab: `TIME <rep> <seconds>`, `SCORE <k> <score>`.
+import from "norma:time"
+
+import from "./gen"
+
+import from "./blosum"
+
+import from "./kernel"
+
+main {
+    let int count ← 10000
+    let size N ← count
+    let gen.Pair p ← gen.workload_b(count)
+    mut tensor<i32, [size N, 300]> q ← ti32[size N, 300] {}
+
+    for exclusive count let k {
+        for exclusive 300 let j {
+            q[[k, j]] ← p.a[k * 300 + j] ↦ i32
+        }
+    }
+
+    mut tensor<i32, [300]> rfs ← ti32[300] {}
+
+    for exclusive 300 let j {
+        rfs[[j]] ← p.b[j] ↦ i32
+    }
+
+    let list<int> bl ← blosum.blosum62()
+    mut tensor<i32, [400]> sub ← ti32[400] {}
+
+    for exclusive 400 let j {
+        sub[[j]] ← bl[j] ↦ i32
+    }
+
+    mut tensor<i32, [size N]> out ← ti32[size N] {}
+    mut tensor<i32, [size N, 300]> best ← ti32[size N, 300] {}
+    mut tensor<i32, [size N, 300]> ha ← ti32[size N, 300] {}
+    mut tensor<i32, [size N, 300]> hb ← ti32[size N, 300] {}
+    mut tensor<i32, [size N, 300]> hc ← ti32[size N, 300] {}
+    mut tensor<i32, [size N, 300]> ea ← ti32[size N, 300] {}
+    mut tensor<i32, [size N, 300]> eb ← ti32[size N, 300] {}
+    mut tensor<i32, [size N, 300]> fa ← ti32[size N, 300] {}
+    mut tensor<i32, [size N, 300]> fb ← ti32[size N, 300] {}
+    let int t0 ← time.monotonic()
+
+    # d = 2 .. 600; the diagonal buffers rotate by hand (d mod 3 for H, d mod 2 for E and F).
+    for range 2 ‥ 601 let dd {
+        let i32 d ← dd ↦ i32 ⊥ 0
+        let int r3 ← dd % 3
+        let int r2 ← dd % 2
+
+        if r3 ≡ 0 {
+            if r2 ≡ 0 {
+                kernel.wave(q, rfs, sub, d, hb, hc, eb, fb, mut ha, mut ea, mut fa, mut best)
+            }
+            else {
+                kernel.wave(q, rfs, sub, d, hb, hc, ea, fa, mut ha, mut eb, mut fb, mut best)
+            }
+        }
+        elif r3 ≡ 1 {
+            if r2 ≡ 0 {
+                kernel.wave(q, rfs, sub, d, ha, hb, eb, fb, mut hc, mut ea, mut fa, mut best)
+            }
+            else {
+                kernel.wave(q, rfs, sub, d, ha, hb, ea, fa, mut hc, mut eb, mut fb, mut best)
+            }
+        }
+        else {
+            if r2 ≡ 0 {
+                kernel.wave(q, rfs, sub, d, hc, ha, eb, fb, mut hb, mut ea, mut fa, mut best)
+            }
+            else {
+                kernel.wave(q, rfs, sub, d, hc, ha, ea, fa, mut hb, mut eb, mut fb, mut best)
+            }
+        }
+    }
+
+    kernel.row_max(best, mut out)
+    let i32 first ← out[[0]] coalesce 0
+    let int t1 ← time.monotonic()
+    print "TIME 0  §"(((t1 - t0) ↦ float) / 1.0e9)
+
+    for exclusive count let k {
+        print "SCORE §  §"(k, out[[k]] coalesce 0)
+    }
+}

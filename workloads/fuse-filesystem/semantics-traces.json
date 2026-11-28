@@ -1,0 +1,360 @@
+{
+  "schema_version": 1,
+  "path_base": "repository_root",
+  "evidence_policy": "Source is inspection only. Historical receipts prove only their stated assertions and recorded source identity. Every missing_test remains open; oracle coverage is not candidate coverage.",
+  "traces": [
+    {
+      "id": "META-MODE-01",
+      "clause_id": "S01",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s01-modes-and-umask",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Use client umask 0027 and daemon umask 0077; create file with 0666 and mkdir with 0777.",
+        "Expect regular-file 0640 and directory 0750 in create replies, mounted getattr, and backing stat; daemon umask must not narrow either result.",
+        "Repeat with umask 0000; expect 0666 and 0777, preserving file type. Root mode equals backing root mode.",
+        "Create file mode 0400; an unprivileged writable open fails EACCES, without byte or mode changes. Restore umasks in cleanup."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#attributes", "scope": "Fixed root/create modes; create ignores mode; default_permissions enabled."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#OpenOptions", "scope": "Native creation has no requested-mode or client-umask input."}
+      ],
+      "missing_test": "Add mode/umask and permission-denial assertions to companion create/mkdir callbacks and a mounted Linux probe; existing smoke never asserts mode."
+    },
+    {
+      "id": "META-OWNER-01",
+      "clause_id": "S02",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s02-initial-ownership",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Record equal client/daemon uid U and gid G, ordinary parent mode, and backing-root ownership.",
+        "Create a regular file and directory; expect uid U and gid G in create/getattr and backing stat.",
+        "Stat mount root; expect backing-root uid/gid. Repeat stat without changes; values remain identical."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/mounted_probe.py#st_uid", "scope": "Mounted probe asserts file uid/gid for the invoking identity only."},
+        {"kind": "mounted_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-mounted-2026-10-30.json#operations", "scope": "Historical passing file fstat, not directory/root ownership or credential translation."}
+      ],
+      "missing_test": "Extend companion creation probes to directory/root ownership and create/getattr agreement; current equal-identity file assertion is only partial coverage."
+    },
+    {
+      "id": "META-CHOWN-01",
+      "clause_id": "S03",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s03-ownership-changes",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "As the unprivileged owner, keep uid unchanged and change only gid to a recorded authorized group; expect success, preserved uid/mode/bytes, and matching mounted/backing gid.",
+        "Change only uid to an unrelated valid identity; expect EPERM and unchanged ownership/bytes. Invalid wire uid -1 or 4294967295 yields EINVAL before I/O.",
+        "In a separately credentialed privileged fixture, change only uid and verify gid preserved; repeat on a directory. Record fixture skips as missing, not pass."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#setattr_cb", "scope": "UID/GID-only SETATTR fills omitted fields from stat."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/src/handler.fab#chown_error", "scope": "Validates inode and identifier range before native chown."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/main.rs#root_meta.uid()", "scope": "Smoke assigns existing owner and rejects negative uid, not real ownership transitions."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-callback-2026-10-30.json#status", "scope": "Historical callback pass includes only those ownership assertions."}
+      ],
+      "missing_test": "Add partial-field changes, permission failures, privileged transitions, upper-bound identifiers and directory ownership tests; no multi-user security proof is implied."
+    },
+    {
+      "id": "META-TIME-01",
+      "clause_id": "S04",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s04-timestamp-source-and-representation",
+      "disposition": "required",
+      "implementation_status": "unimplemented",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Record backing timestamp granularity and realtime bounds immediately around file/directory creation in the verified noatime fixture.",
+        "Expect initial atime/mtime/ctime inside those bounds at backing precision; mounted fields equal backing fields, including nanoseconds where supported.",
+        "Repeated stat of file, directory and root returns identical timestamps without synthesizing stat-time values."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#memset(&st", "scope": "All stat timestamps remain zero."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#metadata.mode()", "scope": "Only size/uid/gid/mode are transferred; no timestamps."}
+      ],
+      "missing_test": "Add timestamp transport and a granularity/clock-bound-aware callback and mounted metadata trace; there is no existing timestamp assertion."
+    },
+    {
+      "id": "META-TIME-02",
+      "clause_id": "S05",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s05-timestamp-update-rules",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Verify noatime on FUSE and backing mounts; snapshot times, then read/stat/lookup/readdir/open-without-truncation/close/sync. Expect unchanged times.",
+        "Write positive bytes, including a same-byte overwrite, and change file size via truncate; expect mtime/ctime within each operation's clock bounds and atime preserved. A zero-byte write past EOF preserves size and all times.",
+        "Change ownership; expect ctime in operation bounds with mtime/atime preserved.",
+        "Create/mkdir/unlink/rmdir and same-directory rename; expect affected parent mtime/ctime updates, moved or unlinked inode ctime updates per Linux backing behavior, and no unrelated parent changes. Same-path rename changes nothing.",
+        "Rename A/x to B/y; expect both parent mtime/ctime updates and moved inode ctime update. Compare at recorded precision, not by requiring strict increases."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#write_at", "scope": "Backing writes and chown may update timestamps; none are exposed to mounted clients."},
+        {"kind": "mounted_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-mounted-2026-10-30.json#relatime", "scope": "Historical mount uses relatime and has no timestamp assertions; not the intended noatime fixture."}
+      ],
+      "missing_test": "Add controlled timestamp-rule assertions to companion operations and a verified noatime fixture; neither metadata rules nor fixture are currently proven."
+    },
+    {
+      "id": "IO-ACCESS-01",
+      "clause_id": "S06",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s06-access-flags",
+      "disposition": "required",
+      "implementation_status": "unimplemented",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Open a writable fixture separately O_RDONLY, O_WRONLY and O_RDWR; expect allowed operations to succeed on their own handles.",
+        "Read through O_WRONLY and write/truncate through O_RDONLY; expect EBADF and no effects, including at callback level where the kernel cannot hide missing validation.",
+        "Invalid access mode yields EINVAL; O_SYNC, O_DSYNC and client O_DIRECT yield EOPNOTSUPP; O_CLOEXEC remains client state and O_NONBLOCK adds no regular-file semantics.",
+        "A mode-denied unprivileged open returns EACCES."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#open_cb", "scope": "Open flags are not sent to Faber."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#options.read(true).write(true)", "scope": "Every backing open is read-write."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/mounted_probe.py#os.O_RDONLY", "scope": "Reopen tests only a read, not access-mode enforcement."}
+      ],
+      "missing_test": "Introduce access-flag assertions alongside companion open handling; current protocol cannot express these callback tests. No new wire opcode is allocated here."
+    },
+    {
+      "id": "IO-CREATE-01",
+      "clause_id": "S07",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s07-create-exclusive-open-and-truncate-flags",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Create file containing abc; O_CREAT|O_EXCL on it returns EEXIST and leaves abc unchanged.",
+        "Plain open and O_CREAT without O_EXCL both preserve abc.",
+        "Writable O_TRUNC returns a zero-sized file visible through another live handle, with timestamp rules S05; read-only O_TRUNC returns EINVAL with no effects."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#options.create_new(true)", "scope": "Create is always exclusive and flags are otherwise absent."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/main.rs#callback(11, 1, 0o755", "scope": "Duplicate create assertion exists in callback smoke."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-callback-2026-10-30.json#status", "scope": "Historical duplicate-create and reopen checks, not truncating opens."}
+      ],
+      "missing_test": "Add the full create/open/truncate flag matrix and cross-handle truncation visibility to companion tests."
+    },
+    {
+      "id": "IO-APPEND-01",
+      "clause_id": "S08",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s08-append",
+      "disposition": "required",
+      "implementation_status": "unimplemented",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Open an empty file with two independent O_APPEND handles; concurrently issue full one-request writes AA and BB, deliberately supplying callback offset zero.",
+        "Expect counts two and two and final bytes exactly AABB or BBAA, never AA/BB alone or interleaved bytes.",
+        "On Linux, positional write Z at offset zero via an append handle appends Z to the current EOF; repeat non-append offset-zero write as a control and expect replacement at zero."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#write_at", "scope": "Positional writes only; opens never request append."}
+      ],
+      "missing_test": "Add append flag transport/policy and simultaneous append traces at callback and mounted Linux surfaces, retaining Linux positional-append distinction."
+    },
+    {
+      "id": "IO-OVERLAP-01",
+      "clause_id": "S09",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s09-overlapping-writes",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Seed ...... and concurrently write AAAA at zero and BBBB at two through independent non-append handles; each is one daemon request returning four.",
+        "Expect exactly AABBBB or AAAABB. Repeat with disjoint ranges and require both payloads to survive.",
+        "Inject a two-byte short write for a four-byte payload in a callback test; expect returned count two and only its two-byte prefix committed.",
+        "From ......, race a full write of AAAA at zero with truncate to size one; expect final bytes A or AAAA, corresponding to the two serialized orders."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#files.handles.get", "scope": "One global mutex encloses backing I/O but this is inspection, not a concurrency proof."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/main.rs#let workers", "scope": "Only concurrent readers are tested."}
+      ],
+      "missing_test": "Add simultaneous overlapping/disjoint writer and truncate tests plus deterministic short-I/O injection; reader smoke cannot pass this trace."
+    },
+    {
+      "id": "IO-VISIBILITY-01",
+      "clause_id": "S10",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s10-positional-io-lifetime-and-cache-visibility",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["oracle", "callback", "mounted_linux"],
+      "steps": [
+        "Write xyz at offset two of an empty file; read offset one size eight returns NUL+xyz, count four; read offset five returns empty/count zero.",
+        "Zero-byte write at offset 100 leaves size five. Truncate to three then extend to five; expect NUL,NUL,x,NUL,NUL.",
+        "Open two handles; rename then unlink the name. New path opens fail ENOENT after unlink, but both handles still read the same inode; closing one leaves the other usable, and using the closed handle returns EBADF.",
+        "Write through one live handle and read/stat through another after completion; expect new bytes/size/metadata in both daemon-exercising and matched warm-cache profiles. Inject a short read/write and expect actual counts."
+      ],
+      "evidence": [
+        {"kind": "oracle_test", "ref": "acceptance/fuse-filesystem/tests/test_contract.py#test_positional_offsets_short_read_and_truncate", "scope": "Independent flat-file offset/truncate assertions only."},
+        {"kind": "oracle_test", "ref": "acceptance/fuse-filesystem/tests/test_contract.py#test_open_handle_pins_file_across_rename_and_unlink", "scope": "Single-handle lifetime oracle assertion, not candidate namespace operations."},
+        {"kind": "oracle_test", "ref": "acceptance/fuse-filesystem/tests/test_contract.py#test_zero_byte_write_beyond_eof_does_not_extend_file", "scope": "Zero-byte oracle assertion."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-callback-2026-10-30.json#status", "scope": "Historical offset/EOF/zero-write/reopen and concurrent-reader checks."},
+        {"kind": "mounted_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-mounted-2026-10-30.json#operations", "scope": "Historical hXYlo offset overwrite, size, reopen and drain only."}
+      ],
+      "missing_test": "Reuse and extend companion lifetime/namespace traces rather than duplicating their operation set; candidate truncate/rename/unlink, two-handle pinning, warm-cache invalidation and injected short I/O remain missing."
+    },
+    {
+      "id": "ERR-UNSUPPORTED-01",
+      "clause_id": "S11",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s11-intentionally-unsupported-operations",
+      "disposition": "intentionally_unsupported",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "For each of hard link, symlink, readlink, special-file mknod, xattr/ACL change, chmod/special mode bits, explicit utimens, and a locking request reaching the daemon, expect EOPNOTSUPP and no effects.",
+        "Verify capabilities do not advertise locking, mmap guarantees, or passthrough/offload; record actual Linux user-visible errno separately from the callback errno.",
+        "Required but absent truncate/rename/unlink/directory/sync operations remain labelled unimplemented, never counted as supported by an ENOSYS response or kernel emulation."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID", "scope": "Non-owner SETATTR returns ENOSYS, not the intended EOPNOTSUPP."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#static const struct fuse_lowlevel_ops", "scope": "Other required/excluded callbacks are unregistered, not verified explicit rejections."}
+      ],
+      "missing_test": "Add per-family explicit-rejection tests and mounted Linux errno observations; ensure kernel fallback/emulation is not credited as Faber support."
+    },
+    {
+      "id": "ERR-REQUEST-01",
+      "clause_id": "S12",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s12-request-and-backing-errors",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["oracle", "callback", "mounted_linux"],
+      "steps": [
+        "Unknown wire op 99 returns ENOSYS; malformed known requests with negative offset/length, more than 1 MiB, or nonbyte payload return EINVAL before effects.",
+        "Read a released handle and expect EBADF; open a missing name and expect ENOENT; duplicate exclusive creation returns EEXIST.",
+        "Inject backing EIO and ENOSPC after validation; expect the same error and no success count. Use companion directory/type traces for ENOTDIR, EISDIR and ENOTEMPTY."
+      ],
+      "evidence": [
+        {"kind": "oracle_test", "ref": "acceptance/fuse-filesystem/tests/test_contract.py#test_rejects_negative_offsets_and_unknown_operations", "scope": "Oracle validation and explicit fsync exclusion only."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/src/handler.fab#request_error", "scope": "Existing validation and unknown-op rules."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#error.raw_os_error", "scope": "Backing errno forwarding exists, not injected-failure coverage."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-callback-2026-10-30.json#status", "scope": "Historical selected malformed/name/stale-handle assertions from native/src/main.rs."}
+      ],
+      "missing_test": "Add boundary-size/length coverage, injected backing failures, and companion mounted namespace/type error traces; current oracle fsync rejection is not a mounted fsync proof."
+    },
+    {
+      "id": "SYNC-FILE-01",
+      "clause_id": "S13",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s13-file-fsync",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Write new bytes through an open file handle, then fsync it; observe backing file fsync completion before successful reply, including inode metadata.",
+        "Rename then unlink the file while retaining the handle; another write and fsync still succeed against that pinned inode.",
+        "Verify no parent-directory durability is inferred and a later write requires a later sync. Reopen/close alone cannot satisfy this trace."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#static void fsync_cb", "scope": "The FUSE callback transports datasync and reports Faber/native errors."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/src/handler.fab#fn do_sync_file", "scope": "Faber validates the file handle and selects the native synchronization effect."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#file.sync_all()?", "scope": "Native syncs the pinned descriptor and propagates the OS error."},
+        {"kind": "callback_test", "ref": "acceptance/fuse-filesystem/native/src/main.rs#callback(21, victim_handle, 0, 0, b\"\").0", "scope": "Smoke source covers live and post-unlink sync plus stale and malformed requests."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/studio-callback-2026-11-22.json#operations", "scope": "Fresh unmounted run on Apple M5 Max executed the live, post-unlink, stale (EBADF) and malformed (EINVAL) file-fsync assertions and drained; no OS-error injection."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#pub fn sync_counts", "scope": "Per-family ok/err counters at the native OS call: Faber-rejected requests never move them, and both smoke and mounted verdicts require the counts."}
+      ],
+      "missing_test": "Run the Linux mounted synchronization trace on a Linux host and add deterministic sync-error injection; the callback receipt carrying sync_counts over the current sources has run (studio02-callback-2026-11-27)."
+    },
+    {
+      "id": "SYNC-DATA-01",
+      "clause_id": "S14",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s14-file-fdatasync",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Grow a file with a write, then call fdatasync; expect the FUSE datasync flag and backing data/necessary-size synchronization before success.",
+        "Inject a data-sync error; expect that error. A declared stronger fsync is allowed but must be recorded for comparator parity.",
+        "Do not require unrelated ownership/timestamps to disappear, and do not infer parent-entry durability."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#static void fsync_cb", "scope": "The FUSE datasync flag is forwarded to operation 21."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#file.sync_data()?", "scope": "Native performs data synchronization and returns errors."},
+        {"kind": "callback_test", "ref": "acceptance/fuse-filesystem/native/src/main.rs#callback(21, victim_handle, 1, 0, b\"\").0", "scope": "Callback smoke source selects datasync."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/studio-callback-2026-11-22.json#operations", "scope": "Fresh callback run selected the datasync flag (op 21 with b=1) on a live pinned handle; no mounted fdatasync growth test ran."}
+      ],
+      "missing_test": "Run the mounted fdatasync growth test and add deterministic sync-error injection; the Linux mounted probe currently records fsync rather than fdatasync."
+    },
+    {
+      "id": "SYNC-ENTRY-01",
+      "clause_id": "S15",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s15-create-and-removal-directory-durability",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Create parent/file, write bytes, fsync file, then fsync parent after creation; expect both operations and the correct directory identity recorded before declaring a durable create sequence complete.",
+        "Mkdir parent/new, sync new and parent; for newly created ancestor chains record all affected directory syncs.",
+        "Unlink file and rmdir empty new directory, syncing parent after each removal; expect entries absent and sync success.",
+        "Omit parent sync in a negative obligation check; mark durability not established, without requiring actual data/name loss on restart."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#directory.sync_all()?", "scope": "The directory synchronization effect calls the OS on its pinned descriptor."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/src/handler.fab#fn do_opendir", "scope": "Faber selects native descriptor acquisition for directory handles."},
+        {"kind": "mounted_probe", "ref": "acceptance/fuse-filesystem/mounted_probe.py#os.fsync(fd_a)", "scope": "Linux probe source orders file sync then parent sync after create; not yet executed."}
+      ],
+      "missing_test": "Run the bounded Linux mounted create/parent-sync trace with sync_counts meeting the MOUNTED_MIN_SYNC minimum; add directory-creation/removal and missing-sync obligation assertions. No physical durability is established."
+    },
+    {
+      "id": "SYNC-RENAME-01",
+      "clause_id": "S16",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s16-same-directory-rename-durability",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["oracle", "callback", "mounted_linux"],
+      "steps": [
+        "Seed parent/a with NEW and parent/b with OLD; keep b open. Fsync a, rename a to b, then fsync parent once after rename.",
+        "Expect a absent and b containing NEW, while the old open b handle still reads OLD; trace records source-file sync before rename and the common-parent sync after it.",
+        "A sequence with only file fsync is labelled entry durability not established, even if a subsequent restart happens to retain b."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/adapter/fuse.c#static void fsyncdir_cb", "scope": "Directory synchronization is registered as a FUSE callback."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/main.rs#callback(22, pinned_dir, 0, 0, b\"\").0", "scope": "Callback smoke source syncs a pinned directory after rename/unlink."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/studio-callback-2026-11-22.json#operations", "scope": "Fresh callback run on macOS (Apple M5 Max) exercised the fsyncdir path (op 22) across rename and unlink and drained it; on macOS the smoke accepts 0, EINVAL or ENOTSUP for directory sync, so successful directory synchronization is unproven until a Linux callback or mounted run. Same-directory replacement ordering remains a mounted trace."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/mounted_probe.py#os.rename(sync_file, moved_file)", "scope": "Mounted trace includes cross-directory rename; same-directory replacement trace remains absent."}
+      ],
+      "missing_test": "Add and run same-directory replacement with old-handle lifetime and common-parent sync ordering, and prove successful directory synchronization on Linux (callback or mounted) since the macOS smoke accepts EINVAL/ENOTSUP; the callback receipt over the current sources carries sync_counts. No restart or physical durability proof is implied."
+    },
+    {
+      "id": "SYNC-CROSS-01",
+      "clause_id": "S17",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s17-cross-directory-rename-durability",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Seed distinct directories A and B; sync source data, rename A/x to B/y, then sync A and B after rename, in either order. Repeat replacing an existing B/y.",
+        "Expect A/x absent, B/y containing source data, and two successful post-rename syncs on distinct recorded parent identities before the durable sequence is complete.",
+        "Repeat moving an existing directory without modified contents; both parent obligations still apply. Sync separately modified/new directory contents as well.",
+        "Omit either parent sync, or fail either one with EIO; mark sequence not durable/failed respectively. A same-filesystem fixture does not test EXDEV; inject it separately and expect propagation."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/mounted_probe.py#os.rename(sync_file, moved_file)", "scope": "The bounded Linux trace renames between distinct parent directories."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/mounted_probe.py#synchronization_trace.append('fsync sync-b after rename')", "scope": "Probe issues post-rename fsync on each parent; identity is encoded by the separate pinned descriptors."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#directory.sync_all()?", "scope": "Each fsyncdir reaches OS directory sync and propagates its error."}
+      ],
+      "missing_test": "Run the mounted trace with its sync_counts requirement met and extend it with replacement, moved-directory, and injected-failure cases. Current source trace is not execution evidence and makes no physical durability claim."
+    },
+    {
+      "id": "SYNC-FAILURE-01",
+      "clause_id": "S18",
+      "clause": "acceptance/fuse-filesystem/semantics.md#s18-sync-errors-and-limits-of-recovery-evidence",
+      "disposition": "required",
+      "implementation_status": "partial",
+      "proof_surfaces": ["callback", "mounted_linux"],
+      "steps": [
+        "Inject EIO and ENOSPC separately into file fsync, fdatasync and directory fsync; expect each exact error before reply. A later successful release must not reclassify the failed durable sequence as passed.",
+        "Inject EOPNOTSUPP for backing directory sync; expect failure and no durability claim.",
+        "On a disposable mounted Linux fixture, complete a fully synchronized create/rename sequence, kill only the daemon, remount, and verify bytes and names. Label the receipt daemon-restart recovery, with host kernel still running.",
+        "Record sync API/order/error assertions separately from restart recovery. Leave crash/power-loss survival unproven unless a separately designed experiment and host storage model exist. Clean unmount/reopen and restart are never that experiment."
+      ],
+      "evidence": [
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/native/src/lib.rs#Err(error) => vec![i64::from(error.raw_os_error().unwrap_or(5)), 0]", "scope": "Native OS errors are returned as errno replies rather than replaced with success."},
+        {"kind": "source", "ref": "acceptance/fuse-filesystem/semantics.md#s18-sync-errors-and-limits-of-recovery-evidence", "scope": "Documentation separates API/order, restart recovery and power-loss evidence."},
+        {"kind": "callback_receipt", "ref": "acceptance/fuse-filesystem/receipts/studio-callback-2026-11-22.json#operations", "scope": "Fresh callback run asserts EBADF for a released handle and EINVAL for malformed sync requests; backing-error injection remains unimplemented."},
+        {"kind": "mounted_receipt", "ref": "acceptance/fuse-filesystem/receipts/linux-mounted-2026-10-30.json#unmounted", "scope": "Historical clean unmount/drain only; it is not restart or power-loss evidence."}
+      ],
+      "missing_test": "Add deterministic sync-error injection and separately labelled daemon-restart recovery; actual crash/power-loss survival remains explicitly unproven."
+    }
+  ]
+}

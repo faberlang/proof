@@ -1,0 +1,185 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./qr"
+
+@ public
+fn zeros(int n) → list<int> {
+    mut list<int> out ← empty
+
+    for exclusive n let i {
+        out.append(0)
+    }
+
+    return out
+}
+
+fn power(int x, int n) → int {
+    mut int out ← 1
+
+    for exclusive n let i {
+        out ← qr.gf_mul(out, x)
+    }
+
+    return out
+}
+
+# Flattened square matrix, with Gaussian elimination over GF(256).
+@ public
+fn inverse(list<int> matrix, int n) → list<int> {
+    mut list<int> a ← zeros(n * n * 2)
+
+    for exclusive n let r {
+        for exclusive n let c {
+            a[r * 2 * n + c] ← matrix[r * n + c]
+        }
+
+        a[r * 2 * n + n + r] ← 1
+    }
+
+    for exclusive n let p {
+        mut int swap ← p
+
+        while swap ≺ n and a[swap * 2 * n + p] ≡ 0 {
+            swap ← swap + 1
+        }
+
+        if swap ≡ n then return empty
+
+        if swap ≢ p {
+            for exclusive 2 * n let c {
+                let int old ← a[p * 2 * n + c]
+                a[p * 2 * n + c] ← a[swap * 2 * n + c]
+                a[swap * 2 * n + c] ← old
+            }
+        }
+
+        let int inv ← power(a[p * 2 * n + p], 254)
+
+        for exclusive 2 * n let c {
+            a[p * 2 * n + c] ← qr.gf_mul(a[p * 2 * n + c], inv)
+        }
+
+        for exclusive n let r {
+            if r ≢ p {
+                let int factor ← a[r * 2 * n + p]
+
+                for exclusive 2 * n let c {
+                    a[r * 2 * n + c] ← a[r * 2 * n + c] ⊻ qr.gf_mul(factor, a[p * 2 * n + c])
+                }
+            }
+        }
+    }
+
+    mut list<int> out ← empty
+
+    for exclusive n let r {
+        for exclusive n let c {
+            out.append(a[r * 2 * n + n + c])
+        }
+    }
+
+    return out
+}
+
+@ public
+fn generator(int data, int parity) → list<int> {
+    mut list<int> v ← empty
+
+    for exclusive data + parity let r {
+        for exclusive data let p {
+            v.append(power(r + 1, p))
+        }
+    }
+
+    mut list<int> top ← empty
+
+    for exclusive data * data let i {
+        top.append(v[i])
+    }
+
+    let list<int> inv ← inverse(top, data)
+    mut list<int> out ← empty
+
+    for exclusive data + parity let r {
+        for exclusive data let c {
+            mut int acc ← 0
+
+            for exclusive data let k {
+                acc ← acc ⊻ qr.gf_mul(v[r * data + k], inv[k * data + c])
+            }
+
+            out.append(acc)
+        }
+    }
+
+    return out
+}
+
+# Return every shard flattened in shard-major order, systematic data first.
+@ public
+fn encode(list<b8> input, int data, int parity, int width) → list<b8> {
+    let list<int> gen ← generator(data, parity)
+    mut list<b8> out ← empty
+
+    for exclusive data + parity let r {
+        for exclusive width let c {
+            mut int acc ← 0
+
+            for exclusive data let k {
+                let int pos ← k * width + c
+                let int value ← pos ≺ input.length() ✓ ((input[pos] ↦ u8) ↦ int) ✗ 0
+                acc ← acc ⊻ qr.gf_mul(gen[r * data + k], value)
+            }
+
+            out.append((acc ↦ u8 ⊥ 0) ↦ b8)
+        }
+    }
+
+    return out
+}
+
+# slots contains whole shard bytes; presence marks checksum-validated slots.
+@ public
+fn recover(list<b8> slots, list<int> presence, int data, int parity, int width) → list<b8> ∪ none {
+    mut list<int> selected ← empty
+
+    for exclusive data + parity let r {
+        if presence[r] ≡ 1 and selected.length() ≺ data {
+            selected.append(r)
+        }
+    }
+
+    if selected.length() ≺ data then return null
+
+    let list<int> gen ← generator(data, parity)
+    mut list<int> matrix ← empty
+
+    for from selected let r {
+        for exclusive data let c {
+            matrix.append(gen[r * data + c])
+        }
+    }
+
+    let list<int> inv ← inverse(matrix, data)
+
+    if inv.length() ≢ data * data then return null
+
+    mut list<b8> out ← empty
+
+    for exclusive data let r {
+        for exclusive width let c {
+            mut int acc ← 0
+
+            for exclusive data let k {
+                let int value ← (slots[selected[k] * width + c] ↦ u8) ↦ int
+                acc ← acc ⊻ qr.gf_mul(inv[r * data + k], value)
+            }
+
+            out.append((acc ↦ u8 ⊥ 0) ↦ b8)
+        }
+    }
+
+    return out
+}

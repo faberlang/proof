@@ -1,0 +1,148 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:time"
+
+# Diffusion1d, device-kernel variant (scenario: numba-diffusion1d).
+#
+# Same recurrence, inputs, outputs and timing boundary as the primary
+# `../faber/` package, written as launch-entry `@ kernel` functions
+# (PATTERNS.md P1/P2/P4/P5): one lane per cell writes only its own
+# coordinate; the neighbor reads are shift views bound before the loop and
+# read at the lane's own coordinate (`source.shift([-1]).edge<clamp>()`, not
+# bracket neighbor reads); the per-step total is a whole-grid
+# `reduce via sum … thread lane` into a one-element i64 tensor (P8, scalar
+# through `tensor<i64, [1]>`), widened in the ether before the single store
+# (P12). Integer kernels stay at the default tier (P6: they lose nothing).
+#
+# Route (P9): this package runs on device routes (`faber run --device
+# reference|cpu`); today's only measured CPU device engine interprets
+# device MIR, so any timing from it is reported separately from generated
+# Rust AOT rows and never pooled with them (A2 boundary, the heat2d
+# precedent). The reference device is the correctness oracle.
+@ kernel
+@ public
+fn initialize<size n>(mut tensor<i32, [n]> field) → void {
+    for from field at [i] thread lane let current {
+        if i ≡ 0 or i ≡ n - 1 {
+            field[[i]] ← 0
+        }
+        else {
+            field[[i]] ← (31 * i + 7 * i * i + 19) % 256
+        }
+    }
+}
+
+@ kernel
+@ public
+fn advance<size n>(tensor<i32, [n]> source, mut tensor<i32, [n]> destination) → void {
+    let tensor<i32, [n]> west ← source.shift([-1]).edge<clamp>()
+    let tensor<i32, [n]> east ← source.shift([1]).edge<clamp>()
+
+    for from source at [i] thread lane let center {
+        if i ≡ 0 or i ≡ n - 1 {
+            destination[[i]] ← 0
+        }
+        else {
+            destination[[i]] ← (west[[i]] + east[[i]]) / 2
+        }
+    }
+}
+
+@ kernel
+@ public
+fn total<size n>(tensor<i32, [n]> source, mut tensor<i64, [1]> result) → void {
+    result[[0]] ← reduce via sum from source at [i] thread lane let value {
+        return value ↦ i64
+    }
+}
+
+fn solve(int cells, int steps, mut list<i64> output) → void {
+    let int length ← cells
+    mut tensor<i32, [size length]> a ← ti32[size length] {}
+    mut tensor<i32, [size length]> b ← ti32[size length] {}
+    mut tensor<i64, [1]> result ← ti64[1] {}
+    initialize(mut a)
+    mut int step ← 0
+
+    while step ≺ steps {
+        if step % 2 ≡ 0 {
+            advance(a, mut b)
+            total(b, mut result)
+        }
+        else {
+            advance(b, mut a)
+            total(a, mut result)
+        }
+
+        output.append(result[[0]])
+        step ← step + 1
+    }
+
+    if steps % 2 ≡ 0 {
+        for from a at [i] let value {
+            output.append(value ↦ i64)
+        }
+    }
+    else {
+        for from b at [i] let value {
+            output.append(value ↦ i64)
+        }
+    }
+}
+
+main args argv {
+    if argv.length() ≺ 2 {
+        panic "expected cells steps [samples]"
+    }
+
+    if argv.length() ≻ 3 {
+        panic "too many arguments"
+    }
+
+    let int cells ← argv[0] ↦ int ⊥ 0
+    let int steps ← argv[1] ↦ int ⊥ (-1)
+    let int samples ← argv.get(2) coalesce "0" ↦ int ⊥ (-1)
+
+    if cells ≺ 3 {
+        panic "cells must be at least 3"
+    }
+
+    if steps ≺ 0 {
+        panic "steps must be nonnegative"
+    }
+
+    if samples ≺ 0 {
+        panic "samples must be nonnegative"
+    }
+
+    if samples ≻ 100 {
+        panic "samples must be at most 100"
+    }
+
+    if samples ≡ 0 {
+        mut list<i64> output ← []
+        solve(cells, steps, mut output)
+
+        for from output let value {
+            print value
+        }
+    }
+    else {
+        mut int sample ← 0
+
+        while sample ≤ samples {
+            let int started ← time.monotonic()
+            mut list<i64> output ← []
+            solve(cells, steps, mut output)
+            let int elapsed ← time.monotonic() - started
+            sample ← sample + 1
+            print elapsed
+
+            for from output let value {
+                print value
+            }
+        }
+    }
+}

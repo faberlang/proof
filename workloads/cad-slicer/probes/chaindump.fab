@@ -1,0 +1,32 @@
++++ toml
+locale = "en"
+
++++ faber
+# Dump the chained contour of one layer to inspect walk order.
+#
+#   target/debug/faber run workloads/cad-slicer/probes/chaindump.fab -- model.stl layer
+
+import from "./../src/chain" let chain
+import from "./../src/geom" let geom
+import from "./../src/stl" let stl
+
+fn fmt(i64 v) → string {
+    return ((v ↦ f64) / 1000.0) ¶ ".3"
+}
+
+main args args {
+    let stl.Mesh mesh ← stl.load(args[0])
+    let int layer ← args[1] ↦ int
+    let list<i64> planes ← geom.layer_planes(mesh)
+    let list<geom.Segment> segs ← geom.slice_layer(mesh, planes[layer])
+    let chain.ChainResult ch ← chain.chain_layer(segs)
+    print "segments § contours § dropped §"(segs.length(), ch.contours.length(), ch.dropped_segments)
+
+    for from ch.contours let c {
+        print "contour vertices § area2 §"(c.xs.length(), c.area2)
+
+        for exclusive c.xs.length() let i {
+            print "§ §"(fmt(c.xs[i]), fmt(c.ys[i]))
+        }
+    }
+}

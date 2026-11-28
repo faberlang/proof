@@ -1,0 +1,206 @@
++++ toml
+locale = "en"
+
++++ faber
+# Minimal toolpaths: one miter-inset perimeter per contour, then even-odd
+# horizontal scanline infill across the inset region.
+#
+# Inset direction: contours travel with material on the left, so rot90 of the
+# travel direction always points into the material. Offsetting every edge by
+# d along that normal and re-intersecting neighbour edges shrinks outer loops
+# and grows holes — the miter inset. Concave corners can self-intersect and
+# are NOT clipped (unit-9 work); every unit-1..3 fixture contour is convex.
+
+import from "norma:math"
+
+import from "./settings"
+
+import from "./chain"
+
+import from "./geom"
+
+@ public
+fn inset(chain.Contour c, int d) → chain.Contour {
+    let int n ← c.xs.length()
+    # offset edge endpoints: a_i = p_i + d * n_i, b_i = p_{i+1} + d * n_i
+    mut list<i64> axs ← empty
+    mut list<i64> ays ← empty
+    mut list<i64> bxs ← empty
+    mut list<i64> bys ← empty
+
+    for exclusive n let i {
+        let int j ← (i + 1) % n
+        let i64 dx ← c.xs[j] - c.xs[i]
+        let i64 dy ← c.ys[j] - c.ys[i]
+        let f64 len ← math.sqrt((dx * dx + dy * dy) ↦ f64)
+        # a degenerate edge has no direction: offset it by nothing
+        mut f64 nx ← 0.0
+        mut f64 ny ← 0.0
+
+        if len ≻ 0.5 {
+            nx ← ((0 - dy) ↦ f64) / len
+            ny ← (dx ↦ f64) / len
+        }
+
+        let f64 df ← d ↦ f64
+        axs.append(geom.snap((c.xs[i] ↦ f64) + df * nx))
+        ays.append(geom.snap((c.ys[i] ↦ f64) + df * ny))
+        bxs.append(geom.snap((c.xs[j] ↦ f64) + df * nx))
+        bys.append(geom.snap((c.ys[j] ↦ f64) + df * ny))
+    }
+
+    # new vertex k = intersection of offset edges k-1 and k
+    mut list<i64> xs ← empty
+    mut list<i64> ys ← empty
+
+    for exclusive n let k {
+        let int a ← (k + n - 1) % n
+        let i64 ux ← bxs[a] - axs[a]
+        let i64 uy ← bys[a] - ays[a]
+        let i64 vx ← bxs[k] - axs[k]
+        let i64 vy ← bys[k] - ays[k]
+        let i64 den ← ux * vy - uy * vx
+
+        if den ≡ 0 {
+            # parallel neighbour edges: keep the shared offset endpoint
+            xs.append(axs[k])
+            ys.append(ays[k])
+        }
+        else {
+            let i64 rx ← axs[k] - axs[a]
+            let i64 ry ← ays[k] - ays[a]
+            let i64 s_num ← rx * vy - ry * vx
+            # intersection = (axs[a] + ux * s, ays[a] + uy * s), s = s_num / den
+            let f64 sf ← (s_num ↦ f64) / (den ↦ f64)
+            let i64 mx ← geom.snap((axs[a] ↦ f64) + (ux ↦ f64) * sf)
+            let i64 my ← geom.snap((ays[a] ↦ f64) + (uy ↦ f64) * sf)
+            # miter limit 2: a reflex corner pushes the intersection far out;
+            # beyond twice the offset, bevel with the two edge endpoints
+            # instead (bounded output, the Clipper rule)
+            let i64 dxm ← mx - c.xs[k]
+            let i64 dym ← my - c.ys[k]
+            let f64 reach ← math.sqrt((dxm * dxm + dym * dym) ↦ f64)
+
+            if reach ≻ (d ↦ f64) * 2.0 {
+                xs.append(bxs[a])
+                ys.append(bys[a])
+                xs.append(axs[k])
+                ys.append(ays[k])
+            }
+            else {
+                xs.append(mx)
+                ys.append(my)
+            }
+        }
+    }
+
+    return chain.Contour { xs = xs, ys = ys, area2 = chain.area2(xs, ys), segments = n }
+}
+
+@ public
+fn inset_all(list<chain.Contour> cs, int d) → list<chain.Contour> {
+    mut list<chain.Contour> out ← empty
+
+    for from cs let c {
+        out.append(inset(c, d))
+    }
+
+    return out
+}
+
+@ public
+class Bounds {
+    let i64 xmin
+    let i64 ymin
+    let i64 xmax
+    let i64 ymax
+}
+
+@ public
+fn bounds(list<chain.Contour> cs) → Bounds ∪ none {
+    if cs.length() ≡ 0 then return null
+
+    let chain.Contour first ← cs[0]
+    mut i64 xmin ← first.xs[0]
+    mut i64 ymin ← first.ys[0]
+    mut i64 xmax ← xmin
+    mut i64 ymax ← ymin
+
+    for from cs let c {
+        for exclusive c.xs.length() let i {
+            let i64 x ← c.xs[i]
+            let i64 y ← c.ys[i]
+
+            if x ≺ xmin {
+                xmin ← x
+            }
+
+            if y ≺ ymin {
+                ymin ← y
+            }
+
+            if x ≻ xmax {
+                xmax ← x
+            }
+
+            if y ≻ ymax {
+                ymax ← y
+            }
+        }
+    }
+
+    return Bounds { xmin = xmin, ymin = ymin, xmax = xmax, ymax = ymax }
+}
+
+@ public
+fn infill(list<chain.Contour> loops, Bounds ∪ none box) → list<geom.Segment> {
+    mut list<geom.Segment> out ← empty
+
+    if box ≡ null then return out
+
+    let Bounds b ← box
+    mut int line ← 1
+    mut i64 y ← b.ymin + settings.INFILL_SPACING_UM
+
+    while y ≺ b.ymax {
+        mut list<i64> xs ← empty
+
+        for from loops let c {
+            let int n ← c.xs.length()
+
+            for exclusive n let i {
+                let int j ← (i + 1) % n
+                let i64 y1 ← c.ys[i]
+                let i64 y2 ← c.ys[j]
+
+                if (y1 - y) * (y2 - y) ≺ 0 {
+                    # crossing x on edge i: x1 + (x2 - x1) * (y - y1) / (y2 - y1)
+                    let i64 x1 ← c.xs[i]
+                    let i64 x2 ← c.xs[j]
+                    let f64 t ← ((y - y1) ↦ f64) / ((y2 - y1) ↦ f64)
+                    xs.append(geom.snap((x1 ↦ f64) + ((x2 - x1) ↦ f64) * t))
+                }
+            }
+        }
+
+        let list<i64> sorted ← sort via asc from xs
+        mut int k ← 0
+
+        while k + 1 ≺ sorted.length() {
+            # serpentine: even lines run left to right, odd lines reversed
+            if line % 2 ≡ 1 {
+                out.append(geom.Segment { x1 = sorted[k], y1 = y, x2 = sorted[k + 1], y2 = y, e1 = "", e2 = "" })
+            }
+            else {
+                out.append(geom.Segment { x1 = sorted[k + 1], y1 = y, x2 = sorted[k], y2 = y, e1 = "", e2 = "" })
+            }
+
+            k ← k + 2
+        }
+
+        y ← y + settings.INFILL_SPACING_UM
+        line ← line + 1
+    }
+
+    return out
+}

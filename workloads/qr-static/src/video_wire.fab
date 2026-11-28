@@ -1,0 +1,207 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "./tile_types"
+
+import from "./sha256"
+
+# This adapter format contains only profile metadata and tiled samples.
+@ public
+const int MAX_BLOCKS = 64
+
+@ public
+const int HEADER_BYTES = 56
+
+@ public
+const int MANIFEST_BYTES = 44
+
+@ public
+fn samples(tile_types.Config config) → int {
+    return config.width * config.height * config.nframes
+}
+
+fn append_u32(mut list<b8> out, u32 value) → void {
+    out.extend(value ↦ list<b8, size 4> via le)
+}
+
+fn append_u64(mut list<b8> out, u64 value) → void {
+    out.extend(value ↦ list<b8, size 8> via le)
+}
+
+fn append_f32(mut list<b8> out, f32 value) → void {
+    out.extend(value ↦ list<b8, size 4> via le)
+}
+
+fn read_u32(list<b8> raw, int offset) → u32 {
+    return raw[offset ‥ offset + 4] ↦ u32 via le
+}
+
+fn read_u64(list<b8> raw, int offset) → u64 {
+    return raw[offset ‥ offset + 8] ↦ u64 via le
+}
+
+fn read_f32(list<b8> raw, int offset) → f32 {
+    return raw[offset ‥ offset + 4] ↦ f32 via le
+}
+
+@ public
+fn header(tile_types.Config config, int count) → list<b8> {
+    if count ≺ 1 or count ≻ MAX_BLOCKS {
+        panic "QTV1 block limit"
+    }
+
+    mut list<b8> out ← |51 54 56 31|
+    append_u32(mut out, 1)
+    append_u32(mut out, config.width)
+    append_u32(mut out, config.height)
+    append_u32(mut out, config.qr_version)
+    append_u32(mut out, config.nframes)
+    append_u32(mut out, config.data_shards)
+    append_u32(mut out, config.parity_shards)
+    append_f32(mut out, config.noise)
+    append_f32(mut out, config.amplitude)
+    append_f32(mut out, config.threshold)
+    append_u32(mut out, count)
+    append_u64(mut out, 1)
+    return out
+}
+
+# Reject unsupported profiles before deriving dimensions or allocating samples.
+@ public
+fn block_count(list<b8> raw, tile_types.Config config) → int {
+    if raw.length() ≢ HEADER_BYTES {
+        panic "QTV1 header length"
+    }
+
+    if raw[0 ‥ 4] ≢ |51 54 56 31| {
+        panic "QTV1 magic"
+    }
+
+    if read_u32(raw, 4) ≢ 1 {
+        panic "QTV1 version"
+    }
+
+    if (read_u32(raw, 8) ↦ int) ≢ config.width {
+        panic "QTV1 width"
+    }
+
+    if (read_u32(raw, 12) ↦ int) ≢ config.height {
+        panic "QTV1 height"
+    }
+
+    if (read_u32(raw, 16) ↦ int) ≢ config.qr_version {
+        panic "QTV1 QR version"
+    }
+
+    if (read_u32(raw, 20) ↦ int) ≢ config.nframes {
+        panic "QTV1 frames"
+    }
+
+    if (read_u32(raw, 24) ↦ int) ≢ config.data_shards {
+        panic "QTV1 data shards"
+    }
+
+    if (read_u32(raw, 28) ↦ int) ≢ config.parity_shards {
+        panic "QTV1 parity shards"
+    }
+
+    if read_f32(raw, 32) ≢ config.noise {
+        panic "QTV1 noise"
+    }
+
+    if read_f32(raw, 36) ≢ config.amplitude {
+        panic "QTV1 amplitude"
+    }
+
+    if read_f32(raw, 40) ≢ config.threshold {
+        panic "QTV1 threshold"
+    }
+
+    let u32 count ← read_u32(raw, 44)
+
+    if count ≺ 1 or count ≻ MAX_BLOCKS {
+        panic "QTV1 block limit"
+    }
+
+    if read_u64(raw, 48) ≢ 1 {
+        panic "QTV1 session"
+    }
+
+    return count ↦ int
+}
+
+@ public
+fn pack_samples(mut list<b8> out, list<f32> frames, int expected) → void {
+    if frames.length() ≢ expected {
+        panic "QTV1 encoded sample count"
+    }
+
+    for from frames let sample {
+        append_f32(mut out, sample)
+    }
+}
+
+@ public
+fn unpack_samples(list<b8> raw, int expected) → list<f32> ⇥ string {
+    if raw.length() ≢ expected * 4 {
+        panic "QTV1 sample byte count"
+    }
+
+    # Bulk reinterpretation avoids copying the whole byte window per scalar.
+    let size N ← expected
+    let tensor<f32, [size N]> values ← raw ↦ tensor<f32, [size N]> via le
+    let list<f32> frames ← values.flatten()
+
+    for from frames let sample {
+        if not (sample - sample ≅ 0.0) {
+            panic "QTV1 non-finite sample"
+        }
+    }
+
+    return frames
+}
+
+@ public
+fn manifest(list<b8> original) → list<b8> {
+    mut list<b8> out ← |51 56 46 31|
+    append_u64(mut out, original.length())
+    out.extend(sha256.digest_bytes(original))
+    out.extend(original)
+    return out
+}
+
+@ public
+fn original(list<b8> recovered, int capacity, int count) → list<b8> {
+    if recovered.length() ≺ MANIFEST_BYTES {
+        panic "QVF1 truncated manifest"
+    }
+
+    if recovered[0 ‥ 4] ≢ |51 56 46 31| {
+        panic "QVF1 magic"
+    }
+
+    let u64 size ← read_u64(recovered, 4)
+
+    if size ≻ MAX_BLOCKS * capacity - MANIFEST_BYTES {
+        panic "QVF1 length limit"
+    }
+
+    let int length ← size
+
+    if recovered.length() ≢ MANIFEST_BYTES + length {
+        panic "QVF1 original length mismatch"
+    }
+
+    if (recovered.length() + capacity - 1) / capacity ≢ count {
+        panic "QVF1 noncanonical block count"
+    }
+
+    let list<b8> bytes ← recovered[MANIFEST_BYTES ‥ recovered.length()]
+
+    if sha256.digest_bytes(bytes) ≢ recovered[12 ‥ MANIFEST_BYTES] {
+        panic "QVF1 SHA256 mismatch"
+    }
+
+    return bytes
+}

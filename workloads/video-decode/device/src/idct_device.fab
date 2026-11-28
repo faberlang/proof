@@ -1,0 +1,130 @@
++++ toml
+locale = "en"
+
++++ faber
+# Exact integer islow IDCT over the host decoder's natural-order, block-major
+# coefficient hand-off. N must be a multiple of 64; each lane writes one cell.
+# Keep the workspace wide: column outputs need not fit the coefficient width.
+# Row output has the same saturating-byte range limit as the current host IDCT.
+
+kernel idct_value(i64 i0, i64 i1, i64 i2, i64 i3, i64 i4, i64 i5, i64 i6, i64 i7, i32 k, bool first_pass) → i64 {
+    # A complete i32 coefficient block produces column workspace below 2^40.
+    # These bounds are therefore identities for both passes of this pipeline, not
+    # the lossy 13-bit input clamps used by the earlier device implementation.
+    # Every factorized intermediate is bounded by 2^18 times the input bound:
+    # i32 columns therefore fit below 2^38 after descaling, and this helper's
+    # 2^40 envelope keeps even its row-pass intermediates below 2^58.
+    let i64 a0 ← i0.maximum(0 - 1099511627776).minimum(1099511627775)
+    let i64 a1 ← i1.maximum(0 - 1099511627776).minimum(1099511627775)
+    let i64 a2 ← i2.maximum(0 - 1099511627776).minimum(1099511627775)
+    let i64 a3 ← i3.maximum(0 - 1099511627776).minimum(1099511627775)
+    let i64 a4 ← i4.maximum(0 - 1099511627776).minimum(1099511627775)
+    let i64 a5 ← i5.maximum(0 - 1099511627776).minimum(1099511627775)
+    let i64 a6 ← i6.maximum(0 - 1099511627776).minimum(1099511627775)
+    let i64 a7 ← i7.maximum(0 - 1099511627776).minimum(1099511627775)
+
+    let i64 z1 ← (a2 + a6) * 4433
+    let i64 t2 ← z1 - a6 * 15137
+    let i64 t3 ← z1 + a2 * 6270
+    let i64 e0 ← (a0 + a4) * 8192
+    let i64 e1 ← (a0 - a4) * 8192
+    let i64 t10 ← e0 + t3
+    let i64 t13 ← e0 - t3
+    let i64 t11 ← e1 + t2
+    let i64 t12 ← e1 - t2
+
+    let i64 p1 ← a7 + a1
+    let i64 p2 ← a5 + a3
+    let i64 p3 ← a7 + a3
+    let i64 p4 ← a5 + a1
+    let i64 p5 ← (p3 + p4) * 9633
+    let i64 m0 ← a7 * 2446
+    let i64 m1 ← a5 * 16819
+    let i64 m2 ← a3 * 25172
+    let i64 m3 ← a1 * 12299
+    let i64 q1 ← (0 - p1) * 7373
+    let i64 q2 ← (0 - p2) * 20995
+    let i64 q3 ← (0 - p3) * 16069 + p5
+    let i64 q4 ← (0 - p4) * 3196 + p5
+    let i64 o0 ← m0 + q1 + q3
+    let i64 o1 ← m1 + q2 + q4
+    let i64 o2 ← m2 + q2 + q3
+    let i64 o3 ← m3 + q1 + q4
+
+    mut i64 result ← t10 - o3
+
+    if k ≡ 0 {
+        result ← t10 + o3
+    }
+
+    if k ≡ 1 {
+        result ← t11 + o2
+    }
+
+    if k ≡ 2 {
+        result ← t12 + o1
+    }
+
+    if k ≡ 3 {
+        result ← t13 + o0
+    }
+
+    if k ≡ 4 {
+        result ← t13 - o0
+    }
+
+    if k ≡ 5 {
+        result ← t12 - o1
+    }
+
+    if k ≡ 6 {
+        result ← t11 - o2
+    }
+
+    if first_pass then return result + 1024 ⇒ 11
+
+    return result + 131072 ⇒ 18
+}
+
+@ public
+kernel idct_cols<size N>(tensor<i32, [N]> src, mut tensor<i64, [N]> dst) → void {
+    for from src at [i] thread lane let value {
+        let i32 ix ← i
+        let i32 block ← ix / 64
+        let i32 cell ← ix % 64
+        let i32 col ← cell % 8
+        let i32 row ← cell / 8
+        let i32 base ← block * 64
+        let i32 v0 ← src[[base + col]]
+        let i32 v1 ← src[[base + col + 8]]
+        let i32 v2 ← src[[base + col + 16]]
+        let i32 v3 ← src[[base + col + 24]]
+        let i32 v4 ← src[[base + col + 32]]
+        let i32 v5 ← src[[base + col + 40]]
+        let i32 v6 ← src[[base + col + 48]]
+        let i32 v7 ← src[[base + col + 56]]
+        dst[[i]] ← idct_value(v0, v1, v2, v3, v4, v5, v6, v7, row, true)
+    }
+}
+
+@ public
+kernel idct_rows<size N>(tensor<i64, [N]> src, mut tensor<i32, [N]> dst) → void {
+    for from src at [i] thread lane let value {
+        let i32 ix ← i
+        let i32 block ← ix / 64
+        let i32 cell ← ix % 64
+        let i32 row ← cell / 8
+        let i32 col ← cell % 8
+        let i32 base ← block * 64 + row * 8
+        let i64 v0 ← src[[base]]
+        let i64 v1 ← src[[base + 1]]
+        let i64 v2 ← src[[base + 2]]
+        let i64 v3 ← src[[base + 3]]
+        let i64 v4 ← src[[base + 4]]
+        let i64 v5 ← src[[base + 5]]
+        let i64 v6 ← src[[base + 6]]
+        let i64 v7 ← src[[base + 7]]
+        let i64 centered ← idct_value(v0, v1, v2, v3, v4, v5, v6, v7, col, false)
+        dst[[i]] ← centered.maximum(0 - 128).minimum(127) + 128
+    }
+}

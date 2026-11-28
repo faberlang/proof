@@ -1,0 +1,48 @@
++++ toml
+locale = "en"
+
++++ faber
+# decode-surface probe: b8→u32 (LE), u32→b32→f32, f64 ¶ formatting, sorted_map string keys.
+#
+# Run: target/debug/faber run workloads/cad-slicer/probes/decode.fab
+
+import from "norma:sorted_map" let sorted_map
+
+fn byte_word(list<b8> bs, int i) → u32 {
+    let u32 b0 ← bs[i] ↦ u8 ↦ u32
+    let u32 b1 ← bs[i + 1] ↦ u8 ↦ u32
+    let u32 b2 ← bs[i + 2] ↦ u8 ↦ u32
+    let u32 b3 ← bs[i + 3] ↦ u8 ↦ u32
+    return b0 + (b1 ⇐ 8) + (b2 ⇐ 16) + (b3 ⇐ 24)
+}
+
+fn word_float(u32 w) → f32 {
+    return (w ↦ b32) ↦ f32
+}
+
+main {
+    let list<b8> one ← [0, 0, 128, 63]
+    let list<b8> twenty ← [0, 0, 160, 65]
+    let f32 a ← word_float(byte_word(one, 0))
+    let f32 b ← word_float(byte_word(twenty, 0))
+    print a
+    print b
+
+    let f64 x ← 3.14159
+    let f64 y ← 2.5
+    print x ¶ ".3"
+    print y ¶ ".0"
+    print x ¶ ".5"
+
+    let sorted_map.SortedMap<string, int> m ← sorted_map.empty()
+    m.put("12,34", 7)
+    m.put("12,35", 9)
+    let int ∪ none hit ← m.get("12,34")
+    print hit
+    let int ∪ none miss ← m.get("99,99")
+    print miss
+    print m.length()
+
+    let string key ← "§,§"(41, -7)
+    print key
+}

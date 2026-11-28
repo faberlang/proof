@@ -1,0 +1,93 @@
++++ toml
+locale = "en"
+
++++ faber
+# numpy-bench case particles, Cranelift variant: list<f32> and scalar loops, inputs generated in the
+# program (see big-add/faber-clif for why).  x0 = uniform(128, 31, -1) + 0.5, v0 = uniform(128, 32, 0),
+# k = uniform(128, 33, 0) + 2.
+import from "norma:time"
+
+const int REPS = 6
+
+fn secs(int t0, int t1) → string {
+    return "§"(((t1 - t0) ↦ float) / 1.0e9)
+}
+
+# 32-bit integer hash (lowbias32) in exact integer arithmetic; products are split so no
+# intermediate leaves 48 bits.
+fn mul32(int x, int c) → int {
+    let int lo ← x ∧ 65535
+    let int hi ← x ⇒ 16
+    return lo * c + ((hi * c ∧ 65535) ⇐ 16) ∧ 4294967295
+}
+
+fn hash32(int x0) → int {
+    mut int x ← x0 ∧ 4294967295
+    x ← x ⊻ x ⇒ 16
+    x ← mul32(x, 2146121005)
+    x ← x ⊻ x ⇒ 15
+    x ← mul32(x, 2221713035)
+    x ← x ⊻ x ⇒ 16
+    return x
+}
+
+fn gen(int stream, f32 scale, f32 offset) → list<f32> {
+    let int salt ← stream * 2654435761 ∧ 4294967295
+    mut list<f32> out ← []
+
+    for exclusive 128 let i {
+        out.append((((hash32(i ⊻ salt) ⇒ 8) - 8388608) ↦ f32) * scale + offset)
+    }
+
+    return out
+}
+
+fn simulate(list<f32> x0, list<f32> v0, list<f32> k, mut list<f32> xo, mut list<f32> vo) → void {
+    for exclusive 128 let p {
+        mut f32 x ← x0[p]
+        mut f32 v ← v0[p]
+        let f32 kp ← k[p]
+
+        for exclusive 100000 let s {
+            let f32 a ← kp * (0.5 - x)
+            x ← x + v * 0.0009765625 + a * 4.76837158203125e-7
+            let f32 a2 ← kp * (0.5 - x)
+            v ← v + (a + a2) * 0.00048828125
+
+            if x ≺ 0.0 {
+                x ← -x
+                v ← -v
+            }
+            elif x ≻ 1.0 {
+                x ← 2.0 - x
+                v ← -v
+            }
+        }
+
+        xo[p] ← x
+        vo[p] ← v
+    }
+}
+
+main {
+    let int i0 ← time.monotonic()
+    let list<f32> x0 ← gen(31, 5.9604644775390625e-8, 0.5)
+    let list<f32> v0 ← gen(32, 1.1920928955078125e-7, 0.0)
+    let list<f32> k ← gen(33, 1.1920928955078125e-7, 2.0)
+    mut list<f32> xo ← copy x0
+    mut list<f32> vo ← copy x0
+    let int i1 ← time.monotonic()
+    print "IO," + secs(i0, i1)
+
+    for exclusive REPS let r {
+        let int t0 ← time.monotonic()
+        simulate(x0, v0, k, mut xo, mut vo)
+        let int t1 ← time.monotonic()
+        print "TIME," + "§"(r) + "," + secs(t0, t1)
+    }
+
+    for exclusive 128 let p {
+        print "SX," + "§"(p) + "," + "§"(xo[p])
+        print "SV," + "§"(p) + "," + "§"(vo[p])
+    }
+}

@@ -1,0 +1,73 @@
++++ toml
+locale = "en"
+
++++ faber
+type Dimension = trapping<i64, 1 … 2048>
+
+type RepeatCount = trapping<i64, 1 … 10000>
+
+type WindowCount = trapping<i64, 1 … 20>
+
+type InputCount = trapping<i64, 1 … 4194304>
+
+type ParkMillerState = trapping<i64, 0 ‥ 2147483647>
+
+type ParkMillerSeed = trapping<i64, 1 … 2147483646>
+
+import from "norma:process"
+
+import from "norma:time"
+
+# Park-Miller inputs have exact dyadic float32 values; construction is untimed.
+fn inputs(InputCount count, ParkMillerSeed seed) → list<f32> {
+    mut list<f32> values ← empty
+    let int count_limit ← count
+    mut ParkMillerState state ← seed
+
+    for exclusive count_limit {
+        state ← state * 48271 % 2147483647
+        values.append(((state % 33 - 16) ↦ f32) / 16.0)
+    }
+
+    return values
+}
+
+main {
+    let list<string> args ← process.argv()
+    let Dimension m ← args.get(0) coalesce "7" ↦ int ⊥ (-1)
+    let Dimension k ← args.get(1) coalesce "11" ↦ int ⊥ (-1)
+    let Dimension n ← args.get(2) coalesce "5" ↦ int ⊥ (-1)
+    let RepeatCount repeats ← args.get(3) coalesce "1" ↦ int ⊥ (-1)
+    let WindowCount windows ← args.get(4) coalesce "3" ↦ int ⊥ (-1)
+    let list<f32> left ← inputs(m * k, 104729)
+    let list<f32> right ← inputs(k * n, 130363)
+    let tensor<f32, [size m, size k]> a ← left ↦ tensor<f32, [size m, size k]>
+    let tensor<f32, [size k, size n]> b ← right ↦ tensor<f32, [size k, size n]>
+    # One complete warmup; every timed solve allocates a fresh result.
+    let int first_started ← time.monotonic()
+    mut tensor<f32, [size m, size n]> c ← a.matmul(b)
+    let int first_matmul_ns ← time.monotonic() - first_started
+    mut f64 token ← c.get([0, 0]) ↦ f64
+    print "matmul-native-v3"
+    print first_matmul_ns
+    let int window_count ← windows
+    let int repeat_count ← repeats
+
+    for exclusive window_count {
+        let int started ← time.monotonic()
+
+        for exclusive repeat_count {
+            c ← a.matmul(b)
+            # Consume every solve, symmetrically with the NumPy worker.
+            token ← token + (c.get([0, 0]) ↦ f64)
+        }
+
+        let int elapsed ← time.monotonic() - started
+        print elapsed
+    }
+
+    print token
+    print c.shape()
+    # Shortest f32 decimals are decoded as f32, not compared as f64 decimals.
+    print c.flatten()
+}

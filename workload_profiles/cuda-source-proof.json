@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "workload_id": "cuda-source-proof",
+  "route": "source",
+  "summary": "Build faber on the pod from one shipped commit, then run the CUDA proof cases on every GPU in the box (one GPU at a time, CUDA_VISIBLE_DEVICES=<ordinal>) and compare each run with the case's oracle (the stored verdict of the two a2-stencil cases, which judge themselves against an independent f64 reference; for the others, shipped from a CPU run made on the operator's machine before launch; no CPU run happens on the pod).",
+  "gpu_count": {"min": 1, "max": 4, "default": 2},
+  "expected_runtime_minutes": 30,
+  "max_runtime_minutes": 45,
+  "image": "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404",
+  "image_note": "the image the cloud GPU playbook proved with SSH (Ubuntu 24.04, CUDA 12.8.1); the nvidia/cuda devel image published no SSH port on run md3j-p1-20260822T224405Z",
+  "cloud_type": "SECURE",
+  "container_disk_gb": 80,
+  "driver_floor_major": 570,
+  "toolchain": {
+    "rustup_version": "1.28.2",
+    "rust_toolchain": "1.99.1",
+    "apt_packages": ["build-essential", "ca-certificates", "curl", "pkg-config", "clang-18", "llvm-18"],
+    "clang_version": "18.1.3",
+    "llvm_bindir": "/usr/lib/llvm-18/bin",
+    "note": "Ubuntu 24.04 clang 18.1.3 is the PTX compiler the earlier CUDA runner receipt ran (the retired NVVM lane's PTX compiler); rust 1.99.1 is the laptop toolchain that builds this tree"
+  },
+  "build_argv": ["cargo", "build", "-p", "faber", "--locked"],
+  "subject_device": "cuda",
+  "case_timeout_s": 300,
+  "cases": [
+    {"id": "a2-stencil", "package": "corpus/device/a2-flood-stencil", "args": [], "compare": "exact", "oracle": "expected"},
+    {"id": "a2-stencil-loop", "package": "corpus/device/a2-flood-stencil", "args": ["loop"], "compare": "exact", "oracle": "expected"},
+    {"id": "grid-reduce-600x500", "package": "corpus/device/c4-grid-reduce", "args": ["600", "500"], "compare": "exact"},
+    {"id": "grid-reduce-3x5", "package": "corpus/device/c4-grid-reduce", "args": ["3", "5"], "compare": "exact"},
+    {"id": "grid-reduce-1x1", "package": "corpus/device/c4-grid-reduce", "args": ["1", "1"], "compare": "exact"},
+    {"id": "reduce-int-1000", "package": "corpus/device/c4-reduce-int", "args": ["1000"], "compare": "exact"},
+    {"id": "reduce-int-3", "package": "corpus/device/c4-reduce-int", "args": ["3"], "compare": "exact"},
+    {"id": "single-lane-clean", "package": "corpus/device/c4-single-lane-index-fault", "args": ["0", "4", "0"], "compare": "exact"},
+    {"id": "single-lane-read-fault", "package": "corpus/device/c4-single-lane-index-fault", "args": ["1", "0", "0"], "compare": "fault"},
+    {"id": "single-lane-write-fault-uncaught", "package": "corpus/device/c4-single-lane-index-fault", "args": ["0", "5", "0"], "compare": "fault"},
+    {"id": "single-lane-write-fault-read-after", "package": "corpus/device/c4-single-lane-index-fault", "args": ["0", "5", "1"], "compare": "fault"},
+    {"id": "single-lane-write-fault-no-read", "package": "corpus/device/c4-single-lane-index-fault", "args": ["0", "5", "2"], "compare": "fault"}
+  ],
+  "later": [
+    {
+      "id": "cuda-partitions",
+      "command": "faber run --device cuda --partitions N <package>",
+      "reason": "not built: --partitions is valid only with --device cpu and --device metal (crates/faber/src/cli/mod.rs); CUDA partitions across physical GPUs come after CUDA virtual partitions on hub's one card"
+    }
+  ]
+}

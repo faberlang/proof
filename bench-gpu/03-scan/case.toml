@@ -1,0 +1,44 @@
+version = 1
+id = "03-scan"
+input = "faber/scan"
+args = ["-", "1", "1", "0", "100003"]
+
+[expect]
+check_only = true
+
+[perf]
+cases_dir = "."
+protocol = "window_ns"
+
+[perf.baseline]
+setup = "uv sync --frozen --project {root}/bench-gpu/env/metal"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/mlx_idiomatic.py {input} {output}"
+
+[[perf.variant]]
+name = "metal"
+directory = "faber/scan"
+device = "metal"
+mode = "run-device"
+
+[[perf.twin]]
+name = "torch_mps"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/torch_mps.py {input} {output}"
+
+[perf.input]
+command = "printf '\\173output\\175 %s\\n' {size} > {output}"
+
+[perf.sizes.smoke]
+parameters = "1 1 0 n=100003"
+
+[perf.sizes.medium]
+parameters = "500 5 2 n=1048576"
+
+[perf.sizes.large]
+parameters = "40 5 2 n=16777216"
+
+[perf.check]
+command = "python3 {root}/bench-gpu/env/perf_twin_adapter.py check 03-scan exact-f32 twin/numpy_oracle.py {output} {input}"
+
+[perf.timing]
+warmups = 0
+repetitions = 3
