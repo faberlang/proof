@@ -22,25 +22,22 @@ args = ["2"]
 # One kernel, three glyph statements over a shared input. Metal fuses these into
 # one launch; qkv-stacked is the one-launch comparison without separate buffers.
 
-@ kernel
 @ public
-fn fill2<size N, size K>(mut tensor<f32, [N, K]> w) → void {
+kernel fill2<size N, size K>(mut tensor<f32, [N, K]> w) → void {
     for from w at [r, c] thread lane let old {
         w[[r, c]] ← ((r * 7 + c * 3) % 11 ↦ f32) * 0.25 - 1.25
     }
 }
 
-@ kernel
 @ public
-fn fill1<size K>(mut tensor<f32, [K]> x) → void {
+kernel fill1<size K>(mut tensor<f32, [K]> x) → void {
     for from x at [c] thread lane let old {
         x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
     }
 }
 
-@ kernel
 @ public
-fn qkv(tensor<f32, [960, 960]> wq, tensor<f32, [320, 960]> wk, tensor<f32, [320, 960]> wv, tensor<f32, [960]> x, mut tensor<f32, [960]> q, mut tensor<f32, [320]> k, mut tensor<f32, [320]> v) → void {
+kernel qkv(tensor<f32, [960, 960]> wq, tensor<f32, [320, 960]> wk, tensor<f32, [320, 960]> wv, tensor<f32, [960]> x, mut tensor<f32, [960]> q, mut tensor<f32, [320]> k, mut tensor<f32, [320]> v) → void {
     q ⇇ wq ⋅ x
     k ⇇ wk ⋅ x
     v ⇇ wv ⋅ x
@@ -81,8 +78,13 @@ main args args {
     mut tensor<f32, [320]> k ← tf32[320] {}
     mut tensor<f32, [320]> v ← tf32[320] {}
 
-    for exclusive args.n let step {
-        qkv(wq, wk, wv, x, mut q, mut k, mut v)
+    do device {
+        for exclusive args.n let step {
+            qkv(wq, wk, wv, x, mut q, mut k, mut v)
+        }
+    }
+    catch err {
+        panic err
     }
 
     print "unit qkv"

@@ -314,24 +314,29 @@ main args args {
     mut tensor<f32, [64, 32]> dh ← empty
     mut tensor<f32, [32, 512]> dw ← empty
 
-    for exclusive n let step {
-        zero_dw(mut dw)
-        zero_dh(mut dh)
-        zero_loss(mut row_loss)
+    do device {
+        for exclusive n let step {
+            zero_dw(mut dw)
+            zero_dh(mut dh)
+            zero_loss(mut row_loss)
 
-        for exclusive 4 let chunk {
-            let i32 chunk_id ← chunk ↦ i32
-            slice_h_chunk(hs, mut hsc, chunk_id)
-            slice_h_chunk(ht, mut htc, chunk_id)
-            project_chunk(hsc, ws, mut zs)
-            project_chunk(htc, wt, mut zt)
-            chunk_row_stats(zs, zt, tg, mask, mut lse_s, mut lse_st, mut lse_tt, mut chunk_loss, chunk_id, alpha, inv_tau, inv_valid)
-            scatter_loss_chunk(chunk_loss, mut row_loss, chunk_id)
-            chunk_dlogits(zs, zt, tg, mask, lse_s, lse_st, lse_tt, mut dz, chunk_id, alpha, inv_tau, inv_valid)
-            chunk_dh(dz, ws, mut dhc)
-            scatter_dh_chunk(dhc, mut dh, chunk_id)
-            accum_dw_chunk(hsc, dz, mut dw)
+            for exclusive 4 let chunk {
+                let i32 chunk_id ← chunk ↦ i32
+                slice_h_chunk(hs, mut hsc, chunk_id)
+                slice_h_chunk(ht, mut htc, chunk_id)
+                project_chunk(hsc, ws, mut zs)
+                project_chunk(htc, wt, mut zt)
+                chunk_row_stats(zs, zt, tg, mask, mut lse_s, mut lse_st, mut lse_tt, mut chunk_loss, chunk_id, alpha, inv_tau, inv_valid)
+                scatter_loss_chunk(chunk_loss, mut row_loss, chunk_id)
+                chunk_dlogits(zs, zt, tg, mask, lse_s, lse_st, lse_tt, mut dz, chunk_id, alpha, inv_tau, inv_valid)
+                chunk_dh(dz, ws, mut dhc)
+                scatter_dh_chunk(dhc, mut dh, chunk_id)
+                accum_dw_chunk(hsc, dz, mut dw)
+            }
         }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> loss_flat ← row_loss.flatten()

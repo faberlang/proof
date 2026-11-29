@@ -97,11 +97,13 @@ kernel row_softmax(tensor<f32, [3840, 256]> x, mut tensor<f32, [3840, 256]> y) �
 kernel dot_part(tensor<f32, [3840, 8]> dom, tensor<f32, [3840, 256]> y, tensor<f32, [3840, 256]> dy, mut tensor<f32, [3840, 8]> part) → void {
     for from dom at [r, p] thread lane let e {
         mut f32 acc ← 0.0
-        mut i32 c ← p
 
-        while c ≺ 256 {
-            acc ← acc + dy[[r, c]] * y[[r, c]]
-            c ← c + 8
+        for exclusive 32 let step_idx {
+            let i32 c ← p + step_idx * 8
+
+            if c ≥ 0 and c ≺ 256 {
+                acc ← acc + dy[[r, c]] * y[[r, c]]
+            }
         }
 
         part[[r, p]] ← acc
@@ -157,9 +159,14 @@ main args args {
     fill_dy(mut dy)
     row_softmax(x, mut y)
 
-    for exclusive n let step {
-        dot_part(dom, y, dy, mut part)
-        dx_pass(y, dy, part, mut dx)
+    do device {
+        for exclusive n let step {
+            dot_part(dom, y, dy, mut part)
+            dx_pass(y, dy, part, mut dx)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> grad ← dx.flatten()

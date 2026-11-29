@@ -160,10 +160,10 @@ kernel gather_flux_pair<size F, size L>(tensor<f32, [F]> face_flux, f32 output_o
         let f32 selected_slot ← slot ↦ f32
 
         if selected_slot ≡ output_offset {
-            diagnostics[[slot]] ← face_flux[[0]]
+            diagnostics[[slot]] ← face_flux.get([0]) ⊥ 0.0
         }
         elif selected_slot ≡ output_offset + 1.0 {
-            diagnostics[[slot]] ← face_flux[[F - 1]]
+            diagnostics[[slot]] ← face_flux.get([F - 1]) ⊥ 0.0
         }
     }
 }
@@ -254,8 +254,8 @@ kernel commit_candidate<size N, size L>(tensor<i32, [L]> status_log, i32 k, tens
 @ public
 kernel prepare_area_pairs<size N, size F>(tensor<f32, [F]> face_area, mut tensor<f32, [N]> area_left, mut tensor<f32, [N]> area_right) → void {
     for from area_left at [cell] thread lane let unused {
-        area_left[[cell]] ← face_area[[cell]]
-        area_right[[cell]] ← face_area[[cell + 1]]
+        area_left[[cell]] ← face_area.get([cell]) ⊥ 0.0
+        area_right[[cell]] ← face_area.get([cell + 1]) ⊥ 0.0
     }
 }
 
@@ -309,11 +309,11 @@ kernel reduce_residual_components(tensor<f32, [32]> mass_partials, tensor<f32, [
 @ public
 kernel outlet_observables<size N, size F>(tensor<f32, [N]> density, tensor<f32, [N]> momentum_x, tensor<f32, [N]> total_energy, tensor<f32, [F]> face_area, f32 gamma, f32 ambient_pressure, mut tensor<f32, [2]> observables) → void {
     for from observables at [slot] thread lane let unused {
-        let f32 rho ← density[[N - 1]]
-        let f32 momentum ← momentum_x[[N - 1]]
-        let f32 energy ← total_energy[[N - 1]]
+        let f32 rho ← density.get([N - 1]) ⊥ 1.0
+        let f32 momentum ← momentum_x.get([N - 1]) ⊥ 0.0
+        let f32 energy ← total_energy.get([N - 1]) ⊥ 0.0
         let f32 pressure ← (gamma - 1.0) * (energy - 0.5 * momentum * momentum / rho)
-        let f32 area ← face_area[[F - 1]]
+        let f32 area ← face_area.get([F - 1]) ⊥ 0.0
 
         if slot ≡ 0 {
             observables[[slot]] ← momentum * area

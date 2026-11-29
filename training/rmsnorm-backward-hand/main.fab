@@ -98,13 +98,15 @@ kernel row_part(tensor<f32, [256, 32]> dom, tensor<f32, [256, 960]> x, tensor<f3
     for from dom at [t, p] thread lane let e {
         mut f32 ss ← 0.0
         mut f32 dt ← 0.0
-        mut i32 j ← p
 
-        while j ≺ 960 {
-            let f32 xv ← x[[t, j]]
-            ss ← ss + xv * xv
-            dt ← dt + dy[[t, j]] * g[[j]] * xv
-            j ← j + 32
+        for exclusive 30 let step_idx {
+            let i32 j ← p + step_idx * 32
+
+            if j ≥ 0 and j ≺ 960 {
+                let f32 xv ← x[[t, j]]
+                ss ← ss + xv * xv
+                dt ← dt + dy[[t, j]] * g[[j]] * xv
+            }
         }
 
         pss[[t, p]] ← ss
@@ -204,12 +206,17 @@ main args args {
     mut tensor<f32, [256, 960]> dx ← empty
     mut tensor<f32, [960]> dg ← empty
 
-    for exclusive n let step {
-        row_part(pdom, x, dy, g, mut pss, mut pdt)
-        row_fin(rdom, pss, pdt, mut rinv, mut coef)
-        dx_pass(x, dy, g, rinv, coef, mut dx)
-        dg_part(qdom, x, dy, rinv, mut part)
-        dg_fin(cdom, part, mut dg)
+    do device {
+        for exclusive n let step {
+            row_part(pdom, x, dy, g, mut pss, mut pdt)
+            row_fin(rdom, pss, pdt, mut rinv, mut coef)
+            dx_pass(x, dy, g, rinv, coef, mut dx)
+            dg_part(qdom, x, dy, rinv, mut part)
+            dg_fin(cdom, part, mut dg)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> grad ← dx.flatten()

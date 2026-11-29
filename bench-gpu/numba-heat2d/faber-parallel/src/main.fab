@@ -4,9 +4,8 @@ locale = "en"
 +++ faber
 import from "norma:time"
 
-@ kernel
 @ public
-fn initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
+kernel initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
     for from field at [r, c] thread lane let current {
         if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
             field[[r, c]] ← 0
@@ -17,22 +16,25 @@ fn initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
     }
 }
 
-@ kernel
 @ public
-fn advance<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i32, [R, C]> destination) → void {
+kernel advance<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i32, [R, C]> destination) → void {
+    let tensor<i32, [R, C]> north ← source.shift([1, 0]).edge<clamp>()
+    let tensor<i32, [R, C]> south ← source.shift([-1, 0]).edge<clamp>()
+    let tensor<i32, [R, C]> west ← source.shift([0, 1]).edge<clamp>()
+    let tensor<i32, [R, C]> east ← source.shift([0, -1]).edge<clamp>()
+
     for from source at [r, c] thread lane let center {
         if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
             destination[[r, c]] ← 0
         }
         else {
-            destination[[r, c]] ← (source[[r - 1, c]] + source[[r + 1, c]] + source[[r, c - 1]] + source[[r, c + 1]]) / 4
+            destination[[r, c]] ← (north[[r, c]] + south[[r, c]] + west[[r, c]] + east[[r, c]]) / 4
         }
     }
 }
 
-@ kernel
 @ public
-fn total<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i64, [1]> result) → void {
+kernel total<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i64, [1]> result) → void {
     result[[0]] ← reduce via sum from source at [r, c] thread lane let value {
         return value ↦ i64
     }
@@ -44,18 +46,28 @@ fn solve(int rows, int cols, int steps, mut list<i64> output) → void {
     mut tensor<i32, [size height, size width]> a ← ti32[size height, size width] {}
     mut tensor<i32, [size height, size width]> b ← ti32[size height, size width] {}
     mut tensor<i64, [1]> result ← ti64[1] {}
-    initialize(mut a)
+    do device {
+        initialize(mut a)
+    }
+    catch err {
+        panic err
+    }
 
     mut int step ← 0
 
     while step ≺ steps {
-        if step % 2 ≡ 0 {
-            advance(a, mut b)
-            total(b, mut result)
+        do device {
+            if step % 2 ≡ 0 {
+                advance(a, mut b)
+                total(b, mut result)
+            }
+            else {
+                advance(b, mut a)
+                total(a, mut result)
+            }
         }
-        else {
-            advance(b, mut a)
-            total(a, mut result)
+        catch err {
+            panic err
         }
 
         output.append(result[[0]])

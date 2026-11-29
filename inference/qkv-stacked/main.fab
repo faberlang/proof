@@ -23,9 +23,8 @@ args = ["2"]
 # filled with its own matrix's pattern), so one glyph GEMV computes q, k and v.
 # This is the cost a one-launch fusion of qkv-glyph should reach.
 
-@ kernel
 @ public
-fn fill_stacked(mut tensor<f32, [1600, 960]> w) → void {
+kernel fill_stacked(mut tensor<f32, [1600, 960]> w) → void {
     for from w at [r, c] thread lane let old {
         mut i32 row ← r
 
@@ -40,17 +39,15 @@ fn fill_stacked(mut tensor<f32, [1600, 960]> w) → void {
     }
 }
 
-@ kernel
 @ public
-fn fill1<size K>(mut tensor<f32, [K]> x) → void {
+kernel fill1<size K>(mut tensor<f32, [K]> x) → void {
     for from x at [c] thread lane let old {
         x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
     }
 }
 
-@ kernel
 @ public
-fn qkv(tensor<f32, [1600, 960]> w, tensor<f32, [960]> x, mut tensor<f32, [1600]> y) → void {
+kernel qkv(tensor<f32, [1600, 960]> w, tensor<f32, [960]> x, mut tensor<f32, [1600]> y) → void {
     y ⇇ w ⋅ x
 }
 
@@ -73,8 +70,13 @@ main args args {
     fill_stacked(mut w)
     fill1(mut x)
 
-    for exclusive args.n let step {
-        qkv(w, x, mut y)
+    do device {
+        for exclusive args.n let step {
+            qkv(w, x, mut y)
+        }
+    }
+    catch err {
+        panic err
     }
 
     print "unit qkv"

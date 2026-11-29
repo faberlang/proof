@@ -33,9 +33,8 @@ args = ["2", "64", "0"]
 # and prints how many of the 15 * context probabilities fall outside the decode
 # tolerance, abs <= 1e-5 + 1e-4 * abs(ref).
 
-@ kernel
 @ public
-fn fill_scores<size C>(mut tensor<f32, [15, C]> fs, i32 fspos) → void {
+kernel fill_scores<size C>(mut tensor<f32, [15, C]> fs, i32 fspos) → void {
     for from fs at [h, c] thread lane let old {
         if c ≤ fspos {
             fs[[h, c]] ← ((h * 7 + c * 3) % 11 ↦ f32) * 0.25 - 1.0
@@ -46,28 +45,37 @@ fn fill_scores<size C>(mut tensor<f32, [15, C]> fs, i32 fspos) → void {
     }
 }
 
-@ kernel
 @ public
-fn softmax_part<size H, size C, size P>(tensor<f32, [H, P]> spdom, tensor<f32, [H, C]> spsc, mut tensor<f32, [H, P]> spmx, mut tensor<f32, [H, P]> spsm, i32 sppos) → void {
+kernel softmax_part<size H, size C, size P>(tensor<f32, [H, P]> spdom, tensor<f32, [H, C]> spsc, mut tensor<f32, [H, P]> spmx, mut tensor<f32, [H, P]> spsm, i32 sppos) → void {
     for from spdom at [h, p] thread lane let e {
         if sppos ≥ 0 and sppos ≺ C {
+            let i32 end ← sppos + 1
             mut f32 m ← -3.0e38
-            mut i32 c ← p
-
-            while c ≤ sppos {
-                if spsc[[h, c]] ≻ m {
-                    m ← spsc[[h, c]]
-                }
-
-                c ← c + P
-            }
 
             mut f32 acc ← 0.0
-            c ← p
 
-            while c ≤ sppos {
-                acc ← acc + (spsc[[h, c]] - m).exp()
-                c ← c + P
+            if end ≻ p {
+                let i32 steps ← (end - p + P - 1) / P
+
+                for exclusive steps let step_idx {
+                    let i32 c ← p + step_idx * P
+
+                    if c ≥ 0 and c ≺ C {
+                        let f32 sc ← spsc[[h, c]]
+
+                        if sc ≻ m {
+                            m ← sc
+                        }
+                    }
+                }
+
+                for exclusive steps let step_idx {
+                    let i32 c ← p + step_idx * P
+
+                    if c ≥ 0 and c ≺ C {
+                        acc ← acc + (spsc[[h, c]] - m).exp()
+                    }
+                }
             }
 
             spmx[[h, p]] ← m
@@ -76,9 +84,8 @@ fn softmax_part<size H, size C, size P>(tensor<f32, [H, P]> spdom, tensor<f32, [
     }
 }
 
-@ kernel
 @ public
-fn softmax_fin<size H, size P>(tensor<f32, [H]> sfdom, tensor<f32, [H, P]> sfpm, tensor<f32, [H, P]> sfps, mut tensor<f32, [H]> sfmx, mut tensor<f32, [H]> sfsm) → void {
+kernel softmax_fin<size H, size P>(tensor<f32, [H]> sfdom, tensor<f32, [H, P]> sfpm, tensor<f32, [H, P]> sfps, mut tensor<f32, [H]> sfmx, mut tensor<f32, [H]> sfsm) → void {
     for from sfdom at [h] thread lane let e {
         mut f32 m ← -3.0e38
 
@@ -101,9 +108,8 @@ fn softmax_fin<size H, size P>(tensor<f32, [H]> sfdom, tensor<f32, [H, P]> sfpm,
     }
 }
 
-@ kernel
 @ public
-fn probabilities<size H, size C>(tensor<f32, [H, C]> prsc, tensor<f32, [H]> prmx, tensor<f32, [H]> prsm, mut tensor<f32, [H, C]> prp, i32 prpos) → void {
+kernel probabilities<size H, size C>(tensor<f32, [H, C]> prsc, tensor<f32, [H]> prmx, tensor<f32, [H]> prsm, mut tensor<f32, [H, C]> prp, i32 prpos) → void {
     for from prsc at [h, c] thread lane let s {
         if c ≤ prpos {
             prp[[h, c]] ← (s - prmx[[h]]).exp() / prsm[[h]]
@@ -114,15 +120,13 @@ fn probabilities<size H, size C>(tensor<f32, [H, C]> prsc, tensor<f32, [H]> prmx
     }
 }
 
-@ kernel
 @ public
-fn row_softmax<size H, size C>(tensor<f32, [H, C]> rss) → tensor<f32, [H, C]> {
+kernel row_softmax<size H, size C>(tensor<f32, [H, C]> rss) → tensor<f32, [H, C]> {
     return rss.softmax()
 }
 
-@ kernel
 @ public
-fn row_softmax_into<size H, size C>(tensor<f32, [H, C]> rsi, mut tensor<f32, [H, C]> rso) → void {
+kernel row_softmax_into<size H, size C>(tensor<f32, [H, C]> rsi, mut tensor<f32, [H, C]> rso) → void {
     rso ⇇ rsi.softmax()
 }
 
@@ -175,29 +179,34 @@ main args args {
         }
     }
 
-    for exclusive n let step {
-        if form ≡ 0 {
-            softmax_part(sdom, sc, mut pm, mut ps, pos32)
-            softmax_fin(hdom, pm, ps, mut mx, mut sm)
-            probabilities(sc, mx, sm, mut pr, pos32)
-        }
-        elif form ≡ 1 {
-            if context ≡ 64 {
-                pr64 ← row_softmax(sc64)
+    do device {
+        for exclusive n let step {
+            if form ≡ 0 {
+                softmax_part(sdom, sc, mut pm, mut ps, pos32)
+                softmax_fin(hdom, pm, ps, mut mx, mut sm)
+                probabilities(sc, mx, sm, mut pr, pos32)
             }
-            elif context ≡ 512 {
-                pr512 ← row_softmax(sc512)
+            elif form ≡ 1 {
+                if context ≡ 64 {
+                    pr64 ← row_softmax(sc64)
+                }
+                elif context ≡ 512 {
+                    pr512 ← row_softmax(sc512)
+                }
+                elif context ≡ 2048 {
+                    pr2048 ← row_softmax(sc2048)
+                }
             }
-            elif context ≡ 2048 {
-                pr2048 ← row_softmax(sc2048)
+            elif form ≡ 2 {
+                pr ← row_softmax(sc)
+            }
+            elif form ≡ 3 {
+                row_softmax_into(sc, mut pr)
             }
         }
-        elif form ≡ 2 {
-            pr ← row_softmax(sc)
-        }
-        elif form ≡ 3 {
-            row_softmax_into(sc, mut pr)
-        }
+    }
+    catch err {
+        panic err
     }
 
     mut int bad ← 0

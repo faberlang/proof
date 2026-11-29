@@ -122,20 +122,25 @@ kernel row_part(tensor<f32, [5, 3, 256, 8]> dom, tensor<f32, [5, 3, 256, 256]> s
     for from dom at [g, h, i, p] thread lane let e {
         mut f32 m ← -3.0e38
         mut f32 acc ← 0.0
-        mut i32 c ← p
 
-        while c ≤ i {
-            let f32 x ← s[[g, h, i, c]]
+        if i ≥ p {
+            let i32 steps ← (i - p) / 8 + 1
 
-            if x ≻ m {
-                acc ← acc * (m - x).exp() + 1.0
-                m ← x
+            for exclusive steps let step_idx {
+                let i32 c ← p + step_idx * 8
+
+                if c ≥ 0 and c ≺ 256 {
+                    let f32 x ← s[[g, h, i, c]]
+
+                    if x ≻ m {
+                        acc ← acc * (m - x).exp() + 1.0
+                        m ← x
+                    }
+                    else {
+                        acc ← acc + (x - m).exp()
+                    }
+                }
             }
-            else {
-                acc ← acc + (x - m).exp()
-            }
-
-            c ← c + 8
         }
 
         pmx[[g, h, i, p]] ← m
@@ -286,12 +291,17 @@ main args args {
     fill_k(mut k)
     fill_v(mut v)
 
-    for exclusive n let step {
-        scores(q, k, mut s)
-        row_part(pdom, s, mut pmx, mut psm)
-        row_fin(rdom, pmx, psm, mut mx, mut sm)
-        probs(s, mx, sm, mut p)
-        context(p, v, mut o)
+    do device {
+        for exclusive n let step {
+            scores(q, k, mut s)
+            row_part(pdom, s, mut pmx, mut psm)
+            row_fin(rdom, pmx, psm, mut mx, mut sm)
+            probs(s, mx, sm, mut p)
+            context(p, v, mut o)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> flat ← o.flatten()

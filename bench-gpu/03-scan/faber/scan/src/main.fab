@@ -9,9 +9,8 @@ import from "norma:time"
 # Input fill, on the device. x(i) is 0, 1 or 2 with a mean below one half, so
 # every prefix sum is a whole number below 2^24 and the f32 scan is exact in any
 # association order.
-@ kernel
 @ public
-fn fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
+kernel fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
     for from dom at [i] thread lane let z {
         let i32 ii ← i
         mut f32 v ← 0.0
@@ -28,18 +27,20 @@ fn fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
     }
 }
 
-@ kernel
 @ public
-fn prefix<size N>(tensor<f32, [N]> xs) → tensor<f32, [N]> {
+kernel prefix<size N>(tensor<f32, [N]> xs) → tensor<f32, [N]> {
     return scan via sum from xs at [i] order asc thread lane let v {
         return v
     }
 }
 
-@ kernel
 @ public
-fn probe<size N>(tensor<f32, [N]> y, mut tensor<f32, [1]> r) → void {
-    r[0] ← y[[0]]
+kernel probe<size N>(tensor<f32, [N]> y, mut tensor<f32, [1]> r) → void {
+    let i32 z ← 0
+
+    if z ≥ 0 and z ≺ N {
+        r[0] ← y[[z]]
+    }
 }
 
 @ cli { name = "gpu-perf-scan" }
@@ -62,8 +63,11 @@ main args args {
     mut f32 sentinel ← r[0]
     print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
 
-    do all {
-        for exclusive args.warmup let q {
+    let int warmup ← args.warmup
+    let int reps ← args.reps
+
+    do device {
+        for exclusive warmup let q {
             y ← prefix(x)
         }
 
@@ -78,8 +82,8 @@ main args args {
     for exclusive args.windows let q {
         let int start ← time.monotonic()
 
-        do all {
-            for exclusive args.reps let t {
+        do device {
+            for exclusive reps let t {
                 y ← prefix(x)
             }
 

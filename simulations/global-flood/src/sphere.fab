@@ -57,7 +57,93 @@ locale = "en"
 # sends the kernel to the interpreted lane engine (ENGINE002 "kernel body
 # construct statement"), so 3-vectors are passed and returned per component.
 
-import from "./params"
+# Local literal copies of params.PRM_* / params.CLK_* slots so the kernel
+# bounds prover proves constant prm[slot] / clock[slot] accesses statically.
+const i32 PRM_N = 0
+
+const i32 PRM_G = 1
+
+const i32 PRM_P = 2
+
+const i32 PRM_ROWS = 3
+
+const i32 PRM_COLS = 4
+
+const i32 PRM_DELTA = 5
+
+const i32 PRM_RADIUS = 6
+
+const i32 PRM_GRAVITY = 7
+
+const i32 PRM_CFL = 8
+
+const i32 PRM_DT_MAX = 9
+
+const i32 PRM_H_DRY = 10
+
+const i32 PRM_MANNING = 11
+
+const i32 PRM_SEA_LEVEL = 12
+
+const i32 PRM_OMEGA0 = 13
+
+const i32 PRM_FLIP_START = 14
+
+const i32 PRM_FLIP_DURATION = 15
+
+const i32 PRM_FLIP_POWER = 16
+
+const i32 PRM_FLIP_K = 17
+
+const i32 PRM_AXIS_0 = 18
+
+const i32 PRM_AXIS_1 = 19
+
+const i32 PRM_AXIS_2 = 20
+
+const i32 PRM_SPIN_0 = 21
+
+const i32 PRM_SPIN_1 = 22
+
+const i32 PRM_SPIN_2 = 23
+
+const i32 PRM_GAMMA = 24
+
+const i32 CLK_T = 0
+
+const i32 CLK_DT = 1
+
+const i32 CLK_RATE = 2
+
+const i32 CLK_THETA = 3
+
+const i32 CLK_THETA_RATE = 4
+
+const i32 CLK_OM_START_0 = 5
+
+const i32 CLK_OM_START_1 = 6
+
+const i32 CLK_OM_START_2 = 7
+
+const i32 CLK_OM_END_0 = 8
+
+const i32 CLK_OM_END_1 = 9
+
+const i32 CLK_OM_END_2 = 10
+
+const i32 CLK_AL_START_0 = 11
+
+const i32 CLK_AL_START_1 = 12
+
+const i32 CLK_AL_START_2 = 13
+
+const i32 CLK_AL_END_0 = 14
+
+const i32 CLK_AL_END_1 = 15
+
+const i32 CLK_AL_END_2 = 16
+
+const i32 CLK_DT_PREV = 17
 
 const f64 PI = 3.141592653589793
 
@@ -227,21 +313,21 @@ kernel sigma(f64 gx, f64 gy) → f64 {
 
 # Face of panel row r.
 kernel face_of(tensor<f64, [32]> prm, f64 r) → f64 {
-    return floor_of(r / prm[params.PRM_P])
+    return floor_of(r / prm[PRM_P])
 }
 
 # Local row / column inside a face block (interior is [0, N)).
 kernel local_row(tensor<f64, [32]> prm, f64 r) → f64 {
-    return r - face_of(prm, r) * prm[params.PRM_P] - prm[params.PRM_G]
+    return r - face_of(prm, r) * prm[PRM_P] - prm[PRM_G]
 }
 
 kernel local_col(tensor<f64, [32]> prm, f64 c) → f64 {
-    return c - prm[params.PRM_G]
+    return c - prm[PRM_G]
 }
 
 # Angle of grid line k (k = 0 .. N): -pi/4 + k D.
 kernel line_angle(tensor<f64, [32]> prm, f64 k) → f64 {
-    return -QUARTER_PI + k * prm[params.PRM_DELTA]
+    return -QUARTER_PI + k * prm[PRM_DELTA]
 }
 
 # --- Entry kernels: geometry planes ------------------------------------------------
@@ -253,7 +339,7 @@ kernel line_angle(tensor<f64, [32]> prm, f64 k) → f64 {
 @ public
 kernel cell_geometry<size R, size C>(tensor<f64, [32]> prm, mut tensor<f64, [R, C]> nx, mut tensor<f64, [R, C]> ny, mut tensor<f64, [R, C]> nz, mut tensor<f64, [R, C]> area, mut tensor<f64, [R, C]> inv_ds) → void {
     for from area at [i, j] thread lane let old {
-        let f64 n ← prm[params.PRM_N]
+        let f64 n ← prm[PRM_N]
         let f64 r ← i ↦ f64
         let f64 f ← face_of(prm, r)
         let f64 lr ← local_row(prm, r)
@@ -265,7 +351,7 @@ kernel cell_geometry<size R, size C>(tensor<f64, [32]> prm, mut tensor<f64, [R, 
         nz[[i, j]] ← point(f, gx, gy, 2.0)
 
         if lr ≥ 0.0 and lr ≺ n and lc ≥ 0.0 and lc ≺ n {
-            let f64 rad ← prm[params.PRM_RADIUS]
+            let f64 rad ← prm[PRM_RADIUS]
             let f64 x1 ← tan_of(line_angle(prm, lc))
             let f64 x2 ← tan_of(line_angle(prm, lc + 1.0))
             let f64 y1 ← tan_of(line_angle(prm, lr))
@@ -290,8 +376,8 @@ kernel cell_geometry<size R, size C>(tensor<f64, [32]> prm, mut tensor<f64, [R, 
 @ public
 kernel face_geometry<size R, size C>(tensor<f64, [32]> prm, mut tensor<f64, [R, C]> xn_x, mut tensor<f64, [R, C]> xn_y, mut tensor<f64, [R, C]> xn_z, mut tensor<f64, [R, C]> x_len, mut tensor<f64, [R, C]> yn_x, mut tensor<f64, [R, C]> yn_y, mut tensor<f64, [R, C]> yn_z, mut tensor<f64, [R, C]> y_len) → void {
     for from x_len at [i, j] thread lane let old {
-        let f64 n ← prm[params.PRM_N]
-        let f64 rad ← prm[params.PRM_RADIUS]
+        let f64 n ← prm[PRM_N]
+        let f64 rad ← prm[PRM_RADIUS]
         let f64 r ← i ↦ f64
         let f64 f ← face_of(prm, r)
         let f64 lr ← local_row(prm, r)
@@ -378,8 +464,8 @@ kernel face_geometry<size R, size C>(tensor<f64, [32]> prm, mut tensor<f64, [R, 
 # ghosts get their own position: kind 2 lanes never read through them.
 @ public
 kernel neighbour_tables<size R, size C>(tensor<f64, [32]> prm, tensor<i32, [R, C]> src_row, tensor<i32, [R, C]> src_col, mut tensor<i32, [R, C]> fe_col, mut tensor<i32, [R, C]> fn_row, mut tensor<i32, [R, C]> nW_col, mut tensor<i32, [R, C]> nE_col, mut tensor<i32, [R, C]> nS_row, mut tensor<i32, [R, C]> nN_row) → void {
-    let f64 cols ← prm[params.PRM_COLS] - 1.0
-    let f64 rows ← prm[params.PRM_ROWS] - 1.0
+    let f64 cols ← prm[PRM_COLS] - 1.0
+    let f64 rows ← prm[PRM_ROWS] - 1.0
 
     for from fe_col at [i, j] thread lane let old {
         let f64 sc ← src_col[[i, j]] ↦ f64
@@ -405,7 +491,7 @@ kernel neighbour_tables<size R, size C>(tensor<f64, [32]> prm, tensor<i32, [R, C
 @ public
 kernel ghost_sources<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, C]> src_row, mut tensor<i32, [R, C]> src_col, mut tensor<i32, [R, C]> kind) → void {
     for from kind at [i, j] thread lane let old {
-        let f64 n ← prm[params.PRM_N]
+        let f64 n ← prm[PRM_N]
         let f64 r ← i ↦ f64
         let f64 c ← j ↦ f64
         let f64 f ← face_of(prm, r)
@@ -429,11 +515,11 @@ kernel ghost_sources<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, 
             let f64 py ← point(f, gx, gy, 1.0)
             let f64 pz ← point(f, gx, gy, 2.0)
             let f64 g ← owner(px, py, pz)
-            let f64 delta ← prm[params.PRM_DELTA]
+            let f64 delta ← prm[PRM_DELTA]
             let f64 ka ← cell_index(gnomonic_a(g, px, py, pz), delta, n)
             let f64 kb ← cell_index(gnomonic_b(g, px, py, pz), delta, n)
-            sr ← g * prm[params.PRM_P] + prm[params.PRM_G] + kb
-            sc ← prm[params.PRM_G] + ka
+            sr ← g * prm[PRM_P] + prm[PRM_G] + kb
+            sc ← prm[PRM_G] + ka
         }
 
         src_row[[i, j]] ← sr ↦ i32 via floor ⊥ 0
@@ -457,7 +543,7 @@ kernel ghost_sources<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, 
 @ public
 kernel ghost_interp_tables<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, C]> dr_r0, mut tensor<i32, [R, C]> dr_r1, mut tensor<i32, [R, C]> dr_c0, mut tensor<i32, [R, C]> dr_c1, mut tensor<f64, [R, C]> wtx, mut tensor<f64, [R, C]> wty) → void {
     for from dr_r0 at [i, j] thread lane let old {
-        let f64 n ← prm[params.PRM_N]
+        let f64 n ← prm[PRM_N]
         let f64 r ← i ↦ f64
         let f64 c ← j ↦ f64
         let f64 f ← face_of(prm, r)
@@ -477,7 +563,7 @@ kernel ghost_interp_tables<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32
             let f64 py ← point(f, gx, gy, 1.0)
             let f64 pz ← point(f, gx, gy, 2.0)
             let f64 dg ← owner(px, py, pz)
-            let f64 delta ← prm[params.PRM_DELTA]
+            let f64 delta ← prm[PRM_DELTA]
             let f64 xa ← gnomonic_a(dg, px, py, pz)
             let f64 yb ← gnomonic_b(dg, px, py, pz)
             let f64 ka ← cell_index(xa, delta, n)
@@ -504,8 +590,8 @@ kernel ghost_interp_tables<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32
             let f64 y1 ← tan_of(line_angle(prm, i0 + 1.5))
             wx ← ((xa - x0) / (x1 - x0)).maximum(0.0).minimum(1.0)
             wy ← ((yb - y0) / (y1 - y0)).maximum(0.0).minimum(1.0)
-            r0 ← dg * prm[params.PRM_P] + prm[params.PRM_G] + i0
-            c0 ← prm[params.PRM_G] + j0
+            r0 ← dg * prm[PRM_P] + prm[PRM_G] + i0
+            c0 ← prm[PRM_G] + j0
         }
 
         dr_r0[[i, j]] ← r0 ↦ i32 via floor ⊥ 0
@@ -523,8 +609,8 @@ kernel ghost_interp_tables<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32
 # row, 1: its column, 2: its code. Kernels cannot return a class without
 # leaving the native engine, so the three results are three calls.
 kernel mirror_part(tensor<f64, [32]> prm, f64 high, f64 ox, f64 oy, f64 oz, f64 px, f64 py, f64 pz, f64 part) → f64 {
-    let f64 n ← prm[params.PRM_N]
-    let f64 delta ← prm[params.PRM_DELTA]
+    let f64 n ← prm[PRM_N]
+    let f64 delta ← prm[PRM_DELTA]
     # The neighbour is the face owning a point just outside `from` (o), since
     # the edge midpoint itself is equidistant from both faces.
     let f64 g ← owner(ox, oy, oz)
@@ -538,14 +624,14 @@ kernel mirror_part(tensor<f64, [32]> prm, f64 high, f64 ox, f64 oy, f64 oz, f64 
     if xa.abs() ≥ yb.abs() {
         axis ← 0.0
         other_high ← xa ≻ 0.0 ✓ 1.0 ✗ 0.0
-        row ← g * prm[params.PRM_P] + prm[params.PRM_G] + cell_index(yb, delta, n)
-        col ← prm[params.PRM_G] + other_high * n
+        row ← g * prm[PRM_P] + prm[PRM_G] + cell_index(yb, delta, n)
+        col ← prm[PRM_G] + other_high * n
     }
     else {
         axis ← 1.0
         other_high ← yb ≻ 0.0 ✓ 1.0 ✗ 0.0
-        row ← g * prm[params.PRM_P] + prm[params.PRM_G] + other_high * n
-        col ← prm[params.PRM_G] + cell_index(xa, delta, n)
+        row ← g * prm[PRM_P] + prm[PRM_G] + other_high * n
+        col ← prm[PRM_G] + cell_index(xa, delta, n)
     }
 
     let f64 opposite ← high ≢ other_high ✓ 0.0 ✗ 1.0
@@ -561,7 +647,7 @@ kernel mirror_part(tensor<f64, [32]> prm, f64 high, f64 ox, f64 oy, f64 oz, f64 
 @ public
 kernel seam_mirrors<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, C]> mx_row, mut tensor<i32, [R, C]> mx_col, mut tensor<i32, [R, C]> mx_code, mut tensor<i32, [R, C]> my_row, mut tensor<i32, [R, C]> my_col, mut tensor<i32, [R, C]> my_code) → void {
     for from mx_code at [i, j] thread lane let old {
-        let f64 n ← prm[params.PRM_N]
+        let f64 n ← prm[PRM_N]
         let f64 r ← i ↦ f64
         let f64 f ← face_of(prm, r)
         let f64 lr ← local_row(prm, r)

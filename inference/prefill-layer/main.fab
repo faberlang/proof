@@ -52,34 +52,30 @@ args = ["1", "64", "0"]
 # ---------------------------------------------------------------------------
 # Fills.
 
-@ kernel
 @ public
-fn fill_weight<size N, size K>(mut tensor<f32, [N, K]> fw, i32 fwseed) → void {
+kernel fill_weight<size N, size K>(mut tensor<f32, [N, K]> fw, i32 fwseed) → void {
     for from fw at [r, c] thread lane let old {
         fw[[r, c]] ← (((r * 7 + c * 3 + fwseed) % 11 ↦ f32) - 5.0) * 0.02
     }
 }
 
 # The same matrix stored transposed: fwt[c, r] = W[r, c].
-@ kernel
 @ public
-fn fill_weight_t<size K, size N>(mut tensor<f32, [K, N]> fwt, i32 ftseed) → void {
+kernel fill_weight_t<size K, size N>(mut tensor<f32, [K, N]> fwt, i32 ftseed) → void {
     for from fwt at [c, r] thread lane let old {
         fwt[[c, r]] ← (((r * 7 + c * 3 + ftseed) % 11 ↦ f32) - 5.0) * 0.02
     }
 }
 
-@ kernel
 @ public
-fn fill_norm<size D>(mut tensor<f32, [D]> fnw, i32 fnseed) → void {
+kernel fill_norm<size D>(mut tensor<f32, [D]> fnw, i32 fnseed) → void {
     for from fnw at [j] thread lane let old {
         fnw[[j]] ← 1.0 + (((j * 5 + fnseed) % 7 ↦ f32) - 3.0) * 0.01
     }
 }
 
-@ kernel
 @ public
-fn fill_rows<size T>(mut tensor<f32, [T, 960]> fr) → void {
+kernel fill_rows<size T>(mut tensor<f32, [T, 960]> fr) → void {
     for from fr at [t, j] thread lane let old {
         fr[[t, j]] ← (((j * 5 + t * 11 + 1) % 13 ↦ f32) - 6.0) * 0.125
     }
@@ -88,31 +84,27 @@ fn fill_rows<size T>(mut tensor<f32, [T, 960]> fr) → void {
 # ---------------------------------------------------------------------------
 # The layer's kernels.
 
-@ kernel
 @ public
-fn norm_rows<size T, size D>(tensor<f32, [T, D]> nrx, tensor<f32, [D]> nrw, mut tensor<f32, [T, D]> nro, f32 nreps) → void {
+kernel norm_rows<size T, size D>(tensor<f32, [T, D]> nrx, tensor<f32, [D]> nrw, mut tensor<f32, [T, D]> nro, f32 nreps) → void {
     nro ⇇ nrx.rms_norm(axis 1, nreps, nrw)
 }
 
 # Form 0: a weight stored [out, in], multiplied through a transposed view.
-@ kernel
 @ public
-fn product_t<size T, size K, size N>(tensor<f32, [T, K]> ptx, tensor<f32, [N, K]> ptw, mut tensor<f32, [T, N]> pty) → void {
+kernel product_t<size T, size K, size N>(tensor<f32, [T, K]> ptx, tensor<f32, [N, K]> ptw, mut tensor<f32, [T, N]> pty) → void {
     let _ ptwt ← ptw.transpose()
     pty ⇇ ptx ⋅ ptwt
 }
 
 # Form 1: a weight stored [in, out].
-@ kernel
 @ public
-fn product<size T, size K, size N>(tensor<f32, [T, K]> ppx, tensor<f32, [K, N]> ppw, mut tensor<f32, [T, N]> ppy) → void {
+kernel product<size T, size K, size N>(tensor<f32, [T, K]> ppx, tensor<f32, [K, N]> ppw, mut tensor<f32, [T, N]> ppy) → void {
     ppy ⇇ ppx ⋅ ppw
 }
 
 # Rotate-half RoPE of every row, row t at position t (span 32: head width 64).
-@ kernel
 @ public
-fn rope_rows<size T, size N>(tensor<f32, [T, N]> rrx, mut tensor<f32, [T, N]> rro, f32 rrlntheta) → void {
+kernel rope_rows<size T, size N>(tensor<f32, [T, N]> rrx, mut tensor<f32, [T, N]> rro, f32 rrlntheta) → void {
     for from rrx at [t, j] thread lane let v {
         let i32 jj ← j % 64
         let i32 base ← j - jj
@@ -123,33 +115,37 @@ fn rope_rows<size T, size N>(tensor<f32, [T, N]> rrx, mut tensor<f32, [T, N]> rr
         let f32 s ← ang.sin()
 
         if jj ≺ 32 {
-            rro[[t, j]] ← v * c - rrx[[t, base + jj + 32]] * s
+            let i32 partner ← base + jj + 32
+
+            if partner ≥ 0 and partner ≺ N {
+                rro[[t, j]] ← v * c - rrx[[t, partner]] * s
+            }
         }
         else {
-            rro[[t, j]] ← rrx[[t, base + jj - 32]] * s + v * c
+            let i32 partner ← base + jj - 32
+
+            if partner ≥ 0 and partner ≺ N {
+                rro[[t, j]] ← rrx[[t, partner]] * s + v * c
+            }
         }
     }
 }
 
 # Cache row t of the keys and values: the cache is the lane domain, since a lane
 # stores only at its own coordinate.
-@ kernel
 @ public
-fn kv_write_rows<size T, size C>(tensor<f32, [T, 320]> kwk, tensor<f32, [T, 320]> kwv, mut tensor<f32, [C, 320]> kwkc, mut tensor<f32, [C, 320]> kwvc) → void {
-    for from kwkc at [c, j] thread lane let old {
-        if c ≺ T {
-            kwkc[[c, j]] ← kwk[[c, j]]
-            kwvc[[c, j]] ← kwv[[c, j]]
-        }
+kernel kv_write_rows<size T>(tensor<f32, [T, 320]> kwk, tensor<f32, [T, 320]> kwv, mut tensor<f32, [T, 320]> kwkc, mut tensor<f32, [T, 320]> kwvc) → void {
+    for from kwkc at [t, j] thread lane let old {
+        kwkc[[t, j]] ← kwk[[t, j]]
+        kwvc[[t, j]] ← kwv[[t, j]]
     }
 }
 
 # Scores of every (head, row): sc[h * T + t, c] = (q[t, h * 64 + :] . kc[c, (h / 3) * 64 + :]) / 8
 # for c <= t, and -3.0e38 past it, so the row softmax gives those columns 0. `rows` is
 # T as an i32: the lane index is split by it.
-@ kernel
 @ public
-fn scores_rows<size T, size HT, size C>(tensor<f32, [T, 960]> srq, tensor<f32, [C, 320]> srkc, mut tensor<f32, [HT, C]> srsc, i32 rows) → void {
+kernel scores_rows<size T, size HT, size C>(tensor<f32, [T, 960]> srq, tensor<f32, [C, 320]> srkc, mut tensor<f32, [HT, C]> srsc, i32 rows) → void {
     for from srsc at [r, c] thread lane let old {
         mut f32 score ← -3.0e38
 
@@ -157,13 +153,18 @@ fn scores_rows<size T, size HT, size C>(tensor<f32, [T, 960]> srq, tensor<f32, [
             let i32 h ← r / rows
             let i32 t ← r % rows
 
-            if c ≤ t {
+            if c ≤ t and t ≥ 0 and t ≺ T {
                 let i32 base ← h / 3 * 64
                 let i32 width ← 64
                 mut f32 acc ← 0.0
 
                 for exclusive width let d {
-                    acc ← acc + srq[[t, h * 64 + d]] * srkc[[c, base + d]]
+                    let i32 qi ← h * 64 + d
+                    let i32 ki ← base + d
+
+                    if qi ≥ 0 and qi ≺ 960 and ki ≥ 0 and ki ≺ 320 {
+                        acc ← acc + srq[[t, qi]] * srkc[[c, ki]]
+                    }
                 }
 
                 score ← acc * 0.125
@@ -174,26 +175,28 @@ fn scores_rows<size T, size HT, size C>(tensor<f32, [T, 960]> srq, tensor<f32, [
     }
 }
 
-@ kernel
 @ public
-fn row_softmax<size HT, size C>(tensor<f32, [HT, C]> rss, mut tensor<f32, [HT, C]> rso) → void {
+kernel row_softmax<size HT, size C>(tensor<f32, [HT, C]> rss, mut tensor<f32, [HT, C]> rso) → void {
     rso ⇇ rss.softmax()
 }
 
 # ctx[t, h * 64 + d] = sum over c <= t of p[h * T + t, c] * vc[c, (h / 3) * 64 + d].
-@ kernel
 @ public
-fn context_rows<size T, size HT, size C>(tensor<f32, [HT, C]> crp, tensor<f32, [C, 320]> crvc, mut tensor<f32, [T, 960]> crctx, i32 rows) → void {
+kernel context_rows<size T, size HT>(tensor<f32, [HT, T]> crp, tensor<f32, [T, 320]> crvc, mut tensor<f32, [T, 960]> crctx, i32 rows) → void {
     for from crctx at [t, j] thread lane let old {
-        if rows ≥ 1 and rows ≤ 1000000 and t ≺ C {
+        if rows ≥ 1 and rows ≤ 1000000 {
             let i32 h ← j / 64
             let i32 d ← j % 64
-            let i32 base ← h / 3 * 64
+            let i32 vd ← h / 3 * 64 + d
             let i32 r ← h * rows + t
             mut f32 acc ← 0.0
 
-            for exclusive t + 1 let c {
-                acc ← acc + crp[[r, c]] * crvc[[c, base + d]]
+            if r ≥ 0 and r ≺ HT and vd ≥ 0 and vd ≺ 320 {
+                for exclusive T let c {
+                    if c ≤ t {
+                        acc ← acc + crp[[r, c]] * crvc[[c, vd]]
+                    }
+                }
             }
 
             crctx[[t, j]] ← acc
@@ -201,17 +204,15 @@ fn context_rows<size T, size HT, size C>(tensor<f32, [HT, C]> crp, tensor<f32, [
     }
 }
 
-@ kernel
 @ public
-fn add_rows<size T, size D>(tensor<f32, [T, D]> ara, tensor<f32, [T, D]> arb, mut tensor<f32, [T, D]> aro) → void {
+kernel add_rows<size T, size D>(tensor<f32, [T, D]> ara, tensor<f32, [T, D]> arb, mut tensor<f32, [T, D]> aro) → void {
     for from ara at [t, j] thread lane let a {
         aro[[t, j]] ← a + arb[[t, j]]
     }
 }
 
-@ kernel
 @ public
-fn swiglu_rows<size T, size F>(tensor<f32, [T, F]> swg, tensor<f32, [T, F]> swu, mut tensor<f32, [T, F]> swo) → void {
+kernel swiglu_rows<size T, size F>(tensor<f32, [T, F]> swg, tensor<f32, [T, F]> swu, mut tensor<f32, [T, F]> swo) → void {
     for from swg at [t, j] thread lane let g {
         swo[[t, j]] ← g / (1.0 + (-g).exp()) * swu[[t, j]]
     }
@@ -476,56 +477,61 @@ main args args {
     mut tensor<f32, [size T, 960]> dn ← tf32[size T, 960] {}
     mut tensor<f32, [size T, 960]> hout ← tf32[size T, 960] {}
 
-    for exclusive n let step {
-        norm_rows(hin, anorm, mut xn, 0.00001)
+    do device {
+        for exclusive n let step {
+            norm_rows(hin, anorm, mut xn, 0.00001)
 
-        if form ≡ 0 {
-            product_t(xn, wq, mut q)
-            product_t(xn, wk, mut k)
-            product_t(xn, wv, mut v)
-        }
-        else {
-            product(xn, tq, mut q)
-            product(xn, tk, mut k)
-            product(xn, tv, mut v)
-        }
+            if form ≡ 0 {
+                product_t(xn, wq, mut q)
+                product_t(xn, wk, mut k)
+                product_t(xn, wv, mut v)
+            }
+            else {
+                product(xn, tq, mut q)
+                product(xn, tk, mut k)
+                product(xn, tv, mut v)
+            }
 
-        rope_rows(q, mut qr, 11.512925)
-        rope_rows(k, mut kr, 11.512925)
-        kv_write_rows(kr, v, mut kc, mut vc)
-        scores_rows(qr, kc, mut sc, rows)
-        row_softmax(sc, mut pr)
-        context_rows(pr, vc, mut ctx, rows)
+            rope_rows(q, mut qr, 11.512925)
+            rope_rows(k, mut kr, 11.512925)
+            kv_write_rows(kr, v, mut kc, mut vc)
+            scores_rows(qr, kc, mut sc, rows)
+            row_softmax(sc, mut pr)
+            context_rows(pr, vc, mut ctx, rows)
 
-        if form ≡ 0 {
-            product_t(ctx, wo, mut ao)
-        }
-        else {
-            product(ctx, to, mut ao)
-        }
+            if form ≡ 0 {
+                product_t(ctx, wo, mut ao)
+            }
+            else {
+                product(ctx, to, mut ao)
+            }
 
-        add_rows(hin, ao, mut h1)
-        norm_rows(h1, fnorm, mut xn, 0.00001)
+            add_rows(hin, ao, mut h1)
+            norm_rows(h1, fnorm, mut xn, 0.00001)
 
-        if form ≡ 0 {
-            product_t(xn, wg, mut gate)
-            product_t(xn, wu, mut up)
-        }
-        else {
-            product(xn, tg, mut gate)
-            product(xn, tu, mut up)
-        }
+            if form ≡ 0 {
+                product_t(xn, wg, mut gate)
+                product_t(xn, wu, mut up)
+            }
+            else {
+                product(xn, tg, mut gate)
+                product(xn, tu, mut up)
+            }
 
-        swiglu_rows(gate, up, mut act)
+            swiglu_rows(gate, up, mut act)
 
-        if form ≡ 0 {
-            product_t(act, wd, mut dn)
-        }
-        else {
-            product(act, td, mut dn)
-        }
+            if form ≡ 0 {
+                product_t(act, wd, mut dn)
+            }
+            else {
+                product(act, td, mut dn)
+            }
 
-        add_rows(h1, dn, mut hout)
+            add_rows(h1, dn, mut hout)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let RefCache cache ← ref_cache(prompt)

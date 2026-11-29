@@ -139,30 +139,43 @@ kernel fill_second<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → voi
 @ public
 kernel pack_rows<size R, size RH, size C>(tensor<f32, [R, C]> y, mut tensor<u32, [RH, C]> p) → void {
     for from p at [rp, c] thread lane let old {
-        let b32 lo ← bf16_bits(y[[rp * 2, c]])
-        let b32 hi ← bf16_bits(y[[rp * 2 + 1, c]])
-        p[[rp, c]] ← (lo ∨ hi ⇐ 16) ↦ u32
+        let i32 r0 ← rp * 2
+        let i32 r1 ← r0 + 1
+
+        if r0 ≥ 0 and r0 ≺ R and r1 ≥ 0 and r1 ≺ R {
+            let b32 lo ← bf16_bits(y[[r0, c]])
+            let b32 hi ← bf16_bits(y[[r1, c]])
+            p[[rp, c]] ← (lo ∨ hi ⇐ 16) ↦ u32
+        }
     }
 }
 
 @ public
 kernel unpack_rows<size R, size RH, size C>(tensor<u32, [RH, C]> p, mut tensor<f32, [R, C]> y) → void {
     for from y at [r, c] thread lane let old {
-        let b32 word ← p[[r / 2, c]] ↦ b32
-        y[[r, c]] ← bf16_value(r % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+        let i32 rh ← r / 2
+
+        if rh ≥ 0 and rh ≺ RH {
+            let b32 word ← p[[rh, c]] ↦ b32
+            y[[r, c]] ← bf16_value(r % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+        }
     }
 }
 
 @ public
 kernel adamw_step<size R, size RH, size C>(tensor<f32, [R, C]> p, tensor<u32, [RH, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
     for from pn at [r, c] thread lane let old {
-        let b32 word ← g[[r / 2, c]] ↦ b32
-        let f32 gi ← bf16_value(r % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
-        let f32 mi ← m[[r, c]] * b1 + gi * omb1
-        let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
-        mn[[r, c]] ← mi
-        vn[[r, c]] ← vi
-        pn[[r, c]] ← p[[r, c]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+        let i32 rh ← r / 2
+
+        if rh ≥ 0 and rh ≺ RH {
+            let b32 word ← g[[rh, c]] ↦ b32
+            let f32 gi ← bf16_value(r % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+            let f32 mi ← m[[r, c]] * b1 + gi * omb1
+            let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
+            mn[[r, c]] ← mi
+            vn[[r, c]] ← vi
+            pn[[r, c]] ← p[[r, c]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+        }
     }
 }
 
@@ -315,21 +328,26 @@ main args args {
     fill_first(mut m_down, 6)
     fill_second(mut v_down, 6)
 
-    for exclusive n let step {
-        adamw_step(p_q, g_q, m_q, v_q, mut pn_q, mut mn_q, mut vn_q, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        pack_rows(pn_q, mut ph_q)
-        adamw_step(p_k, g_k, m_k, v_k, mut pn_k, mut mn_k, mut vn_k, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        pack_rows(pn_k, mut ph_k)
-        adamw_step(p_v, g_v, m_v, v_v, mut pn_v, mut mn_v, mut vn_v, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        pack_rows(pn_v, mut ph_v)
-        adamw_step(p_o, g_o, m_o, v_o, mut pn_o, mut mn_o, mut vn_o, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        pack_rows(pn_o, mut ph_o)
-        adamw_step(p_gate, g_gate, m_gate, v_gate, mut pn_gate, mut mn_gate, mut vn_gate, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        pack_rows(pn_gate, mut ph_gate)
-        adamw_step(p_up, g_up, m_up, v_up, mut pn_up, mut mn_up, mut vn_up, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        pack_rows(pn_up, mut ph_up)
-        adamw_step(p_down, g_down, m_down, v_down, mut pn_down, mut mn_down, mut vn_down, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        pack_rows(pn_down, mut ph_down)
+    do device {
+        for exclusive n let step {
+            adamw_step(p_q, g_q, m_q, v_q, mut pn_q, mut mn_q, mut vn_q, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            pack_rows(pn_q, mut ph_q)
+            adamw_step(p_k, g_k, m_k, v_k, mut pn_k, mut mn_k, mut vn_k, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            pack_rows(pn_k, mut ph_k)
+            adamw_step(p_v, g_v, m_v, v_v, mut pn_v, mut mn_v, mut vn_v, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            pack_rows(pn_v, mut ph_v)
+            adamw_step(p_o, g_o, m_o, v_o, mut pn_o, mut mn_o, mut vn_o, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            pack_rows(pn_o, mut ph_o)
+            adamw_step(p_gate, g_gate, m_gate, v_gate, mut pn_gate, mut mn_gate, mut vn_gate, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            pack_rows(pn_gate, mut ph_gate)
+            adamw_step(p_up, g_up, m_up, v_up, mut pn_up, mut mn_up, mut vn_up, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            pack_rows(pn_up, mut ph_up)
+            adamw_step(p_down, g_down, m_down, v_down, mut pn_down, mut mn_down, mut vn_down, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            pack_rows(pn_down, mut ph_down)
+        }
+    }
+    catch err {
+        panic err
     }
 
     unpack_rows(ph_q, mut pf_q)

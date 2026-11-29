@@ -63,7 +63,12 @@ kernel scores_wide<size H, size C, size R, size KVD>(tensor<f32, [R]> awqkv, ten
             mut f32 acc ← 0.0
 
             for exclusive dh let k {
-                acc ← acc + awqkv[[h * dh + k]] * awkc[[c, base + k]]
+                let i32 qi ← h * dh + k
+                let i32 ki ← base + k
+
+                if qi ≥ 0 and qi ≺ R and ki ≥ 0 and ki ≺ KVD {
+                    acc ← acc + awqkv[[qi]] * awkc[[c, ki]]
+                }
             }
 
             awsc[[h, c]] ← acc * awscale
@@ -75,23 +80,33 @@ kernel scores_wide<size H, size C, size R, size KVD>(tensor<f32, [R]> awqkv, ten
 kernel softmax_part<size H, size C, size P>(tensor<f32, [H, P]> spdom, tensor<f32, [H, C]> spsc, mut tensor<f32, [H, P]> spmx, mut tensor<f32, [H, P]> spsm, i32 sppos) → void {
     for from spdom at [h, p] thread lane let e {
         if sppos ≥ 0 and sppos ≺ C {
+            let i32 end ← sppos + 1
             mut f32 m ← -3.0e38
-            mut i32 c ← p
-
-            while c ≤ sppos {
-                if spsc[[h, c]] ≻ m {
-                    m ← spsc[[h, c]]
-                }
-
-                c ← c + P
-            }
 
             mut f32 acc ← 0.0
-            c ← p
 
-            while c ≤ sppos {
-                acc ← acc + (spsc[[h, c]] - m).exp()
-                c ← c + P
+            if end ≻ p {
+                let i32 steps ← (end - p + P - 1) / P
+
+                for exclusive steps let step_idx {
+                    let i32 c ← p + step_idx * P
+
+                    if c ≥ 0 and c ≺ C {
+                        let f32 sc ← spsc[[h, c]]
+
+                        if sc ≻ m {
+                            m ← sc
+                        }
+                    }
+                }
+
+                for exclusive steps let step_idx {
+                    let i32 c ← p + step_idx * P
+
+                    if c ≥ 0 and c ≺ C {
+                        acc ← acc + (spsc[[h, c]] - m).exp()
+                    }
+                }
             }
 
             spmx[[h, p]] ← m
@@ -142,13 +157,22 @@ kernel context_part<size P, size QD, size H, size C, size KVD>(tensor<f32, [P, Q
         if cpgroup ≻ 0 and cpdh ≥ 1 and cpdh ≤ 960 and cppos ≥ 0 and cppos ≺ C {
             let i32 h ← j / cpdh
             let i32 d ← j % cpdh
-            let i32 base ← h / cpgroup * cpdh
+            let i32 vd ← h / cpgroup * cpdh + d
+            let i32 end ← cppos + 1
             mut f32 acc ← 0.0
-            mut i32 c ← p
 
-            while c ≤ cppos {
-                acc ← acc + cpp[[h, c]] * cpvc[[c, base + d]]
-                c ← c + P
+            if h ≥ 0 and h ≺ H and vd ≥ 0 and vd ≺ KVD {
+                if end ≻ p {
+                    let i32 steps ← (end - p + P - 1) / P
+
+                    for exclusive steps let step_idx {
+                        let i32 c ← p + step_idx * P
+
+                        if c ≥ 0 and c ≺ C {
+                            acc ← acc + cpp[[h, c]] * cpvc[[c, vd]]
+                        }
+                    }
+                }
             }
 
             cpo[[p, j]] ← acc
@@ -219,13 +243,18 @@ main args args {
     fill_keys(mut kc)
     fill_values(mut vc)
 
-    for exclusive n let step {
-        scores_wide(qkv, kc, mut sc, pos, 64, 3, 0.125)
-        softmax_part(sdom, sc, mut pm, mut ps, pos)
-        softmax_fin(hdom, pm, ps, mut mx, mut sm)
-        probabilities(sc, mx, sm, mut pr, pos)
-        context_part(cdom, pr, vc, mut cpart, pos, 64, 3)
-        context_fin(jdom, cpart, mut ctx)
+    do device {
+        for exclusive n let step {
+            scores_wide(qkv, kc, mut sc, pos, 64, 3, 0.125)
+            softmax_part(sdom, sc, mut pm, mut ps, pos)
+            softmax_fin(hdom, pm, ps, mut mx, mut sm)
+            probabilities(sc, mx, sm, mut pr, pos)
+            context_part(cdom, pr, vc, mut cpart, pos, 64, 3)
+            context_fin(jdom, cpart, mut ctx)
+        }
+    }
+    catch err {
+        panic err
     }
 
     mut int bad ← 0

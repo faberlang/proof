@@ -123,19 +123,28 @@ kernel gemm<size T, size K, size N>(tensor<f32, [T, K]> x, tensor<f32, [K, N]> w
 }
 
 @ public
-kernel pack_rows<size T, size TH, size N>(tensor<f32, [T, N]> y, mut tensor<u32, [TH, N]> p) → void {
+kernel pack_rows<size R, size RH, size N>(tensor<f32, [R, N]> y, mut tensor<u32, [RH, N]> p) → void {
     for from p at [tp, c] thread lane let old {
-        let b32 lo ← bf16_bits(y[[tp * 2, c]])
-        let b32 hi ← bf16_bits(y[[tp * 2 + 1, c]])
-        p[[tp, c]] ← (lo ∨ hi ⇐ 16) ↦ u32
+        let i32 r0 ← tp * 2
+        let i32 r1 ← r0 + 1
+
+        if r0 ≥ 0 and r0 ≺ R and r1 ≥ 0 and r1 ≺ R {
+            let b32 lo ← bf16_bits(y[[r0, c]])
+            let b32 hi ← bf16_bits(y[[r1, c]])
+            p[[tp, c]] ← (lo ∨ hi ⇐ 16) ↦ u32
+        }
     }
 }
 
 @ public
-kernel unpack_rows<size T, size TH, size N>(tensor<u32, [TH, N]> p, mut tensor<f32, [T, N]> y) → void {
+kernel unpack_rows<size R, size RH, size N>(tensor<u32, [RH, N]> p, mut tensor<f32, [R, N]> y) → void {
     for from y at [t, c] thread lane let old {
-        let b32 word ← p[[t / 2, c]] ↦ b32
-        y[[t, c]] ← bf16_value(t % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+        let i32 rh ← t / 2
+
+        if rh ≥ 0 and rh ≺ RH {
+            let b32 word ← p[[rh, c]] ↦ b32
+            y[[t, c]] ← bf16_value(t % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+        }
     }
 }
 
@@ -201,30 +210,35 @@ main args args {
     mut tensor<u32, [128, 2560]> up ← empty
     mut tensor<u32, [128, 960]> down ← empty
 
-    for exclusive n let step {
-        unpack_rows(x, mut xf)
-        unpack_rows(h, mut hf)
-        unpack_rows(wq, mut wqf)
-        gemm(xf, wqf, mut qf)
-        pack_rows(qf, mut q)
-        unpack_rows(wk, mut wkf)
-        gemm(xf, wkf, mut kf)
-        pack_rows(kf, mut k)
-        unpack_rows(wv, mut wvf)
-        gemm(xf, wvf, mut vf)
-        pack_rows(vf, mut v)
-        unpack_rows(wo, mut wof)
-        gemm(xf, wof, mut ov)
-        pack_rows(ov, mut o)
-        unpack_rows(wg, mut wgf)
-        gemm(xf, wgf, mut gatef)
-        pack_rows(gatef, mut gate)
-        unpack_rows(wu, mut wuf)
-        gemm(xf, wuf, mut upf)
-        pack_rows(upf, mut up)
-        unpack_rows(wd, mut wdf)
-        gemm(hf, wdf, mut downf)
-        pack_rows(downf, mut down)
+    do device {
+        for exclusive n let step {
+            unpack_rows(x, mut xf)
+            unpack_rows(h, mut hf)
+            unpack_rows(wq, mut wqf)
+            gemm(xf, wqf, mut qf)
+            pack_rows(qf, mut q)
+            unpack_rows(wk, mut wkf)
+            gemm(xf, wkf, mut kf)
+            pack_rows(kf, mut k)
+            unpack_rows(wv, mut wvf)
+            gemm(xf, wvf, mut vf)
+            pack_rows(vf, mut v)
+            unpack_rows(wo, mut wof)
+            gemm(xf, wof, mut ov)
+            pack_rows(ov, mut o)
+            unpack_rows(wg, mut wgf)
+            gemm(xf, wgf, mut gatef)
+            pack_rows(gatef, mut gate)
+            unpack_rows(wu, mut wuf)
+            gemm(xf, wuf, mut upf)
+            pack_rows(upf, mut up)
+            unpack_rows(wd, mut wdf)
+            gemm(hf, wdf, mut downf)
+            pack_rows(downf, mut down)
+        }
+    }
+    catch err {
+        panic err
     }
 
     unpack_rows(q, mut qf)

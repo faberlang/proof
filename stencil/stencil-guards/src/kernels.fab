@@ -50,34 +50,39 @@ kernel line_x<size H, size W>(tensor<vector<f32, size 4>, [H, W]> src, tensor<f3
     let tensor<u8, [H, W]> k_w1 ← kinds.shift([0, -1]).edge<clamp>()
     let tensor<u8, [H, W]> k_e1 ← kinds.shift([0, 1]).edge<clamp>()
     let tensor<u8, [H, W]> k_e2 ← kinds.shift([0, 2]).edge<clamp>()
-    mut vector<f32, size 4> m2 ← s_w2[[i, j]]
-    mut vector<f32, size 4> m1 ← s_w1[[i, j]]
-    mut vector<f32, size 4> p1 ← s_e1[[i, j]]
-    mut vector<f32, size 4> p2 ← s_e2[[i, j]]
 
-    if j ≺ 2 {
-        let vector<f32, size 4> inner ← j ≡ 0 ✓ s_e1[[i, j]] ✗ c
-        let f32 el_i ← j ≡ 0 ✓ z_e1[[i, j]] ✗ bed[[i, j]]
-        let u8 kd_i ← j ≡ 0 ✓ k_e1[[i, j]] ✗ kinds[[i, j]]
-        m2 ← ghost(m2, inner, z_w2[[i, j]], k_w2[[i, j]], el_i, kd_i, (2 - j) ↦ f32)
+    if i ≥ 0 and i ≺ H and j ≥ 0 and j ≺ W {
+        mut vector<f32, size 4> m2 ← s_w2[[i, j]]
+        mut vector<f32, size 4> m1 ← s_w1[[i, j]]
+        mut vector<f32, size 4> p1 ← s_e1[[i, j]]
+        mut vector<f32, size 4> p2 ← s_e2[[i, j]]
+
+        if j ≺ 2 {
+            let vector<f32, size 4> inner ← j ≡ 0 ✓ s_e1[[i, j]] ✗ c
+            let f32 el_i ← j ≡ 0 ✓ z_e1[[i, j]] ✗ bed[[i, j]]
+            let u8 kd_i ← j ≡ 0 ✓ k_e1[[i, j]] ✗ kinds[[i, j]]
+            m2 ← ghost(m2, inner, z_w2[[i, j]], k_w2[[i, j]], el_i, kd_i, (2 - j) ↦ f32)
+        }
+
+        if j ≡ 0 {
+            m1 ← ghost(m1, s_e1[[i, j]], z_w1[[i, j]], k_w1[[i, j]], z_e1[[i, j]], k_e1[[i, j]], 1.0)
+        }
+
+        if j ≡ W - 1 {
+            p1 ← ghost(p1, s_w1[[i, j]], z_e1[[i, j]], k_e1[[i, j]], z_w1[[i, j]], k_w1[[i, j]], 1.0)
+        }
+
+        if j ≥ W - 2 {
+            let vector<f32, size 4> inner ← j ≡ W - 1 ✓ s_w1[[i, j]] ✗ c
+            let f32 el_i ← j ≡ W - 1 ✓ z_w1[[i, j]] ✗ bed[[i, j]]
+            let u8 kd_i ← j ≡ W - 1 ✓ k_w1[[i, j]] ✗ kinds[[i, j]]
+            p2 ← ghost(p2, inner, z_e2[[i, j]], k_e2[[i, j]], el_i, kd_i, (j + 3 - W) ↦ f32)
+        }
+
+        return Line { m2 = m2, m1 = m1, p1 = p1, p2 = p2 }
     }
 
-    if j ≡ 0 {
-        m1 ← ghost(m1, s_e1[[i, j]], z_w1[[i, j]], k_w1[[i, j]], z_e1[[i, j]], k_e1[[i, j]], 1.0)
-    }
-
-    if j ≡ W - 1 {
-        p1 ← ghost(p1, s_w1[[i, j]], z_e1[[i, j]], k_e1[[i, j]], z_w1[[i, j]], k_w1[[i, j]], 1.0)
-    }
-
-    if j ≥ W - 2 {
-        let vector<f32, size 4> inner ← j ≡ W - 1 ✓ s_w1[[i, j]] ✗ c
-        let f32 el_i ← j ≡ W - 1 ✓ z_w1[[i, j]] ✗ bed[[i, j]]
-        let u8 kd_i ← j ≡ W - 1 ✓ k_w1[[i, j]] ✗ kinds[[i, j]]
-        p2 ← ghost(p2, inner, z_e2[[i, j]], k_e2[[i, j]], el_i, kd_i, (j + 3 - W) ↦ f32)
-    }
-
-    return Line { m2 = m2, m1 = m1, p1 = p1, p2 = p2 }
+    return Line { m2 = c, m1 = c, p1 = c, p2 = c }
 }
 
 kernel line_y<size H, size W>(tensor<vector<f32, size 4>, [H, W]> src, tensor<f32, [H, W]> bed, tensor<u8, [H, W]> kinds, vector<f32, size 4> c, i32 i, i32 j) → Line {
@@ -93,34 +98,39 @@ kernel line_y<size H, size W>(tensor<vector<f32, size 4>, [H, W]> src, tensor<f3
     let tensor<u8, [H, W]> k_n1 ← kinds.shift([-1, 0]).edge<clamp>()
     let tensor<u8, [H, W]> k_s1 ← kinds.shift([1, 0]).edge<clamp>()
     let tensor<u8, [H, W]> k_s2 ← kinds.shift([2, 0]).edge<clamp>()
-    mut vector<f32, size 4> m2 ← s_n2[[i, j]]
-    mut vector<f32, size 4> m1 ← s_n1[[i, j]]
-    mut vector<f32, size 4> p1 ← s_s1[[i, j]]
-    mut vector<f32, size 4> p2 ← s_s2[[i, j]]
 
-    if i ≺ 2 {
-        let vector<f32, size 4> inner ← i ≡ 0 ✓ s_s1[[i, j]] ✗ c
-        let f32 el_i ← i ≡ 0 ✓ z_s1[[i, j]] ✗ bed[[i, j]]
-        let u8 kd_i ← i ≡ 0 ✓ k_s1[[i, j]] ✗ kinds[[i, j]]
-        m2 ← ghost(m2, inner, z_n2[[i, j]], k_n2[[i, j]], el_i, kd_i, (2 - i) ↦ f32)
+    if i ≥ 0 and i ≺ H and j ≥ 0 and j ≺ W {
+        mut vector<f32, size 4> m2 ← s_n2[[i, j]]
+        mut vector<f32, size 4> m1 ← s_n1[[i, j]]
+        mut vector<f32, size 4> p1 ← s_s1[[i, j]]
+        mut vector<f32, size 4> p2 ← s_s2[[i, j]]
+
+        if i ≺ 2 {
+            let vector<f32, size 4> inner ← i ≡ 0 ✓ s_s1[[i, j]] ✗ c
+            let f32 el_i ← i ≡ 0 ✓ z_s1[[i, j]] ✗ bed[[i, j]]
+            let u8 kd_i ← i ≡ 0 ✓ k_s1[[i, j]] ✗ kinds[[i, j]]
+            m2 ← ghost(m2, inner, z_n2[[i, j]], k_n2[[i, j]], el_i, kd_i, (2 - i) ↦ f32)
+        }
+
+        if i ≡ 0 {
+            m1 ← ghost(m1, s_s1[[i, j]], z_n1[[i, j]], k_n1[[i, j]], z_s1[[i, j]], k_s1[[i, j]], 1.0)
+        }
+
+        if i ≡ H - 1 {
+            p1 ← ghost(p1, s_n1[[i, j]], z_s1[[i, j]], k_s1[[i, j]], z_n1[[i, j]], k_n1[[i, j]], 1.0)
+        }
+
+        if i ≥ H - 2 {
+            let vector<f32, size 4> inner ← i ≡ H - 1 ✓ s_n1[[i, j]] ✗ c
+            let f32 el_i ← i ≡ H - 1 ✓ z_n1[[i, j]] ✗ bed[[i, j]]
+            let u8 kd_i ← i ≡ H - 1 ✓ k_n1[[i, j]] ✗ kinds[[i, j]]
+            p2 ← ghost(p2, inner, z_s2[[i, j]], k_s2[[i, j]], el_i, kd_i, (i + 3 - H) ↦ f32)
+        }
+
+        return Line { m2 = m2, m1 = m1, p1 = p1, p2 = p2 }
     }
 
-    if i ≡ 0 {
-        m1 ← ghost(m1, s_s1[[i, j]], z_n1[[i, j]], k_n1[[i, j]], z_s1[[i, j]], k_s1[[i, j]], 1.0)
-    }
-
-    if i ≡ H - 1 {
-        p1 ← ghost(p1, s_n1[[i, j]], z_s1[[i, j]], k_s1[[i, j]], z_n1[[i, j]], k_n1[[i, j]], 1.0)
-    }
-
-    if i ≥ H - 2 {
-        let vector<f32, size 4> inner ← i ≡ H - 1 ✓ s_n1[[i, j]] ✗ c
-        let f32 el_i ← i ≡ H - 1 ✓ z_n1[[i, j]] ✗ bed[[i, j]]
-        let u8 kd_i ← i ≡ H - 1 ✓ k_n1[[i, j]] ✗ kinds[[i, j]]
-        p2 ← ghost(p2, inner, z_s2[[i, j]], k_s2[[i, j]], el_i, kd_i, (i + 3 - H) ↦ f32)
-    }
-
-    return Line { m2 = m2, m1 = m1, p1 = p1, p2 = p2 }
+    return Line { m2 = c, m1 = c, p1 = c, p2 = c }
 }
 
 @ public

@@ -15,9 +15,8 @@ import from "norma:time"
 # The state is a heat-equation field; dt falls as the maximum rises, so each
 # step depends on a device reduction of the step before. Clock: [0] dt, [1] max.
 
-@ kernel
 @ public
-fn fill<size H, size W>(tensor<f32, [H, W]> dom, mut tensor<f32, [H, W]> u) → void {
+kernel fill<size H, size W>(tensor<f32, [H, W]> dom, mut tensor<f32, [H, W]> u) → void {
     for from dom at [i, j] thread lane let z {
         let i32 ii ← i
         let i32 jj ← j
@@ -25,53 +24,42 @@ fn fill<size H, size W>(tensor<f32, [H, W]> dom, mut tensor<f32, [H, W]> u) → 
     }
 }
 
-@ kernel
-fn laplace<size H, size W>(tensor<f32, [H, W]> s, i32 x, i32 y, i32 xl, i32 xr, i32 yu, i32 yd) → f32 {
-    return s[[y, xl]] + s[[y, xr]] + s[[yu, x]] + s[[yd, x]] - 4.0 * s[[y, x]]
-}
-
-@ kernel
 @ public
-fn advance(tensor<f32, [4]> seed, mut tensor<f32, [4]> clock) → void {
+kernel advance(tensor<f32, [4]> seed, mut tensor<f32, [4]> clock) → void {
     clock[0] ← 0.2 - 0.1 * clock[1]
 }
 
-@ kernel
 @ public
-fn stage1<size H, size W>(tensor<f32, [H, W]> u, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> stage, i32 h, i32 w) → void {
+kernel stage1<size H, size W>(tensor<f32, [H, W]> u, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> stage, i32 h, i32 w) → void {
     let f32 dt ← clock[0]
+    let tensor<f32, [H, W]> left ← u.shift([0, 1]).edge<clamp>()
+    let tensor<f32, [H, W]> right ← u.shift([0, -1]).edge<clamp>()
+    let tensor<f32, [H, W]> up ← u.shift([1, 0]).edge<clamp>()
+    let tensor<f32, [H, W]> down ← u.shift([-1, 0]).edge<clamp>()
 
     for from u at [i, j] thread lane let c {
-        let i32 ii ← i
-        let i32 jj ← j
-        let i32 xl ← (jj - 1).maximum(0)
-        let i32 xr ← (jj + 1).minimum(w.maximum(1) - 1)
-        let i32 yu ← (ii - 1).maximum(0)
-        let i32 yd ← (ii + 1).minimum(h.maximum(1) - 1)
-        stage[[i, j]] ← c + dt * laplace(u, jj, ii, xl, xr, yu, yd)
+        let f32 lap ← left[[i, j]] + right[[i, j]] + up[[i, j]] + down[[i, j]] - 4.0 * c
+        stage[[i, j]] ← c + dt * lap
     }
 }
 
-@ kernel
 @ public
-fn stage2<size H, size W>(tensor<f32, [H, W]> stage, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> u, i32 h, i32 w) → void {
+kernel stage2<size H, size W>(tensor<f32, [H, W]> stage, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> u, i32 h, i32 w) → void {
     let f32 dt ← clock[0]
+    let tensor<f32, [H, W]> left ← stage.shift([0, 1]).edge<clamp>()
+    let tensor<f32, [H, W]> right ← stage.shift([0, -1]).edge<clamp>()
+    let tensor<f32, [H, W]> up ← stage.shift([1, 0]).edge<clamp>()
+    let tensor<f32, [H, W]> down ← stage.shift([-1, 0]).edge<clamp>()
 
     for from stage at [i, j] thread lane let s {
-        let i32 ii ← i
-        let i32 jj ← j
-        let i32 xl ← (jj - 1).maximum(0)
-        let i32 xr ← (jj + 1).minimum(w.maximum(1) - 1)
-        let i32 yu ← (ii - 1).maximum(0)
-        let i32 yd ← (ii + 1).minimum(h.maximum(1) - 1)
         let f32 u0 ← u[[i, j]]
-        u[[i, j]] ← 0.5 * (u0 + s + dt * laplace(stage, jj, ii, xl, xr, yu, yd))
+        let f32 lap ← left[[i, j]] + right[[i, j]] + up[[i, j]] + down[[i, j]] - 4.0 * s
+        u[[i, j]] ← 0.5 * (u0 + s + dt * lap)
     }
 }
 
-@ kernel
 @ public
-fn wave_speed<size H, size W>(tensor<f32, [H, W]> u, mut tensor<f32, [4]> clock) → void {
+kernel wave_speed<size H, size W>(tensor<f32, [H, W]> u, mut tensor<f32, [4]> clock) → void {
     clock[1] ← reduce via max from u at [i, j] thread lane let v {
         return v
     } coalesce 0.0
@@ -99,9 +87,11 @@ main args args {
     let tensor<f32, [4]> seed ← tf32[4] {}
     mut tensor<f32, [4]> clock ← tf32[4] {}
 
+    let int warmup ← args.warmup
+    let int reps ← args.reps
     let int first_start ← time.monotonic()
 
-    do all {
+    do device {
         fill(dom, mut u)
         wave_speed(u, mut clock)
 
@@ -119,8 +109,8 @@ main args args {
     mut f32 sentinel ← clock[0] + clock[1]
     print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
 
-    for exclusive args.warmup let q {
-        do all {
+    do device {
+        for exclusive warmup let q {
             fill(dom, mut u)
             wave_speed(u, mut clock)
 
@@ -131,9 +121,9 @@ main args args {
                 wave_speed(u, mut clock)
             }
         }
-        catch err {
-            print "gpu-perf: kernel failure during warmup"
-        }
+    }
+    catch err {
+        print "gpu-perf: kernel failure during warmup"
     }
 
     sentinel ← sentinel + clock[0] + clock[1]
@@ -141,8 +131,8 @@ main args args {
     for exclusive args.windows let q {
         let int start ← time.monotonic()
 
-        do all {
-            for exclusive args.reps let t {
+        do device {
+            for exclusive reps let t {
                 fill(dom, mut u)
                 wave_speed(u, mut clock)
 

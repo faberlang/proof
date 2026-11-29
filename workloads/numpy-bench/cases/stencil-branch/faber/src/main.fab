@@ -24,10 +24,13 @@ const int NN = 2048 * 2048
 
 @ public
 kernel step(tensor<f32, [2048, 2048]> a, mut tensor<f32, [2048, 2048]> b) → void {
+    let tensor<f32, [2048, 2048]> up ← a.shift([1, 0]).edge<wrap>()
+    let tensor<f32, [2048, 2048]> down ← a.shift([-1, 0]).edge<wrap>()
+    let tensor<f32, [2048, 2048]> left ← a.shift([0, 1]).edge<wrap>()
+    let tensor<f32, [2048, 2048]> right ← a.shift([0, -1]).edge<wrap>()
+
     for from a at [i, j] thread lane let c {
-        let i16 ii ← i ↦ i16 ⊥ 0
-        let i16 jj ← j ↦ i16 ⊥ 0
-        let f32 avg ← (a[[(ii + 2048 - 1) % 2048, jj]] + a[[(ii + 1) % 2048, jj]] + (a[[ii, (jj + 2048 - 1) % 2048]] + a[[ii, (jj + 1) % 2048]])) * 0.25
+        let f32 avg ← (up[[i, j]] + down[[i, j]] + (left[[i, j]] + right[[i, j]])) * 0.25
         b[[i, j]] ← avg ≻ 0.5 ✓ c + (avg - c) * 0.25 ✗ c * 0.9 + avg * 0.1
     }
 }
@@ -79,7 +82,7 @@ main {
     let int reps ← argv.get(1) coalesce "1" ↦ int ⊥ 1
     let int i0 ← time.monotonic()
     let list<b8> raw ← fs.read_bytes(dir + "/stencil-branch-a.f32")
-    let tensor<f32, [2048, 2048]> x ← raw ↦ tensor<f32, [2048, 2048]> via le
+    let tensor<f32, [2048, 2048]> x ↤ raw via le
     let int i1 ← time.monotonic()
     print "IO," + secs(i0, i1)
     mut tensor<f32, [2048, 2048]> a ← copy x
@@ -90,9 +93,14 @@ main {
         a ← copy x
         let int t0 ← time.monotonic()
 
-        for exclusive 50 let s {
-            step(a, mut b)
-            step(b, mut a)
+        do device {
+            for exclusive 50 let s {
+                step(a, mut b)
+                step(b, mut a)
+            }
+        }
+        catch err {
+            panic "stencil-branch device fault"
         }
 
         touch ← a[[0, 0]]
