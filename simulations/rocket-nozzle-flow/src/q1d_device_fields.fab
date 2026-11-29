@@ -26,25 +26,23 @@ kernel face_conserved_component<size N, size F>(tensor<f32, [N]> rho_left_face, 
 
         if side ≡ 0 and face ≡ 0 {
             from_boundary ← true
-            boundary_value ← inlet_component[[0]]
+            boundary_value ← inlet_component.get([0]) ⊥ 0.0
         }
         elif side ≡ 1 and face ≡ N {
             from_boundary ← true
-            boundary_value ← outlet_component[[N - 1]]
+            boundary_value ← outlet_component.get([N - 1]) ⊥ 0.0
         }
         else {
-            mut i32 cell ← face
-
             if side ≡ 0 {
-                cell ← face - 1
-                rho ← rho_right_face[[cell]]
-                velocity ← velocity_right_face[[cell]]
-                pressure ← pressure_right_face[[cell]]
+                let i32 cell ← face - 1
+                rho ← rho_right_face.get([cell]) ⊥ 0.0
+                velocity ← velocity_right_face.get([cell]) ⊥ 0.0
+                pressure ← pressure_right_face.get([cell]) ⊥ 0.0
             }
             else {
-                rho ← rho_left_face[[cell]]
-                velocity ← velocity_left_face[[cell]]
-                pressure ← pressure_left_face[[cell]]
+                rho ← rho_left_face.get([face]) ⊥ 0.0
+                velocity ← velocity_left_face.get([face]) ⊥ 0.0
+                pressure ← pressure_left_face.get([face]) ⊥ 0.0
             }
         }
 
@@ -67,41 +65,33 @@ kernel face_conserved_component<size N, size F>(tensor<f32, [N]> rho_left_face, 
 kernel assemble_face_states<size N, size F>(tensor<f32, [N]> rho_left_face, tensor<f32, [N]> velocity_left_face, tensor<f32, [N]> pressure_left_face, tensor<f32, [N]> rho_right_face, tensor<f32, [N]> velocity_right_face, tensor<f32, [N]> pressure_right_face, tensor<f32, [N]> inlet_density, tensor<f32, [N]> inlet_momentum, tensor<f32, [N]> inlet_energy, tensor<f32, [N]> outlet_density, tensor<f32, [N]> outlet_momentum, tensor<f32, [N]> outlet_energy, f32 gamma, mut tensor<f32, [F]> density_left, mut tensor<f32, [F]> momentum_left, mut tensor<f32, [F]> energy_left, mut tensor<f32, [F]> density_right, mut tensor<f32, [F]> momentum_right, mut tensor<f32, [F]> energy_right) → void {
     for from density_left at [face] thread lane let unused {
         if face ≡ 0 {
-            if 0 ≺ N {
-                density_left[[face]] ← inlet_density[[0]]
-                momentum_left[[face]] ← inlet_momentum[[0]]
-                energy_left[[face]] ← inlet_energy[[0]]
-            }
+            density_left[[face]] ← inlet_density.get([0]) ⊥ 0.0
+            momentum_left[[face]] ← inlet_momentum.get([0]) ⊥ 0.0
+            energy_left[[face]] ← inlet_energy.get([0]) ⊥ 0.0
         }
         else {
             let i32 cell_l ← face - 1
-
-            if cell_l ≥ 0 and cell_l ≺ N {
-                let f32 rho_l ← rho_right_face[[cell_l]]
-                let f32 vel_l ← velocity_right_face[[cell_l]]
-                let f32 pres_l ← pressure_right_face[[cell_l]]
-                density_left[[face]] ← rho_l
-                momentum_left[[face]] ← rho_l * vel_l
-                energy_left[[face]] ← pres_l / (gamma - 1.0) + 0.5 * rho_l * vel_l * vel_l
-            }
+            let f32 rho_l ← rho_right_face.get([cell_l]) ⊥ 0.0
+            let f32 vel_l ← velocity_right_face.get([cell_l]) ⊥ 0.0
+            let f32 pres_l ← pressure_right_face.get([cell_l]) ⊥ 0.0
+            density_left[[face]] ← rho_l
+            momentum_left[[face]] ← rho_l * vel_l
+            energy_left[[face]] ← pres_l / (gamma - 1.0) + 0.5 * rho_l * vel_l * vel_l
         }
 
         if face ≡ N {
-            if N - 1 ≥ 0 and N - 1 ≺ N {
-                density_right[[face]] ← outlet_density[[N - 1]]
-                momentum_right[[face]] ← outlet_momentum[[N - 1]]
-                energy_right[[face]] ← outlet_energy[[N - 1]]
-            }
+            let i32 last ← N - 1
+            density_right[[face]] ← outlet_density.get([last]) ⊥ 0.0
+            momentum_right[[face]] ← outlet_momentum.get([last]) ⊥ 0.0
+            energy_right[[face]] ← outlet_energy.get([last]) ⊥ 0.0
         }
         else {
-            if face ≥ 0 and face ≺ N {
-                let f32 rho_r ← rho_left_face[[face]]
-                let f32 vel_r ← velocity_left_face[[face]]
-                let f32 pres_r ← pressure_left_face[[face]]
-                density_right[[face]] ← rho_r
-                momentum_right[[face]] ← rho_r * vel_r
-                energy_right[[face]] ← pres_r / (gamma - 1.0) + 0.5 * rho_r * vel_r * vel_r
-            }
+            let f32 rho_r ← rho_left_face.get([face]) ⊥ 0.0
+            let f32 vel_r ← velocity_left_face.get([face]) ⊥ 0.0
+            let f32 pres_r ← pressure_left_face.get([face]) ⊥ 0.0
+            density_right[[face]] ← rho_r
+            momentum_right[[face]] ← rho_r * vel_r
+            energy_right[[face]] ← pres_r / (gamma - 1.0) + 0.5 * rho_r * vel_r * vel_r
         }
     }
 }
@@ -109,13 +99,8 @@ kernel assemble_face_states<size N, size F>(tensor<f32, [N]> rho_left_face, tens
 @ public
 kernel cell_face_coordinates<size N, size F>(tensor<f32, [F]> face_x, tensor<f32, [N]> center_x, mut tensor<f32, [N]> left_face_x, mut tensor<f32, [N]> right_face_x) → void {
     for from center_x at [cell] thread lane let center {
-        let i32 c0 ← cell
-        let i32 c1 ← cell + 1
-
-        if c0 ≥ 0 and c0 ≺ F and c1 ≥ 0 and c1 ≺ F {
-            left_face_x[[cell]] ← face_x[[c0]]
-            right_face_x[[cell]] ← face_x[[c1]]
-        }
+        left_face_x[[cell]] ← face_x.get([cell]) ⊥ 0.0
+        right_face_x[[cell]] ← face_x.get([cell + 1]) ⊥ 0.0
     }
 }
 
@@ -125,10 +110,10 @@ kernel cell_face_coordinates<size N, size F>(tensor<f32, [F]> face_x, tensor<f32
 kernel boundary_validity_summary<size N>(tensor<i32, [N]> inlet_validity, tensor<i32, [N]> outlet_validity, mut tensor<i32, [2]> summary) → void {
     for from summary at [side] thread lane let unused {
         if side ≡ 0 {
-            summary[[side]] ← inlet_validity[[0]]
+            summary[[side]] ← inlet_validity.get([0]) ⊥ 0
         }
         else {
-            summary[[side]] ← outlet_validity[[N - 1]]
+            summary[[side]] ← outlet_validity.get([N - 1]) ⊥ 0
         }
     }
 }
