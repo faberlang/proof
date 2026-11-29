@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[4]
+ROOT = Path(__file__).resolve().parents[3]
 HERE = Path(__file__).resolve().parent
 EXPECTED = '1\n1\n7\n1.75\ntrue\n3\n255\ntrue\nConstraint\n19\n'
 

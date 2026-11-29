@@ -130,7 +130,7 @@ kernel momentum_source_partials<size N, size F>(tensor<f32, [N]> cell_pressure, 
         for exclusive 32 let lane {
             let wrapping<u32> lane_index ← lane ↦ wrapping<u32>
             let wrapping<u32> wrapped_cell ← block_index * 32 + lane_index
-            let int cell ← wrapped_cell ↦ int ⊥ 0
+            let i32 cell ← wrapped_cell ↦ i32 ⊥ 0
             let f32 pressure ← cell_pressure.get([cell]) ⊥ 0.0
             let f32 area_left ← face_area.get([cell]) ⊥ 0.0
             let f32 area_right ← face_area.get([cell + 1]) ⊥ 0.0
@@ -270,7 +270,7 @@ kernel residual_partial_component<size N>(tensor<f32, [N]> cell_volume, tensor<f
         for exclusive 32 let lane {
             let wrapping<u32> lane_index ← lane ↦ wrapping<u32>
             let wrapping<u32> wrapped_cell ← block_index * 32 + lane_index
-            let int cell ← wrapped_cell ↦ int ⊥ 0
+            let i32 cell ← wrapped_cell ↦ i32 ⊥ 0
             let f32 volume ← cell_volume.get([cell]) ⊥ 0.0
             let f32 value ← component_rhs.get([cell]) ⊥ 0.0
             total ← total + volume * value.abs()
@@ -395,23 +395,24 @@ fn sample_device_state<size N, size F>(f64 time, tensor<f32, [N]> density, tenso
     return DeviceDiagnostic { valid = true, issue = "", residual = measured.normalized, mass_flow = measured_mass_flow, thrust = measured_thrust }
 }
 
+fn store_diagnostic_state(DeviceDiagnostic sample, q1d_report.ResidualRatio ratio, mut CaseBatchResult result) → void {
+    result.residual_final ← sample.residual
+    result.terminal_residual ← sample.residual
+    result.terminal_mass_flow ← sample.mass_flow
+    result.terminal_thrust ← sample.thrust
+    result.residual_ratio ← ratio.value
+    result.residual_ratio_status ← copy ratio.status
+}
+
 fn store_steady_assessment(q1d_report.SteadyAssessment assessment, mut CaseBatchResult result) → void {
-    let bool assessed ← assessment.assessed
-    let bool passed ← assessment.passed
-    let f64 residual_ratio ← assessment.residual_ratio
-    let string ratio_status ← assessment.ratio_status
-    let f64 mass_change ← assessment.mass_flow_relative_change
-    let f64 thrust_change ← assessment.thrust_relative_change
-    let f64 window_start ← assessment.window_start_over_t0
-    let f64 window_end ← assessment.window_end_over_t0
-    result.steady_assessed ← assessed
-    result.steady_passed ← passed
-    result.residual_ratio ← residual_ratio
-    result.residual_ratio_status ← ratio_status
-    result.mass_flow_relative_change ← mass_change
-    result.thrust_relative_change ← thrust_change
-    result.steady_window_start ← window_start
-    result.steady_window_end ← window_end
+    result.steady_assessed ← assessment.assessed
+    result.steady_passed ← assessment.passed
+    result.residual_ratio ← assessment.residual_ratio
+    result.mass_flow_relative_change ← assessment.mass_flow_relative_change
+    result.thrust_relative_change ← assessment.thrust_relative_change
+    result.steady_window_start ← assessment.window_start_over_t0
+    result.steady_window_end ← assessment.window_end_over_t0
+    result.residual_ratio_status ← copy assessment.ratio_status
 }
 
 @ public
@@ -1016,13 +1017,8 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
                         residual_initial ← measured.residual
                     }
 
-                    result.residual_final ← measured.residual
-                    result.terminal_residual ← measured.residual
-                    result.terminal_mass_flow ← measured.mass_flow
-                    result.terminal_thrust ← measured.thrust
                     let q1d_report.ResidualRatio ratio ← q1d_report.ratio_of_residuals(residual_initial, measured.residual)
-                    result.residual_ratio ← ratio.value
-                    result.residual_ratio_status ← ratio.status
+                    store_diagnostic_state(measured, ratio, mut result)
 
                     if periodic_diagnostic_due {
                         let f64 advanced_diagnostic_time ← next_diagnostic_time + options.diagnostic_interval
@@ -1326,13 +1322,8 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
         let DeviceDiagnostic endpoint ← sample_device_state(time, density, momentum_x, total_energy, face_area, gamma, back_pressure, cell_volume, current_density_rhs, current_momentum_rhs, current_energy_rhs, options.total_volume, options.flow_through_time, mut mass_partials, mut momentum_partials, mut energy_partials, mut residual_sums, mut outlet_values, mut endpoint_times, mut endpoint_residuals, mut endpoint_mass_flow, mut endpoint_thrust)
 
         if endpoint.valid {
-            result.residual_final ← endpoint.residual
-            result.terminal_residual ← endpoint.residual
-            result.terminal_mass_flow ← endpoint.mass_flow
-            result.terminal_thrust ← endpoint.thrust
             let q1d_report.ResidualRatio endpoint_ratio ← q1d_report.ratio_of_residuals(residual_initial, endpoint.residual)
-            result.residual_ratio ← endpoint_ratio.value
-            result.residual_ratio_status ← endpoint_ratio.status
+            store_diagnostic_state(endpoint, endpoint_ratio, mut result)
             let bool diagnostic_due ← time ≥ next_diagnostic_time
             let bool physical_terminal ← failed or time ≥ options.horizon or clipped_horizon_pending or accepted_steps ≥ options.max_steps
             let bool endpoint_already_recorded ← diagnostic_times.length() ≻ 0 and diagnostic_times[diagnostic_times.length() - 1] ≡ time
