@@ -13,38 +13,39 @@ import from "norma:time"
 # Partitions share one allocation owner and one queue, so no speedup is
 # expected: the gate is no change from P=1.
 
-@ kernel
 @ public
-fn fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> src) → void {
+kernel fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> src) → void {
     for from dom at [i] thread lane let z {
         let i32 ii ← i
         src[[i]] ← (ii * 3 + 1) % 17 ↦ f32
     }
 }
 
-@ kernel
 @ public
-fn copy<size N>(tensor<f32, [N]> src, mut tensor<f32, [N]> dst) → void {
+kernel copy<size N>(tensor<f32, [N]> src, mut tensor<f32, [N]> dst) → void {
     for from src at [i] thread lane let value {
         dst[[i]] ← value
     }
 }
 
-@ kernel
 @ public
-fn stencil<size N>(tensor<f32, [N]> src, mut tensor<f32, [N]> dst) → void {
+kernel stencil<size N>(tensor<f32, [N]> src, mut tensor<f32, [N]> dst) → void {
+    let tensor<f32, [N]> left ← src.shift([-1]).edge<clamp>()
+    let tensor<f32, [N]> right ← src.shift([1]).edge<clamp>()
+
     for from src at [i] thread lane let center {
-        let tensor<f32, [N]> left ← src.shift([-1]).edge<clamp>()
-        let tensor<f32, [N]> right ← src.shift([1]).edge<clamp>()
         dst[[i]] ← left[[i]] + center + right[[i]]
     }
 }
 
-@ kernel
 @ public
-fn probe<size N>(tensor<f32, [N]> a, tensor<f32, [N]> b, mut tensor<f32, [2]> r) → void {
-    r[0] ← a[[0]]
-    r[1] ← b[[0]]
+kernel probe<size N>(tensor<f32, [N]> a, tensor<f32, [N]> b, mut tensor<f32, [2]> r) → void {
+    let i32 z ← 0
+
+    if z ≥ 0 and z ≺ N {
+        r[0] ← a[[z]]
+        r[1] ← b[[z]]
+    }
 }
 
 @ cli { name = "gpu-perf-placement" }
@@ -70,8 +71,11 @@ main args args {
     mut f32 sentinel ← r[0] + r[1]
     print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
 
-    do all {
-        for exclusive args.warmup let q {
+    let int warmup ← args.warmup
+    let int reps ← args.reps
+
+    do device {
+        for exclusive warmup let q {
             copy(src, mut dup)
             stencil(dup, mut dst)
         }
@@ -87,8 +91,8 @@ main args args {
     for exclusive args.windows let q {
         let int start ← time.monotonic()
 
-        do all {
-            for exclusive args.reps let t {
+        do device {
+            for exclusive reps let t {
                 copy(src, mut dup)
                 stencil(dup, mut dst)
             }

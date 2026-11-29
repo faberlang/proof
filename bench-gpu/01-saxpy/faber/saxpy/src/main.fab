@@ -6,34 +6,34 @@ import from "norma:fs"
 
 import from "norma:time"
 
-@ kernel
 @ public
-fn fill_x<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
+kernel fill_x<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
     for from dom at [i] thread lane let v {
         x[[i]] ← (i % 7 ↦ f32) * 0.25
     }
 }
 
-@ kernel
 @ public
-fn fill_y<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> y) → void {
+kernel fill_y<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> y) → void {
     for from dom at [i] thread lane let v {
         y[[i]] ← (i % 5 ↦ f32) * 0.5
     }
 }
 
-@ kernel
 @ public
-fn saxpy<size N>(tensor<f32, [N]> x, tensor<f32, [N]> y, mut tensor<f32, [N]> o) → void {
+kernel saxpy<size N>(tensor<f32, [N]> x, tensor<f32, [N]> y, mut tensor<f32, [N]> o) → void {
     for from x at [i] thread lane let v {
         o[[i]] ← 2.0 * v + y[[i]]
     }
 }
 
-@ kernel
 @ public
-fn probe<size N>(tensor<f32, [N]> o, mut tensor<f32, [1]> r) → void {
-    r[0] ← o[0]
+kernel probe<size N>(tensor<f32, [N]> o, mut tensor<f32, [1]> r) → void {
+    let i32 z ← 0
+
+    if z ≥ 0 and z ≺ N {
+        r[0] ← o[z]
+    }
 }
 
 @ cli { name = "gpu-perf-saxpy" }
@@ -59,8 +59,11 @@ main args args {
     mut f32 sentinel ← r[0]
     print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
 
-    do all {
-        for exclusive args.warmup let w {
+    let int warmup ← args.warmup
+    let int reps ← args.reps
+
+    do device {
+        for exclusive warmup let w {
             saxpy(x, y, mut o)
         }
 
@@ -75,8 +78,8 @@ main args args {
     for exclusive args.windows let w {
         let int start ← time.monotonic()
 
-        do all {
-            for exclusive args.reps let k {
+        do device {
+            for exclusive reps let k {
                 saxpy(x, y, mut o)
             }
 

@@ -4,9 +4,8 @@ locale = "en"
 +++ faber
 import from "norma:time"
 
-@ kernel
 @ public
-fn initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
+kernel initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
     for from field at [r, c] thread lane let current {
         if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
             field[[r, c]] ← 0
@@ -17,15 +16,19 @@ fn initialize<size R, size C>(mut tensor<i32, [R, C]> field) → void {
     }
 }
 
-@ kernel
 @ public
-fn advance<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i32, [R, C]> destination) → void {
+kernel advance<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i32, [R, C]> destination) → void {
+    let tensor<i32, [R, C]> north ← source.shift([1, 0]).edge<clamp>()
+    let tensor<i32, [R, C]> south ← source.shift([-1, 0]).edge<clamp>()
+    let tensor<i32, [R, C]> west ← source.shift([0, 1]).edge<clamp>()
+    let tensor<i32, [R, C]> east ← source.shift([0, -1]).edge<clamp>()
+
     for from source at [r, c] thread lane let center {
         if r ≡ 0 or c ≡ 0 or r ≡ R - 1 or c ≡ C - 1 {
             destination[[r, c]] ← 0
         }
         else {
-            destination[[r, c]] ← (source[[r - 1, c]] + source[[r + 1, c]] + source[[r, c - 1]] + source[[r, c + 1]]) / 4
+            destination[[r, c]] ← (north[[r, c]] + south[[r, c]] + west[[r, c]] + east[[r, c]]) / 4
         }
     }
 }

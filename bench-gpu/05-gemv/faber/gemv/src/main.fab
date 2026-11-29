@@ -9,9 +9,8 @@ import from "norma:time"
 # Operand fills, on the device. W(i, j) is a multiple of 1/4 and x(j) a
 # multiple of 1/8 of small magnitude, so every product and every partial sum
 # is an exact f32 and the result does not depend on the summation order.
-@ kernel
 @ public
-fn fill_w<size M, size K>(tensor<f32, [M, K]> dom, mut tensor<f32, [M, K]> w) → void {
+kernel fill_w<size M, size K>(tensor<f32, [M, K]> dom, mut tensor<f32, [M, K]> w) → void {
     for from dom at [i, j] thread lane let z {
         let i32 ii ← i
         let i32 jj ← j
@@ -19,25 +18,26 @@ fn fill_w<size M, size K>(tensor<f32, [M, K]> dom, mut tensor<f32, [M, K]> w) �
     }
 }
 
-@ kernel
 @ public
-fn fill_x<size K>(tensor<f32, [K]> dom, mut tensor<f32, [K]> x) → void {
+kernel fill_x<size K>(tensor<f32, [K]> dom, mut tensor<f32, [K]> x) → void {
     for from dom at [j] thread lane let z {
         let i32 jj ← j
         x[[j]] ← ((jj * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
     }
 }
 
-@ kernel
 @ public
-fn gemv<size M, size K>(tensor<f32, [M, K]> w, tensor<f32, [K]> x, mut tensor<f32, [M]> y) → void {
+kernel gemv<size M, size K>(tensor<f32, [M, K]> w, tensor<f32, [K]> x, mut tensor<f32, [M]> y) → void {
     y ⇇ w ⋅ x
 }
 
-@ kernel
 @ public
-fn probe<size M>(tensor<f32, [M]> y, mut tensor<f32, [1]> r) → void {
-    r[0] ← y[[0]]
+kernel probe<size M>(tensor<f32, [M]> y, mut tensor<f32, [1]> r) → void {
+    let i32 z ← 0
+
+    if z ≥ 0 and z ≺ M {
+        r[0] ← y[[z]]
+    }
 }
 
 @ cli { name = "gpu-perf-gemv" }
@@ -67,8 +67,11 @@ main args args {
     mut f32 sentinel ← r[0]
     print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
 
-    do all {
-        for exclusive args.warmup let q {
+    let int warmup ← args.warmup
+    let int reps ← args.reps
+
+    do device {
+        for exclusive warmup let q {
             gemv(w, x, mut y)
         }
 
@@ -83,8 +86,8 @@ main args args {
     for exclusive args.windows let q {
         let int start ← time.monotonic()
 
-        do all {
-            for exclusive args.reps let t {
+        do device {
+            for exclusive reps let t {
                 gemv(w, x, mut y)
             }
 

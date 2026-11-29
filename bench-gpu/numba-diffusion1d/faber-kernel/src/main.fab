@@ -21,9 +21,8 @@ import from "norma:time"
 # device MIR, so any timing from it is reported separately from generated
 # Rust AOT rows and never pooled with them (A2 boundary, the heat2d
 # precedent). The reference device is the correctness oracle.
-@ kernel
 @ public
-fn initialize<size n>(mut tensor<i32, [n]> field) → void {
+kernel initialize<size n>(mut tensor<i32, [n]> field) → void {
     for from field at [i] thread lane let current {
         if i ≡ 0 or i ≡ n - 1 {
             field[[i]] ← 0
@@ -34,9 +33,8 @@ fn initialize<size n>(mut tensor<i32, [n]> field) → void {
     }
 }
 
-@ kernel
 @ public
-fn advance<size n>(tensor<i32, [n]> source, mut tensor<i32, [n]> destination) → void {
+kernel advance<size n>(tensor<i32, [n]> source, mut tensor<i32, [n]> destination) → void {
     let tensor<i32, [n]> west ← source.shift([-1]).edge<clamp>()
     let tensor<i32, [n]> east ← source.shift([1]).edge<clamp>()
 
@@ -50,9 +48,8 @@ fn advance<size n>(tensor<i32, [n]> source, mut tensor<i32, [n]> destination) �
     }
 }
 
-@ kernel
 @ public
-fn total<size n>(tensor<i32, [n]> source, mut tensor<i64, [1]> result) → void {
+kernel total<size n>(tensor<i32, [n]> source, mut tensor<i64, [1]> result) → void {
     result[[0]] ← reduce via sum from source at [i] thread lane let value {
         return value ↦ i64
     }
@@ -63,17 +60,34 @@ fn solve(int cells, int steps, mut list<i64> output) → void {
     mut tensor<i32, [size length]> a ← ti32[size length] {}
     mut tensor<i32, [size length]> b ← ti32[size length] {}
     mut tensor<i64, [1]> result ← ti64[1] {}
-    initialize(mut a)
+
+    do device {
+        initialize(mut a)
+    }
+    catch err {
+        panic "diffusion1d initialize fault"
+    }
+
     mut int step ← 0
 
     while step ≺ steps {
         if step % 2 ≡ 0 {
-            advance(a, mut b)
-            total(b, mut result)
+            do device {
+                advance(a, mut b)
+                total(b, mut result)
+            }
+            catch err {
+                panic "diffusion1d step fault"
+            }
         }
         else {
-            advance(b, mut a)
-            total(a, mut result)
+            do device {
+                advance(b, mut a)
+                total(a, mut result)
+            }
+            catch err {
+                panic "diffusion1d step fault"
+            }
         }
 
         output.append(result[[0]])

@@ -9,9 +9,8 @@ import from "norma:time"
 # Operand fills, on the device. A(i, j) is a multiple of 1/4 and B(i, j) a
 # multiple of 1/8 of small magnitude, so every product and every partial sum is
 # an exact f32 and the result does not depend on the summation order.
-@ kernel
 @ public
-fn fill_a<size M, size K>(tensor<f32, [M, K]> dom, mut tensor<f32, [M, K]> a) → void {
+kernel fill_a<size M, size K>(tensor<f32, [M, K]> dom, mut tensor<f32, [M, K]> a) → void {
     for from dom at [i, j] thread lane let z {
         let i32 ii ← i
         let i32 jj ← j
@@ -19,9 +18,8 @@ fn fill_a<size M, size K>(tensor<f32, [M, K]> dom, mut tensor<f32, [M, K]> a) �
     }
 }
 
-@ kernel
 @ public
-fn fill_b<size K, size N>(tensor<f32, [K, N]> dom, mut tensor<f32, [K, N]> b) → void {
+kernel fill_b<size K, size N>(tensor<f32, [K, N]> dom, mut tensor<f32, [K, N]> b) → void {
     for from dom at [i, j] thread lane let z {
         let i32 ii ← i
         let i32 jj ← j
@@ -29,16 +27,19 @@ fn fill_b<size K, size N>(tensor<f32, [K, N]> dom, mut tensor<f32, [K, N]> b) �
     }
 }
 
-@ kernel
 @ public
-fn mm<size M, size K, size N>(tensor<f32, [M, K]> a, tensor<f32, [K, N]> b, mut tensor<f32, [M, N]> o) → void {
+kernel mm<size M, size K, size N>(tensor<f32, [M, K]> a, tensor<f32, [K, N]> b, mut tensor<f32, [M, N]> o) → void {
     o ⇇ a ⋅ b
 }
 
-@ kernel
 @ public
-fn probe<size M, size N>(tensor<f32, [M, N]> o, mut tensor<f32, [1]> r) → void {
-    r[0] ← o[[0, 0]]
+kernel probe<size M, size N>(tensor<f32, [M, N]> o, mut tensor<f32, [1]> r) → void {
+    let i32 z0 ← 0
+    let i32 z1 ← 0
+
+    if z0 ≥ 0 and z0 ≺ M and z1 ≥ 0 and z1 ≺ N {
+        r[0] ← o[[z0, z1]]
+    }
 }
 
 @ cli { name = "gpu-perf-gemm" }
@@ -71,8 +72,11 @@ main args args {
     mut f32 sentinel ← r[0]
     print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
 
-    do all {
-        for exclusive args.warmup let w {
+    let int warmup ← args.warmup
+    let int reps ← args.reps
+
+    do device {
+        for exclusive warmup let w {
             mm(a, b, mut o)
         }
 
@@ -87,8 +91,8 @@ main args args {
     for exclusive args.windows let w {
         let int start ← time.monotonic()
 
-        do all {
-            for exclusive args.reps let q {
+        do device {
+            for exclusive reps let q {
                 mm(a, b, mut o)
             }
 
