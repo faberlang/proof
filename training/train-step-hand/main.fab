@@ -296,10 +296,18 @@ kernel rope_fwd<size C>(tensor<f32, [16, C]> x, tensor<f32, [16, 8]> cs, tensor<
         let i32 p ← j % 8
 
         if j ≺ 8 {
-            y[[t, c]] ← x[[t, c]] * cs[[t, p]] - x[[t, c + 8]] * sn[[t, p]]
+            let i32 partner ← c + 8
+
+            if partner ≥ 0 and partner ≺ C {
+                y[[t, c]] ← x[[t, c]] * cs[[t, p]] - x[[t, partner]] * sn[[t, p]]
+            }
         }
         else {
-            y[[t, c]] ← x[[t, c]] * cs[[t, p]] + x[[t, c - 8]] * sn[[t, p]]
+            let i32 partner ← c - 8
+
+            if partner ≥ 0 and partner ≺ C {
+                y[[t, c]] ← x[[t, c]] * cs[[t, p]] + x[[t, partner]] * sn[[t, p]]
+            }
         }
     }
 }
@@ -311,10 +319,18 @@ kernel rope_bwd<size C>(tensor<f32, [16, C]> d, tensor<f32, [16, 8]> cs, tensor<
         let i32 p ← j % 8
 
         if j ≺ 8 {
-            dx[[t, c]] ← d[[t, c]] * cs[[t, p]] + d[[t, c + 8]] * sn[[t, p]]
+            let i32 partner ← c + 8
+
+            if partner ≥ 0 and partner ≺ C {
+                dx[[t, c]] ← d[[t, c]] * cs[[t, p]] + d[[t, partner]] * sn[[t, p]]
+            }
         }
         else {
-            dx[[t, c]] ← d[[t, c]] * cs[[t, p]] - d[[t, c - 8]] * sn[[t, p]]
+            let i32 partner ← c - 8
+
+            if partner ≥ 0 and partner ≺ C {
+                dx[[t, c]] ← d[[t, c]] * cs[[t, p]] - d[[t, partner]] * sn[[t, p]]
+            }
         }
     }
 }
@@ -380,9 +396,11 @@ kernel attn_context(tensor<f32, [3, 16, 16]> p, tensor<f32, [16, 16]> v, mut ten
         let i32 d ← ci % 16
         mut f32 acc ← 0.0
 
-        for exclusive 16 let j {
-            if j ≤ i {
-                acc ← acc + p[[h, i, j]] * v[[j, d]]
+        if h ≥ 0 and h ≺ 3 {
+            for exclusive 16 let j {
+                if j ≤ i {
+                    acc ← acc + p[[h, i, j]] * v[[j, d]]
+                }
             }
         }
 
@@ -432,9 +450,11 @@ kernel attn_bwd_dq(tensor<f32, [3, 16, 16]> ds, tensor<f32, [16, 16]> kr, mut te
         let i32 d ← ci % 16
         mut f32 acc ← 0.0
 
-        for exclusive 16 let j {
-            if j ≤ i {
-                acc ← acc + ds[[h, i, j]] * kr[[j, d]]
+        if h ≥ 0 and h ≺ 3 {
+            for exclusive 16 let j {
+                if j ≤ i {
+                    acc ← acc + ds[[h, i, j]] * kr[[j, d]]
+                }
             }
         }
 
@@ -505,7 +525,11 @@ kernel ce_row_stats(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32
 
         let f32 lv ← m + total.ln()
         lse[[t]] ← lv
-        row_loss[[t]] ← msk[[t]] * (lv - lg[[t, tgt[[t]]]])
+        let i32 tok ← tgt[[t]]
+
+        if tok ≥ 0 and tok ≺ 128 {
+            row_loss[[t]] ← msk[[t]] * (lv - lg[[t, tok]])
+        }
     }
 }
 
@@ -1321,82 +1345,87 @@ main args args {
     mut tensor<f32, [48]> mn_gf ← empty
     mut tensor<f32, [48]> vn_gf ← empty
 
-    for exclusive n let step {
-        embed_fwd(emb, inp, mut x0)
-        run_layer_fwd(x0, cs, sn, l0_g1, l0_wq, l0_wk, l0_wv, l0_wo, l0_g2, l0_wg, l0_wu, l0_wd, mut l0_rinv1, mut l0_xn1, mut l0_q, mut l0_k, mut l0_v, mut l0_qr, mut l0_kr, mut l0_probs, mut l0_o, mut l0_op, mut l0_h1, mut l0_rinv2, mut l0_xn2, mut l0_gate, mut l0_up, mut l0_act, mut l0_down, mut h1)
-        run_layer_fwd(h1, cs, sn, l1_g1, l1_wq, l1_wk, l1_wv, l1_wo, l1_g2, l1_wg, l1_wu, l1_wd, mut l1_rinv1, mut l1_xn1, mut l1_q, mut l1_k, mut l1_v, mut l1_qr, mut l1_kr, mut l1_probs, mut l1_o, mut l1_op, mut l1_h1, mut l1_rinv2, mut l1_xn2, mut l1_gate, mut l1_up, mut l1_act, mut l1_down, mut h2)
-        rmsnorm_rinv(h2, mut rinv_f)
-        rmsnorm_apply(h2, gf, rinv_f, mut hn)
-        transpose_2d(emb, mut emb_t)
-        matmul_2d(hn, emb_t, mut logits)
-        ce_row_stats(logits, tgt, msk, mut lse, mut row_loss)
-        ce_logit_grad(logits, tgt, msk, lse, mut dlogits)
-        matmul_2d(dlogits, emb, mut dhn)
-        transpose_2d(dlogits, mut dlogits_t)
-        matmul_2d(dlogits_t, hn, mut de_unembed)
-        rmsnorm_bwd_coef(h2, dhn, gf, rinv_f, mut coef_f)
-        rmsnorm_bwd_dx(h2, dhn, gf, rinv_f, coef_f, mut dh2)
-        rmsnorm_bwd_dg(h2, dhn, rinv_f, mut dgf)
-        run_layer_bwd(h1, dh2, cs, sn, l1_g1, l1_wq, l1_wk, l1_wv, l1_wo, l1_g2, l1_wg, l1_wu, l1_wd, l1_rinv1, l1_xn1, l1_qr, l1_kr, l1_v, l1_probs, l1_o, l1_h1, l1_rinv2, l1_xn2, l1_gate, l1_up, l1_act, mut dl1_g1, mut dl1_wq, mut dl1_wk, mut dl1_wv, mut dl1_wo, mut dl1_g2, mut dl1_wg, mut dl1_wu, mut dl1_wd, mut dh1)
-        run_layer_bwd(x0, dh1, cs, sn, l0_g1, l0_wq, l0_wk, l0_wv, l0_wo, l0_g2, l0_wg, l0_wu, l0_wd, l0_rinv1, l0_xn1, l0_qr, l0_kr, l0_v, l0_probs, l0_o, l0_h1, l0_rinv2, l0_xn2, l0_gate, l0_up, l0_act, mut dl0_g1, mut dl0_wq, mut dl0_wk, mut dl0_wv, mut dl0_wo, mut dl0_g2, mut dl0_wg, mut dl0_wu, mut dl0_wd, mut dx0)
-        embed_bwd_gather(dx0, inp, mut de_embed)
-        add_2d(de_unembed, de_embed, mut de_total)
-        sq_sum_2d(de_total, mut rs128)
-        sum_vec(rs128, mut s0)
-        sq_sum_1d(dl0_g1, mut s1)
-        sq_sum_2d(dl0_wq, mut rs48)
-        sum_vec(rs48, mut s2)
-        sq_sum_2d(dl0_wk, mut rs48)
-        sum_vec(rs48, mut s3)
-        sq_sum_2d(dl0_wv, mut rs48)
-        sum_vec(rs48, mut s4)
-        sq_sum_2d(dl0_wo, mut rs48)
-        sum_vec(rs48, mut s5)
-        sq_sum_1d(dl0_g2, mut s6)
-        sq_sum_2d(dl0_wg, mut rs48)
-        sum_vec(rs48, mut s7)
-        sq_sum_2d(dl0_wu, mut rs48)
-        sum_vec(rs48, mut s8)
-        sq_sum_2d(dl0_wd, mut rs128)
-        sum_vec(rs128, mut s9)
-        sq_sum_1d(dl1_g1, mut s10)
-        sq_sum_2d(dl1_wq, mut rs48)
-        sum_vec(rs48, mut s11)
-        sq_sum_2d(dl1_wk, mut rs48)
-        sum_vec(rs48, mut s12)
-        sq_sum_2d(dl1_wv, mut rs48)
-        sum_vec(rs48, mut s13)
-        sq_sum_2d(dl1_wo, mut rs48)
-        sum_vec(rs48, mut s14)
-        sq_sum_1d(dl1_g2, mut s15)
-        sq_sum_2d(dl1_wg, mut rs48)
-        sum_vec(rs48, mut s16)
-        sq_sum_2d(dl1_wu, mut rs48)
-        sum_vec(rs48, mut s17)
-        sq_sum_2d(dl1_wd, mut rs128)
-        sum_vec(rs128, mut s18)
-        sq_sum_1d(dgf, mut s19)
-        clip_finish(dom2, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, mut ns, clip_limit)
-        adamw_clip_2d(emb, de_total, m_emb, v_emb, ns, mut pn_emb, mut mn_emb, mut vn_emb, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_1d(l0_g1, dl0_g1, m_l0_g1, v_l0_g1, ns, mut pn_l0_g1, mut mn_l0_g1, mut vn_l0_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l0_wq, dl0_wq, m_l0_wq, v_l0_wq, ns, mut pn_l0_wq, mut mn_l0_wq, mut vn_l0_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l0_wk, dl0_wk, m_l0_wk, v_l0_wk, ns, mut pn_l0_wk, mut mn_l0_wk, mut vn_l0_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l0_wv, dl0_wv, m_l0_wv, v_l0_wv, ns, mut pn_l0_wv, mut mn_l0_wv, mut vn_l0_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l0_wo, dl0_wo, m_l0_wo, v_l0_wo, ns, mut pn_l0_wo, mut mn_l0_wo, mut vn_l0_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_1d(l0_g2, dl0_g2, m_l0_g2, v_l0_g2, ns, mut pn_l0_g2, mut mn_l0_g2, mut vn_l0_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l0_wg, dl0_wg, m_l0_wg, v_l0_wg, ns, mut pn_l0_wg, mut mn_l0_wg, mut vn_l0_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l0_wu, dl0_wu, m_l0_wu, v_l0_wu, ns, mut pn_l0_wu, mut mn_l0_wu, mut vn_l0_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l0_wd, dl0_wd, m_l0_wd, v_l0_wd, ns, mut pn_l0_wd, mut mn_l0_wd, mut vn_l0_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_1d(l1_g1, dl1_g1, m_l1_g1, v_l1_g1, ns, mut pn_l1_g1, mut mn_l1_g1, mut vn_l1_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l1_wq, dl1_wq, m_l1_wq, v_l1_wq, ns, mut pn_l1_wq, mut mn_l1_wq, mut vn_l1_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l1_wk, dl1_wk, m_l1_wk, v_l1_wk, ns, mut pn_l1_wk, mut mn_l1_wk, mut vn_l1_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l1_wv, dl1_wv, m_l1_wv, v_l1_wv, ns, mut pn_l1_wv, mut mn_l1_wv, mut vn_l1_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l1_wo, dl1_wo, m_l1_wo, v_l1_wo, ns, mut pn_l1_wo, mut mn_l1_wo, mut vn_l1_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_1d(l1_g2, dl1_g2, m_l1_g2, v_l1_g2, ns, mut pn_l1_g2, mut mn_l1_g2, mut vn_l1_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l1_wg, dl1_wg, m_l1_wg, v_l1_wg, ns, mut pn_l1_wg, mut mn_l1_wg, mut vn_l1_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l1_wu, dl1_wu, m_l1_wu, v_l1_wu, ns, mut pn_l1_wu, mut mn_l1_wu, mut vn_l1_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_2d(l1_wd, dl1_wd, m_l1_wd, v_l1_wd, ns, mut pn_l1_wd, mut mn_l1_wd, mut vn_l1_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_clip_1d(gf, dgf, m_gf, v_gf, ns, mut pn_gf, mut mn_gf, mut vn_gf, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+    do batch {
+        for exclusive n let step {
+            embed_fwd(emb, inp, mut x0)
+            run_layer_fwd(x0, cs, sn, l0_g1, l0_wq, l0_wk, l0_wv, l0_wo, l0_g2, l0_wg, l0_wu, l0_wd, mut l0_rinv1, mut l0_xn1, mut l0_q, mut l0_k, mut l0_v, mut l0_qr, mut l0_kr, mut l0_probs, mut l0_o, mut l0_op, mut l0_h1, mut l0_rinv2, mut l0_xn2, mut l0_gate, mut l0_up, mut l0_act, mut l0_down, mut h1)
+            run_layer_fwd(h1, cs, sn, l1_g1, l1_wq, l1_wk, l1_wv, l1_wo, l1_g2, l1_wg, l1_wu, l1_wd, mut l1_rinv1, mut l1_xn1, mut l1_q, mut l1_k, mut l1_v, mut l1_qr, mut l1_kr, mut l1_probs, mut l1_o, mut l1_op, mut l1_h1, mut l1_rinv2, mut l1_xn2, mut l1_gate, mut l1_up, mut l1_act, mut l1_down, mut h2)
+            rmsnorm_rinv(h2, mut rinv_f)
+            rmsnorm_apply(h2, gf, rinv_f, mut hn)
+            transpose_2d(emb, mut emb_t)
+            matmul_2d(hn, emb_t, mut logits)
+            ce_row_stats(logits, tgt, msk, mut lse, mut row_loss)
+            ce_logit_grad(logits, tgt, msk, lse, mut dlogits)
+            matmul_2d(dlogits, emb, mut dhn)
+            transpose_2d(dlogits, mut dlogits_t)
+            matmul_2d(dlogits_t, hn, mut de_unembed)
+            rmsnorm_bwd_coef(h2, dhn, gf, rinv_f, mut coef_f)
+            rmsnorm_bwd_dx(h2, dhn, gf, rinv_f, coef_f, mut dh2)
+            rmsnorm_bwd_dg(h2, dhn, rinv_f, mut dgf)
+            run_layer_bwd(h1, dh2, cs, sn, l1_g1, l1_wq, l1_wk, l1_wv, l1_wo, l1_g2, l1_wg, l1_wu, l1_wd, l1_rinv1, l1_xn1, l1_qr, l1_kr, l1_v, l1_probs, l1_o, l1_h1, l1_rinv2, l1_xn2, l1_gate, l1_up, l1_act, mut dl1_g1, mut dl1_wq, mut dl1_wk, mut dl1_wv, mut dl1_wo, mut dl1_g2, mut dl1_wg, mut dl1_wu, mut dl1_wd, mut dh1)
+            run_layer_bwd(x0, dh1, cs, sn, l0_g1, l0_wq, l0_wk, l0_wv, l0_wo, l0_g2, l0_wg, l0_wu, l0_wd, l0_rinv1, l0_xn1, l0_qr, l0_kr, l0_v, l0_probs, l0_o, l0_h1, l0_rinv2, l0_xn2, l0_gate, l0_up, l0_act, mut dl0_g1, mut dl0_wq, mut dl0_wk, mut dl0_wv, mut dl0_wo, mut dl0_g2, mut dl0_wg, mut dl0_wu, mut dl0_wd, mut dx0)
+            embed_bwd_gather(dx0, inp, mut de_embed)
+            add_2d(de_unembed, de_embed, mut de_total)
+            sq_sum_2d(de_total, mut rs128)
+            sum_vec(rs128, mut s0)
+            sq_sum_1d(dl0_g1, mut s1)
+            sq_sum_2d(dl0_wq, mut rs48)
+            sum_vec(rs48, mut s2)
+            sq_sum_2d(dl0_wk, mut rs48)
+            sum_vec(rs48, mut s3)
+            sq_sum_2d(dl0_wv, mut rs48)
+            sum_vec(rs48, mut s4)
+            sq_sum_2d(dl0_wo, mut rs48)
+            sum_vec(rs48, mut s5)
+            sq_sum_1d(dl0_g2, mut s6)
+            sq_sum_2d(dl0_wg, mut rs48)
+            sum_vec(rs48, mut s7)
+            sq_sum_2d(dl0_wu, mut rs48)
+            sum_vec(rs48, mut s8)
+            sq_sum_2d(dl0_wd, mut rs128)
+            sum_vec(rs128, mut s9)
+            sq_sum_1d(dl1_g1, mut s10)
+            sq_sum_2d(dl1_wq, mut rs48)
+            sum_vec(rs48, mut s11)
+            sq_sum_2d(dl1_wk, mut rs48)
+            sum_vec(rs48, mut s12)
+            sq_sum_2d(dl1_wv, mut rs48)
+            sum_vec(rs48, mut s13)
+            sq_sum_2d(dl1_wo, mut rs48)
+            sum_vec(rs48, mut s14)
+            sq_sum_1d(dl1_g2, mut s15)
+            sq_sum_2d(dl1_wg, mut rs48)
+            sum_vec(rs48, mut s16)
+            sq_sum_2d(dl1_wu, mut rs48)
+            sum_vec(rs48, mut s17)
+            sq_sum_2d(dl1_wd, mut rs128)
+            sum_vec(rs128, mut s18)
+            sq_sum_1d(dgf, mut s19)
+            clip_finish(dom2, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, mut ns, clip_limit)
+            adamw_clip_2d(emb, de_total, m_emb, v_emb, ns, mut pn_emb, mut mn_emb, mut vn_emb, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_1d(l0_g1, dl0_g1, m_l0_g1, v_l0_g1, ns, mut pn_l0_g1, mut mn_l0_g1, mut vn_l0_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l0_wq, dl0_wq, m_l0_wq, v_l0_wq, ns, mut pn_l0_wq, mut mn_l0_wq, mut vn_l0_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l0_wk, dl0_wk, m_l0_wk, v_l0_wk, ns, mut pn_l0_wk, mut mn_l0_wk, mut vn_l0_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l0_wv, dl0_wv, m_l0_wv, v_l0_wv, ns, mut pn_l0_wv, mut mn_l0_wv, mut vn_l0_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l0_wo, dl0_wo, m_l0_wo, v_l0_wo, ns, mut pn_l0_wo, mut mn_l0_wo, mut vn_l0_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_1d(l0_g2, dl0_g2, m_l0_g2, v_l0_g2, ns, mut pn_l0_g2, mut mn_l0_g2, mut vn_l0_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l0_wg, dl0_wg, m_l0_wg, v_l0_wg, ns, mut pn_l0_wg, mut mn_l0_wg, mut vn_l0_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l0_wu, dl0_wu, m_l0_wu, v_l0_wu, ns, mut pn_l0_wu, mut mn_l0_wu, mut vn_l0_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l0_wd, dl0_wd, m_l0_wd, v_l0_wd, ns, mut pn_l0_wd, mut mn_l0_wd, mut vn_l0_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_1d(l1_g1, dl1_g1, m_l1_g1, v_l1_g1, ns, mut pn_l1_g1, mut mn_l1_g1, mut vn_l1_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l1_wq, dl1_wq, m_l1_wq, v_l1_wq, ns, mut pn_l1_wq, mut mn_l1_wq, mut vn_l1_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l1_wk, dl1_wk, m_l1_wk, v_l1_wk, ns, mut pn_l1_wk, mut mn_l1_wk, mut vn_l1_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l1_wv, dl1_wv, m_l1_wv, v_l1_wv, ns, mut pn_l1_wv, mut mn_l1_wv, mut vn_l1_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l1_wo, dl1_wo, m_l1_wo, v_l1_wo, ns, mut pn_l1_wo, mut mn_l1_wo, mut vn_l1_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_1d(l1_g2, dl1_g2, m_l1_g2, v_l1_g2, ns, mut pn_l1_g2, mut mn_l1_g2, mut vn_l1_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l1_wg, dl1_wg, m_l1_wg, v_l1_wg, ns, mut pn_l1_wg, mut mn_l1_wg, mut vn_l1_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l1_wu, dl1_wu, m_l1_wu, v_l1_wu, ns, mut pn_l1_wu, mut mn_l1_wu, mut vn_l1_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_2d(l1_wd, dl1_wd, m_l1_wd, v_l1_wd, ns, mut pn_l1_wd, mut mn_l1_wd, mut vn_l1_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            adamw_clip_1d(gf, dgf, m_gf, v_gf, ns, mut pn_gf, mut mn_gf, mut vn_gf, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> rl_list ← row_loss.flatten()

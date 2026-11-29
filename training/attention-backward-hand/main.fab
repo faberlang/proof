@@ -104,20 +104,25 @@ kernel row_part(tensor<f32, [5, 3, 256, 8]> dom, tensor<f32, [5, 3, 256, 256]> s
     for from dom at [g, h, i, p] thread lane let e {
         mut f32 m ← -3.0e38
         mut f32 acc ← 0.0
-        mut i32 c ← p
 
-        while c ≤ i {
-            let f32 x ← s[[g, h, i, c]]
+        if i ≥ p {
+            let i32 steps ← (i - p) / 8 + 1
 
-            if x ≻ m {
-                acc ← acc * (m - x).exp() + 1.0
-                m ← x
+            for exclusive steps let step_idx {
+                let i32 c ← p + step_idx * 8
+
+                if c ≥ 0 and c ≺ 256 {
+                    let f32 x ← s[[g, h, i, c]]
+
+                    if x ≻ m {
+                        acc ← acc * (m - x).exp() + 1.0
+                        m ← x
+                    }
+                    else {
+                        acc ← acc + (x - m).exp()
+                    }
+                }
             }
-            else {
-                acc ← acc + (x - m).exp()
-            }
-
-            c ← c + 8
         }
 
         pmx[[g, h, i, p]] ← m
@@ -171,11 +176,17 @@ kernel probs_and_dp(tensor<f32, [5, 3, 256, 256]> s, tensor<f32, [5, 3, 256]> mx
 kernel dot_part(tensor<f32, [5, 3, 256, 8]> dom, tensor<f32, [5, 3, 256, 256]> p, tensor<f32, [5, 3, 256, 256]> dp, mut tensor<f32, [5, 3, 256, 8]> pdot) → void {
     for from dom at [g, h, i, b] thread lane let e {
         mut f32 acc ← 0.0
-        mut i32 c ← b
 
-        while c ≤ i {
-            acc ← acc + dp[[g, h, i, c]] * p[[g, h, i, c]]
-            c ← c + 8
+        if i ≥ b {
+            let i32 steps ← (i - b) / 8 + 1
+
+            for exclusive steps let step_idx {
+                let i32 c ← b + step_idx * 8
+
+                if c ≥ 0 and c ≺ 256 {
+                    acc ← acc + dp[[g, h, i, c]] * p[[g, h, i, c]]
+                }
+            }
         }
 
         pdot[[g, h, i, b]] ← acc
@@ -393,15 +404,20 @@ main args args {
     fill_v(mut v)
     fill_do(mut gdo)
 
-    for exclusive n let step {
-        scores_pass(q, k, mut s)
-        row_part(pdom, s, mut pmx, mut psm)
-        row_fin(rdom, pmx, psm, mut mx, mut sm)
-        probs_and_dp(s, mx, sm, gdo, v, mut p, mut dp)
-        dot_part(pdom, p, dp, mut pdot)
-        ds_pass(p, dp, pdot, mut ds)
-        dq_pass(ds, k, mut dq)
-        dk_dv_pass(p, ds, q, gdo, mut dk, mut dv)
+    do device {
+        for exclusive n let step {
+            scores_pass(q, k, mut s)
+            row_part(pdom, s, mut pmx, mut psm)
+            row_fin(rdom, pmx, psm, mut mx, mut sm)
+            probs_and_dp(s, mx, sm, gdo, v, mut p, mut dp)
+            dot_part(pdom, p, dp, mut pdot)
+            ds_pass(p, dp, pdot, mut ds)
+            dq_pass(ds, k, mut dq)
+            dk_dv_pass(p, ds, q, gdo, mut dk, mut dv)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> dq_flat ← dq.flatten()

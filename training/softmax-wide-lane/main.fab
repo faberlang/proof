@@ -58,20 +58,21 @@ kernel row_part(tensor<f32, [256, 256]> dom, tensor<f32, [256, 49152]> lg, mut t
     for from dom at [t, p] thread lane let e {
         mut f32 m ← -3.0e38
         mut f32 acc ← 0.0
-        mut i32 c ← p
 
-        while c ≺ 49152 {
-            let f32 x ← lg[[t, c]]
+        for exclusive 192 let step_idx {
+            let i32 c ← p + step_idx * 256
 
-            if x ≻ m {
-                acc ← acc * (m - x).exp() + 1.0
-                m ← x
+            if c ≥ 0 and c ≺ 49152 {
+                let f32 x ← lg[[t, c]]
+
+                if x ≻ m {
+                    acc ← acc * (m - x).exp() + 1.0
+                    m ← x
+                }
+                else {
+                    acc ← acc + (x - m).exp()
+                }
             }
-            else {
-                acc ← acc + (x - m).exp()
-            }
-
-            c ← c + 256
         }
 
         pmx[[t, p]] ← m
@@ -171,10 +172,15 @@ main args args {
     mut tensor<f32, [256]> lse ← tf32[256] {}
     fill_logits(mut lg)
 
-    for exclusive n let step {
-        row_part(pdom, lg, mut pmx, mut psm)
-        row_fin(rdom, pmx, psm, mut lse)
-        probs(lg, lse, mut pr)
+    do device {
+        for exclusive n let step {
+            row_part(pdom, lg, mut pmx, mut psm)
+            row_fin(rdom, pmx, psm, mut lse)
+            probs(lg, lse, mut pr)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<int> bad ← check(pr)

@@ -77,18 +77,27 @@ kernel fill_grad<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void 
 kernel part_sq<size R, size C>(tensor<f32, [65536]> dom, tensor<f32, [R, C]> g, mut tensor<f32, [65536]> part) → void {
     for from dom at [p] thread lane let e {
         mut f32 acc ← 0.0
-        mut i32 r ← p / 64
+        let i32 r0 ← p / 64
+        let i32 c0 ← p % 64
 
-        while r ≺ R {
-            mut i32 c ← p % 64
+        if R ≻ r0 and C ≻ c0 {
+            let i32 rsteps ← (R - r0 + 1023) / 1024
+            let i32 csteps ← (C - c0 + 63) / 64
 
-            while c ≺ C {
-                let f32 x ← g[[r, c]]
-                acc ← acc + x * x
-                c ← c + 64
+            for exclusive rsteps let ri {
+                let i32 r ← r0 + ri * 1024
+
+                if r ≥ 0 and r ≺ R {
+                    for exclusive csteps let ci {
+                        let i32 c ← c0 + ci * 64
+
+                        if c ≥ 0 and c ≺ C {
+                            let f32 x ← g[[r, c]]
+                            acc ← acc + x * x
+                        }
+                    }
+                }
             }
-
-            r ← r + 1024
         }
 
         part[[p]] ← acc
@@ -99,11 +108,13 @@ kernel part_sq<size R, size C>(tensor<f32, [65536]> dom, tensor<f32, [R, C]> g, 
 kernel combine(tensor<f32, [512]> dom, tensor<f32, [65536]> p0, tensor<f32, [65536]> p1, tensor<f32, [65536]> p2, tensor<f32, [65536]> p3, tensor<f32, [65536]> p4, tensor<f32, [65536]> p5, tensor<f32, [65536]> p6, mut tensor<f32, [512]> mid) → void {
     for from dom at [j] thread lane let e {
         mut f32 acc ← 0.0
-        mut i32 c ← j
 
-        while c ≺ 65536 {
-            acc ← acc + p0[[c]] + p1[[c]] + p2[[c]] + p3[[c]] + p4[[c]] + p5[[c]] + p6[[c]]
-            c ← c + 512
+        for exclusive 128 let step_idx {
+            let i32 c ← j + step_idx * 512
+
+            if c ≥ 0 and c ≺ 65536 {
+                acc ← acc + p0[[c]] + p1[[c]] + p2[[c]] + p3[[c]] + p4[[c]] + p5[[c]] + p6[[c]]
+            }
         }
 
         mid[[j]] ← acc
@@ -220,23 +231,28 @@ main args args {
     fill_grad(mut g_up, 5)
     fill_grad(mut g_down, 6)
 
-    for exclusive n let step {
-        part_sq(pdom, g_q, mut p0)
-        part_sq(pdom, g_k, mut p1)
-        part_sq(pdom, g_v, mut p2)
-        part_sq(pdom, g_o, mut p3)
-        part_sq(pdom, g_gate, mut p4)
-        part_sq(pdom, g_up, mut p5)
-        part_sq(pdom, g_down, mut p6)
-        combine(cdom, p0, p1, p2, p3, p4, p5, p6, mut mid)
-        finish(fdom, mid, mut ns, 1024.0)
-        scale_lane(g_q, ns, mut c_q)
-        scale_lane(g_k, ns, mut c_k)
-        scale_lane(g_v, ns, mut c_v)
-        scale_lane(g_o, ns, mut c_o)
-        scale_lane(g_gate, ns, mut c_gate)
-        scale_lane(g_up, ns, mut c_up)
-        scale_lane(g_down, ns, mut c_down)
+    do device {
+        for exclusive n let step {
+            part_sq(pdom, g_q, mut p0)
+            part_sq(pdom, g_k, mut p1)
+            part_sq(pdom, g_v, mut p2)
+            part_sq(pdom, g_o, mut p3)
+            part_sq(pdom, g_gate, mut p4)
+            part_sq(pdom, g_up, mut p5)
+            part_sq(pdom, g_down, mut p6)
+            combine(cdom, p0, p1, p2, p3, p4, p5, p6, mut mid)
+            finish(fdom, mid, mut ns, 1024.0)
+            scale_lane(g_q, ns, mut c_q)
+            scale_lane(g_k, ns, mut c_k)
+            scale_lane(g_v, ns, mut c_v)
+            scale_lane(g_o, ns, mut c_o)
+            scale_lane(g_gate, ns, mut c_gate)
+            scale_lane(g_up, ns, mut c_up)
+            scale_lane(g_down, ns, mut c_down)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> nsh ← ns.flatten()

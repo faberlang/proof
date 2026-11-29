@@ -102,10 +102,18 @@ kernel rope_backward<size C>(tensor<f32, [256, C]> d, tensor<f32, [256, 32]> cs,
         let i32 p ← j % 32
 
         if j ≺ 32 {
-            dx[[t, c]] ← d[[t, c]] * cs[[t, p]] + d[[t, c + 32]] * sn[[t, p]]
+            let i32 partner ← c + 32
+
+            if partner ≥ 0 and partner ≺ C {
+                dx[[t, c]] ← d[[t, c]] * cs[[t, p]] + d[[t, partner]] * sn[[t, p]]
+            }
         }
         else {
-            dx[[t, c]] ← d[[t, c]] * cs[[t, p]] - d[[t, c - 32]] * sn[[t, p]]
+            let i32 partner ← c - 32
+
+            if partner ≥ 0 and partner ≺ C {
+                dx[[t, c]] ← d[[t, c]] * cs[[t, p]] - d[[t, partner]] * sn[[t, p]]
+            }
         }
     }
 }
@@ -172,9 +180,14 @@ main args args {
     fill_dq(mut dq)
     fill_dk(mut dk)
 
-    for exclusive n let step {
-        rope_backward(dq, cs, sn, mut gq)
-        rope_backward(dk, cs, sn, mut gk)
+    do device {
+        for exclusive n let step {
+            rope_backward(dq, cs, sn, mut gq)
+            rope_backward(dk, cs, sn, mut gk)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> q_rows ← gq.flatten()

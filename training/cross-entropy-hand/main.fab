@@ -71,20 +71,21 @@ kernel row_part(tensor<f32, [256, 256]> dom, tensor<f32, [256, 49152]> lg, mut t
     for from dom at [t, p] thread lane let e {
         mut f32 m ← -3.0e38
         mut f32 acc ← 0.0
-        mut i32 c ← p
 
-        while c ≺ 49152 {
-            let f32 x ← lg[[t, c]]
+        for exclusive 192 let step_idx {
+            let i32 c ← p + step_idx * 256
 
-            if x ≻ m {
-                acc ← acc * (m - x).exp() + 1.0
-                m ← x
+            if c ≥ 0 and c ≺ 49152 {
+                let f32 x ← lg[[t, c]]
+
+                if x ≻ m {
+                    acc ← acc * (m - x).exp() + 1.0
+                    m ← x
+                }
+                else {
+                    acc ← acc + (x - m).exp()
+                }
             }
-            else {
-                acc ← acc + (x - m).exp()
-            }
-
-            c ← c + 256
         }
 
         pmx[[t, p]] ← m
@@ -111,7 +112,11 @@ kernel row_fin(tensor<f32, [256]> dom, tensor<f32, [256, 49152]> lg, tensor<i32,
 
         let f32 row ← m + total.ln()
         lse[[t]] ← row
-        loss[[t]] ← row - lg[[t, tg[[t]]]]
+        let i32 tok ← tg[[t]]
+
+        if tok ≥ 0 and tok ≺ 49152 {
+            loss[[t]] ← row - lg[[t, tok]]
+        }
     }
 }
 
@@ -162,10 +167,15 @@ main args args {
     fill_logits(mut lg)
     fill_targets(mut tg)
 
-    for exclusive n let step {
-        row_part(pdom, lg, mut pmx, mut psm)
-        row_fin(rdom, lg, tg, pmx, psm, mut lse, mut loss)
-        logit_grad(lg, tg, lse, mut dl)
+    do device {
+        for exclusive n let step {
+            row_part(pdom, lg, mut pmx, mut psm)
+            row_fin(rdom, lg, tg, pmx, psm, mut lse, mut loss)
+            logit_grad(lg, tg, lse, mut dl)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> loss_rows ← loss.flatten()

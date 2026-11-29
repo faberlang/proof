@@ -71,8 +71,8 @@ kernel fill_grad<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void 
 }
 
 @ public
-kernel sumsq<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [8]> out, i32 slot) → void {
-    out[slot] ← reduce via sum from g at [r, c] thread lane let x {
+kernel sumsq<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [1]> out) → void {
+    out[0] ← reduce via sum from g at [r, c] thread lane let x {
         return x * x
     }
 }
@@ -141,7 +141,13 @@ main args args {
     mut tensor<f32, [2560, 960]> c_gate ← tensor<f32, [2560, 960]> {}
     mut tensor<f32, [2560, 960]> c_up ← tensor<f32, [2560, 960]> {}
     mut tensor<f32, [960, 2560]> c_down ← tensor<f32, [960, 2560]> {}
-    mut tensor<f32, [8]> ss ← tensor<f32, [8]> {}
+    mut tensor<f32, [1]> ss_q ← tensor<f32, [1]> {}
+    mut tensor<f32, [1]> ss_k ← tensor<f32, [1]> {}
+    mut tensor<f32, [1]> ss_v ← tensor<f32, [1]> {}
+    mut tensor<f32, [1]> ss_o ← tensor<f32, [1]> {}
+    mut tensor<f32, [1]> ss_gate ← tensor<f32, [1]> {}
+    mut tensor<f32, [1]> ss_up ← tensor<f32, [1]> {}
+    mut tensor<f32, [1]> ss_down ← tensor<f32, [1]> {}
     fill_grad(mut g_q, 0)
     fill_grad(mut g_k, 1)
     fill_grad(mut g_v, 2)
@@ -153,20 +159,20 @@ main args args {
     mut f32 s ← 1.0
 
     for exclusive n let step {
-        sumsq(g_q, mut ss, 0)
-        sumsq(g_k, mut ss, 1)
-        sumsq(g_v, mut ss, 2)
-        sumsq(g_o, mut ss, 3)
-        sumsq(g_gate, mut ss, 4)
-        sumsq(g_up, mut ss, 5)
-        sumsq(g_down, mut ss, 6)
-        let list<f32> parts ← ss.flatten()
-        mut f64 total ← 0.0
-
-        for exclusive 7 let k {
-            total ← total + (parts[k] ↦ f64)
+        do device {
+            sumsq(g_q, mut ss_q)
+            sumsq(g_k, mut ss_k)
+            sumsq(g_v, mut ss_v)
+            sumsq(g_o, mut ss_o)
+            sumsq(g_gate, mut ss_gate)
+            sumsq(g_up, mut ss_up)
+            sumsq(g_down, mut ss_down)
+        }
+        catch err {
+            panic err
         }
 
+        let f64 total ← (ss_q[[0]] ↦ f64) + (ss_k[[0]] ↦ f64) + (ss_v[[0]] ↦ f64) + (ss_o[[0]] ↦ f64) + (ss_gate[[0]] ↦ f64) + (ss_up[[0]] ↦ f64) + (ss_down[[0]] ↦ f64)
         norm ← total.sqrt()
         s ← 1.0
 
@@ -174,13 +180,18 @@ main args args {
             s ← 1024.0 / norm ↦ f32
         }
 
-        scale_into(g_q, mut c_q, s)
-        scale_into(g_k, mut c_k, s)
-        scale_into(g_v, mut c_v, s)
-        scale_into(g_o, mut c_o, s)
-        scale_into(g_gate, mut c_gate, s)
-        scale_into(g_up, mut c_up, s)
-        scale_into(g_down, mut c_down, s)
+        do device {
+            scale_into(g_q, mut c_q, s)
+            scale_into(g_k, mut c_k, s)
+            scale_into(g_v, mut c_v, s)
+            scale_into(g_o, mut c_o, s)
+            scale_into(g_gate, mut c_gate, s)
+            scale_into(g_up, mut c_up, s)
+            scale_into(g_down, mut c_down, s)
+        }
+        catch err {
+            panic err
+        }
     }
 
     let f64 want_norm ← (((reference_sum(960, 960, 0) + reference_sum(320, 960, 1) + reference_sum(320, 960, 2) + reference_sum(960, 960, 3) + reference_sum(2560, 960, 4) + reference_sum(2560, 960, 5) + reference_sum(960, 2560, 6)) ↦ f64) / 64.0).sqrt()

@@ -92,7 +92,12 @@ kernel group_scales(tensor<f32, [960, 2560]> w, mut tensor<f32, [960, 160]> scal
 @ public
 kernel quant_apply(tensor<f32, [960, 2560]> w, tensor<f32, [960, 160]> scales, mut tensor<f32, [960, 2560]> w_q, mut tensor<f32, [960, 2560]> mask) → void {
     for from w at [k, n] thread lane let v {
-        let f32 s ← scales[[k, n / 16]]
+        let i32 g ← n / 16
+        mut f32 s ← 0.0
+
+        if g ≥ 0 and g ≺ 160 {
+            s ← scales[[k, g]]
+        }
 
         if s ≻ 0.0 {
             let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0).minimum(7.0)
@@ -195,12 +200,17 @@ main args args {
     mut tensor<f32, [960, 2560]> dw_q ← empty
     mut tensor<f32, [960, 2560]> dw_master ← empty
 
-    for exclusive n let step {
-        group_scales(w_master, mut scales)
-        quant_apply(w_master, scales, mut w_q, mut mask)
-        grad_x(dy, w_q, mut dx)
-        grad_w(x, dy, mut dw_q)
-        apply_ste_mask(dw_q, mask, mut dw_master)
+    do device {
+        for exclusive n let step {
+            group_scales(w_master, mut scales)
+            quant_apply(w_master, scales, mut w_q, mut mask)
+            grad_x(dy, w_q, mut dx)
+            grad_w(x, dy, mut dw_q)
+            apply_ste_mask(dw_q, mask, mut dw_master)
+        }
+    }
+    catch err {
+        panic err
     }
 
     # Host f64 oracle: recompute all 153,600 group scales, W_q, and clip mask,

@@ -116,13 +116,18 @@ kernel gemm<size TH, size K, size K2, size N>(tensor<u32, [TH, K]> x, tensor<u32
         mut f32 acc1 ← 0.0
 
         for exclusive K2 let kp {
-            let b32 wword ← w[[kp, c]] ↦ b32
-            let f32 w0 ← bf16_value(wword)
-            let f32 w1 ← bf16_value(wword ⇒ 16)
-            let b32 xa ← x[[tp, kp * 2]] ↦ b32
-            let b32 xb ← x[[tp, kp * 2 + 1]] ↦ b32
-            acc0 ← acc0 + bf16_value(xa) * w0 + bf16_value(xb) * w1
-            acc1 ← acc1 + bf16_value(xa ⇒ 16) * w0 + bf16_value(xb ⇒ 16) * w1
+            let i32 k0 ← kp * 2
+            let i32 k1 ← k0 + 1
+
+            if k0 ≥ 0 and k0 ≺ K and k1 ≥ 0 and k1 ≺ K {
+                let b32 wword ← w[[kp, c]] ↦ b32
+                let f32 w0 ← bf16_value(wword)
+                let f32 w1 ← bf16_value(wword ⇒ 16)
+                let b32 xa ← x[[tp, k0]] ↦ b32
+                let b32 xb ← x[[tp, k1]] ↦ b32
+                acc0 ← acc0 + bf16_value(xa) * w0 + bf16_value(xb) * w1
+                acc1 ← acc1 + bf16_value(xa ⇒ 16) * w0 + bf16_value(xb ⇒ 16) * w1
+            }
         }
 
         y[[tp, c]] ← (bf16_bits(acc0) ∨ bf16_bits(acc1) ⇐ 16) ↦ u32
@@ -130,10 +135,14 @@ kernel gemm<size TH, size K, size K2, size N>(tensor<u32, [TH, K]> x, tensor<u32
 }
 
 @ public
-kernel unpack_rows<size T, size TH, size N>(tensor<u32, [TH, N]> p, mut tensor<f32, [T, N]> y) → void {
+kernel unpack_rows<size R, size RH, size N>(tensor<u32, [RH, N]> p, mut tensor<f32, [R, N]> y) → void {
     for from y at [t, c] thread lane let old {
-        let b32 word ← p[[t / 2, c]] ↦ b32
-        y[[t, c]] ← bf16_value(t % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+        let i32 rh ← t / 2
+
+        if rh ≥ 0 and rh ≺ RH {
+            let b32 word ← p[[rh, c]] ↦ b32
+            y[[t, c]] ← bf16_value(t % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+        }
     }
 }
 
@@ -183,14 +192,19 @@ main args args {
     mut tensor<u32, [128, 2560]> up ← empty
     mut tensor<u32, [128, 960]> down ← empty
 
-    for exclusive n let step {
-        gemm(x, wq, mut q)
-        gemm(x, wk, mut k)
-        gemm(x, wv, mut v)
-        gemm(x, wo, mut o)
-        gemm(x, wg, mut gate)
-        gemm(x, wu, mut up)
-        gemm(h, wd, mut down)
+    do device {
+        for exclusive n let step {
+            gemm(x, wq, mut q)
+            gemm(x, wk, mut k)
+            gemm(x, wv, mut v)
+            gemm(x, wo, mut o)
+            gemm(x, wg, mut gate)
+            gemm(x, wu, mut up)
+            gemm(h, wd, mut down)
+        }
+    }
+    catch err {
+        panic err
     }
 
     mut tensor<f32, [256, 960]> qf ← empty

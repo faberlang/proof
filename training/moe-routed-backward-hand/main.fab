@@ -589,19 +589,24 @@ main args args {
     mut tensor<f32, [16, 256, 256]> dw_up ← empty
     mut tensor<f32, [16, 256, 256]> dw_down ← empty
 
-    for exclusive n let step {
-        router_logits(x, wr, mut logits)
-        router_topk(logits, bias, mut idx0, mut idx1, mut w0, mut w1)
-        update_bias(idx0, idx1, bias, mut counts, mut bias_next)
-        routed_gate_up(x, wg, wu, idx0, idx1, mut g_act, mut u_act)
-        routed_down(g_act, u_act, wd, idx0, idx1, mut o_act)
-        routed_dw(o_act, dy, mut dw0, mut dw1)
-        router_bwd_dr(logits, idx0, idx1, w0, w1, dw0, dw1, mut dr)
-        router_bwd_dw(x, dr, mut dw_router)
-        routed_bwd_dg_du(g_act, u_act, wd, idx0, idx1, w0, w1, dy, mut dg_act, mut du_act)
-        routed_bwd_dx(dg_act, du_act, wg, wu, dr, wr, idx0, idx1, mut dx)
-        routed_bwd_dw_down(g_act, u_act, dy, idx0, idx1, w0, w1, counts, mut dw_down)
-        routed_bwd_dw_gate_up(x, dg_act, du_act, idx0, idx1, counts, mut dw_gate, mut dw_up)
+    do device {
+        for exclusive n let step {
+            router_logits(x, wr, mut logits)
+            router_topk(logits, bias, mut idx0, mut idx1, mut w0, mut w1)
+            update_bias(idx0, idx1, bias, mut counts, mut bias_next)
+            routed_gate_up(x, wg, wu, idx0, idx1, mut g_act, mut u_act)
+            routed_down(g_act, u_act, wd, idx0, idx1, mut o_act)
+            routed_dw(o_act, dy, mut dw0, mut dw1)
+            router_bwd_dr(logits, idx0, idx1, w0, w1, dw0, dw1, mut dr)
+            router_bwd_dw(x, dr, mut dw_router)
+            routed_bwd_dg_du(g_act, u_act, wd, idx0, idx1, w0, w1, dy, mut dg_act, mut du_act)
+            routed_bwd_dx(dg_act, du_act, wg, wu, dr, wr, idx0, idx1, mut dx)
+            routed_bwd_dw_down(g_act, u_act, dy, idx0, idx1, w0, w1, counts, mut dw_down)
+            routed_bwd_dw_gate_up(x, dg_act, du_act, idx0, idx1, counts, mut dw_gate, mut dw_up)
+        }
+    }
+    catch err {
+        panic err
     }
 
     let list<f32> dx_flat ← dx.flatten()

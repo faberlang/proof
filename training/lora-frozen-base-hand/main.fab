@@ -200,16 +200,21 @@ main args args {
     mut tensor<f32, [960, 16]> da ← empty
     mut tensor<f32, [16, 2560]> db ← empty
 
-    for exclusive n let step {
-        matmul_fwd(x, a, mut h)
-        scale_tensor(h, 0.25, mut hs)
-        grad_x(dy, b, mut dh_raw)
-        scale_tensor(dh_raw, 0.25, mut dh)
-        grad_w(hs, dy, mut db)
-        grad_w(x, dh, mut da)
-        grad_x(dh, a, mut dx_lora)
-        grad_x(dy, w_base, mut dx_base)
-        add_tensors(dx_base, dx_lora, mut dx)
+    do device {
+        for exclusive n let step {
+            matmul_fwd(x, a, mut h)
+            scale_tensor(h, 0.25, mut hs)
+            grad_x(dy, b, mut dh_raw)
+            scale_tensor(dh_raw, 0.25, mut dh)
+            grad_w(hs, dy, mut db)
+            grad_w(x, dh, mut da)
+            grad_x(dh, a, mut dx_lora)
+            grad_x(dy, w_base, mut dx_base)
+            add_tensors(dx_base, dx_lora, mut dx)
+        }
+    }
+    catch err {
+        panic err
     }
 
     # Host f64 oracle: compute H [256, 16] and dH [256, 16], then verify 100%

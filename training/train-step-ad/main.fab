@@ -280,7 +280,11 @@ kernel pack_q(tensor<f32, [16, 48]> q, mut tensor<f32, [48, 16]> qg) → void {
     for from qg at [r, d] thread lane let old {
         let i32 h ← r / 16
         let i32 t ← r % 16
-        qg[[r, d]] ← q[[t, h * 16 + d]]
+        let i32 col ← h * 16 + d
+
+        if col ≥ 0 and col ≺ 48 {
+            qg[[r, d]] ← q[[t, col]]
+        }
     }
 }
 
@@ -289,7 +293,11 @@ kernel unpack_o(tensor<f32, [48, 16]> og, mut tensor<f32, [16, 48]> o) → void 
     for from o at [t, c] thread lane let old {
         let i32 h ← c / 16
         let i32 d ← c % 16
-        o[[t, c]] ← og[[h * 16 + t, d]]
+        let i32 row ← h * 16 + t
+
+        if row ≥ 0 and row ≺ 48 {
+            o[[t, c]] ← og[[row, d]]
+        }
     }
 }
 
@@ -333,7 +341,11 @@ kernel ce_row_stats(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32
 
         let f32 lv ← m + total.ln()
         lse[[t]] ← lv
-        row_loss[[t]] ← msk[[t]] * (lv - lg[[t, tgt[[t]]]])
+        let i32 tok ← tgt[[t]]
+
+        if tok ≥ 0 and tok ≺ 128 {
+            row_loss[[t]] ← msk[[t]] * (lv - lg[[t, tok]])
+        }
     }
 }
 
