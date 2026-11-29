@@ -47,7 +47,7 @@ release compiler profile, a clean Git tree, and, when a selected variant declare
 `faber run --device metal`, where `E_DEVICE_UNAVAILABLE` or exit status 2 means unavailable) — and
 on the first failing cause writes one `not-attempted` row per selected scenario to `--json` and
 exits nonzero; without the flag, behavior is unchanged. `--report <files...>` reads schema 2 and
-not-attempted receipt rows and renders a Markdown gap report (to stdout, or `--out <file>`): one
+not-attempted receipt rows and renders a Markdown gap report (to stdout, or `-o <file>`): one
 row per case x tier (baseline plus each twin) x host with ratio = Faber median / tier median,
 bands (<=1.25 parity, <=2 near, <=5 gap, >5 far), and the dominant term (cold excess = first rep
 minus median window; launch-bound share = per-rep time at or below the device-launch-latency
