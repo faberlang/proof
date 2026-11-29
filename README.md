@@ -18,6 +18,7 @@ Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com
 - `bench-gpu/` — GPU and external-baseline (Numba, NumPy, SciPy, MLX, PyTorch) performance scenarios
 - `workloads/` — Curated end-to-end showcase workloads (`cad-slicer`, `bio-align`, `bio-md`, `qr-static`, `video-decode`, `fuse-filesystem`, `numpy-bench`, `db-hardening`)
 - `workload_profiles/` — Cloud GPU workload profile definitions
+- `paper/` — Living LaTeX technical whitepaper ([`paper/faber-whitepaper.pdf`](paper/faber-whitepaper.pdf))
 
 ## Running Suites & Drivers
 
