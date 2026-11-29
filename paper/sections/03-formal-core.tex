@@ -1,0 +1,115 @@
+\section{Formal Language Core}
+\label{sec:formal}
+
+We now formalize the three pillars that distinguish Faber's core semantics from conventional imperative and array languages: its canonical grammar spine, its destination-owned exact numeric model, and its local typing judgments for unified range/null narrowing and compile-time policy domains.
+
+\subsection{Canonical Grammar Spine}
+
+Faber's syntax is specified by a single validated grammar (\code{grammar/sources/source.fg}, \GrammarRuleCount{} productions) from which \code{grammar/EBNF.md} and per-locale specifications are mechanically rendered; CI rejects any drift between parser behavior, formatter round-tripping, and the generated EBNF. Figure~\ref{fig:ebnf} shows an auto-extracted excerpt of the canonical Latin-identity productions governing bindings, functions, device kernels, and generic parameter lists. Note the strict stratification of generic parameters into type parameters (including family-constrained \code{float F}, \code{signed I}, \code{unsigned U}, and \code{bits B}), static \code{size} parameters, and compile-time \code{via} policy parameters.
+
+\begin{figure}[t]
+\input{data/grammar}
+\vspace{-8pt}
+\caption{Canonical EBNF productions auto-extracted from \code{grammar/EBNF.md} (Latin registry identities; \code{en} spells \code{fixum}/\code{sit}/\code{varia}/\code{de}/\code{functio}/\code{nucleum}/\code{magnitudo} as \code{const}/\code{let}/\code{mut}/\code{ref}/\code{fn}/\code{kernel}/\code{size}, and kernel modes \code{laxus}/\code{intutus} as \code{relaxed}/\code{unsafe}).}
+\label{fig:ebnf}
+\end{figure}
+
+\subsection{Destination-Owned Exact Numerics (``Math in the Ether'')}
+\label{sec:numerics}
+
+In C, Rust, Java, and CUDA, integer overflow and floating-point precision are properties of \emph{intermediate operations} determined by operand storage widths: adding two \code{uint8\_t} values in Rust panics or wraps at $255$, while C promotes them to \code{int} with signed-overflow undefined behavior. Faber replaces operand-driven arithmetic with a uniform principle (Ruling~51): \emph{every right-hand-side arithmetic expression evaluates mathematical numbers ``in the ether,'' and storage policies govern only stores and explicit conversions}.
+
+\paragraph{Integer envelope and store policies}
+Every integer cell carries a width $W \in \{\mathsf{i}k \mid 2 \le k \le 64\} \cup \{\mathsf{u}k \mid 1 \le k \le 64\} \cup \{\mathsf{int}, \mathsf{inf}\}$ and an optional store policy $\pi \in \{\mathsf{trapping}, \mathsf{saturating}, \mathsf{wrapping}\}$ optionally refined by a closed ($\ell \mathrel{\code{…}} h$) or half-open ($\ell \mathrel{\code{‥}} h$) interval $I = [\ell, u]$. Reading any cell yields a policy-free mathematical integer in its static range; arithmetic joins ranges losslessly (\code{u8 + u8} has static range $[0, 510]$ and type \code{u16}), evaluated at runtime inside the exact 64-bit signed/unsigned envelope $\mathcal{E}_{64} = [-2^{63}, 2^{64}-1]$ (leaving $\mathcal{E}_{64}$ traps unless the author opts into arbitrary-precision \code{inf}, backed by \code{handroll::Magnus}). Floor division (\code{-7 / 2 = -4}), divisor-signed remainder (\code{-7 \% 2 = 1}), true division (\code{7 ÷ 2 = 3.5}), and unmasked shifts ($x \mathrel{\code{⇐}} n = x \cdot 2^n$) obey Euclidean identities rather than hardware bit-mask quirks; raw bit-vectors (\code{b8}, \code{b16}, \code{b32}, \code{b64}) occupy a disjoint non-numeric algebra with explicit \code{via le | be} byte codecs.
+
+When an exact integer value $v \in \mathcal{E}_{64}$ lands in a destination cell of domain $[L, U]$ under policy $\pi$, the store semantics $\llbracket \mathsf{store}_{\pi,[L,U]}(v) \rrbracket$ applies \emph{once}:
+{\footnotesize
+\begin{align*}
+&\llbracket \mathsf{store}_{\pi,[L,U]}(v) \rrbracket = \\
+&\quad \begin{cases}
+  v & \text{if } L \le v \le U, \\
+  \mathsf{trap}(\text{overflow}) & \text{if } \pi = \mathsf{trapping} \land v \notin [L, U], \\
+  \min(\max(v, L), U) & \text{if } \pi = \mathsf{saturating}, \\
+  L + ((v - L) \bmod (U - L + 1)) & \text{if } \pi = \mathsf{wrapping}.
+\end{cases}
+\end{align*}
+}
+Because modular reduction is a ring homomorphism over $\{+, -, \times\}$, an expression tree feeding a \code{wrapping<W>} store may be lowered modulo $2^W$ per step without changing observable results, keeping 64-bit hash and cipher loops inside $\mathcal{E}_{64}$ and 32-bit GPU registers. Conversely, \code{let saturating<u8> sat ← a + b - 50} for $a = 250, b = 150$ computes $250 + 150 - 50 = 350$ exactly and clamps once at the store to $255$, rather than clamping $250 + 150 \to 255$ and subtracting $50 \to 205$ (Figure~\ref{fig:numerics-ex}).
+
+\paragraph{Host round-once vs.\ kernel per-operation floats}
+Floating-point semantics explicitly acknowledge the hardware reality separating host CPUs from SIMT accelerators (Ruling 2026-11-21):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Host code (\code{float\_widen} HIR pass):} Multi-operation expression trees over narrow binary floats (\code{f16}, \code{bf16}, \code{f32}, \code{float[S, E, M]}) lift leaves losslessly to \code{f64}, evaluate interior operations in IEEE binary64, and round \emph{once} at the store (or compare unrounded in \code{f64}). Constant-only literal trees fold in exact rational arithmetic (\code{exact\_rational.rs}).
+  \item \textbf{Device kernels (all \code{KIR} printers, including \code{--device cpu}):} Operations round at their declared lane width per step, permitting FMA contraction and reduction reordering at the \code{default} tier while pinning both under \code{--deterministic}.
+\end{itemize}
+
+\begin{figure}[t]
+\VerbatimInput{examples/03_numerics_ether.fab}
+\vspace{-6pt}
+\caption{Verified numeric semantics (\code{examples/03\_numerics\_ether.fab}): exact integer intermediate clamped once at \code{saturating<u8>} ($255$), interval-clamped \code{f32} ($1.0$), IEEE 8-bit \code{float[4, 3]} ($1.5$), OCP \code{UE8M0} \code{float[0, 8, 0]} scaled via single-rounded \code{.ldexp(2)} ($8$), and \code{cf32} Euclidean modulus ($5.0$).}
+\label{fig:numerics-ex}
+\end{figure}
+
+\paragraph{Parameterized binary floats \code{float[S, E, M]} and \code{complex<T>}.}
+Rather than proliferating ad-hoc compiler types for every emerging ML quantization format, Faber parameterizes binary floating-point types by static \code{size} extents \code{float[S, E, M]} (with signed shorthand \code{float[E, M]} $\equiv$ \code{float[1, E, M]}), subject to $S \in \{0, 1\}$, $E \in [1, 11]$, $M \in [0, 52]$, $E \ge 2$ when $M \ge 1$, and $S + E + M \le 64$ (so every finite value embeds losslessly in \code{f64}):
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{Uniform IEEE-754 family ($M \ge 1, E \ge 2$):} Bias $B = 2^{E-1}-1$, subnormals, signed/unsigned zero, $\pm\infty$ at $\mathit{exp} = 2^E-1, \mathit{mant}=0$, and $2^M-1$ preserved NaN payloads. Built-in markers unify identically as canonical aliases: $\code{f16} \equiv \code{float[5, 10]}$, $\code{bf16} \equiv \code{float[8, 7]}$, $\code{f32} \equiv \code{float[8, 23]}$, and $\code{f64} \equiv \code{float[11, 52]}$. Finite-only saturation on formats such as IEEE \code{float[4, 3]} ($\max = 240.0$) composes orthogonally via \code{saturating<float[4, 3], -240.0 … 240.0>}---which clamps finite overflow while \emph{trapping on NaN}, since NaN has no ordered position to clamp to.
+  \item \textbf{OCP exponent-only family ($M = 0, E \ge 1$):} Encodes $(-1)^s \cdot 2^{\mathit{exp} - B}$ for $\mathit{exp} \in [0, 2^E-2]$ and \code{NaN} at $2^E-1$, with no zero, subnormals, or infinity. Setting $S=0, E=8, M=0$ (\code{float[0, 8, 0]}) yields the exact 8-bit OCP Microscaling \code{UE8M0} block-scale format~\cite{rouhani2023ocp}, paired with exact single-rounded binary scaling \code{x.ldexp(k)} ($x \cdot 2^k$, never rewritten to $x \cdot \mathrm{exp2}(k)$).
+  \item \textbf{First-class \code{complex<T>} (\code{cf32}, \code{cf64}):} Composes over any bare signed IEEE format ($S=1, M \ge 1$), using overflow-safe Smith scaling~\cite{smith1962complex} for division, exact/promoted/fuzzy equality (\code{≡}, \code{≅}, \code{≈}), refuses ordering (\code{SEM011:complex\_ordering\_refused}), and provides explicit \code{via le | be} byte-aligned codecs.
+\end{enumerate}
+
+\subsection{Core Typing \& Flow-Refinement Judgments}
+\label{sec:judgments}
+
+Typing judgments take the form $\Gamma; \Delta; \varepsilon \vdash e : \tau$, where $\Gamma$ maps definitions to declared types and mutability modes, $\Delta : \mathsf{FactKey} \rightharpoonup (\mathsf{Type}^? \times \mathsf{Interval})$ is the flow-sensitive refinement environment shared by null and range narrowing (\code{flow\_range.rs}), and $\varepsilon \in \{\bot\} \cup \mathsf{Type}$ is the enclosing recoverable error channel (\code{⇥ E}).
+
+\begin{figure}[t]
+\centering
+\scriptsize
+\[
+\infrule{T-Call-Fail}
+  {\substack{\Gamma \vdash f : (\tau_1) \to \tau_2 \mathrel{\code{⇥}} E \quad \Gamma; \Delta; \varepsilon \vdash e : \tau_1 \\ E = \varepsilon \lor \mathsf{conv}(E, \varepsilon) \in \mathcal{C}}}
+  {\Gamma; \Delta; \varepsilon \vdash f(e) : \tau_2}
+\]
+\vspace{3pt}
+\[
+\infrule{T-Coalesce-Err}
+  {\Gamma \vdash f : (\tau_1) \to \tau_2 \mathrel{\code{⇥}} E \quad \Gamma; \Delta; \varepsilon \vdash e_1 : \tau_1 \quad \Gamma; \Delta; \varepsilon \vdash e_2 : \tau_2}
+  {\Gamma; \Delta; \varepsilon \vdash f(e_1) \mathrel{\code{⊥}} e_2 : \tau_2}
+\]
+\vspace{3pt}
+\[
+\infrule{T-At-Proven}
+  {\substack{\Gamma(xs) = \code{list<}\tau\code{>} \quad \mathsf{ver}(xs, \Delta) = \nu \\ \Delta(i).\mathit{range} \subseteq [0,\, \mathsf{LiveLen}(xs, \nu))}}
+  {\Gamma; \Delta; \bot \vdash xs.\code{at}(i) : \tau \;\longrightarrow\; \mathsf{ProvenIndex}(xs, i)}
+\]
+\vspace{3pt}
+\[
+\infrule{T-Mut-Invalidate}
+  {\substack{\Gamma(xs) = \code{mut list<}\tau\code{>} \quad \nu' = \mathsf{fresh}() \\ \Delta' = \mathsf{strip}(\Delta, xs)[\mathsf{len}(xs) \mapsto \nu']}}
+  {\Gamma; \Delta; \varepsilon \vdash xs.\code{append}(v) \dashv \Delta'}
+\]
+\vspace{3pt}
+\[
+\infrule{T-Policy-Fwd}
+  {\mathsf{decl}\; g\langle \code{via } Q \in D_Q \rangle \quad P \in \mathrm{dom}(\Gamma_{\mathsf{via}}) \quad D_P \subseteq D_Q}
+  {\Gamma \vdash g\langle \code{via } P \rangle(\dots) \;\mathsf{ok}}
+\]
+\vspace{-6pt}
+\caption{Selected typing, flow-range discharge, mutation-version invalidation, and policy-domain forwarding rules.}
+\label{fig:typing-rules}
+\end{figure}
+
+Figure~\ref{fig:typing-rules} highlights five representative rules:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textsc{T-Call-Fail} and \textsc{T-Coalesce-Err} enforce exhaustive handling of \code{⇥ E}: a failable call is ill-typed ($\code{SEM011}$) unless enclosed by a matching or directly \code{@ conversion}-convertible error channel $\varepsilon$, a \code{do/catch} block, or an inline fallback \code{⊥ $e_2$}.
+  \item \textsc{T-At-Proven} and \textsc{T-Mut-Invalidate} capture Faber's predictable bounds-check discharge. Symbolic interval endpoints are strictly syntactic keys---compile-time constants $\mathsf{Const}(c)$, immutable bindings $\mathsf{Binding}(d)$, tensor extents $\mathsf{Axis}(\alpha)$, or versioned container lengths $\mathsf{LiveLen}(xs, \nu)$---compared without algebraic reassociation or SMT search. When $\Delta(i)$ lies within $[0, \mathsf{LiveLen}(xs, \nu))$ at the current version $\nu$, \code{xs.at(i)} requires \emph{no} error channel ($\varepsilon = \bot$) and lowers directly to $\mathsf{ProvenIndex}$ (Figure~\ref{fig:flow-ex}). Any shape-mutating operation on $xs$ mints a fresh monotonic version $\nu'$ and strips stale $\mathsf{LiveLen}(xs, \nu)$ endpoints at control-flow joins, preventing soundless alias or mutation escapes.
+  \item \textsc{T-Policy-Fwd} states the definition-time domain inclusion check for compile-time policy generics: forwarding an enclosing policy parameter $P$ into callee $g\langle\code{via } Q \in D_Q\rangle$ is verified once against the finite symbol sets $D_P \subseteq D_Q$ prior to monomorphization (\S\ref{sec:limitations} details shipped vs.\ in-progress policy-bound surfaces).
+\end{itemize}
+
+\begin{figure}[t]
+\VerbatimInput{examples/04_flow_narrowing.fab}
+\vspace{-6pt}
+\caption{Unified range and null narrowing (\code{examples/04\_flow\_narrowing.fab}). One refinement table $\Delta$ narrows \code{scale : int ∪ none} to \code{int} on the \code{✓} branch of line 3 and proves $0 \le i < \mathsf{LiveLen}(\code{xs}, \nu_0)$ on line 7, discharging \code{xs.at(i)}'s error handler without \code{⊥} or \code{do/catch}.}
+\label{fig:flow-ex}
+\end{figure}

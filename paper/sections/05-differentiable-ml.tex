@@ -1,0 +1,57 @@
+\section{Differentiable Programming \& Boundary Law (\texttt{radix-air} + \texttt{gradus})}
+\label{sec:ml}
+
+Machine-learning frameworks typically blur the boundary between library math, compiler lowering, and hardware execution: Python libraries embed thousands of lines of handwritten C++/CUDA kernels alongside silent host fallbacks when an operator or dtype lacks a GPU implementation. Faber enforces a strict \textbf{three-way ownership boundary} across the stack:
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{Gradus (\code{gradus/}, \GradusModuleCount{} modules, \GradusLocCount{} LOC):} Owns device-neutral ML semantics, model admission capsules, quantization layouts, and all ML kernel bodies written purely in Faber (\code{src/**/*.fab}). Core Gradus modules never import \code{norma:*}, never declare foreign bindings (\code{@ externa}), and contain zero C++, Rust, MSL, or PTX source.
+  \item \textbf{Radix (\code{radix/}):} Owns static shape/policy checking, reverse-mode AD (\code{radix-air}), monomorphization, and target lowering through \code{MIR} and \code{KIR}. Radix contains no hidden neural-network runtime or silent CPU fallback.
+  \item \textbf{Hosts \& Device Runtimes:} Own physical device discovery, virtual-partition admission, residency pooling, kernel launch, synchronization, and range readback. If a program requests a GPU route (\code{--device metal} or \code{--device cuda}) or a native JIT run and a kernel cannot lower natively, execution \textbf{fails closed} with a named diagnostic (\code{ENGINE001}, \code{ENGINE002}, or \code{PKG001:E\_DEVICE\_UNSUPPORTED}) rather than silently interpreting on the CPU.
+\end{enumerate}
+
+\subsection{Compile-Time Reverse-Mode AD in \texttt{radix-air}}
+
+Unlike PyTorch~\cite{paszke2019pytorch}, which records an imperative Wengert tape~\cite{griewank2008evaluating} dynamically on every forward step, and unlike JAX~\cite{bradbury2018jax}, which traces Python functions at runtime into XLA HLO, Radix performs source-to-IR reverse-mode differentiation entirely at compile time over \code{AIR}:
+
+\begin{figure}[t]
+\VerbatimInput{examples/05_ad_companion.fab}
+\vspace{-6pt}
+\caption{Compile-time reverse-mode AD (\code{examples/05\_ad\_companion.fab}). Annotating \code{swiglu} with \code{@ radix \{ lane = "air" \}} and \code{@ radix backward "swiglu\_bwd"} synthesizes a tape-free companion symbol executing identically on \code{--device cpu} and \code{--device metal}.}
+\label{fig:ad-ex}
+\end{figure}
+
+\paragraph{Pure functional forward contracts \& companion ABI}
+Functions and kernels opting into \code{@ radix \{ lane = "air" \}} obey pure value semantics enforced by \code{air\_purity.rs}, bounded compile-time loop unrolling (\code{air\_unroll.rs}), closure lifting, and specialization (\code{air\_specialize.rs}). Adding \code{@ radix backward "<symbol>"} instructs \code{radix-air} to synthesize a static VJP companion function with deterministic signature
+{\small
+\[
+  (\text{primal params}\dots,\; \mathit{residual},\; \mathit{upstream}) \to (\nabla p_1, \dots, \nabla p_k),
+\]
+}
+validated against primal types and error-channel invariants by \code{companion\_relation.rs} before lowering back to \code{MIR} and \code{KIR} (Figure~\ref{fig:ad-ex}). When a primal parameter is a nested \code{record} carrying floating-point tensors alongside non-differentiable metadata, Radix synthesizes a matching record-shaped cotangent slot (mapping unselected leaves to \code{none} and integer metadata unchanged).
+
+\paragraph{Indexed \code{gather} / \code{ScatterAdd} VJP with fail-closed bounds.}
+Embedding tables and routed architectures require differentiating indexed row lookups \code{table.gather(ids)} over rank-1 runtime token-ID tensors \code{tensor<u32, [n]>}. Rather than substituting silent zero rows or clamping out-of-bounds indices as GPU embedding kernels commonly do, Radix lowers the primal to \code{TensorGather} and its VJP to \code{ScatterAdd} into a zeroed cotangent table (accumulating repeated token IDs deterministically while treating \code{ids} as structural), enforcing the exact same named out-of-range fault across host, CPU worker, Metal, and PTX execution (\code{runtime-id-gather.md}).
+
+\subsection{Boilerplate Elimination: Policy Generics \& Shaped Math}
+
+In conventional ML libraries, orthogonal algorithmic variations---reduction operators, sort directions, causal vs.\ full attention masks, rotary embedding layouts, boundary padding modes, and quantization scales---explode into combinatorially many copy-pasted functions or runtime string/boolean flags. Faber attacks this boilerplate along two axes:
+
+\begin{figure}[t]
+\VerbatimInput{examples/06_policy_generics.fab}
+\vspace{-6pt}
+\caption{Compile-time policy forwarding (\code{examples/06\_policy\_generics.fab}): \code{<via W>} parameters forward across generic call graphs without runtime flags, while type/policy parameters specialize stencil boundary behavior (\code{clamp} vs.\ \code{wrap}).}
+\label{fig:policy-ex}
+\end{figure}
+
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Compile-time \code{via} policy generics:} Declarations accept compile-time policy parameters after type and \code{size} parameters (\code{fn f<T, size N, via V>(...)}) and forward them explicitly inside angle brackets (\code{g<via V>(x)}, Figure~\ref{fig:policy-ex}), monomorphizing away all policy dispatch prior to \code{MIR}/\code{KIR} emission.
+  \item \textbf{Direct shaped-tensor vocabulary:} Tensor algebra uses rank-dispatched inner product (\code{a ⋅ b} for dot, GEMV, and GEMM with zero implicit broadcasting), Hadamard product/division (\code{⊙}, \code{⊘}), outer/Kronecker product (\code{⊗}), postfix rank-2 transpose (\code{A ⊺}), elementwise lattice clamp chains (\code{x ⊔ lo ⊓ hi}), shaped elementwise casts (\code{↠}/\code{↞}) that fuse lazily into matrix-multiply-accumulate, lazy format-free scaled contractions (\code{.scaled()}), \code{.dot4()}, Mixture-of-Experts grouped contractions (\code{.routed()}), \code{.topk<size K>()}, \code{.argsort()}, \code{.logsumexp()}, and integer-target \code{.cross\_entropy()}.
+\end{itemize}
+
+\subsection{Gradus Architecture \& 39-Format Resident Quantization}
+
+Gradus (\code{gradus/}) demonstrates that a production-scale ML and LLM inference/training library can be authored entirely in safe, self-contained Faber without foreign kernel escape hatches:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{JAX-shaped functional core:} Foundation leaves (\code{gradus:\allowbreak dtype}, \code{gradus:\allowbreak shape}, \code{gradus:\allowbreak tensor}, \code{gradus:\allowbreak math}, \code{gradus:\allowbreak storage}) feed pure parameter trees, \code{gradus:\allowbreak loss}, \code{gradus:\allowbreak optimize} (SGD, AdamW), \code{gradus:\allowbreak nn}, \code{gradus:\allowbreak attention}, and \code{gradus:\allowbreak transformer}.
+  \item \textbf{Zero-copy capsule admission:} Model-admission modules (\code{gradus:\allowbreak model/\allowbreak gguf\_manifest}, \code{safetensors}, \code{bundle}, \code{capsule}, \code{schedule}) validate single-file GGUF and multi-shard unindexed Safetensors checkpoints into typed capsules---admitting dense Llama/\allowbreak Qwen2/\allowbreak SmolLM2 models as well as hybrid architectures such as \code{qwen36-\allowbreak resident} (Qwen3.6-35B-A3B with 10 full KV layers + 30 LinearSSM conv-4 layers and mixed-GGML expert banks) and \code{flint-\allowbreak resident} (5-shard unindexed INT4 pack with 256-expert banked \code{switch\_mlp}).
+  \item \textbf{\GradusQuantFormatCount{} resident device quantization formats:} Under \code{gradus:quant/*} (\GradusQuantModuleCount{} modules), Gradus implements bit-packed Metal/device kernels executing directly from compressed \code{u32}/\code{u8} storage with \emph{zero intermediate \code{f32} weight-matrix expansion} across Waves A--F: dense (\code{f32}, \code{f16}, \code{bf16}), Safetensors GroupAffine (2-, 3-, 4-, 5-, 6-, and 8-bit plus mixed 2/6-bit across \code{f32}/\code{f16}/\code{bf16} scale carriers), microscaling block floats (\code{mxfp8}, \code{mxfp4}, dual-scaled \code{nvfp4}), GGUF legacy blocks (\code{q1\_0}, \code{q2\_0}, \code{q4\_0}, \code{q4\_1}, \code{q5\_0}, \code{q5\_1}, \code{q8\_0}), GGUF K-quants (\code{q2\_k}--\code{q6\_k}), vector-codebook I-quants (\code{iq1\_s}, \code{iq1\_m}, \code{iq2\_xxs}, \code{iq2\_xs}, \code{iq2\_s}, \code{iq3\_xxs}, \code{iq3\_s}, \code{iq4\_nl}, \code{iq4\_xs}), and base-3 ternary formats (\code{tq1\_0}, \code{tq2\_0}).
+\end{itemize}
