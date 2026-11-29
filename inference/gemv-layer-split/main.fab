@@ -66,11 +66,17 @@ kernel fill_input_2560(mut tensor<f32, [2560]> x) → void {
 kernel gemv_part<size N, size P, size K>(tensor<f32, [K]> gpx, tensor<f32, [N, K]> gpw, mut tensor<f32, [N, P]> gpo) → void {
     for from gpo at [i, p] thread lane let e {
         mut f32 acc ← 0.0
-        mut i32 k ← p
 
-        while k ≺ K {
-            acc ← acc + gpw[[i, k]] * gpx[[k]]
-            k ← k + P
+        if K ≻ p {
+            let i32 steps ← (K - p + P - 1) / P
+
+            for exclusive steps let step_idx {
+                let i32 k ← p + step_idx * P
+
+                if k ≥ 0 and k ≺ K {
+                    acc ← acc + gpw[[i, k]] * gpx[[k]]
+                }
+            }
         }
 
         gpo[[i, p]] ← acc
@@ -153,21 +159,26 @@ main args args {
     mut tensor<f32, [320, 64]> p320 ← tensor<f32, [320, 64]> {}
     mut tensor<f32, [2560, 64]> p2560 ← tensor<f32, [2560, 64]> {}
 
-    for exclusive n let step {
-        gemv_part(x, wq, mut p960)
-        gemv_fin(p960, mut q)
-        gemv_part(x, wk, mut p320)
-        gemv_fin(p320, mut k)
-        gemv_part(x, wv, mut p320)
-        gemv_fin(p320, mut v)
-        gemv_part(x, wo, mut p960)
-        gemv_fin(p960, mut o)
-        gemv_part(x, wg, mut p2560)
-        gemv_fin(p2560, mut gate)
-        gemv_part(x, wu, mut p2560)
-        gemv_fin(p2560, mut up)
-        gemv_part(h, wd, mut p960)
-        gemv_fin(p960, mut down)
+    do device {
+        for exclusive n let step {
+            gemv_part(x, wq, mut p960)
+            gemv_fin(p960, mut q)
+            gemv_part(x, wk, mut p320)
+            gemv_fin(p320, mut k)
+            gemv_part(x, wv, mut p320)
+            gemv_fin(p320, mut v)
+            gemv_part(x, wo, mut p960)
+            gemv_fin(p960, mut o)
+            gemv_part(x, wg, mut p2560)
+            gemv_fin(p2560, mut gate)
+            gemv_part(x, wu, mut p2560)
+            gemv_fin(p2560, mut up)
+            gemv_part(h, wd, mut p960)
+            gemv_fin(p960, mut down)
+        }
+    }
+    catch err {
+        panic err
     }
 
     print "unit layer"

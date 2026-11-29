@@ -65,13 +65,10 @@ kernel fill_input_2560(mut tensor<f32, [2560]> x) → void {
 @ public
 kernel gemv_lane<size N, size K>(tensor<f32, [N]> gvdom, tensor<f32, [N, K]> gvw, tensor<f32, [K]> gvx, mut tensor<f32, [N]> gvo, i32 gvk) → void {
     for from gvdom at [i] thread lane let e {
-        let i32 n ← gvk
         mut f32 acc ← 0.0
-        mut i32 k ← 0
 
-        while k ≺ n {
+        for exclusive K let k {
             acc ← acc + gvw[[i, k]] * gvx[[k]]
-            k ← k + 1
         }
 
         gvo[[i]] ← acc
@@ -141,14 +138,19 @@ main args args {
     let tensor<f32, [320]> dom320 ← tensor<f32, [320]> {}
     let tensor<f32, [2560]> dom2560 ← tensor<f32, [2560]> {}
 
-    for exclusive n let step {
-        gemv_lane(dom960, wq, x, mut q, 960)
-        gemv_lane(dom320, wk, x, mut k, 960)
-        gemv_lane(dom320, wv, x, mut v, 960)
-        gemv_lane(dom960, wo, x, mut o, 960)
-        gemv_lane(dom2560, wg, x, mut gate, 960)
-        gemv_lane(dom2560, wu, x, mut up, 960)
-        gemv_lane(dom960, wd, h, mut down, 2560)
+    do device {
+        for exclusive n let step {
+            gemv_lane(dom960, wq, x, mut q, 960)
+            gemv_lane(dom320, wk, x, mut k, 960)
+            gemv_lane(dom320, wv, x, mut v, 960)
+            gemv_lane(dom960, wo, x, mut o, 960)
+            gemv_lane(dom2560, wg, x, mut gate, 960)
+            gemv_lane(dom2560, wu, x, mut up, 960)
+            gemv_lane(dom960, wd, h, mut down, 2560)
+        }
+    }
+    catch err {
+        panic err
     }
 
     print "unit layer"

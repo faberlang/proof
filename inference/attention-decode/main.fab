@@ -55,7 +55,12 @@ kernel scores_wide<size H, size C, size R, size KVD>(tensor<f32, [R]> awqkv, ten
             mut f32 acc ← 0.0
 
             for exclusive dh let k {
-                acc ← acc + awqkv[[h * dh + k]] * awkc[[c, base + k]]
+                let i32 qi ← h * dh + k
+                let i32 ki ← base + k
+
+                if qi ≥ 0 and qi ≺ R and ki ≥ 0 and ki ≺ KVD {
+                    acc ← acc + awqkv[[qi]] * awkc[[c, ki]]
+                }
             }
 
             awsc[[h, c]] ← acc * awscale
@@ -68,7 +73,12 @@ kernel softmax_wide<size H, size C>(tensor<f32, [H, C]> smsc, mut tensor<f32, [H
     for from smmx at [h] thread lane let e {
         if smpos ≥ 0 and smpos ≤ 2147483646 and smpos ≺ C {
             let i32 n ← smpos + 1
-            mut f32 m ← smsc[[h, 0]]
+            let i32 z ← 0
+            mut f32 m ← 0.0
+
+            if z ≥ 0 and z ≺ C {
+                m ← smsc[[h, z]]
+            }
 
             for range 1 ‥ n let k {
                 if smsc[[h, k]] ≻ m {
@@ -95,12 +105,17 @@ kernel attn_wide<size QD, size H, size C, size KVD>(tensor<f32, [H, C]> axsc, te
             let i32 dh ← axdh
             let i32 h ← j / dh
             let i32 d ← j % dh
-            let i32 base ← h / axgroup * dh
+            let i32 vd ← h / axgroup * dh + d
             let i32 n ← axpos + 1
             mut f32 acc ← 0.0
 
-            for exclusive n let c {
-                acc ← acc + (axsc[[h, c]] - axmx[[h]]).exp() / axsm[[h]] * axvc[[c, base + d]]
+            if h ≥ 0 and h ≺ H and vd ≥ 0 and vd ≺ KVD {
+                let f32 row_max ← axmx[[h]]
+                let f32 inv_sum ← 1.0 / axsm[[h]]
+
+                for exclusive n let c {
+                    acc ← acc + (axsc[[h, c]] - row_max).exp() * inv_sum * axvc[[c, vd]]
+                }
             }
 
             axctx[[j]] ← acc
@@ -151,10 +166,15 @@ main args args {
     fill_keys(mut kc)
     fill_values(mut vc)
 
-    for exclusive n let step {
-        scores_wide(qkv, kc, mut sc, pos, 64, 3, 0.125)
-        softmax_wide(sc, mut mx, mut sm, pos)
-        attn_wide(sc, mx, sm, vc, mut ctx, pos, 64, 3)
+    do device {
+        for exclusive n let step {
+            scores_wide(qkv, kc, mut sc, pos, 64, 3, 0.125)
+            softmax_wide(sc, mut mx, mut sm, pos)
+            attn_wide(sc, mx, sm, vc, mut ctx, pos, 64, 3)
+        }
+    }
+    catch err {
+        panic err
     }
 
     mut int bad ← 0
