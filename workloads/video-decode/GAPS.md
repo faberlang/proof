@@ -172,7 +172,7 @@ port first grew planes by doubling with `extend`; it appends in runs of 4096 now
 also avoids G11. The flat and embedded variants otherwise run on python.
 
 **G18 clif: `list<saturating<u8>> ↦ list<b8>` inside a function. Missing feature.** `clif-subset:
-runtime call Convert Runtime explicit Array->Array` (`faber emit --diagnostics -t clif`
+runtime call Convert Runtime explicit Array->Array` (`faber emit -t clif`
 shows the text; `faber build` prints only the code). Repro `clif_list_convert.fab`. Port:
 the embedded variant prints the saturating list and never converts it.
 
