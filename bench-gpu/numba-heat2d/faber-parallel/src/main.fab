@@ -33,9 +33,8 @@ kernel advance<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i32, [R, C
     }
 }
 
-@ kernel
 @ public
-fn total<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i64, [1]> result) → void {
+kernel total<size R, size C>(tensor<i32, [R, C]> source, mut tensor<i64, [1]> result) → void {
     result[[0]] ← reduce via sum from source at [r, c] thread lane let value {
         return value ↦ i64
     }
@@ -47,18 +46,28 @@ fn solve(int rows, int cols, int steps, mut list<i64> output) → void {
     mut tensor<i32, [size height, size width]> a ← ti32[size height, size width] {}
     mut tensor<i32, [size height, size width]> b ← ti32[size height, size width] {}
     mut tensor<i64, [1]> result ← ti64[1] {}
-    initialize(mut a)
+    do device {
+        initialize(mut a)
+    }
+    catch err {
+        panic err
+    }
 
     mut int step ← 0
 
     while step ≺ steps {
-        if step % 2 ≡ 0 {
-            advance(a, mut b)
-            total(b, mut result)
+        do device {
+            if step % 2 ≡ 0 {
+                advance(a, mut b)
+                total(b, mut result)
+            }
+            else {
+                advance(b, mut a)
+                total(a, mut result)
+            }
         }
-        else {
-            advance(b, mut a)
-            total(a, mut result)
+        catch err {
+            panic err
         }
 
         output.append(result[[0]])
