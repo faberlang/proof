@@ -6,12 +6,9 @@ import from "norma:fs"
 
 import from "norma:time"
 
-# Row operations over a [T, D] activation: softmax and rmsnorm. A row
-# reduction is a serial `while` inside one lane (one lane per row), and a
-# statistic a later step needs per row is its own launch: this is the form the
-# language supports today for run-time extents. A nested reduction inside a
-# lane body (needs 3db26e66 and 6c21cef3) would let one row use many lanes.
-# Four launches per rep: softmax_stats, softmax_apply, rms_stats, rms_apply.
+# Row operations over a [T, D] activation: softmax and rmsnorm, using the
+# whole-tensor row intrinsics (`x.softmax()` and `x.rms_norm(axis 1, ...)`).
+# Two launches per rep: row_softmax and row_rmsnorm.
 
 # Activations are multiples of 1/4 in [-1.5, 1.5]; the scale is a multiple of
 # 1/8. Squares and their row sum are then exact in f32.
@@ -32,63 +29,14 @@ kernel fill_w<size D>(tensor<f32, [D]> dom, mut tensor<f32, [D]> w) → void {
     }
 }
 
-# softmax stats, one launch with two outputs: per row, the max and the sum of
-# exp(x - max).
 @ public
-kernel softmax_stats<size T, size D>(tensor<f32, [T]> rdom, tensor<f32, [T, D]> sx, mut tensor<f32, [T]> smax, mut tensor<f32, [T]> ssum, i32 d) → void {
-    for from rdom at [i] thread lane let e {
-        let i32 z ← 0
-        mut f32 m ← 0.0
-
-        if z ≥ 0 and z ≺ D {
-            m ← sx[[i, z]]
-        }
-
-        for exclusive D let k {
-            if sx[[i, k]] ≻ m {
-                m ← sx[[i, k]]
-            }
-        }
-
-        smax[[i]] ← m
-        mut f32 acc ← 0.0
-
-        for exclusive D let q {
-            acc ← acc + (sx[[i, q]] - m).exp()
-        }
-
-        ssum[[i]] ← acc
-    }
+kernel row_softmax<size T, size D>(tensor<f32, [T, D]> sx, mut tensor<f32, [T, D]> sp) → void {
+    sp ⇇ sx.softmax()
 }
 
 @ public
-kernel softmax_apply<size T, size D>(tensor<f32, [T, D]> sx, tensor<f32, [T]> smax, tensor<f32, [T]> ssum, mut tensor<f32, [T, D]> sp) → void {
-    for from sx at [i, j] thread lane let v {
-        sp[[i, j]] ← (v - smax[[i]]).exp() / ssum[[i]]
-    }
-}
-
-# rmsnorm launch 1: rstat[i] = 1 / sqrt(mean(x[i, :]^2) + eps).
-@ public
-kernel rms_stats<size T, size D>(tensor<f32, [T]> rdom, tensor<f32, [T, D]> rx, mut tensor<f32, [T]> rstat, i32 d) → void {
-    for from rdom at [i] thread lane let e {
-        mut f32 acc ← 0.0
-
-        for exclusive D let k {
-            let f32 rv ← rx[[i, k]]
-            acc ← acc + rv * rv
-        }
-
-        rstat[[i]] ← 1.0 / (acc / (d ↦ f32) + 0.00001).sqrt()
-    }
-}
-
-# rmsnorm launch 2: ro[i, j] = x[i, j] * rstat[i] * w[j].
-@ public
-kernel rms_apply<size T, size D>(tensor<f32, [T, D]> rx, tensor<f32, [T]> rstat, tensor<f32, [D]> rw, mut tensor<f32, [T, D]> ro) → void {
-    for from rx at [i, j] thread lane let v {
-        ro[[i, j]] ← v * rstat[[i]] * rw[[j]]
-    }
+kernel row_rmsnorm<size T, size D>(tensor<f32, [T, D]> rx, tensor<f32, [D]> rw, mut tensor<f32, [T, D]> ro) → void {
+    ro ⇇ rx.rms_norm(axis 1, 0.00001, rw)
 }
 
 @ public
@@ -116,24 +64,17 @@ main args args {
     let size D ← d
     let tensor<f32, [size T, size D]> xdom ← tf32[size T, size D] {}
     let tensor<f32, [size D]> wdom ← tf32[size D] {}
-    let tensor<f32, [size T]> rdom ← tf32[size T] {}
     mut tensor<f32, [size T, size D]> x ← tf32[size T, size D] {}
     mut tensor<f32, [size D]> w ← tf32[size D] {}
-    mut tensor<f32, [size T]> smax ← tf32[size T] {}
-    mut tensor<f32, [size T]> ssum ← tf32[size T] {}
-    mut tensor<f32, [size T]> rstat ← tf32[size T] {}
     mut tensor<f32, [size T, size D]> sp ← tf32[size T, size D] {}
     mut tensor<f32, [size T, size D]> ro ← tf32[size T, size D] {}
     mut tensor<f32, [2]> r ← tf32[2] {}
     fill_x(xdom, mut x)
     fill_w(wdom, mut w)
-    let i32 dd ← d ↦ i32
 
     let int first_start ← time.monotonic()
-    softmax_stats(rdom, x, mut smax, mut ssum, dd)
-    softmax_apply(x, smax, ssum, mut sp)
-    rms_stats(rdom, x, mut rstat, dd)
-    rms_apply(x, rstat, w, mut ro)
+    row_softmax(x, mut sp)
+    row_rmsnorm(x, w, mut ro)
     probe(sp, ro, mut r)
     mut f32 sentinel ← r[0] + r[1]
     print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
@@ -143,10 +84,8 @@ main args args {
 
     do device {
         for exclusive warmup let q {
-            softmax_stats(rdom, x, mut smax, mut ssum, dd)
-            softmax_apply(x, smax, ssum, mut sp)
-            rms_stats(rdom, x, mut rstat, dd)
-            rms_apply(x, rstat, w, mut ro)
+            row_softmax(x, mut sp)
+            row_rmsnorm(x, w, mut ro)
         }
 
         probe(sp, ro, mut r)
@@ -162,10 +101,8 @@ main args args {
 
         do device {
             for exclusive reps let u {
-                softmax_stats(rdom, x, mut smax, mut ssum, dd)
-                softmax_apply(x, smax, ssum, mut sp)
-                rms_stats(rdom, x, mut rstat, dd)
-                rms_apply(x, rstat, w, mut ro)
+                row_softmax(x, mut sp)
+                row_rmsnorm(x, w, mut ro)
             }
 
             probe(sp, ro, mut r)
