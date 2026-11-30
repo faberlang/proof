@@ -30,19 +30,19 @@ args = ["1"]
 #      identical operand shapes (and `reshape` returns a borrowed view,
 #      `SEM057:tensor_view_escape`). Each Sinkhorn row/column normalization is
 #      expressed as exact same-shape arithmetic via a [4, 4] all-ones matrix:
-#        row norm: q_k = p_k ⊘ (p_k · ones)
-#        col norm: p_{k+1} = q_k ⊘ (ones · q_k)
+#        row norm: q_k = p_k ⊘ (p_k ⋅ ones)
+#        col norm: p_{k+1} = q_k ⊘ (ones ⋅ q_k)
 #   2. Rank-2 matmul only (`SEM010:matmul_argument_rank_must_be_two`):
-#      `M · H` over `H: [256, 4, 512]` is refused; the (T, D) plane is flattened
-#      to `H: [4, 131072]` (index `[s, t * 512 + d]`) so `M · H` is a [4, 4] ·
+#      `M ⋅ H` over `H: [256, 4, 512]` is refused; the (T, D) plane is flattened
+#      to `H: [4, 131072]` (index `[s, t * 512 + d]`) so `M ⋅ H` is a [4, 4] ⋅
 #      [4, 131072] rank-2 product.
 #   3. KIR rejects `m == 1` and `k == 1` products (`E_DEVICE_UNSUPPORTED`:
 #      "cannot launch through KIR: a rank-one outer update"):
 #      writing `h_pre: [1, 4]` and `h_post: [4, 1]` compiles in AIR but refuses
-#      on both CPU and Metal because `h_post · fu` (`[4, 1] · [1, 131072]`) and
-#      the VJP `h_preᵀ · du` have `k == 1`. Lifting `h_pre` and `h_post` to
-#      [4, 4] diagonal matrices (`u = (ones · h_pre_diag) · h`, `branch =
-#      h_post_diag · u.silu()`) keeps every product `[4, 4] · [4, N]` and yields
+#      on both CPU and Metal because `h_post ⋅ fu` (`[4, 1] ⋅ [1, 131072]`) and
+#      the VJP `h_pre⊺ ⋅ du` have `k == 1`. Lifting `h_pre` and `h_post` to
+#      [4, 4] diagonal matrices (`u = (ones ⋅ h_pre_diag) ⋅ h`, `branch =
+#      h_post_diag ⋅ u.silu()`) keeps every product `[4, 4] ⋅ [4, N]` and yields
 #      exact `dH`, exact `dM_raw`, and exact `dH_pre[s]` / `dH_post[s]` on the
 #      diagonals `[s, s]` of `dH_pre_diag` and `dH_post_diag`, at the cost of
 #      computing `silu` 4x (replicated across the 4 rows of `u`) plus computing

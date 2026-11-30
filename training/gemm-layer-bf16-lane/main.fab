@@ -16,7 +16,7 @@ args = ["1"]
 # Same shapes as gemm-layer-lane: weights [in, out]: q and o [960, 960], k and v
 # [960, 320], gate and up [960, 2560], down [2560, 960]; X is [T, 960] for the six
 # 960-wide projections and H is [T, 2560] for down. T is 256, fixed in the source.
-# 9.83 M weights, 2 · T · 9,830,400 FLOP per layer.
+# 9.83 M weights, 2 ⋅ T ⋅ 9,830,400 FLOP per layer.
 #
 # STATUS (2026-11-28): passes on both CPU (`clif-jit`) and Metal (`--device metal`).
 # The bit-packing helpers use 32-bit `b32`/`u32` operations (avoiding bare `int`
@@ -28,7 +28,7 @@ args = ["1"]
 # Historical finding (2026-11-10): Faber had no usable half-precision tensor on Metal
 # when this case was written, so bf16 values were stored as bit patterns, two per u32
 # word. The 2026-11-10 refusals that forced this layout:
-#   * `tensor<bf16, [T, N]> y ⇇ x · w` (bf16 × bf16 → bf16) is refused:
+#   * `tensor<bf16, [T, N]> y ⇇ x ⋅ w` (bf16 × bf16 → bf16) is refused:
 #       MIR-to-Metal unsupported: matmul requires f32 tensors or BF16-left/F32-right tensors
 #     Only a bf16 left operand over an f32 right operand is admitted, and even that
 #     fails: `tbf16[32, 64] x`, `tf32[64] w` into `tf32[32] y` (the corpus's own
@@ -119,7 +119,7 @@ kernel gemm<size TH, size K, size K2, size N>(tensor<u32, [TH, K]> x, tensor<u32
             let i32 k0 ← kp * 2
             let i32 k1 ← k0 + 1
 
-            if k0 ≥ 0 and k0 ≺ K and k1 ≥ 0 and k1 ≺ K {
+            if k0 ≽ 0 and k0 ≺ K and k1 ≽ 0 and k1 ≺ K {
                 let b32 wword ← w[[kp, c]] ↦ b32
                 let f32 w0 ← bf16_value(wword)
                 let f32 w1 ← bf16_value(wword ⇒ 16)
@@ -139,7 +139,7 @@ kernel unpack_rows<size R, size RH, size N>(tensor<u32, [RH, N]> p, mut tensor<f
     for from y at [t, c] thread lane let old {
         let i32 rh ← t / 2
 
-        if rh ≥ 0 and rh ≺ RH {
+        if rh ≽ 0 and rh ≺ RH {
             let b32 word ← p[[rh, c]] ↦ b32
             y[[t, c]] ← bf16_value(t % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
         }

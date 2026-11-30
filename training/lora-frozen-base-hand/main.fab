@@ -20,27 +20,27 @@ args = ["1"]
 # A [960, 16] and B [16, 2560] (56,320 trainable params = 2.29% of W_base's
 # 2,457,600 params; scale = alpha / r = 4 / 16 = 0.25):
 #
-#   Y = X · W_base + 0.25 * ((X · A) · B)
+#   Y = X ⋅ W_base + 0.25 * ((X ⋅ A) ⋅ B)
 #
 # Optimal frozen-base backward computes ONLY (dX, dA, dB) and performs ZERO
-# work and ZERO allocation for dW_base = Xᵀ · dY:
+# work and ZERO allocation for dW_base = X⊺ ⋅ dY:
 #
-#   H       = X · A                 [256, 960] · [960, 16]    =     7,864,320 FLOP
+#   H       = X ⋅ A                 [256, 960] ⋅ [960, 16]    =     7,864,320 FLOP
 #   Hs      = 0.25 * H              [256, 16]                 =         4,096 FLOP
-#   dH_raw  = dY · Bᵀ               [256, 2560] · [2560, 16]  =    20,971,520 FLOP
+#   dH_raw  = dY ⋅ B⊺               [256, 2560] ⋅ [2560, 16]  =    20,971,520 FLOP
 #   dH      = 0.25 * dH_raw         [256, 16]                 =         4,096 FLOP
-#   dB      = Hsᵀ · dY              [16, 256] · [256, 2560]   =    20,971,520 FLOP
-#   dA      = Xᵀ · dH               [960, 256] · [256, 16]    =     7,864,320 FLOP
-#   dX_lora = dH · Aᵀ               [256, 16] · [16, 960]     =     7,864,320 FLOP
-#   dX_base = dY · W_baseᵀ          [256, 2560] · [2560, 960] = 1,258,291,200 FLOP
+#   dB      = Hs⊺ ⋅ dY              [16, 256] ⋅ [256, 2560]   =    20,971,520 FLOP
+#   dA      = X⊺ ⋅ dH               [960, 256] ⋅ [256, 16]    =     7,864,320 FLOP
+#   dX_lora = dH ⋅ A⊺               [256, 16] ⋅ [16, 960]     =     7,864,320 FLOP
+#   dX_base = dY ⋅ W_base⊺          [256, 2560] ⋅ [2560, 960] = 1,258,291,200 FLOP
 #   dX      = dX_base + dX_lora     [256, 960]                =       245,760 FLOP
 #   Total useful FLOPs                                        = 1,324,081,152 FLOP
 #
 # FLOPs & bytes comparison vs `lora-frozen-base-ad` (unselected `@ radix backward`):
 #   - `-hand` useful FLOPs:   1.324 GFLOP (6 matmuls: 1 large + 5 small).
 #   - `-ad` executed FLOPs:   3.861 GFLOP (9 matmuls: 3 large + 6 small, 2.92x):
-#     pays +1.258 GFLOP for dead dW_base = Xᵀ · dY, +1.258 GFLOP replaying
-#     unused X · W_base, and +20.97 MFLOP replaying unused H · B.
+#     pays +1.258 GFLOP for dead dW_base = X⊺ ⋅ dY, +1.258 GFLOP replaying
+#     unused X ⋅ W_base, and +20.97 MFLOP replaying unused H ⋅ B.
 #   - `-hand` param grad mem: 225,280 bytes (dA 61.4 KB + dB 163.8 KB).
 #   - `-ad` param grad mem:   10,055,680 bytes (+9.83 MB dead dW_base = 44.6x).
 #   - Compulsory bytes:       read X (0.98 MB), W_base (9.83 MB), A (61 KB),

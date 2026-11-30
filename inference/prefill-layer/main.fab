@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "prefill"
-summary = "One SmolLM2-360M decoder layer over a T-token prompt in one pass: row RMSNorm, `⇇ ·` matrix products, RoPE and K/V cache rows for every position, causally masked attention."
+summary = "One SmolLM2-360M decoder layer over a T-token prompt in one pass: row RMSNorm, `⇇ ⋅` matrix products, RoPE and K/V cache rows for every position, causally masked attention."
 work = "N prompts of T tokens through one layer; 39.3 MB of weights each"
 
 [case]
@@ -17,7 +17,7 @@ args = ["1", "64", "0"]
 # empty cache of T rows:
 #
 #   norm_rows                              1   x.rms_norm(axis 1, ...)
-#   q, k, v products                       3   [T, 960] · W per projection
+#   q, k, v products                       3   [T, 960] ⋅ W per projection
 #   rope_rows q, k                         2   row t at position t
 #   kv_write_rows                          1   every cache row, the cache as the lane domain
 #   scores_rows, row_softmax,
@@ -31,9 +31,9 @@ args = ["1", "64", "0"]
 # `form` picks how a product meets its weight:
 #   0  the weight is stored [out, in], the layout the decode GEMV glyph reads (and
 #      Gradus keeps), and the kernel multiplies by a transposed view:
-#      `let _ wt ← w.transpose()` then `y ⇇ x · wt`;
+#      `let _ wt ← w.transpose()` then `y ⇇ x ⋅ wt`;
 #   1  the weight is stored [in, out] (the training gemm-layer layout) and
-#      the kernel is the plain product `y ⇇ x · w`.
+#      the kernel is the plain product `y ⇇ x ⋅ w`.
 # Both must print the same; comparing their times prices the transposed view. On
 # Metal and CUDA a form 0 product reads w in place, column by column, in its one
 # launch, so both forms run 18 launches and cost about the same. The CPU device and a
@@ -117,14 +117,14 @@ kernel rope_rows<size T, size N>(tensor<f32, [T, N]> rrx, mut tensor<f32, [T, N]
         if jj ≺ 32 {
             let i32 partner ← base + jj + 32
 
-            if partner ≥ 0 and partner ≺ N {
+            if partner ≽ 0 and partner ≺ N {
                 rro[[t, j]] ← v * c - rrx[[t, partner]] * s
             }
         }
         else {
             let i32 partner ← base + jj - 32
 
-            if partner ≥ 0 and partner ≺ N {
+            if partner ≽ 0 and partner ≺ N {
                 rro[[t, j]] ← rrx[[t, partner]] * s + v * c
             }
         }
@@ -149,11 +149,11 @@ kernel scores_rows<size T, size HT, size C>(tensor<f32, [T, 960]> srq, tensor<f3
     for from srsc at [r, c] thread lane let old {
         mut f32 score ← -3.0e38
 
-        if rows ≥ 1 and rows ≤ 1000000 {
+        if rows ≽ 1 and rows ≼ 1000000 {
             let i32 h ← r / rows
             let i32 t ← r % rows
 
-            if c ≤ t and t ≥ 0 and t ≺ T {
+            if c ≼ t and t ≽ 0 and t ≺ T {
                 let i32 base ← h / 3 * 64
                 let i32 width ← 64
                 mut f32 acc ← 0.0
@@ -162,7 +162,7 @@ kernel scores_rows<size T, size HT, size C>(tensor<f32, [T, 960]> srq, tensor<f3
                     let i32 qi ← h * 64 + d
                     let i32 ki ← base + d
 
-                    if qi ≥ 0 and qi ≺ 960 and ki ≥ 0 and ki ≺ 320 {
+                    if qi ≽ 0 and qi ≺ 960 and ki ≽ 0 and ki ≺ 320 {
                         acc ← acc + srq[[t, qi]] * srkc[[c, ki]]
                     }
                 }
@@ -184,16 +184,16 @@ kernel row_softmax<size HT, size C>(tensor<f32, [HT, C]> rss, mut tensor<f32, [H
 @ public
 kernel context_rows<size T, size HT>(tensor<f32, [HT, T]> crp, tensor<f32, [T, 320]> crvc, mut tensor<f32, [T, 960]> crctx, i32 rows) → void {
     for from crctx at [t, j] thread lane let old {
-        if rows ≥ 1 and rows ≤ 1000000 {
+        if rows ≽ 1 and rows ≼ 1000000 {
             let i32 h ← j / 64
             let i32 d ← j % 64
             let i32 vd ← h / 3 * 64 + d
             let i32 r ← h * rows + t
             mut f32 acc ← 0.0
 
-            if r ≥ 0 and r ≺ HT and vd ≥ 0 and vd ≺ 320 {
+            if r ≽ 0 and r ≺ HT and vd ≽ 0 and vd ≺ 320 {
                 for exclusive T let c {
-                    if c ≤ t {
+                    if c ≼ t {
                         acc ← acc + crp[[r, c]] * crvc[[c, vd]]
                     }
                 }

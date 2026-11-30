@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "qat"
-summary = "Quantization-Aware Training (QAT) linear backward with group-16 symmetric 4-bit clipped Straight-Through Estimator (STE) over a [960, 2560] F32 master weight, using device quantize + `@ radix backward` on `X · W_q` + STE clip mask."
+summary = "Quantization-Aware Training (QAT) linear backward with group-16 symmetric 4-bit clipped Straight-Through Estimator (STE) over a [960, 2560] F32 master weight, using device quantize + `@ radix backward` on `X ⋅ W_q` + STE clip mask."
 work = "N QAT/STE linear backwards of [256, 960] x [960, 2560] (G = 16, int4 symmetric, clipped STE); 2.519 GFLOP useful GEMM+STE work per unit"
 
 [case]
@@ -25,18 +25,18 @@ args = ["1"]
 #   s_g     = limit_g / 7.0 = 0.125 * amax_g        (exact dyadic power-of-two)
 #   q       = clamp(round_half_even(W_master / s_g), -7, 7)
 #   W_q     = q * s_g
-#   Y       = X · W_q
+#   Y       = X ⋅ W_q
 #
 # Clipped Straight-Through Estimator (STE) backward rule:
-#   dX        = dY · W_qᵀ
-#   dW_q      = Xᵀ · dY
+#   dX        = dY ⋅ W_q⊺
+#   dW_q      = X⊺ ⋅ dY
 #   mask      = 1.0 if |W_master| <= limit_g else 0.0
 #   dW_master = dW_q ⊙ mask    (passes dW_q straight through inside the clip
 #                               range and zeroes saturated outlier entries;
 #                               setting clip = 1.0 gives pure identity STE)
 #
 # COMPILER GAP OBSERVED (no detach / stop-gradient / custom VJP / quant ops in AIR):
-#   Ideally the entire QAT forward `Y = X · ste_quant(W_master)` would live
+#   Ideally the entire QAT forward `Y = X ⋅ ste_quant(W_master)` would live
 #   inside one `@ radix { lane = "air" }` + `@ radix backward` function via
 #   `W_q = W_master + detach(quant(W_master) - W_master)` or a custom-VJP hook.
 #   Live-tree compiler probes confirm four blocking gaps in `@ radix backward`:
@@ -53,7 +53,7 @@ args = ["1"]
 # Working hybrid AD form used here:
 #   Device lane kernels (`group_scales`, `quant_apply`) compute `(W_q, mask)`
 #   from `W_master`; `@ radix backward "qat_linear_backward"` differentiates
-#   `qat_linear(x, w_q) → x · w_q` to yield `(dX, dW_q)`; a lane kernel applies
+#   `qat_linear(x, w_q) → x ⋅ w_q` to yield `(dX, dW_q)`; a lane kernel applies
 #   the STE clip mask `dW_master = dW_q ⊙ mask`. The main gap is expressibility:
 #   quantization and STE cannot be authored inside `@ radix backward` at all.
 #   Measure runtime launch counts and device time against `-hand` via
@@ -122,15 +122,15 @@ kernel quant_apply(tensor<f32, [960, 2560]> w, tensor<f32, [960, 160]> scales, m
         let i32 g ← n / 16
         mut f32 s ← 0.0
 
-        if g ≥ 0 and g ≺ 160 {
+        if g ≽ 0 and g ≺ 160 {
             s ← scales[[k, g]]
         }
 
         if s ≻ 0.0 {
-            let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0).minimum(7.0)
+            let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0 ∷ f32).minimum(7.0 ∷ f32)
             w_q[[k, n]] ← q * s
 
-            if v.abs() ≤ s * 7.0 {
+            if v.abs() ≼ s * 7.0 {
                 mask[[k, n]] ← 1.0
             }
             else {
@@ -165,7 +165,7 @@ fn dy_f64(int t, int n) → f64 {
 
 @ public
 fn quant_level_f64(f64 v, f64 s) → f64 {
-    if s ≤ 0.0 then return 0.0
+    if s ≼ 0.0 then return 0.0
 
     let f64 q ← (⌊v / s⌉ ↦ f64).maximum(-7.0).minimum(7.0)
     return q * s
@@ -259,7 +259,7 @@ main args args {
                 let f64 v ← wm_f64(k, g * 16 + j)
                 wq_ref.append(quant_level_f64(v, s))
 
-                if v.abs() ≤ limit {
+                if v.abs() ≼ limit {
                     mask_ref.append(1.0)
                 }
                 else {

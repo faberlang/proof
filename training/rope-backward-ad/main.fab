@@ -23,7 +23,7 @@ import from "norma:kernel" let kernel
 # [T * heads, 64] reshape of x, or (the form that runs on Metal, see STATUS) as
 # a product with the block-diagonal [C, C] matrix of that permutation:
 #
-#   rotate(x, p, c, s) = x ⊙ c + (x · p) ⊙ s
+#   rotate(x, p, c, s) = x ⊙ c + (x ⋅ p) ⊙ s
 #
 # under `@ radix { lane = "air" }` with `@ radix backward "rope_q_backward"`, and
 # a second kernel for k (a reshape needs concrete extents; a generic width was
@@ -42,7 +42,7 @@ import from "norma:kernel" let kernel
 # gradient tensors only, one read and one write, 2 x 4 x 256 x (960 + 320) =
 # 2,621,440, the same as the hand twin, so the GB/s of this case understates its
 # traffic. Floor: memory bandwidth (launch latency at this size). The backward of
-# x ⊙ c + (x · p) ⊙ s is d ⊙ c + (d ⊙ s) · pᵀ, a 256 x 960 x 960 product for q
+# x ⊙ c + (x ⋅ p) ⊙ s is d ⊙ c + (d ⊙ s) ⋅ p⊺, a 256 x 960 x 960 product for q
 # (0.47 GFLOP; the 64-wide reshape form would be 31 MFLOP).
 #
 # Inputs, tables and oracle as in rope-backward-hand: dq = ((5t + 3c) mod 11) /
@@ -58,14 +58,14 @@ import from "norma:kernel" let kernel
 # permutation form below. Per unit: 12 launches (6 per companion call), where
 # the hand twin takes 2.
 #   - The form first written, a 64 x 64 permutation on the `[T * heads, 64]`
-#     reshape (`heads ← x.reshape([3840, 64])`, `swapped ← heads · p`,
+#     reshape (`heads ← x.reshape([3840, 64])`, `swapped ← heads ⋅ p`,
 #     `swapped.reshape([256, 960])`), is correct on the since-retired sequential runner but is
 #     refused on Metal:
 #       error[uncoded] tool <unknown> ... message: device program constructor:
 #       kernel 18 decomposition failed: collection op TensorReshape has no
 #       kernel plan (no recipe and not an elementwise transform)
 #   - The accepted form drops the reshapes and multiplies by a block-diagonal
-#     [C, C] permutation matrix (960 x 960 for q, 320 x 320 for k): `x · p`
+#     [C, C] permutation matrix (960 x 960 for q, 320 x 320 for k): `x ⋅ p`
 #     directly. That is 0.47 GFLOP per q product instead of 31 MFLOP, and the
 #     companion repeats such a product for dx and again for dp (which the
 #     hand twin has no use for), so most of this unit's time is GEMM work that
@@ -196,7 +196,7 @@ fn check(list<f32> got, int width, bool is_q) → int {
             mut int partner ← c + 32
             mut f64 sign ← 1.0
 
-            if j ≥ 32 {
+            if j ≽ 32 {
                 partner ← c - 32
                 sign ← -1.0
             }

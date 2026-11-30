@@ -44,11 +44,11 @@ fn shard_width(types.Config config) → int {
 
 @ public
 fn capacity(types.Config config) → int {
-    if config.width ≤ 0 or config.height ≤ 0 or config.qr_version ≺ 1 or config.qr_version ≻ 6 then return 0
+    if config.width ≼ 0 or config.height ≼ 0 or config.qr_version ≺ 1 or config.qr_version ≻ 6 then return 0
 
-    if config.data_shards ≤ 0 or config.parity_shards ≺ 0 or config.data_shards + config.parity_shards ≻ 255 then return 0
+    if config.data_shards ≼ 0 or config.parity_shards ≺ 0 or config.data_shards + config.parity_shards ≻ 255 then return 0
 
-    if config.nframes ≺ 4 or config.nframes % 2 ≢ 0 or config.noise ≺ 0.0 or config.amplitude ≤ 0.0 or config.threshold ≤ 0.0 then return 0
+    if config.nframes ≺ 4 or config.nframes % 2 ≢ 0 or config.noise ≺ 0.0 or config.amplitude ≼ 0.0 or config.threshold ≼ 0.0 then return 0
 
     let int side ← 17 + 4 * config.qr_version
     let int groups ← config.width / side * (config.height / side) / (config.data_shards + config.parity_shards)
@@ -171,11 +171,11 @@ fn group_bytes(types.Config config, types.Block block) → list<b8> {
 
 @ public
 fn encode(types.Config config, string key, types.Block block) → list<f32> {
-    if capacity(config) ≤ 0 {
+    if capacity(config) ≼ 0 {
         panic "invalid tiled configuration"
     }
 
-    if block.count ≤ 0 or block.index ≺ 0 or block.index ≥ block.count or block.payload.length() ≻ capacity(config) {
+    if block.count ≼ 0 or block.index ≺ 0 or block.index ≽ block.count or block.payload.length() ≻ capacity(config) {
         panic "invalid tiled block"
     }
 
@@ -197,7 +197,7 @@ fn encode(types.Config config, string key, types.Block block) → list<f32> {
     }
 
     for exclusive assign.length() let tile {
-        if assign[tile] ≥ 0 {
+        if assign[tile] ≽ 0 {
             let int group ← assign[tile] % groups
             let int shard ← assign[tile] / groups
             let int start ← (group * (config.data_shards + config.parity_shards) + shard) * width
@@ -256,7 +256,7 @@ fn decode_tile(types.Config config, string key, list<f32> frames, int tile) → 
             let f32 sample ← frames[index]
 
             # Reject NaNs and infinities before any sign/QR interpretation.
-            if not (sample ≥ -3.4028234e38 and sample ≤ 3.4028234e38) then return null
+            if not (sample ≽ -3.4028234e38 and sample ≼ 3.4028234e38) then return null
 
             let f32 product ← sample * chips[frame * cells + logical]
             field[logical] ← field[logical] + product
@@ -298,7 +298,7 @@ fn decode_tile(types.Config config, string key, list<f32> frames, int tile) → 
 
 @ public
 fn decode(types.Config config, string key, list<f32> frames) → types.Block ∪ none {
-    if capacity(config) ≤ 0 then return null
+    if capacity(config) ≼ 0 then return null
 
     if frames.length() ≢ config.width * config.height * config.nframes then return null
 
@@ -311,7 +311,7 @@ fn decode(types.Config config, string key, list<f32> frames) → types.Block ∪
     mut list<int> present ← fec.zeros(groups * group_size)
 
     for exclusive assign.length() let tile {
-        if assign[tile] ≥ 0 {
+        if assign[tile] ≽ 0 {
             let list<b8> ∪ none recovered ← decode_tile(config, key, frames, tile)
 
             if recovered ≢ null {
@@ -367,7 +367,7 @@ fn decode(types.Config config, string key, list<f32> frames) → types.Block ∪
     let u32 expected ← read_le(control, 20, 4) ↦ u32 ⊥ 0
     let int framed_length ← read_le(payload, 0, 4) ↦ int ⊥ (-1)
 
-    if count ≤ 0 or index ≥ count or length ≢ framed_length or length ≻ payload.length() - 4 then return null
+    if count ≼ 0 or index ≽ count or length ≢ framed_length or length ≻ payload.length() - 4 then return null
 
     mut list<b8> out ← empty
 

@@ -382,7 +382,7 @@ fn do_create(list<int> req, list<int> state) → list<list<int>> ⇥ any {
 
     let list<int> path ← child_path(inode_path(state, req[1]), req[4 ‥ req.length()])
 
-    if find_live_by_path(state, path) ≥ 0 then return [[E_EXIST, 0], state]
+    if find_live_by_path(state, path) ≽ 0 then return [[E_EXIST, 0], state]
 
     let int ino ← state[0]
     let int handle ← ino + 1
@@ -488,7 +488,7 @@ fn do_lookup(list<int> req, list<int> state) → list<list<int>> ⇥ any {
 
     let int known ← find_live_by_path(state, path)
 
-    if known ≥ 0 then return [[0, known, reply[1], reply[2], reply[3], reply[4]], bump_lookup(state, known, 1)]
+    if known ≽ 0 then return [[0, known, reply[1], reply[2], reply[3], reply[4]], bump_lookup(state, known, 1)]
 
     # a first lookup mints the inode; the kind comes from the backing stat
     let int ino ← state[0]
@@ -504,7 +504,7 @@ fn do_mkdir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
 
     let list<int> path ← child_path(inode_path(state, req[1]), req[4 ‥ req.length()])
 
-    if find_live_by_path(state, path) ≥ 0 then return [[E_EXIST, 0], state]
+    if find_live_by_path(state, path) ≽ 0 then return [[E_EXIST, 0], state]
 
     let int ino ← state[0]
     mut list<int> eff ← [108, req[2], 0, 0]
@@ -688,12 +688,12 @@ fn do_readdir(list<int> req, list<int> state) → list<list<int>> ⇥ any {
     while index ≺ reply[1] and taken ≺ count {
         let int n ← reply[at]
 
-        if index ≥ req[2] {
+        if index ≽ req[2] {
             # report the child's inode when the table knows it, 0 otherwise:
             # entries never looked up hold no kernel reference to leak
             let int known ← find_live_by_path(state, child_path(path, reply[at + 1 ‥ at + 1 + n]))
 
-            if known ≥ 0 {
+            if known ≽ 0 {
                 answer.append(known)
             }
             else {
@@ -940,13 +940,13 @@ fn request_error(list<int> req) → int {
 
     if op ≺ 1 or op ≻ 22 then return E_NOSYS
 
-    if op ≤ 6 then return io_request_error(req)
+    if op ≼ 6 then return io_request_error(req)
 
     if op ≡ 7 or op ≡ 19 or op ≡ 20 then return fixed_error(req, 0)
 
     if op ≡ 21 or op ≡ 22 then return sync_error(req)
 
-    if op ≤ 15 then return metadata_request_error(req)
+    if op ≼ 15 then return metadata_request_error(req)
 
     if op ≡ 17 then return readdir_error(req)
 
@@ -1005,13 +1005,13 @@ fn dispatch_request(list<list<int>> frame) → list<list<int>> ⇥ any {
 
     let int op ← req[0]
 
-    if op ≤ 6 then return route_io(op, req, state)
+    if op ≼ 6 then return route_io(op, req, state)
 
     if op ≡ 7 then return [[0, 0], state]
 
-    if op ≤ 15 then return route_metadata(op, req, state)
+    if op ≼ 15 then return route_metadata(op, req, state)
 
-    if op ≤ 18 then return route_directory(op, req, state)
+    if op ≼ 18 then return route_directory(op, req, state)
 
     if op ≡ 19 then return do_stats(state)
 

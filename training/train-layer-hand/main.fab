@@ -23,13 +23,13 @@ args = ["1"]
 #
 # Forward per unit:
 #   xn1 = rmsnorm(x, g1)
-#   q = xn1 · wq,  k = xn1 · wk,  v = xn1 · wv
+#   q = xn1 ⋅ wq,  k = xn1 ⋅ wk,  v = xn1 ⋅ wv
 #   qr = rope(q),  kr = rope(k)
 #   o  = causal_gqa(qr, kr, v)
-#   h1 = x + o · wo
+#   h1 = x + o ⋅ wo
 #   xn2 = rmsnorm(h1, g2)
-#   act = silu(xn2 · wg) ⊙ (xn2 · wu)
-#   y  = h1 + act · wd
+#   act = silu(xn2 ⋅ wg) ⊙ (xn2 ⋅ wu)
+#   y  = h1 + act ⋅ wd
 #   L  = 0.5 * mean((y - target)^2)
 #
 # Backward + optimizer per unit:
@@ -248,14 +248,14 @@ kernel rope_fwd<size C>(tensor<f32, [16, C]> x, tensor<f32, [16, 8]> cs, tensor<
         if j ≺ 8 {
             let i32 partner ← c + 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 y[[t, c]] ← x[[t, c]] * cs[[t, p]] - x[[t, partner]] * sn[[t, p]]
             }
         }
         else {
             let i32 partner ← c - 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 y[[t, c]] ← x[[t, c]] * cs[[t, p]] + x[[t, partner]] * sn[[t, p]]
             }
         }
@@ -271,14 +271,14 @@ kernel rope_bwd<size C>(tensor<f32, [16, C]> d, tensor<f32, [16, 8]> cs, tensor<
         if j ≺ 8 {
             let i32 partner ← c + 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 dx[[t, c]] ← d[[t, c]] * cs[[t, p]] + d[[t, partner]] * sn[[t, p]]
             }
         }
         else {
             let i32 partner ← c - 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 dx[[t, c]] ← d[[t, c]] * cs[[t, p]] - d[[t, partner]] * sn[[t, p]]
             }
         }
@@ -288,7 +288,7 @@ kernel rope_bwd<size C>(tensor<f32, [16, C]> d, tensor<f32, [16, 8]> cs, tensor<
 @ public
 kernel attn_scores_probs(tensor<f32, [16, 96]> qr, tensor<f32, [16, 32]> kr, mut tensor<f32, [2, 3, 16, 16]> p) → void {
     for from p at [g, h, i, j] thread lane let old {
-        if j ≤ i {
+        if j ≼ i {
             let i32 gi ← g
             let i32 hi ← h
             let i32 qbase ← (gi * 3 + hi) * 16
@@ -297,7 +297,7 @@ kernel attn_scores_probs(tensor<f32, [16, 96]> qr, tensor<f32, [16, 32]> kr, mut
             mut f32 s_ij ← 0.0
 
             for exclusive 16 let c {
-                if c ≤ i {
+                if c ≼ i {
                     mut f32 acc ← 0.0
 
                     for exclusive 16 let d {
@@ -320,7 +320,7 @@ kernel attn_scores_probs(tensor<f32, [16, 96]> qr, tensor<f32, [16, 32]> kr, mut
             mut f32 total ← 0.0
 
             for exclusive 16 let c {
-                if c ≤ i {
+                if c ≼ i {
                     mut f32 acc ← 0.0
 
                     for exclusive 16 let d {
@@ -351,9 +351,9 @@ kernel attn_context(tensor<f32, [2, 3, 16, 16]> p, tensor<f32, [16, 32]> v, mut 
         let i32 vc ← g * 16 + d
         mut f32 acc ← 0.0
 
-        if g ≥ 0 and g ≺ 2 and h ≥ 0 and h ≺ 3 and vc ≥ 0 and vc ≺ 32 {
+        if g ≽ 0 and g ≺ 2 and h ≽ 0 and h ≺ 3 and vc ≽ 0 and vc ≺ 32 {
             for exclusive 16 let j {
-                if j ≤ i {
+                if j ≼ i {
                     acc ← acc + p[[g, h, i, j]] * v[[j, vc]]
                 }
             }
@@ -366,7 +366,7 @@ kernel attn_context(tensor<f32, [2, 3, 16, 16]> p, tensor<f32, [16, 32]> v, mut 
 @ public
 kernel attn_bwd_ds(tensor<f32, [2, 3, 16, 16]> p, tensor<f32, [16, 96]> gdo, tensor<f32, [16, 32]> v, mut tensor<f32, [2, 3, 16, 16]> ds) → void {
     for from ds at [g, h, i, j] thread lane let old {
-        if j ≤ i {
+        if j ≼ i {
             let i32 gi ← g
             let i32 hi ← h
             let i32 qbase ← (gi * 3 + hi) * 16
@@ -375,7 +375,7 @@ kernel attn_bwd_ds(tensor<f32, [2, 3, 16, 16]> p, tensor<f32, [16, 96]> gdo, ten
             mut f32 row_dot ← 0.0
 
             for exclusive 16 let c {
-                if c ≤ i {
+                if c ≼ i {
                     mut f32 dp_ic ← 0.0
 
                     for exclusive 16 let d {
@@ -410,9 +410,9 @@ kernel attn_bwd_dq(tensor<f32, [2, 3, 16, 16]> ds, tensor<f32, [16, 32]> kr, mut
         let i32 kc ← g * 16 + d
         mut f32 acc ← 0.0
 
-        if g ≥ 0 and g ≺ 2 and h ≥ 0 and h ≺ 3 and kc ≥ 0 and kc ≺ 32 {
+        if g ≽ 0 and g ≺ 2 and h ≽ 0 and h ≺ 3 and kc ≽ 0 and kc ≺ 32 {
             for exclusive 16 let j {
-                if j ≤ i {
+                if j ≼ i {
                     acc ← acc + ds[[g, h, i, j]] * kr[[j, kc]]
                 }
             }
@@ -431,14 +431,14 @@ kernel attn_bwd_dkv(tensor<f32, [2, 3, 16, 16]> p, tensor<f32, [2, 3, 16, 16]> d
         mut f32 ak ← 0.0
         mut f32 av ← 0.0
 
-        if g ≥ 0 and g ≺ 2 {
+        if g ≽ 0 and g ≺ 2 {
             for exclusive 3 let h {
                 let i32 hi ← h
                 let i32 qc ← (g * 3 + hi) * 16 + d
 
-                if qc ≥ 0 and qc ≺ 96 {
+                if qc ≽ 0 and qc ≺ 96 {
                     for exclusive 16 let i {
-                        if i ≥ j {
+                        if i ≽ j {
                             ak ← ak + ds[[g, h, i, j]] * qr[[i, qc]]
                             av ← av + p[[g, h, i, j]] * gdo[[i, qc]]
                         }

@@ -12,7 +12,7 @@ args = ["2", "64"]
 #
 #   faber run --device metal inference/decode-layer/main.fab -- <n> <context>
 #
-# The pieces the other rungs measure alone, composed: every GEMV is the `⇇ ·` glyph
+# The pieces the other rungs measure alone, composed: every GEMV is the `⇇ ⋅` glyph
 # (gemv-layer), attention's softmax is `.softmax()` copied into a reused buffer (`⇇`) over the run-time-sized
 # scores (softmax-decode form 3) and its context product is split-K
 # (attention-decode-split), and the small steps are one lane kernel each. One step processes the token at position
@@ -98,7 +98,7 @@ kernel gemv<size N, size K>(tensor<f32, [N, K]> gmw, tensor<f32, [K]> gmx, mut t
 @ public
 kernel rope_half<size N>(tensor<f32, [N]> rhx, mut tensor<f32, [N]> rho, i32 rhpos, i32 rhspan, f32 rhlntheta) → void {
     for from rhx at [j] thread lane let v {
-        if rhspan ≻ 0 and rhspan ≤ 960 {
+        if rhspan ≻ 0 and rhspan ≼ 960 {
             let i32 hf ← rhspan
             let i32 jj ← j % (2 * hf)
             let i32 base ← j - jj
@@ -111,14 +111,14 @@ kernel rope_half<size N>(tensor<f32, [N]> rhx, mut tensor<f32, [N]> rho, i32 rhp
             if jj ≺ hf {
                 let i32 partner ← base + jj + hf
 
-                if partner ≥ 0 and partner ≺ N {
+                if partner ≽ 0 and partner ≺ N {
                     rho[[j]] ← v * c - rhx[[partner]] * s
                 }
             }
             else {
                 let i32 partner ← base + jj - hf
 
-                if partner ≥ 0 and partner ≺ N {
+                if partner ≽ 0 and partner ≺ N {
                     rho[[j]] ← rhx[[partner]] * s + v * c
                 }
             }
@@ -129,7 +129,7 @@ kernel rope_half<size N>(tensor<f32, [N]> rhx, mut tensor<f32, [N]> rho, i32 rhp
 @ public
 kernel kv_write<size C, size K>(tensor<f32, [K]> kwk, tensor<f32, [K]> kwv, mut tensor<f32, [C, K]> kwkc, mut tensor<f32, [C, K]> kwvc, i32 kwpos) → void {
     for from kwk at [j] thread lane let kval {
-        if kwpos ≥ 0 and kwpos ≺ C {
+        if kwpos ≽ 0 and kwpos ≺ C {
             kwkc[[kwpos, j]] ← kval
             kwvc[[kwpos, j]] ← kwv[[j]]
         }
@@ -139,7 +139,7 @@ kernel kv_write<size C, size K>(tensor<f32, [K]> kwk, tensor<f32, [K]> kwv, mut 
 @ public
 kernel scores<size H, size C, size QD, size KVD>(tensor<f32, [QD]> awq, tensor<f32, [C, KVD]> awkc, mut tensor<f32, [H, C]> awsc, i32 awpos, i32 awdh, i32 awgroup, f32 awscale) → void {
     for from awsc at [h, c] thread lane let e {
-        if c ≤ awpos and awgroup ≻ 0 and awdh ≥ 1 and awdh ≤ 960 {
+        if c ≼ awpos and awgroup ≻ 0 and awdh ≽ 1 and awdh ≼ 960 {
             let i32 dh ← awdh
             let i32 base ← h / awgroup * dh
             mut f32 acc ← 0.0
@@ -148,7 +148,7 @@ kernel scores<size H, size C, size QD, size KVD>(tensor<f32, [QD]> awq, tensor<f
                 let i32 qi ← h * dh + k
                 let i32 ki ← base + k
 
-                if qi ≥ 0 and qi ≺ QD and ki ≥ 0 and ki ≺ KVD {
+                if qi ≽ 0 and qi ≺ QD and ki ≽ 0 and ki ≺ KVD {
                     acc ← acc + awq[[qi]] * awkc[[c, ki]]
                 }
             }
@@ -169,21 +169,21 @@ kernel row_softmax<size H, size C>(tensor<f32, [H, C]> rss, mut tensor<f32, [H, 
 @ public
 kernel context_part<size P, size QD, size H, size C, size KVD>(tensor<f32, [P, QD]> cpdom, tensor<f32, [H, C]> cpp, tensor<f32, [C, KVD]> cpvc, mut tensor<f32, [P, QD]> cpo, i32 cppos, i32 cpdh, i32 cpgroup) → void {
     for from cpdom at [p, j] thread lane let e {
-        if cpgroup ≻ 0 and cpdh ≥ 1 and cpdh ≤ 960 and cppos ≥ 0 and cppos ≺ C {
+        if cpgroup ≻ 0 and cpdh ≽ 1 and cpdh ≼ 960 and cppos ≽ 0 and cppos ≺ C {
             let i32 h ← j / cpdh
             let i32 d ← j % cpdh
             let i32 vd ← h / cpgroup * cpdh + d
             let i32 end ← cppos + 1
             mut f32 acc ← 0.0
 
-            if h ≥ 0 and h ≺ H and vd ≥ 0 and vd ≺ KVD {
+            if h ≽ 0 and h ≺ H and vd ≽ 0 and vd ≺ KVD {
                 if end ≻ p {
                     let i32 steps ← (end - p + P - 1) / P
 
                     for exclusive steps let step_idx {
                         let i32 c ← p + step_idx * P
 
-                        if c ≥ 0 and c ≺ C {
+                        if c ≽ 0 and c ≺ C {
                             acc ← acc + cpp[[h, c]] * cpvc[[c, vd]]
                         }
                     }

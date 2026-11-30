@@ -28,16 +28,16 @@ args = ["1"]
 #   pass 2: bk0 = out0,    bk1 = out1,    msg = out1
 #   1. Depthwise AttnRes over 3 prior block states:
 #        rn0 = rms_norm(prelude, gamma), rn1 = rms_norm(bk0, gamma), rn2 = rms_norm(bk1, gamma)
-#        logits = (rn0 · q_res) ⊙ m0 + (rn1 · q_res) ⊙ m1 + (rn2 · q_res) ⊙ m2
+#        logits = (rn0 ⋅ q_res) ⊙ m0 + (rn1 ⋅ q_res) ⊙ m1 + (rn2 ⋅ q_res) ⊙ m2
 #        alpha = softmax(logits)                         [16, 3]
 #        cur = alpha[:,0] ⊙ prelude + alpha[:,1] ⊙ bk0 + alpha[:,2] ⊙ bk1
 #   2. Cross-pass tanh forget/gain controller:
-#        fz = cur · w_forget,  gz = msg · w_gain
+#        fz = cur ⋅ w_forget,  gz = msg ⋅ w_gain
 #        state = (1 - tanh(fz)) ⊙ cur + tanh(gz) ⊙ msg
 #   3. Shared Pre-RMSNorm + SiLU-MLP + residual:
 #        nh = rms_norm(state, gamma)
-#        h  = silu(nh · w1)
-#        out = state + h · w2
+#        h  = silu(nh ⋅ w1)
+#        out = state + h ⋅ w2
 #
 # Backward (BPTT-in-depth, pass 2 -> pass 1 -> pass 0):
 #   Every differentiable stage calls a compiler-generated `@ radix { lane = "air" }` +
@@ -72,7 +72,7 @@ args = ["1"]
 #   4. Mixed-element-count gradient outputs in a single monolithic multi-pass AIR kernel:
 #      `E_DEVICE_UNSUPPORTED: lane kernel form not lowered to KIR: results of different element
 #      counts` (e.g. `[16, 32]` + `[32, 64]` + `[32]` in one backward epilogue).
-#   5. Rank-1 outer-product backward for scalar-query `[16, 32] · [32, 1]`:
+#   5. Rank-1 outer-product backward for scalar-query `[16, 32] ⋅ [32, 1]`:
 #      `E_DEVICE_UNSUPPORTED: kernel ... cannot launch through KIR: a rank-one outer update`.
 #      Here depthwise AttnRes uses `[32, 3]` slot query vectors (`K = 3`).
 #   6. Forward-to-backward saved intermediates ABI (`radix#2641`):

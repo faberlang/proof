@@ -21,13 +21,13 @@ args = ["1"]
 # Form: every differentiable LM stage is written as a forward kernel under
 # `@ radix { lane = "air" }` with `@ radix backward`, and the step chains the
 # compiler-generated companions:
-#   - `embed`        -> `embed_backward`        (`onehot · table`)
+#   - `embed`        -> `embed_backward`        (`onehot ⋅ table`)
 #   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
-#   - `projection`   -> `projection_backward`   (`x · w`, generic over M, K, N;
+#   - `projection`   -> `projection_backward`   (`x ⋅ w`, generic over M, K, N;
 #                                                used for all 14 layer projections
-#                                                AND the tied lm_head `hn · E^T`)
+#                                                AND the tied lm_head `hn ⋅ E^T`)
 #   - `rope_q` / `rope_k` -> `rope_q_backward` / `rope_k_backward`
-#   - `attend_group` -> `attend_group_backward` (`(q · kt * 0.25 + m).softmax() · v`)
+#   - `attend_group` -> `attend_group_backward` (`(q ⋅ kt * 0.25 + m).softmax() ⋅ v`)
 #   - `swiglu`       -> `swiglu_backward`       (`g.silu() ⊙ u`)
 # Tied weight gradient accumulation explicitly sums `dE_unembed` (from the tied
 # `lm_head` `projection_backward`) and `dE_embed` (from `embed_backward`).
@@ -39,12 +39,12 @@ args = ["1"]
 #      per-token loss mask. Masked next-token cross-entropy and its logit
 #      gradient therefore use two small lane kernels.
 #   2. `table.gather(ids)` backward generates `TensorScatterAdd`, which has no
-#      CPU/Metal KIR lowering yet, so embedding AD uses `onehot · table`
+#      CPU/Metal KIR lowering yet, so embedding AD uses `onehot ⋅ table`
 #      (matching embedding-backward-ad).
 #   3. Monolithic multi-stage `@ radix backward` kernels hit the same compiler
 #      gaps documented in train-layer-ad (radix-types TypeId ICE on large
 #      signatures; KIR `an axis reduction whose result is not of the reduced
-#      shape` when composing `rms_norm` with `silu`/`·`; KIR `a kernel body that
+#      shape` when composing `rms_norm` with `silu`/`⋅`; KIR `a kernel body that
 #      is not one operation` when `k.transpose()` appears inside `attend_group`).
 #
 # Floor: compute (5,491,200 useful FLOPs per unit, matching train-step-hand).
@@ -266,7 +266,7 @@ kernel widen_sin<size C>(tensor<f32, [16, 8]> sn, mut tensor<f32, [16, C]> sw) �
 @ public
 kernel fill_mask(mut tensor<f32, [48, 16]> m) → void {
     for from m at [r, c] thread lane let old {
-        if c ≤ r % 16 {
+        if c ≼ r % 16 {
             m[[r, c]] ← 0.0
         }
         else {
@@ -282,7 +282,7 @@ kernel pack_q(tensor<f32, [16, 48]> q, mut tensor<f32, [48, 16]> qg) → void {
         let i32 t ← r % 16
         let i32 col ← h * 16 + d
 
-        if col ≥ 0 and col ≺ 48 {
+        if col ≽ 0 and col ≺ 48 {
             qg[[r, d]] ← q[[t, col]]
         }
     }
@@ -295,7 +295,7 @@ kernel unpack_o(tensor<f32, [48, 16]> og, mut tensor<f32, [16, 48]> o) → void 
         let i32 d ← c % 16
         let i32 row ← h * 16 + t
 
-        if row ≥ 0 and row ≺ 48 {
+        if row ≽ 0 and row ≺ 48 {
             o[[t, c]] ← og[[row, d]]
         }
     }
@@ -343,7 +343,7 @@ kernel ce_row_stats(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32
         lse[[t]] ← lv
         let i32 tok ← tgt[[t]]
 
-        if tok ≥ 0 and tok ≺ 128 {
+        if tok ≽ 0 and tok ≺ 128 {
             row_loss[[t]] ← msk[[t]] * (lv - lg[[t, tok]])
         }
     }

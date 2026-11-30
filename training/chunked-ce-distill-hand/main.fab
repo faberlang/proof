@@ -22,8 +22,8 @@ args = ["1"]
 #       + (1 - alpha) * KL(softmax(z_t[t] / tau) || softmax(z_s[t] / tau))
 #       ]
 #
-# with alpha = 0.5, tau = 2.0, frozen teacher projection z_t = H_t · W_t,
-# student projection z_s = H_s · W_s, valid-token mask (t % 4 != 3 -> 48 valid
+# with alpha = 0.5, tau = 2.0, frozen teacher projection z_t = H_t ⋅ W_t,
+# student projection z_s = H_s ⋅ W_s, valid-token mask (t % 4 != 3 -> 48 valid
 # tokens, 16 masked tokens), producing:
 #   - scalar loss
 #   - dH [T, D] (exact zero on masked positions)
@@ -128,7 +128,7 @@ kernel chunk_row_stats(tensor<f32, [16, 512]> zs, tensor<f32, [16, 512]> zt, ten
         let i32 row_t ← (chunk_id ∧ 3) * 16 + b
         let f32 m_val ← mask[[row_t]]
 
-        if m_val ≤ 0.0 {
+        if m_val ≼ 0.0 {
             lse_s[[b]] ← 0.0
             lse_st[[b]] ← 0.0
             lse_tt[[b]] ← 0.0
@@ -193,7 +193,7 @@ kernel scatter_loss_chunk(tensor<f32, [16]> chunk_loss, mut tensor<f32, [64]> ro
     for from row_loss at [t] thread lane let cur {
         let i32 offset ← (chunk_id ∧ 3) * 16
 
-        if t ≥ offset and t ≺ offset + 16 {
+        if t ≽ offset and t ≺ offset + 16 {
             let i32 loc ← t - offset ∧ 15
             row_loss[[t]] ← chunk_loss[[loc]]
         }
@@ -209,7 +209,7 @@ kernel chunk_dlogits(tensor<f32, [16, 512]> zs, tensor<f32, [16, 512]> zt, tenso
         let i32 row_t ← (chunk_id ∧ 3) * 16 + b
         let f32 m_val ← mask[[row_t]]
 
-        if m_val ≤ 0.0 {
+        if m_val ≼ 0.0 {
             dz[[b, v]] ← 0.0
         }
         else {
@@ -239,7 +239,7 @@ kernel scatter_dh_chunk(tensor<f32, [16, 32]> dhc, mut tensor<f32, [64, 32]> dh,
     for from dh at [t, d] thread lane let cur {
         let i32 offset ← (chunk_id ∧ 3) * 16
 
-        if t ≥ offset and t ≺ offset + 16 {
+        if t ≽ offset and t ≺ offset + 16 {
             let i32 loc ← t - offset ∧ 15
             dh[[t, d]] ← dhc[[loc, d]]
         }
@@ -276,7 +276,7 @@ fn wt_ref(int d, int v) → f64 {
 
 @ public
 fn outside(f64 got, f64 want, f64 floor) → int {
-    if not ((got - want).abs() ≤ floor + 0.0005 * want.abs()) then return 1
+    if not ((got - want).abs() ≼ floor + 0.0005 * want.abs()) then return 1
 
     return 0
 }

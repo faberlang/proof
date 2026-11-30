@@ -20,15 +20,15 @@ args = ["1"]
 # A [960, 16] and B [16, 2560] (56,320 trainable params = 2.29% of W_base's
 # 2,457,600 params; scale = alpha / r = 4 / 16 = 0.25):
 #
-#   Y = X · W_base + 0.25 * ((X · A) · B)
+#   Y = X ⋅ W_base + 0.25 * ((X ⋅ A) ⋅ B)
 #
 # Backward needs only (dX, dA, dB):
 #
-#   H  = X · A                              (recomputed inside the unit)
-#   dH = 0.25 * (dY · Bᵀ)
-#   dB = (0.25 * H)ᵀ · dY
-#   dA = Xᵀ · dH
-#   dX = dY · W_baseᵀ + dH · Aᵀ
+#   H  = X ⋅ A                              (recomputed inside the unit)
+#   dH = 0.25 * (dY ⋅ B⊺)
+#   dB = (0.25 * H)⊺ ⋅ dY
+#   dA = X⊺ ⋅ dH
+#   dX = dY ⋅ W_base⊺ + dH ⋅ A⊺
 #
 # COMPILER GAP OBSERVED (selected_params / detach / dead-replay elimination):
 #   `@ radix backward "lora_backward"` accepts only a companion name; passing
@@ -39,12 +39,12 @@ args = ["1"]
 #     lora_backward(x, w_base, a, b, nil(), dy) → (dX, dW_base, dA, dB)
 #
 #   Even though `grads[1]` (`dW_base`) is never read:
-#     1. Dead `dW_base = Xᵀ · dY` computes 1,258,291,200 wasted FLOPs (+95.0%
+#     1. Dead `dW_base = X⊺ ⋅ dY` computes 1,258,291,200 wasted FLOPs (+95.0%
 #        over the 1,324,081,152 useful FLOPs) and allocates + writes a 9.83 MB
 #        dead gradient tensor (43.6x larger than the 225 KB of dA + dB).
 #     2. Because reverse AD replays the full primal body without saved-forward
-#        ABI or dead-replay pruning, it also replays `X · W_base` (another
-#        1,258,291,200 wasted FLOPs) and `H · B` (20,971,520 wasted FLOPs),
+#        ABI or dead-replay pruning, it also replays `X ⋅ W_base` (another
+#        1,258,291,200 wasted FLOPs) and `H ⋅ B` (20,971,520 wasted FLOPs),
 #        neither of which any backward derivative reads.
 #
 # FLOPs & bytes comparison per unit (T = 256, K = 960, N = 2560, R = 16):

@@ -22,10 +22,10 @@ args = ["1"]
 # above the diagonal). Under `@ radix { lane = "air" }` with `@ radix backward
 # "attend_group_backward"`, the forward takes transposed K (`kt [64, 256]`):
 #
-#   let _ s ← q · kt
+#   let _ s ← q ⋅ kt
 #   let _ w ← s * 0.125 + m
 #   let _ p ← w.softmax()
-#   return p · v
+#   return p ⋅ v
 #
 # Calling `attend_group_backward(q, kt, v, m, nil(), dO)` returns
 # `(dQ, dKT, dV, dM)` where `dKT` and `dV` automatically accumulate across all
@@ -34,7 +34,7 @@ args = ["1"]
 # unit reads the same inputs and writes separate output buffers.
 #
 # Compiler gap documented (workaround above):
-#   Idiomatic spelling: `let _ s ← q · k.transpose()` inside `attend_group` so
+#   Idiomatic spelling: `let _ s ← q ⋅ k.transpose()` inside `attend_group` so
 #   `attend_group_backward` takes `k [256, 64]` and returns `dK [256, 64]`
 #   directly without external transpose kernels.
 #   Diagnostic (CPU and Metal): `error[PKG001:E_DEVICE_UNSUPPORTED] ... kernel
@@ -104,7 +104,7 @@ kernel fill_do(mut tensor<f32, [768, 64]> gdo, i32 g) → void {
 @ public
 kernel fill_mask(mut tensor<f32, [768, 256]> m) → void {
     for from m at [r, c] thread lane let old {
-        if c ≤ r % 256 {
+        if c ≼ r % 256 {
             m[[r, c]] ← 0.0
         }
         else {
