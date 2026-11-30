@@ -197,7 +197,7 @@ Captured with `faber perf bench-gpu/<case> --size medium|large` (`protocol = "wi
 | `02-grid-reduce` | **146.78 ms** | 128.29 ms | — | — | 306.28 ms | 1.14× | **0.48×** | PASS |
 | `03-scan` | **29.07 ms** | 110.82 ms | — | — | 16.71 ms | **0.26×** | 1.74× | PASS |
 | `04-gemm` (`256×256×256`, 5,000 reps) | **110.43 ms** | 102.87 ms | — | — | 122.98 ms | 1.07× | **0.90×** | PASS |
-| `05-gemv` (`4,096×1,024`, 200 reps)¹ | **7.45 ms** | 28.75 ms | — | — | 66.58 ms | **0.26×** | **0.11×** | PASS |
+| `05-gemv` (`960×960`, 2,000 reps)¹ | **7.45 ms** | 28.75 ms | — | — | 66.58 ms | **0.26×** | **0.11×** | PASS |
 | `06-rows` (`[1, 960]`, 800 reps) | **6.64 ms** | 18.77 ms | — | — | 25.85 ms | **0.35×** | **0.26×** | PASS |
 | `07-a2-microsim` (1,000 steps) | **60.01 ms** | 716.82 ms | 456.70 ms | — | — | **0.08×** | — | See note² |
 | `09-placement` (`n=16,777,216`, 200 reps) | `p1`: 98.97 ms / `p8`: 103.82 ms / `p32`: 111.85 ms / `p128`: 154.74 ms | — | — | — | — | — | — | PASS (exact f32) |
@@ -216,7 +216,7 @@ Captured with `faber perf bench-gpu/<case> --size medium|large` (`protocol = "wi
 | `07-a2-microsim` (1,000 steps) | **98.06 ms** | 555.36 ms | 344.61 ms | — | — | **0.18×** | — | See note² |
 | `09-placement` (`n=16,777,216`, 200 reps) | `p1`: 98.73 ms / `p8`: 101.40 ms / `p32`: 110.79 ms / `p128`: 150.36 ms | — | — | — | — | — | — | PASS (exact f32) |
 
-¹ `05-gemv` was previously refused by KIR (`PKG001:E_DEVICE_UNSUPPORTED`: `a run-time product with a vector operand`) on `faber 1.26.0` and `faber-edge 9bf148f61c`; lowered through KIR direct GEMV classes in `faberlang/radix` (`27aea32cdb`, PR `#5753` / `#5736`) and measured on the same Apple M5 Max host (`AC Power`, `powermode 2`, `mlx 0.32.4`, `torch 2.8.0 MPS`). Smoke (`531×407`, ragged `.gemv` fallback): **0.249 ms** (**0.76×** MLX, PASS).
+¹ `05-gemv` was previously refused by KIR (`PKG001:E_DEVICE_UNSUPPORTED`: `a run-time product with a vector operand`) on `faber 1.26.0` and `faber-edge 9bf148f61c`; lowered through KIR direct GEMV classes in `faberlang/radix` (`27aea32cdb`, PR `#5753` / `#5736`) and measured on the same Apple M5 Max host (`AC Power`, `powermode 2`, `mlx 0.32.4`, `torch 2.8.0 MPS`). Smoke (`531×407`, ragged `.gemv` fallback): **0.249 ms** (**0.76×** MLX, PASS). On `medium` (`960×960`, 3.69 MB cache-resident, 2,000 reps), `mlx_idiomatic.py` pays per-step Python `mx.async_eval` dispatch overhead (28.75 ms vs 6.15 ms when batching 20 ops per `async_eval`); on `large` (`49,152×960`, 188.7 MB DRAM-bound, 200 reps), Faber reaches **581 GB/s** vs MLX **538 GB/s** batched (**491 GB/s** idiomatic) and PyTorch MPS **527 GB/s**.
 ² `07-a2-microsim` passes `smoke` (`20×36, S=16`) within `allclose(1e-6, 1e-6)`; at the 1,000-step `medium`/`large` perf sizes, all three `f32` implementations (Faber Metal, MLX idiomatic, and MLX compiled) agree with each other (`0.468744844`) and exceed the `1e-6` `f64`-oracle policy by `1.55e-6`, matching the documented note in [`tolerances.toml`](tolerances.toml).
 
 | Directory | Primary production baseline | Required scenario | Initial state |
