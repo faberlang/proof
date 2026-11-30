@@ -1,0 +1,144 @@
+# Simulation run: execute one (or all) `simulations/` smoke scenarios on the dedicated
+# zero-build `faber-sim` lane (`faber-proof-sim-01` on `mini-m1`), using the pre-built `full`
+# binary relayed by hub's `faber-sync` (never compiles `faber`).
+name: Simulation run
+run-name: "Simulation: ${{ inputs.scenario || 'all' }} (${{ inputs.target || 'clif-jit' }}/${{ inputs.device || 'cpu' }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Simulation scenario to run (or 'all' for every opted-in smoke)"
+        required: true
+        type: choice
+        default: fusion-containment
+        options:
+          - all
+          - a2-flood
+          - chemical-diffusion
+          - drone-mission
+          - fusion-containment
+          - global-flood
+          - h264-encoder
+          - rocket-nozzle-flow
+          - schelling-nd
+      target:
+        description: "Corpus target (clif-jit, rust, go, ts, ...)"
+        required: false
+        type: choice
+        default: clif-jit
+        options: [clif-jit, rust, go, ts, c, python, swift]
+      device:
+        description: "Execution device (clif-jit supports cpu or metal; other targets use cpu)"
+        required: false
+        type: choice
+        default: cpu
+        options: [cpu, metal]
+
+concurrency:
+  group: simulation-run
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  simulate:
+    runs-on: [self-hosted, faber-sim]
+    timeout-minutes: 45
+    env:
+      SCENARIO: ${{ inputs.scenario || 'fusion-containment' }}
+      TARGET: ${{ inputs.target || 'clif-jit' }}
+      DEVICE: ${{ inputs.device || 'cpu' }}
+      WANT: ${{ github.sha }}
+    steps:
+      - name: Take pre-built faber (edge full)
+        id: faber
+        run: |
+          set -euo pipefail
+          if [ -d "$HOME/vivi/cache/faber-builds/full/current" ]; then
+            builds="$HOME/vivi/cache/faber-builds/full"
+          else
+            builds="/Volumes/Lanes/vivi/cache/faber-builds/full"
+          fi
+          dir=$(cd "$builds/current" && pwd -P)
+          [ -f "$dir/ok" ] || { echo "::error::$dir is not a complete build"; exit 1; }
+          commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "$dir/meta.json")
+          [ "$commit" = "$(basename "$dir")" ] || { echo "::error::$dir/meta.json names $commit"; exit 1; }
+          echo "Using faber full build of ${commit:0:10} ($dir)"
+          { echo "commit=$commit"; echo "faber=$dir/faber"; } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare lane
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          : "${LANE_REPO:?this runner is not a lane}"
+          if [ -d "$LANE_REPO/.git" ]; then
+            find "$LANE_REPO/.git" -name '*.lock' -delete 2>/dev/null || true
+            git -C "$LANE_REPO" config core.hooksPath /dev/null
+            if [ -n "${LANE_CLONE_URL:-}" ]; then
+              git -C "$LANE_REPO" remote set-url origin "$LANE_CLONE_URL" 2>/dev/null || true
+            fi
+          elif [ -n "${LANE_CLONE_URL:-}" ]; then
+            rm -rf "$LANE_REPO"
+            git clone -q "$LANE_CLONE_URL" "$LANE_REPO"
+            git -C "$LANE_REPO" config core.hooksPath /dev/null
+          fi
+          git -C "$LANE_REPO" fetch -q origin "$WANT" 2>/dev/null || git -C "$LANE_REPO" fetch -q origin
+          git -C "$LANE_REPO" show "$WANT:.github/lane/prepare" > "$RUNNER_TEMP/prepare"
+          repo=$(bash "$RUNNER_TEMP/prepare" "$WANT")
+          echo "REPO_DIR=$repo" >> "$GITHUB_ENV"
+
+      - name: Run simulation
+        working-directory: ${{ env.REPO_DIR }}
+        env:
+          FABER: ${{ steps.faber.outputs.faber }}
+          COMMIT: ${{ steps.faber.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET" != "clif-jit" ] && [ "$DEVICE" != "cpu" ]; then
+            echo "::error::device=$DEVICE is only supported with target=clif-jit"
+            exit 1
+          fi
+          args=(corpus simulations --target "$TARGET" --device "$DEVICE")
+          if [ "$SCENARIO" != "all" ]; then
+            args+=(--case "${SCENARIO}/smoke")
+          fi
+          out="$RUNNER_TEMP/sim.jsonl"
+          err="$RUNNER_TEMP/sim.err"
+          rc=0
+          "$FABER" "${args[@]}" > "$out" 2> "$err" || rc=$?
+          cat "$err" >&2
+          py_rc=0
+          python3 - "$out" "$SCENARIO" "$TARGET" "$DEVICE" "$COMMIT" <<'PY' > "$RUNNER_TEMP/summary.md" || py_rc=$?
+          import json, sys
+          path, scenario, target, device, commit = sys.argv[1:6]
+          rows = []
+          for line in open(path):
+              line = line.strip()
+              if not line:
+                  continue
+              try:
+                  obj = json.loads(line)
+              except ValueError:
+                  continue
+              if obj.get("type") == "case":
+                  rows.append(obj)
+          print(f"### Simulation `{scenario}` (`{target}` / `{device}`) at `{commit[:10]}`\n")
+          print("| Case | Status | Time (ms) | Reason |")
+          print("|---|---|---:|---|")
+          for r in rows:
+              ms = (r.get("timing_ms") or {}).get("total", 0)
+              reason = (r.get("reason") or "").replace("\n", " ")[:120]
+              print(f"| `{r.get('case')}` | **{r.get('status')}** | {ms:.1f} | {reason} |")
+          if not rows:
+              print("| *(no case rows emitted)* | **error** | 0 | check stderr |")
+              sys.exit(1)
+          if any(r.get("status") != "pass" for r in rows):
+              sys.exit(1)
+          PY
+          cat "$RUNNER_TEMP/summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          exit "$py_rc"

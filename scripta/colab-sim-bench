@@ -1,0 +1,1315 @@
+#!/usr/bin/env python3
+"""Run Faber Proof simulation timing sweeps on Google Colab GPUs.
+
+Designed for both interactive runs and unattended longitudinal tracking on an
+authorized Linux host (such as a CI/metrics runner with `google-colab-cli`
+authenticated). Uploads the live checkout's `simulations/` tree and a
+single-connection execution plan to an ephemeral Colab GPU runtime (`sm_80+`:
+L4, G4, A100, H100), fetches `faber-edge` (recording its exact compiler commit
+SHA from `edge-x86_64-unknown-linux-gnu.json`) or uploads `--faber-bin`, runs
+the selected suite, downloads a structured JSON receipt, optionally appends
+longitudinal rows to a JSONL ledger and renders a Markdown comparison report,
+and always stops the Colab runtime on exit (including SIGINT/SIGTERM).
+
+Exit codes:
+  0  All requested workloads passed (or --skip-if-seen / --dry-run / --check-env ok)
+  1  Harness, network, or Colab runtime error
+  2  Invalid arguments or failed --check-env preflight
+  3  Simulation failure (rc != 0), golden mismatch, or regression above threshold
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SIMS_REL = Path("simulations")
+DEFAULT_OUT_DIR = REPO_ROOT / "target/colab-sim-bench"
+RELEASES_API_TMPL = "https://api.github.com/repos/faberlang/releases/releases/tags/{tag}"
+SUPPORTED_GPUS = ("L4", "G4", "A100", "H100")
+SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class PointSpec:
+    label: str
+    units: float
+    args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SweetSpotSpec:
+    sim: str
+    target: str
+    unit_name: str
+    lo: PointSpec
+    hi: PointSpec
+    relaxed_capable: bool = False
+    fp64_heavy: bool = False
+
+
+SWEET_SPOT_SPECS: tuple[SweetSpotSpec, ...] = (
+    SweetSpotSpec(
+        sim="chemical-diffusion",
+        target="simulations/chemical-diffusion",
+        unit_name="step",
+        lo=PointSpec("refine2-200", 200.0, ("coupled", "200", "0.00625", "refine2")),
+        hi=PointSpec("refine2-1000", 1000.0, ("coupled", "1000", "0.00625", "refine2")),
+    ),
+    SweetSpotSpec(
+        sim="drone-mission",
+        target="simulations/drone-mission/src/sweep.fab",
+        unit_name="rep",
+        lo=PointSpec("grid-5x", 5.0, ("0", "5")),
+        hi=PointSpec("grid-25x", 25.0, ("0", "25")),
+        relaxed_capable=True,
+    ),
+    SweetSpotSpec(
+        sim="fusion-containment",
+        target="simulations/fusion-containment/src/magna.fab",
+        unit_name="kparticle",
+        lo=PointSpec("64k", 65.536, ("65536", "1", "0")),
+        hi=PointSpec("1M", 1048.576, ("1048576", "1", "0")),
+        relaxed_capable=True,
+    ),
+    SweetSpotSpec(
+        sim="rocket-nozzle-flow",
+        target="simulations/rocket-nozzle-flow",
+        unit_name="step",
+        lo=PointSpec(
+            "p89-10",
+            10.0,
+            ("simulations/rocket-nozzle-flow/fixtures/p89.json", "--segment-steps", "10"),
+        ),
+        hi=PointSpec(
+            "p89-50",
+            50.0,
+            ("simulations/rocket-nozzle-flow/fixtures/p89.json", "--segment-steps", "50"),
+        ),
+    ),
+    SweetSpotSpec(
+        sim="schelling-nd",
+        target="simulations/schelling-nd",
+        unit_name="round",
+        lo=PointSpec("3d-12-cap5", 5.0, ("3", "12", "42", "0", "0", "0", "5")),
+        hi=PointSpec("3d-12-cap15", 15.0, ("3", "12", "42", "0", "0", "0", "15")),
+    ),
+    SweetSpotSpec(
+        sim="swarm-decimal",
+        target="simulations/swarm-decimal/device",
+        unit_name="tick",
+        lo=PointSpec("25-ticks", 25.0, ("25",)),
+        hi=PointSpec("75-ticks", 75.0, ("75",)),
+    ),
+    SweetSpotSpec(
+        sim="a2-flood",
+        target="simulations/a2-flood",
+        unit_name="step",
+        lo=PointSpec("256x256-100", 100.0, ("100", "256")),
+        hi=PointSpec("256x256-400", 400.0, ("400", "256")),
+        relaxed_capable=True,
+    ),
+    SweetSpotSpec(
+        sim="global-flood",
+        target="simulations/global-flood",
+        unit_name="step",
+        lo=PointSpec("C32-50", 50.0, ("50", "32")),
+        hi=PointSpec("C32-200", 200.0, ("200", "32")),
+        fp64_heavy=True,
+    ),
+)
+
+
+REMOTE_PLAN_RUNNER = r'''#!/usr/bin/env python3
+"""Single-connection Colab GPU benchmark runner driven by /content/plan.json."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+ATOL = 1e-6
+RTOL = 1e-6
+
+
+def file_sha256(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def safe_extract_tar(tar_path: str | Path, dest: Path) -> None:
+    with tarfile.open(tar_path, "r:gz") as tf:
+        if sys.version_info >= (3, 12):
+            tf.extractall(dest, filter="data")
+        else:
+            tf.extractall(dest)
+
+
+def extract_stdout_golden(fab_path: Path) -> str | None:
+    lines = fab_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_stdout = False
+    buf: list[str] = []
+    for line in lines:
+        if line.startswith("+++ "):
+            if in_stdout:
+                break
+            if line.strip() == "+++ text stdout":
+                in_stdout = True
+            continue
+        if in_stdout:
+            buf.append(line)
+    if not in_stdout:
+        return None
+    return "".join(buf).rstrip("\n") + "\n"
+
+
+def check_golden(observed: str, expected: str) -> tuple[str, float]:
+    obs_norm = observed.rstrip("\n") + "\n"
+    exp_norm = expected.rstrip("\n") + "\n"
+    if obs_norm == exp_norm:
+        return "EXACT", 0.0
+    obs_lines = obs_norm.splitlines()
+    exp_lines = exp_norm.splitlines()
+    if len(obs_lines) != len(exp_lines):
+        return f"LINE_MISMATCH({len(obs_lines)}vs{len(exp_lines)})", math.inf
+    max_diff = 0.0
+    for ol, el in zip(obs_lines, exp_lines):
+        if ol == el:
+            continue
+        try:
+            of = next(csv.reader([ol], strict=True))
+            ef = next(csv.reader([el], strict=True))
+        except Exception:
+            return "MISMATCH", math.inf
+        if len(of) != len(ef):
+            return "MISMATCH", math.inf
+        for a, b in zip(of, ef):
+            if a == b:
+                continue
+            try:
+                if int(a) != int(b):
+                    return "INT_MISMATCH", math.inf
+            except ValueError:
+                try:
+                    fa = float(a)
+                    fb = float(b)
+                except ValueError:
+                    return "TEXT_MISMATCH", math.inf
+                diff = abs(fa - fb)
+                if diff > max_diff:
+                    max_diff = diff
+                if not (math.isfinite(fa) and math.isfinite(fb) and diff <= ATOL + RTOL * abs(fb)):
+                    return "FLOAT_MISMATCH", max_diff
+    return "CONFORMING", max_diff
+
+
+def run_once(cmd: list[str], cwd: Path, timeout: int) -> tuple[int, float, str, str]:
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, time.monotonic() - t0, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        dt = time.monotonic() - t0
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return 124, dt, out, err
+
+
+def parse_stats_file(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, list) and raw:
+        raw = raw[-1]
+    if not isinstance(raw, dict):
+        return {}
+    dev = raw.get("device", {})
+    if not isinstance(dev, dict):
+        dev = {}
+    rt = dev.get("runtime", {})
+    if not isinstance(rt, dict):
+        rt = {}
+    out: dict = {}
+    launches = rt.get("gpu_launch_count", dev.get("timed_launches"))
+    if isinstance(launches, int):
+        out["launches"] = launches
+    waits = rt.get("blocking_wait_count")
+    if isinstance(waits, int):
+        out["blocking_waits"] = waits
+    if isinstance(dev.get("gpu_busy_ns"), (int, float)):
+        out["gpu_busy_ms"] = round(float(dev["gpu_busy_ns"]) / 1e6, 4)
+    if isinstance(dev.get("execution_ns"), (int, float)):
+        out["exec_ms"] = round(float(dev["execution_ns"]) / 1e6, 4)
+    if isinstance(dev.get("preparation_ns"), (int, float)):
+        out["prep_ms"] = round(float(dev["preparation_ns"]) / 1e6, 4)
+    if isinstance(dev.get("backend"), str):
+        out["backend"] = dev["backend"]
+    if not out:
+        out["raw"] = raw
+    return out
+
+
+def measure_point(
+    faber: str,
+    work: Path,
+    target: str,
+    args: list[str],
+    *,
+    warmup: int,
+    samples: int,
+    timeout: int,
+    safe: bool = False,
+    golden_fab: str = "",
+) -> dict:
+    base_cmd = [faber, "run", "--device", "cuda"]
+    if safe:
+        base_cmd.append("--safe")
+    base_cmd.append(target)
+    if args:
+        base_cmd.append("--")
+        base_cmd.extend(args)
+
+    result: dict = {
+        "cmd": base_cmd,
+        "rc": 0,
+        "warmup_s": [],
+        "samples_s": [],
+        "median_s": None,
+        "min_s": None,
+        "max_s": None,
+        "metered_s": None,
+        "stats": {},
+        "golden": None,
+        "golden_max_diff": None,
+        "stdout_tail": [],
+        "stderr_tail": [],
+    }
+
+    last_stdout = ""
+    for _ in range(warmup):
+        rc, dt, out, err = run_once(base_cmd, work, timeout)
+        result["warmup_s"].append(round(dt, 4))
+        last_stdout = out
+        if rc != 0:
+            result["rc"] = rc
+            result["stdout_tail"] = out.splitlines()[-10:]
+            result["stderr_tail"] = err.splitlines()[-20:]
+            return result
+
+    for _ in range(samples):
+        rc, dt, out, err = run_once(base_cmd, work, timeout)
+        result["samples_s"].append(round(dt, 4))
+        last_stdout = out
+        if rc != 0:
+            result["rc"] = rc
+            result["stdout_tail"] = out.splitlines()[-10:]
+            result["stderr_tail"] = err.splitlines()[-20:]
+            return result
+
+    if result["samples_s"]:
+        result["median_s"] = round(statistics.median(result["samples_s"]), 4)
+        result["min_s"] = round(min(result["samples_s"]), 4)
+        result["max_s"] = round(max(result["samples_s"]), 4)
+
+    result["stdout_tail"] = last_stdout.splitlines()[-5:]
+
+    if golden_fab:
+        golden = extract_stdout_golden(work / golden_fab)
+        if golden is not None:
+            verdict, max_diff = check_golden(last_stdout, golden)
+            result["golden"] = verdict
+            result["golden_max_diff"] = max_diff if math.isfinite(max_diff) else None
+
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        stats_path = Path(tf.name)
+    try:
+        mcmd = [faber, "run", "--device", "cuda", "--debug", "--stats-file", str(stats_path)]
+        if safe:
+            mcmd.append("--safe")
+        mcmd.append(target)
+        if args:
+            mcmd.append("--")
+            mcmd.extend(args)
+        rc, dt, out, err = run_once(mcmd, work, timeout)
+        result["metered_s"] = round(dt, 4)
+        if rc == 0:
+            result["stats"] = parse_stats_file(stats_path)
+        else:
+            result["stats_error"] = err.splitlines()[-10:]
+    finally:
+        stats_path.unlink(missing_ok=True)
+
+    return result
+
+
+def fmt_brief(res: dict) -> str:
+    if res.get("rc") != 0:
+        tail = (res.get("stderr_tail") or res.get("stdout_tail") or [""])[-1]
+        return f"FAIL(rc={res.get('rc')}) {tail[:80]}"
+    med = res.get("median_s")
+    st = res.get("stats", {})
+    parts = [f"wall={med:.4f}s" if isinstance(med, (int, float)) else "wall=n/a"]
+    if isinstance(st.get("exec_ms"), (int, float)):
+        parts.append(f"exec={st['exec_ms']:.1f}ms")
+    if isinstance(st.get("gpu_busy_ms"), (int, float)):
+        parts.append(f"gpu={st['gpu_busy_ms']:.3f}ms")
+    if isinstance(st.get("launches"), int):
+        parts.append(f"launches={st['launches']}")
+    if isinstance(st.get("blocking_waits"), int):
+        parts.append(f"waits={st['blocking_waits']}")
+    if res.get("golden"):
+        parts.append(f"golden={res['golden']}")
+    return " ".join(parts)
+
+
+def compute_slope(lo_res: dict, hi_res: dict, delta_units: float) -> dict:
+    out: dict = {"delta_units": delta_units}
+    lo_med, hi_med = lo_res.get("median_s"), hi_res.get("median_s")
+    if isinstance(lo_med, (int, float)) and isinstance(hi_med, (int, float)) and delta_units > 0:
+        out["wall_ms_per_unit"] = round(((hi_med - lo_med) * 1000.0) / delta_units, 4)
+        out["fixed_overhead_s"] = round(lo_med - ((hi_med - lo_med) / delta_units) * lo_res.get("units", 0.0), 4)
+    lo_gpu = lo_res.get("stats", {}).get("gpu_busy_ms")
+    hi_gpu = hi_res.get("stats", {}).get("gpu_busy_ms")
+    if isinstance(lo_gpu, (int, float)) and isinstance(hi_gpu, (int, float)) and delta_units > 0:
+        out["gpu_ms_per_unit"] = round((hi_gpu - lo_gpu) / delta_units, 5)
+    return out
+
+
+plan = json.loads(Path("/content/plan.json").read_text(encoding="utf-8"))
+work = Path("/content/work")
+if work.exists():
+    shutil.rmtree(work)
+work.mkdir(parents=True)
+safe_extract_tar("/content/simulations.tar.gz", work)
+
+actual_archive_sha256 = ""
+actual_binary_sha256 = ""
+if plan["use_local_faber"]:
+    faber = "/content/faber"
+    os.chmod(faber, 0o755)
+    actual_binary_sha256 = file_sha256(faber)
+else:
+    bind = Path("/content/bin")
+    if bind.exists():
+        shutil.rmtree(bind)
+    bind.mkdir(parents=True)
+    print(f"[setup] downloading {plan['faber_source']}...", flush=True)
+    urllib.request.urlretrieve(plan["faber_url"], "/content/faber.tar.gz")
+    actual_archive_sha256 = file_sha256("/content/faber.tar.gz")
+    exp_arch = plan.get("expected_archive_sha256") or ""
+    if exp_arch and actual_archive_sha256 != exp_arch:
+        raise SystemExit(
+            f"provenance mismatch: downloaded archive sha256 {actual_archive_sha256} "
+            f"!= expected {exp_arch} (release tag may have rotated mid-download)"
+        )
+    safe_extract_tar("/content/faber.tar.gz", bind)
+    fab_path = next(p for p in bind.rglob("faber") if p.is_file())
+    os.chmod(fab_path, 0o755)
+    actual_binary_sha256 = file_sha256(fab_path)
+    exp_bin = plan.get("expected_binary_sha256") or ""
+    if exp_bin and actual_binary_sha256 != exp_bin:
+        raise SystemExit(
+            f"provenance mismatch: extracted binary sha256 {actual_binary_sha256} "
+            f"!= expected {exp_bin} (release tag may have rotated mid-download)"
+        )
+    faber = str(fab_path)
+
+gpu_info = subprocess.check_output(
+    ["nvidia-smi", "--query-gpu=name,driver_version,compute_cap,memory.total", "--format=csv,noheader"],
+    text=True,
+).strip()
+faber_ver = subprocess.check_output([faber, "--version"], text=True).strip()
+print(f"[setup] ready: {gpu_info} | {faber_ver}", flush=True)
+
+receipt = dict(plan["receipt_meta"])
+receipt["gpu_info"] = gpu_info
+receipt["faber_version"] = faber_ver
+receipt["faber_archive_sha256"] = actual_archive_sha256
+receipt["faber_binary_sha256"] = actual_binary_sha256
+receipt["smoke"] = {}
+receipt["sweet_spot"] = {}
+
+smokes = plan["smokes"]
+if smokes:
+    print(f"\n=== Smoke suite ({len(smokes)} simulations) ===", flush=True)
+    for sim in smokes:
+        target = f"simulations/{sim}/smoke"
+        res = measure_point(
+            faber,
+            work,
+            target,
+            [],
+            warmup=plan["warmup"],
+            samples=plan["samples"],
+            timeout=plan["timeout"],
+            golden_fab=f"{target}/src/main.fab",
+        )
+        receipt["smoke"][sim] = res
+        print(f"  {sim:22s} {fmt_brief(res)}", flush=True)
+
+sweet_spots = plan["sweet_spots"]
+if sweet_spots:
+    print(f"\n=== Sweet-spot 2-point timing sweep ({len(sweet_spots)} simulations) ===", flush=True)
+    for sp in sweet_spots:
+        if sp["fp64_heavy"] and plan["gpu_requested"] == "L4":
+            print(f"  [note] {sp['sim']} is FP64-heavy; L4 has 1/64-rate FP64 (prefer --gpu A100|H100)", flush=True)
+        entry: dict = {
+            "target": sp["target"],
+            "unit": sp["unit_name"],
+            "lo_label": sp["lo"]["label"],
+            "hi_label": sp["hi"]["label"],
+        }
+        modes = ["default"]
+        if plan["safe_compare"] and sp["relaxed_capable"]:
+            modes.append("safe")
+        for mode in modes:
+            is_safe = mode == "safe"
+            mode_data: dict = {}
+            for tag in ("lo", "hi"):
+                pt = sp[tag]
+                res = measure_point(
+                    faber,
+                    work,
+                    sp["target"],
+                    list(pt["args"]),
+                    warmup=plan["warmup"],
+                    samples=plan["samples"],
+                    timeout=plan["timeout"],
+                    safe=is_safe,
+                )
+                res["units"] = pt["units"]
+                mode_data[tag] = res
+                suffix = " [safe]" if is_safe else ""
+                print(f"  {sp['sim']:20s} {pt['label']:14s}{suffix:7s} {fmt_brief(res)}", flush=True)
+            if mode_data["lo"]["rc"] == 0 and mode_data["hi"]["rc"] == 0:
+                slope = compute_slope(mode_data["lo"], mode_data["hi"], sp["hi"]["units"] - sp["lo"]["units"])
+                mode_data["slope"] = slope
+                parts = []
+                if "wall_ms_per_unit" in slope:
+                    parts.append(f"wall={slope['wall_ms_per_unit']:.4f}ms/{sp['unit_name']}")
+                if "gpu_ms_per_unit" in slope:
+                    parts.append(f"gpu={slope['gpu_ms_per_unit']:.5f}ms/{sp['unit_name']}")
+                if parts:
+                    print(f"    -> slope ({mode}): {' '.join(parts)}", flush=True)
+            entry[mode] = mode_data
+        receipt["sweet_spot"][sp["sim"]] = entry
+
+Path("/content/receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+print("\n[remote] wrote /content/receipt.json", flush=True)
+'''
+
+
+def find_colab_cli(explicit: str | None) -> str:
+    candidate = explicit or os.environ.get("COLAB_BIN") or ""
+    if candidate:
+        return candidate
+    found = shutil.which("colab")
+    if found:
+        return found
+    local_bin = Path.home() / ".local/bin/colab"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    raise SystemExit("colab-sim-bench: `colab` CLI not found on PATH, COLAB_BIN, or ~/.local/bin/colab")
+
+
+def github_headers() -> dict[str, str]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "radix-colab-sim-bench",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def resolve_faber_release(tag: str) -> dict[str, str]:
+    """Resolve the Linux x86_64 tarball URL and verified cryptographic provenance.
+
+    Reads the paired `*.identity.json` asset (required) so `sourceCommit`,
+    `archiveSha256`, and `binarySha256` are cryptographically bound to the
+    exact artifact downloaded on the Colab VM. Fails hard if exact provenance
+    cannot be established or if `edge-x86_64-unknown-linux-gnu.json` disagrees.
+    """
+    req = urllib.request.Request(RELEASES_API_TMPL.format(tag=tag), headers=github_headers())
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    tar_asset = None
+    id_asset = None
+    edge_asset = None
+    for asset in data.get("assets", []):
+        name = asset.get("name", "")
+        if name.endswith("x86_64-unknown-linux-gnu.tar.gz"):
+            tar_asset = asset
+        elif name.endswith("x86_64-unknown-linux-gnu.identity.json"):
+            id_asset = asset
+        elif name == "edge-x86_64-unknown-linux-gnu.json":
+            edge_asset = asset
+
+    if tar_asset is None:
+        raise RuntimeError(f"no x86_64-unknown-linux-gnu.tar.gz asset found in release tag '{tag}'")
+    if id_asset is None:
+        raise RuntimeError(
+            f"no x86_64-unknown-linux-gnu.identity.json provenance asset found in release tag '{tag}'"
+        )
+
+    id_req = urllib.request.Request(
+        str(id_asset["browser_download_url"]),
+        headers={"User-Agent": "radix-colab-sim-bench"},
+    )
+    with urllib.request.urlopen(id_req, timeout=20) as resp:
+        identity = json.loads(resp.read().decode("utf-8"))
+
+    sha = str(identity.get("sourceCommit", "")).strip()
+    archive_sha256 = str(identity.get("archiveSha256", "")).strip()
+    binary_sha256 = str(identity.get("binarySha256", "")).strip()
+    expected_archive = str(identity.get("archive", "")).strip()
+    if not (sha and archive_sha256 and binary_sha256):
+        raise RuntimeError(
+            f"incomplete provenance in {id_asset['name']}: requires sourceCommit, archiveSha256, and binarySha256"
+        )
+    if expected_archive and expected_archive != str(tar_asset["name"]):
+        raise RuntimeError(
+            f"provenance archive mismatch: identity names '{expected_archive}', release has '{tar_asset['name']}'"
+        )
+
+    built_at = str(tar_asset.get("updated_at", ""))
+    if edge_asset is not None:
+        edge_req = urllib.request.Request(
+            str(edge_asset["browser_download_url"]),
+            headers={"User-Agent": "radix-colab-sim-bench"},
+        )
+        with urllib.request.urlopen(edge_req, timeout=20) as resp:
+            edge = json.loads(resp.read().decode("utf-8"))
+        edge_sha = str(edge.get("sha", "")).strip()
+        if edge_sha and edge_sha != sha:
+            raise RuntimeError(
+                f"release tag '{tag}' rotated during resolution: edge json has {edge_sha}, identity has {sha}"
+            )
+        if edge.get("built_at"):
+            built_at = str(edge["built_at"])
+
+    return {
+        "tag": tag,
+        "sha": sha,
+        "built_at": built_at,
+        "url": str(tar_asset["browser_download_url"]),
+        "asset": str(tar_asset["name"]),
+        "archive_sha256": archive_sha256,
+        "binary_sha256": binary_sha256,
+    }
+
+
+def discover_smokes() -> list[str]:
+    sims_dir = REPO_ROOT / SIMS_REL
+    return sorted(
+        d.name for d in sims_dir.iterdir() if d.is_dir() and (d / "smoke/faber.toml").is_file()
+    )
+
+
+def pack_simulations_tarball(dest: Path) -> None:
+    sims_dir = REPO_ROOT / SIMS_REL
+    with tarfile.open(dest, "w:gz") as tf:
+        for path in sorted(sims_dir.rglob("*")):
+            rel = path.relative_to(REPO_ROOT)
+            parts = rel.parts
+            if any(p in ("target", ".git", "__pycache__") for p in parts):
+                continue
+            tf.add(path, arcname=str(rel), recursive=False)
+
+
+def colab_global_flags(ns: argparse.Namespace) -> list[str]:
+    flags: list[str] = []
+    if getattr(ns, "colab_config", ""):
+        flags.extend(["-c", ns.colab_config])
+    if getattr(ns, "colab_auth", ""):
+        flags.extend(["--auth", ns.colab_auth])
+    return flags
+
+
+def run_colab(
+    colab_bin: str,
+    global_flags: list[str],
+    args: list[str],
+    *,
+    check: bool = True,
+    capture: bool = True,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [colab_bin, *global_flags, *args],
+        check=check,
+        capture_output=capture,
+        text=True,
+    )
+
+
+def compute_slope(lo_res: dict, hi_res: dict, delta_units: float) -> dict:
+    out: dict = {"delta_units": delta_units}
+    lo_med, hi_med = lo_res.get("median_s"), hi_res.get("median_s")
+    if isinstance(lo_med, (int, float)) and isinstance(hi_med, (int, float)) and delta_units > 0:
+        out["wall_ms_per_unit"] = round(((hi_med - lo_med) * 1000.0) / delta_units, 4)
+        out["fixed_overhead_s"] = round(
+            lo_med - ((hi_med - lo_med) / delta_units) * lo_res.get("units", 0.0), 4
+        )
+    lo_gpu = lo_res.get("stats", {}).get("gpu_busy_ms")
+    hi_gpu = hi_res.get("stats", {}).get("gpu_busy_ms")
+    if isinstance(lo_gpu, (int, float)) and isinstance(hi_gpu, (int, float)) and delta_units > 0:
+        out["gpu_ms_per_unit"] = round((hi_gpu - lo_gpu) / delta_units, 5)
+    return out
+
+
+def check_receipt_health(receipt: dict) -> list[str]:
+    """Return a list of failure descriptions for any non-zero rc or bad golden."""
+    issues: list[str] = []
+    for sim, res in sorted(receipt.get("smoke", {}).items()):
+        if res.get("rc") != 0:
+            issues.append(f"smoke/{sim}: rc={res.get('rc')}")
+        elif res.get("golden") not in (None, "EXACT", "CONFORMING"):
+            issues.append(f"smoke/{sim}: golden={res.get('golden')}")
+    for sim, entry in sorted(receipt.get("sweet_spot", {}).items()):
+        for mode in ("default", "safe"):
+            mdata = entry.get(mode)
+            if not isinstance(mdata, dict):
+                continue
+            for tag in ("lo", "hi"):
+                pt = mdata.get(tag, {})
+                if pt.get("rc") != 0:
+                    issues.append(f"sweet_spot/{sim}/{mode}/{tag}: rc={pt.get('rc')}")
+    return issues
+
+
+def build_selection_fingerprint(
+    smokes: list[str],
+    sweet_spot_sims: list[str],
+    *,
+    safe_compare: bool,
+    warmup: int,
+    samples: int,
+    timeout: int,
+) -> dict:
+    return {
+        "smokes": sorted(smokes),
+        "sweet_spots": sorted(sweet_spot_sims),
+        "safe_compare": bool(safe_compare),
+        "warmup": int(warmup),
+        "samples": int(samples),
+        "timeout": int(timeout),
+    }
+
+
+def receipt_to_jsonl_rows(receipt: dict) -> list[dict]:
+    """Flatten one receipt into append-only longitudinal JSONL rows plus a run-level summary row."""
+    common = {
+        "schema_version": receipt.get("schema_version", SCHEMA_VERSION),
+        "timestamp_utc": receipt.get("timestamp_utc", ""),
+        "radix_git_head": receipt.get("git_head", ""),
+        "faber_sha": receipt.get("faber_sha", ""),
+        "faber_built_at": receipt.get("faber_built_at", ""),
+        "faber_version": receipt.get("faber_version", ""),
+        "faber_binary_sha256": receipt.get("faber_binary_sha256", ""),
+        "gpu": receipt.get("gpu_requested", ""),
+        "gpu_info": receipt.get("gpu_info", ""),
+        "suite": receipt.get("suite", ""),
+    }
+    rows: list[dict] = []
+    smokes = receipt.get("smoke", {})
+    sweet_spots = receipt.get("sweet_spot", {})
+
+    for sim, entry in sorted(sweet_spots.items()):
+        smoke_res = smokes.get(sim, {})
+        for mode in ("default", "safe"):
+            mdata = entry.get(mode)
+            if not isinstance(mdata, dict):
+                continue
+            lo = mdata.get("lo", {})
+            hi = mdata.get("hi", {})
+            slope = mdata.get("slope", {})
+            ok = lo.get("rc") == 0 and hi.get("rc") == 0
+            rows.append(
+                {
+                    **common,
+                    "kind": "sweet_spot",
+                    "sim": sim,
+                    "mode": mode,
+                    "unit": entry.get("unit", ""),
+                    "lo_label": entry.get("lo_label", ""),
+                    "hi_label": entry.get("hi_label", ""),
+                    "status": "ok" if ok else "fail",
+                    "lo_wall_s": lo.get("median_s"),
+                    "hi_wall_s": hi.get("median_s"),
+                    "lo_gpu_ms": lo.get("stats", {}).get("gpu_busy_ms"),
+                    "hi_gpu_ms": hi.get("stats", {}).get("gpu_busy_ms"),
+                    "hi_exec_ms": hi.get("stats", {}).get("exec_ms"),
+                    "hi_launches": hi.get("stats", {}).get("launches"),
+                    "hi_waits": hi.get("stats", {}).get("blocking_waits"),
+                    "gpu_ms_per_unit": slope.get("gpu_ms_per_unit"),
+                    "wall_ms_per_unit": slope.get("wall_ms_per_unit"),
+                    "smoke_golden": smoke_res.get("golden") if mode == "default" else None,
+                }
+            )
+
+    for sim, res in sorted(smokes.items()):
+        if sim in sweet_spots:
+            continue
+        ok = res.get("rc") == 0 and res.get("golden") in (None, "EXACT", "CONFORMING")
+        rows.append(
+            {
+                **common,
+                "kind": "smoke",
+                "sim": sim,
+                "mode": "default",
+                "unit": "smoke",
+                "status": "ok" if ok else "fail",
+                "hi_wall_s": res.get("median_s"),
+                "hi_gpu_ms": res.get("stats", {}).get("gpu_busy_ms"),
+                "hi_exec_ms": res.get("stats", {}).get("exec_ms"),
+                "hi_launches": res.get("stats", {}).get("launches"),
+                "hi_waits": res.get("stats", {}).get("blocking_waits"),
+                "smoke_golden": res.get("golden"),
+            }
+        )
+
+    selection = receipt.get("selection")
+    if not isinstance(selection, dict):
+        selection = build_selection_fingerprint(
+            list(smokes.keys()),
+            list(sweet_spots.keys()),
+            safe_compare=bool(receipt.get("safe_compare", False)),
+            warmup=receipt.get("warmup", 1),
+            samples=receipt.get("samples", 3),
+            timeout=receipt.get("timeout", 180),
+        )
+    issues = check_receipt_health(receipt)
+    rows.append(
+        {
+            **common,
+            "kind": "run",
+            "status": "ok" if not issues else "fail",
+            "selection": selection,
+            "issue_count": len(issues),
+        }
+    )
+    return rows
+
+
+def append_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+
+
+def already_seen_in_jsonl(
+    path: Path,
+    *,
+    faber_sha: str,
+    gpu: str,
+    suite: str,
+    radix_git_head: str,
+    selection: dict,
+) -> bool:
+    if not faber_sha or not path.is_file():
+        return False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            row.get("kind") == "run"
+            and row.get("status") == "ok"
+            and row.get("faber_sha") == faber_sha
+            and row.get("gpu") == gpu
+            and row.get("suite") == suite
+            and row.get("radix_git_head") == radix_git_head
+            and row.get("selection") == selection
+        ):
+            return True
+    return False
+
+
+def compare_receipts(prev: dict, curr: dict, *, regression_pct: float | None = None) -> dict:
+    """Compare two receipts and flag GPU-slope regressions above regression_pct."""
+    diffs: list[dict] = []
+    regressions: list[str] = []
+    prev_ss = prev.get("sweet_spot", {})
+    curr_ss = curr.get("sweet_spot", {})
+    for sim in sorted(set(prev_ss) | set(curr_ss)):
+        p_ent = prev_ss.get(sim, {})
+        c_ent = curr_ss.get(sim, {})
+        unit = c_ent.get("unit") or p_ent.get("unit") or "unit"
+        for mode in ("default", "safe"):
+            pm = p_ent.get(mode)
+            cm = c_ent.get(mode)
+            if not isinstance(pm, dict) or not isinstance(cm, dict):
+                continue
+            p_gpu = pm.get("slope", {}).get("gpu_ms_per_unit")
+            c_gpu = cm.get("slope", {}).get("gpu_ms_per_unit")
+            p_wall = pm.get("slope", {}).get("wall_ms_per_unit")
+            c_wall = cm.get("slope", {}).get("wall_ms_per_unit")
+            p_ln = pm.get("hi", {}).get("stats", {}).get("launches")
+            c_ln = cm.get("hi", {}).get("stats", {}).get("launches")
+            pct = None
+            speedup = None
+            if isinstance(p_gpu, (int, float)) and isinstance(c_gpu, (int, float)) and p_gpu > 0 and c_gpu > 0:
+                pct = round(((c_gpu - p_gpu) / p_gpu) * 100.0, 2)
+                speedup = round(p_gpu / c_gpu, 3)
+                if regression_pct is not None and pct > regression_pct:
+                    regressions.append(
+                        f"{sim} ({mode}): gpu/{unit} regressed +{pct:.1f}% ({p_gpu:.5f} -> {c_gpu:.5f} ms)"
+                    )
+            diffs.append(
+                {
+                    "sim": sim,
+                    "mode": mode,
+                    "unit": unit,
+                    "prev_gpu_slope": p_gpu,
+                    "curr_gpu_slope": c_gpu,
+                    "gpu_delta_pct": pct,
+                    "gpu_speedup": speedup,
+                    "prev_wall_slope": p_wall,
+                    "curr_wall_slope": c_wall,
+                    "prev_hi_launches": p_ln,
+                    "curr_hi_launches": c_ln,
+                }
+            )
+    return {"diffs": diffs, "regressions": regressions}
+
+
+def render_markdown(receipt: dict, comparison: dict | None = None) -> str:
+    lines: list[str] = []
+    sha = receipt.get("faber_sha", "")[:12] or "local"
+    lines.append(f"## Colab Simulation Benchmark ({receipt.get('gpu_requested', '?')})")
+    lines.append("")
+    lines.append(
+        f"- **Timestamp (UTC):** `{receipt.get('timestamp_utc', '')}`  \n"
+        f"- **Faber:** `{receipt.get('faber_version', '')}` (`{sha}`)  \n"
+        f"- **Radix corpus HEAD:** `{receipt.get('git_head', '')}`  \n"
+        f"- **GPU:** `{receipt.get('gpu_info', '')}`"
+    )
+    lines.append("")
+
+    smokes = receipt.get("smoke", {})
+    if smokes:
+        lines.append("### Smoke Suite")
+        lines.append("")
+        lines.append("| Simulation | Wall (med) | GPU | Launches | Waits | Golden |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | :--- |")
+        for sim, res in sorted(smokes.items()):
+            st = res.get("stats", {})
+            wall = f"{res['median_s']:.4f}s" if isinstance(res.get("median_s"), (int, float)) else "FAIL"
+            gpu = f"{st['gpu_busy_ms']:.3f} ms" if isinstance(st.get("gpu_busy_ms"), (int, float)) else "—"
+            ln = str(st.get("launches", "—"))
+            wt = str(st.get("blocking_waits", "—"))
+            gold = str(res.get("golden") or ("FAIL" if res.get("rc") != 0 else "—"))
+            lines.append(f"| `{sim}` | {wall} | {gpu} | {ln} | {wt} | `{gold}` |")
+        lines.append("")
+
+    sweet_spots = receipt.get("sweet_spot", {})
+    if sweet_spots:
+        lines.append("### Sweet-Spot 2-Point Slopes")
+        lines.append("")
+        lines.append("| Simulation | Mode | Workload | Hi GPU | Hi Launches | GPU Slope | Wall Slope |")
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: |")
+        for sim, entry in sorted(sweet_spots.items()):
+            unit = entry.get("unit", "unit")
+            wl = f"`{entry.get('lo_label', '')}` -> `{entry.get('hi_label', '')}`"
+            for mode in ("default", "safe"):
+                mdata = entry.get(mode)
+                if not isinstance(mdata, dict):
+                    continue
+                hi = mdata.get("hi", {})
+                st = hi.get("stats", {})
+                sl = mdata.get("slope", {})
+                hi_gpu = f"{st['gpu_busy_ms']:.3f} ms" if isinstance(st.get("gpu_busy_ms"), (int, float)) else "FAIL"
+                hi_ln = str(st.get("launches", "—"))
+                g_sl = f"{sl['gpu_ms_per_unit']:.5f} ms/{unit}" if isinstance(sl.get("gpu_ms_per_unit"), (int, float)) else "—"
+                w_sl = f"{sl['wall_ms_per_unit']:.3f} ms/{unit}" if isinstance(sl.get("wall_ms_per_unit"), (int, float)) else "—"
+                lines.append(f"| `{sim}` | `{mode}` | {wl} | {hi_gpu} | {hi_ln} | {g_sl} | {w_sl} |")
+        lines.append("")
+
+    if comparison and comparison.get("diffs"):
+        lines.append("### Comparison vs Previous Receipt")
+        lines.append("")
+        lines.append("| Simulation | Mode | Prev GPU Slope | Curr GPU Slope | Delta | Speedup | Launches |")
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |")
+        for d in comparison["diffs"]:
+            u = d["unit"]
+            pg = f"{d['prev_gpu_slope']:.5f} ms/{u}" if isinstance(d["prev_gpu_slope"], (int, float)) else "—"
+            cg = f"{d['curr_gpu_slope']:.5f} ms/{u}" if isinstance(d["curr_gpu_slope"], (int, float)) else "—"
+            pct = f"{d['gpu_delta_pct']:+.1f}%" if isinstance(d["gpu_delta_pct"], (int, float)) else "—"
+            sp = f"{d['gpu_speedup']:.2f}x" if isinstance(d["gpu_speedup"], (int, float)) else "—"
+            ln = f"{d['prev_hi_launches']} -> {d['curr_hi_launches']}"
+            lines.append(f"| `{d['sim']}` | `{d['mode']}` | {pg} | {cg} | {pct} | {sp} | {ln} |")
+        lines.append("")
+        if comparison.get("regressions"):
+            lines.append("**Regressions detected:**")
+            for r in comparison["regressions"]:
+                lines.append(f"- {r}")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def run_check_env(ns: argparse.Namespace) -> int:
+    colab_bin = find_colab_cli(ns.colab_bin or None)
+    gflags = colab_global_flags(ns)
+    report: dict = {"colab_bin": colab_bin, "ok": True}
+
+    usage = run_colab(colab_bin, gflags, ["usage"], check=False, capture=True)
+    report["usage_rc"] = usage.returncode
+    report["usage"] = (usage.stdout or usage.stderr).strip().splitlines()[:6]
+    if usage.returncode != 0:
+        report["ok"] = False
+
+    sess = run_colab(colab_bin, gflags, ["sessions"], check=False, capture=True)
+    report["sessions_rc"] = sess.returncode
+    report["sessions"] = (sess.stdout or sess.stderr).strip().splitlines()[:10]
+    if sess.returncode != 0:
+        report["ok"] = False
+
+    if ns.faber_bin:
+        p = Path(ns.faber_bin)
+        report["faber_bin"] = str(p)
+        report["faber_bin_ok"] = p.is_file() and os.access(p, os.X_OK)
+        if not report["faber_bin_ok"]:
+            report["ok"] = False
+    else:
+        try:
+            report["faber_release"] = resolve_faber_release(ns.faber_tag)
+        except Exception as exc:
+            report["faber_release_error"] = str(exc)
+            report["ok"] = False
+
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 2
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Run Radix simulation timing sweeps on Google Colab GPUs.")
+    ap.add_argument("--gpu", default="L4", help="Colab GPU type: L4, G4, A100, H100 (T4 is rejected: sm_75 < sm_80).")
+    ap.add_argument("--high-mem", action="store_true", help="Request a high-RAM Colab runtime.")
+    ap.add_argument("--suite", choices=("sweet-spot", "smoke", "all"), default="sweet-spot")
+    ap.add_argument("--only", default="", help="Comma-separated simulation names to include.")
+    ap.add_argument("--exclude", default="", help="Comma-separated simulation names to exclude.")
+    ap.add_argument("--warmup", type=int, default=1, help="Warmup runs per point (default: 1).")
+    ap.add_argument("--samples", type=int, default=3, help="Unmetered timed samples per point (default: 3).")
+    ap.add_argument("--safe-compare", action="store_true", help="Also run paired --safe leg on relaxed-capable sims.")
+    ap.add_argument("--faber-tag", default="faber-edge", help="Release tag in faberlang/releases (default: faber-edge).")
+    ap.add_argument("--faber-url", default="", help="Override Linux x86_64 faber tarball URL.")
+    ap.add_argument("--faber-bin", default="", help="Upload a local Linux x86_64 faber binary instead of downloading.")
+    ap.add_argument("--faber-sha", default="", help="Record compiler commit SHA when using --faber-bin or --faber-url.")
+    ap.add_argument("--colab-bin", default="", help="Path to the `colab` CLI binary (or COLAB_BIN env).")
+    ap.add_argument("--colab-auth", default="", choices=("", "oauth2", "adc"), help="Pass --auth to colab CLI.")
+    ap.add_argument("--colab-config", default="", help="Pass -c <path> OAuth client config to colab CLI.")
+    ap.add_argument("--session", default="", help="Colab session name (auto-generated if omitted).")
+    ap.add_argument("--keep-session", action="store_true", help="Leave the Colab session running after completion.")
+    ap.add_argument("--timeout", type=int, default=180, help="Per-invocation faber timeout in seconds (default: 180).")
+    ap.add_argument("--out", default="", help="Output JSON receipt path (default: target/colab-sim-bench/...).")
+    ap.add_argument("--history-jsonl", default="", help="Append flat longitudinal metric rows to this JSONL file.")
+    ap.add_argument(
+        "--skip-if-seen",
+        action="store_true",
+        help=(
+            "With --history-jsonl, exit 0 without launching Colab if a successful run row with the same "
+            "(faber_sha, gpu, suite, git_head) and selection fingerprint (smokes, sweet spots, "
+            "safe_compare, warmup, samples, timeout) is already recorded."
+        ),
+    )
+    ap.add_argument("--markdown-out", default="", help="Write a Markdown summary/comparison report to this path.")
+    ap.add_argument("--compare", default="", help="Compare this run against a previous JSON receipt.")
+    ap.add_argument(
+        "--compare-only",
+        nargs=2,
+        metavar=("PREV_JSON", "CURR_JSON"),
+        default=None,
+        help="Offline comparison of two existing receipts (no Colab VM launched).",
+    )
+    ap.add_argument(
+        "--fail-on-regression",
+        type=float,
+        default=None,
+        help="Exit 3 if any simulation GPU slope regresses by more than this percentage vs --compare.",
+    )
+    ap.add_argument("--check-env", action="store_true", help="Verify colab auth/quota and faber-edge resolution without launching a VM.")
+    ap.add_argument("--dry-run", action="store_true", help="Print planned workloads and exit without starting Colab.")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    ns = parse_args(argv)
+
+    if ns.compare_only:
+        prev = json.loads(Path(ns.compare_only[0]).read_text(encoding="utf-8"))
+        curr = json.loads(Path(ns.compare_only[1]).read_text(encoding="utf-8"))
+        comp = compare_receipts(prev, curr, regression_pct=ns.fail_on_regression)
+        md = render_markdown(curr, comp)
+        if ns.markdown_out:
+            out_md = Path(ns.markdown_out)
+            out_md.parent.mkdir(parents=True, exist_ok=True)
+            out_md.write_text(md, encoding="utf-8")
+        else:
+            print(md, end="")
+        if comp["regressions"]:
+            return 3
+        return 0
+
+    if ns.check_env:
+        return run_check_env(ns)
+
+    gpu = ns.gpu.upper()
+    if gpu == "T4":
+        print("colab-sim-bench: T4 (sm_75) is unsupported because radix-kir-ptx emits .target sm_80.", file=sys.stderr)
+        print(f"colab-sim-bench: choose one of: {', '.join(SUPPORTED_GPUS)}", file=sys.stderr)
+        return 2
+    if gpu not in SUPPORTED_GPUS:
+        print(f"colab-sim-bench: unsupported GPU '{gpu}'; expected one of: {', '.join(SUPPORTED_GPUS)}", file=sys.stderr)
+        return 2
+
+    only_set = {item.strip() for item in ns.only.split(",") if item.strip()}
+    excl_set = {item.strip() for item in ns.exclude.split(",") if item.strip()}
+    smokes = discover_smokes() if ns.suite in ("smoke", "all") else []
+    sweet_spots = list(SWEET_SPOT_SPECS) if ns.suite in ("sweet-spot", "all") else []
+    if only_set:
+        smokes = [s for s in smokes if s in only_set]
+        sweet_spots = [sp for sp in sweet_spots if sp.sim in only_set]
+    if excl_set:
+        smokes = [s for s in smokes if s not in excl_set]
+        sweet_spots = [sp for sp in sweet_spots if sp.sim not in excl_set]
+
+    if not smokes and not sweet_spots:
+        print("colab-sim-bench: no simulations matched --suite / --only / --exclude filters.", file=sys.stderr)
+        return 2
+
+    if ns.dry_run:
+        print(f"GPU: {gpu}  suite: {ns.suite}  warmup: {ns.warmup}  samples: {ns.samples}  safe_compare: {ns.safe_compare}")
+        if smokes:
+            print(f"Smoke fixtures ({len(smokes)}): {', '.join(smokes)}")
+        if sweet_spots:
+            print(f"Sweet-spot 2-point workloads ({len(sweet_spots)}):")
+            for sp in sweet_spots:
+                note = " [FP64-heavy: prefer A100/H100]" if (sp.fp64_heavy and gpu == "L4") else ""
+                safe = " [+safe]" if (ns.safe_compare and sp.relaxed_capable) else ""
+                print(
+                    f"  - {sp.sim} ({sp.unit_name}): "
+                    f"{sp.lo.label} ({' '.join(sp.lo.args)}) -> "
+                    f"{sp.hi.label} ({' '.join(sp.hi.args)}){safe}{note}"
+                )
+        return 0
+
+    colab_bin = find_colab_cli(ns.colab_bin or None)
+    gflags = colab_global_flags(ns)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    session = ns.session or f"radix-bench-{gpu.lower()}-{os.getpid()}"
+
+    git_head = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+
+    faber_url = ns.faber_url
+    faber_sha = ns.faber_sha
+    faber_built_at = ""
+    expected_archive_sha256 = ""
+    expected_binary_sha256 = ""
+    faber_desc = ns.faber_bin or faber_url
+    if not ns.faber_bin and not faber_url:
+        try:
+            rel = resolve_faber_release(ns.faber_tag)
+        except Exception as exc:
+            print(f"colab-sim-bench: failed to resolve verified provenance for '{ns.faber_tag}': {exc}", file=sys.stderr)
+            return 1
+        faber_url = rel["url"]
+        faber_sha = faber_sha or rel["sha"]
+        faber_built_at = rel["built_at"]
+        expected_archive_sha256 = rel["archive_sha256"]
+        expected_binary_sha256 = rel["binary_sha256"]
+        faber_desc = f"{rel['asset']} ({ns.faber_tag}@{faber_sha[:12]})"
+
+    selection = build_selection_fingerprint(
+        smokes,
+        [sp.sim for sp in sweet_spots],
+        safe_compare=ns.safe_compare,
+        warmup=ns.warmup,
+        samples=ns.samples,
+        timeout=ns.timeout,
+    )
+
+    if ns.skip_if_seen and ns.history_jsonl:
+        if already_seen_in_jsonl(
+            Path(ns.history_jsonl),
+            faber_sha=faber_sha,
+            gpu=gpu,
+            suite=ns.suite,
+            radix_git_head=git_head,
+            selection=selection,
+        ):
+            print(
+                f"[skip] already recorded in {ns.history_jsonl}: "
+                f"faber_sha={faber_sha[:12]} gpu={gpu} suite={ns.suite} corpus={git_head}",
+                flush=True,
+            )
+            return 0
+
+    sha_slug = f"-{faber_sha[:10]}" if faber_sha else ""
+    out_path = Path(ns.out) if ns.out else DEFAULT_OUT_DIR / f"{stamp}-{gpu.lower()}-{ns.suite}{sha_slug}.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    plan = {
+        "gpu_requested": gpu,
+        "use_local_faber": bool(ns.faber_bin),
+        "faber_url": faber_url,
+        "faber_source": faber_desc,
+        "expected_archive_sha256": expected_archive_sha256,
+        "expected_binary_sha256": expected_binary_sha256,
+        "warmup": ns.warmup,
+        "samples": ns.samples,
+        "timeout": ns.timeout,
+        "safe_compare": ns.safe_compare,
+        "smokes": smokes,
+        "sweet_spots": [asdict(sp) for sp in sweet_spots],
+        "receipt_meta": {
+            "schema_version": SCHEMA_VERSION,
+            "timestamp_utc": stamp,
+            "git_head": git_head,
+            "faber_tag": ns.faber_tag if not ns.faber_bin else "",
+            "faber_sha": faber_sha,
+            "faber_built_at": faber_built_at,
+            "gpu_requested": gpu,
+            "suite": ns.suite,
+            "selection": selection,
+            "warmup": ns.warmup,
+            "samples": ns.samples,
+            "timeout": ns.timeout,
+            "safe_compare": ns.safe_compare,
+            "faber_source": faber_desc,
+        },
+    }
+
+    session_attempted = False
+
+    def cleanup_session() -> None:
+        nonlocal session_attempted
+        if session_attempted and not ns.keep_session:
+            session_attempted = False
+            print(f"[cleanup] stopping Colab session '{session}'...", flush=True)
+            run_colab(colab_bin, gflags, ["stop", "-s", session], check=False, capture=False)
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        print(f"\n[signal] received signal {signum}; tearing down Colab session...", file=sys.stderr, flush=True)
+        cleanup_session()
+        raise SystemExit(128 + signum)
+
+    prev_int = signal.signal(signal.SIGINT, handle_signal)
+    prev_term = signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        print(f"[setup] creating Colab session '{session}' (--gpu {gpu})...", flush=True)
+        new_args = ["new", "-s", session, "--gpu", gpu]
+        if ns.high_mem:
+            new_args.append("--high-mem")
+        # Arm cleanup BEFORE invoking `colab new` so a signal or error mid-allocation
+        # still stops any server-side session that was created.
+        session_attempted = True
+        run_colab(colab_bin, gflags, new_args, check=True, capture=False)
+
+        with tempfile.TemporaryDirectory(prefix="radix-colab-bench-") as tmpdir:
+            tmp = Path(tmpdir)
+            tar_path = tmp / "simulations.tar.gz"
+            plan_path = tmp / "plan.json"
+            runner_path = tmp / "run_plan.py"
+            pack_simulations_tarball(tar_path)
+            plan_path.write_text(json.dumps(plan, indent=2), encoding="utf-8")
+            runner_path.write_text(REMOTE_PLAN_RUNNER, encoding="utf-8")
+
+            print(
+                f"[setup] uploading simulations ({tar_path.stat().st_size / 1024:.0f} KiB) and plan...",
+                flush=True,
+            )
+            run_colab(colab_bin, gflags, ["upload", "-s", session, str(tar_path), "/content/simulations.tar.gz"])
+            run_colab(colab_bin, gflags, ["upload", "-s", session, str(plan_path), "/content/plan.json"])
+            if ns.faber_bin:
+                print(f"[setup] uploading local faber binary {ns.faber_bin}...", flush=True)
+                run_colab(colab_bin, gflags, ["upload", "-s", session, ns.faber_bin, "/content/faber"])
+
+            idle_timeout = max(300, ns.timeout * (ns.warmup + ns.samples + 2))
+            run_colab(
+                colab_bin,
+                gflags,
+                ["exec", "-s", session, "--timeout", str(idle_timeout), "-f", str(runner_path)],
+                check=True,
+                capture=False,
+            )
+            run_colab(colab_bin, gflags, ["download", "-s", session, "/content/receipt.json", str(out_path)])
+            print(f"[done] receipt downloaded to {out_path}", flush=True)
+    finally:
+        cleanup_session()
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
+
+    receipt = json.loads(out_path.read_text(encoding="utf-8"))
+    if ns.history_jsonl:
+        rows = receipt_to_jsonl_rows(receipt)
+        append_jsonl(Path(ns.history_jsonl), rows)
+        print(f"[done] appended {len(rows)} rows to {ns.history_jsonl}", flush=True)
+
+    comparison = None
+    if ns.compare:
+        prev = json.loads(Path(ns.compare).read_text(encoding="utf-8"))
+        comparison = compare_receipts(prev, receipt, regression_pct=ns.fail_on_regression)
+
+    if ns.markdown_out:
+        md = render_markdown(receipt, comparison)
+        md_path = Path(ns.markdown_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md, encoding="utf-8")
+        print(f"[done] wrote markdown summary to {md_path}", flush=True)
+
+    issues = check_receipt_health(receipt)
+    if comparison and comparison.get("regressions"):
+        issues.extend(comparison["regressions"])
+    if issues:
+        print("[fail] benchmark issues detected:", file=sys.stderr)
+        for item in issues:
+            print(f"  - {item}", file=sys.stderr)
+        return 3
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

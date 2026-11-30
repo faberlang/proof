@@ -1,0 +1,72 @@
+# Perf: time the benchmark suite (bench/) with the newest nightly faber on the timing box
+# (mini-m1, the `faber-perf` runner), and judge it against the previous night (.github/perf/compare).
+#
+# It compiles nothing: it takes the newest published faber-vX.Y.Z release from faberlang/releases,
+# checks its checksum, and times bench/ on the quiet timing box. Dispatched once a night by hub's
+# perf.timer; a nightly already timed is skipped. `--max-load` refuses a run on a busy machine
+# rather than record a noisy one.
+#
+# Red means a row got slower (5% and beyond its samples' spread) or a case stopped passing.
+# Receipts stay on the timing box (~/vivi/ci/perf/results/perf-<sha>-<utc>.json) as the record.
+name: Perf
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: perf
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: [self-hosted, faber-perf]
+    timeout-minutes: 60
+    steps:
+      - name: Take the newest nightly faber
+        id: nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          results="$HOME/vivi/ci/perf/results"; mkdir -p "$results"
+          tag=$(gh api --paginate repos/faberlang/releases/releases -q '.[] | select((.prerelease | not) and (.draft | not) and (.tag_name | test("^faber-v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name' | sed 's/^faber-v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | sed 's/^/faber-v/')
+          [ -n "$tag" ] || { echo "::error::no release in faberlang/releases"; exit 1; }
+          d="$RUNNER_TEMP/nightly"; rm -rf "$d"; mkdir -p "$d"
+          gh release download "$tag" --repo faberlang/releases --pattern '*aarch64-apple-darwin*' --dir "$d"
+          (cd "$d" && shasum -a 256 -c ./*.tar.gz.sha256)
+          tar xzf "$d"/*.tar.gz -C "$d"
+          commit=$(python3 -c 'import json,sys,glob; print(json.load(open(glob.glob(sys.argv[1] + "/*.identity.json")[0]))["sourceCommit"])' "$d")
+          echo "nightly $tag, built from ${commit:0:10}"
+          seen=$(ls "$results"/perf-"${commit:0:10}"-*.json 2>/dev/null | head -n 1 || true)
+          { echo "commit=$commit"; echo "faber=$d/bin/faber"; echo "results=$results"; echo "seen=${seen:+yes}"; } >> "$GITHUB_OUTPUT"
+          [ -z "$seen" ] || echo "already timed: $seen" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@v4
+        if: steps.nightly.outputs.seen != 'yes'
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            bench
+            .github/perf
+
+      - name: Time the benchmark suite (clif-jit)
+        if: steps.nightly.outputs.seen != 'yes'
+        env:
+          FABER: ${{ steps.nightly.outputs.faber }}
+          RESULTS: ${{ steps.nightly.outputs.results }}
+          COMMIT: ${{ steps.nightly.outputs.commit }}
+        run: |
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          start=$(date +%s)
+          "$FABER" perf bench --targets clif-jit --max-load 4 --json "$RESULTS/perf-${COMMIT:0:10}-$stamp.json" | tail -n 3
+          echo "timed in $(( $(date +%s) - start )) s"
+
+      - name: Compare with the previous night
+        if: steps.nightly.outputs.seen != 'yes'
+        env:
+          RESULTS: ${{ steps.nightly.outputs.results }}
+          COMMIT: ${{ steps.nightly.outputs.commit }}
+        run: python3 .github/perf/compare "$RESULTS" "$COMMIT" | tee -a "$GITHUB_STEP_SUMMARY"; exit ${PIPESTATUS[0]}

@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""compare <results-dir> <sha>: judge the newest perf receipt of <sha> against the newest earlier one.
+
+Nightly tracking, not an A/B keep/discard (that is `faber perf --compare`, whose 10% gain floor
+and missing-row errors suit a candidate, not a night): a row regresses when its median is slower
+by at least FLOOR_PCT and by more than the spread of either run's samples. A case that stopped
+passing regresses too. New and removed rows are listed, never judged. Exit 1 on a regression.
+Receipts: <results-dir>/perf-<sha10>-<utc>.json (`faber perf --json`, schema 2). Python 3.9.
+"""
+import glob
+import json
+import os
+import sys
+
+FLOOR_PCT = 5.0
+
+
+def rows(path):
+    out = {}
+    for case, by_target in json.load(open(path)).get("results", {}).items():
+        for target, r in by_target.items():
+            out[f"{case} {target}"] = r
+    return out
+
+
+def spread(samples, med):
+    return (max(samples) - min(samples)) / med * 100 if samples and med else 0.0
+
+
+def main():
+    d, sha = sys.argv[1], sys.argv[2][:10]
+    files = sorted(glob.glob(os.path.join(d, "perf-*.json")), key=lambda p: p.rsplit("-", 1)[-1])
+    mine = [p for p in files if os.path.basename(p).startswith(f"perf-{sha}-")]
+    if not mine:
+        sys.exit(f"no receipt for {sha} in {d}")
+    cand = mine[-1]
+    earlier = [p for p in files if p.rsplit("-", 1)[-1] < cand.rsplit("-", 1)[-1] and not os.path.basename(p).startswith(f"perf-{sha}-")]
+    c = rows(cand)
+    print(f"## Perf ({len(c)} rows, {os.path.basename(cand)})\n")
+    if not earlier:
+        print("First run: nothing to compare with.")
+        return 0
+    base = earlier[-1]
+    b = rows(base)
+    reg, gain, broke = [], [], []
+    for k in sorted(set(b) & set(c)):
+        rb, rc = b[k], c[k]
+        if rb.get("status") == "pass" and rc.get("status") != "pass":
+            broke.append(f"| {k} | {rb.get('status')} | {rc.get('status')} |")
+            continue
+        mb, mc = rb.get("median_ms"), rc.get("median_ms")
+        if not mb or not mc:
+            continue
+        pct = (mc - mb) / mb * 100
+        noise = max(spread(rb.get("samples_ms") or [], mb), spread(rc.get("samples_ms") or [], mc))
+        line = f"| {k} | {mb:.1f} | {mc:.1f} | {pct:+.1f}% | {noise:.1f}% |"
+        if pct >= FLOOR_PCT and pct > noise:
+            reg.append(line)
+        elif -pct >= FLOOR_PCT and -pct > noise:
+            gain.append(line)
+    print(f"Against {os.path.basename(base)}: {len(reg)} slower, {len(gain)} faster, {len(broke)} stopped passing "
+          f"(a change counts at {FLOOR_PCT:.0f}% and beyond the samples' spread).\n")
+    for title, items in (("Slower", reg), ("Faster", gain)):
+        if items:
+            print(f"### {title}\n\n| row | base ms | now ms | change | spread |\n|---|---|---|---|---|")
+            print("\n".join(items) + "\n")
+    if broke:
+        print("### Stopped passing\n\n| row | before | now |\n|---|---|---|\n" + "\n".join(broke) + "\n")
+    new, gone = sorted(set(c) - set(b)), sorted(set(b) - set(c))
+    if new or gone:
+        print(f"New rows: {', '.join(new) or 'none'}. Removed rows: {', '.join(gone) or 'none'}.")
+    return 1 if reg or broke else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
