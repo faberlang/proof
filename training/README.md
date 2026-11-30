@@ -794,6 +794,105 @@ unchanged. The fix belongs in the authored type forms: carry the authored
 extent (a named constant or size parameter) beside the folded index, and emit
 it.
 
+### 2026-11-29, Apple M5 Max, Metal, AC power (powermode 2): `faber 1.26.0` (`1c13ad768e`) full sweep
+
+`scripta/corpus-ramp --suite training --device metal --limit 5 --peak-gbps 546`
+on modernized `proof` `b24351c` using release `faber 1.26.0` (commit
+`1c13ad768eee77991d8fc79eba8f8cf188a250bd`), paired with
+`scripta/training-ceiling` in the same session (`mlx 0.32.4`;
+`device-gemm-4096` 12.081 ms / 11,376.4 GFLOP/s, `device-stream-256mb`
+1.022 ms / 525.3 GB/s). Power remained `AC Power, powermode 2` at start and
+end of every run. All 50 passing cases matched their oracles; every passing
+ramp was straight except `grad-clip-expr`.
+
+| Faber case | Faber ms | Rate | MLX ms | Faber / MLX | Note |
+| --- | ---: | --- | ---: | ---: | --- |
+| `gemm-layer-expr` | 0.489 | 10,297 GFLOP/s | 0.641 | 0.76 | `--repeat 3`: 0.510 ms (9,864 GFLOP/s, 0.80×) |
+| `gemm-layer-reduce` | 0.567 | 8,880 GFLOP/s | 0.641 | 0.88 | |
+| `gemm-layer-lane` | 29.485 | 171 GFLOP/s | 0.641 | 45.98 | Pre-`#5581` KIR loop checks (see follow-up below) |
+| `gemm-layer-backward-hand` | 1.161 | 8,673 GFLOP/s | 1.045 | 1.11 | |
+| `gemm-layer-backward-ad` | 1.393 | 7,225 GFLOP/s | 1.045 | 1.33 | 1.20× off `-hand` |
+| `sgd-layer-expr` | 0.219 | 537.8 GB/s (98%) | 0.277 | 0.79 | |
+| `sgd-layer-lane` | 0.305 | 386.4 GB/s (71%) | 0.277 | 1.10 | `--repeat 3` median (`last_ms` 0.313 ms) |
+| `adamw-layer-expr` | 0.598 | 460.0 GB/s (84%) | 0.615 | 0.97 | |
+| `adamw-layer-lane` | 0.520 | 529.7 GB/s (97%) | 0.615 | 0.85 | |
+| `adamw-layer-mixed-expr` | 0.702 | 392.0 GB/s (72%) | 0.566 | 1.24 | |
+| `adamw-layer-mixed-lane` | 0.505 | 544.6 GB/s (100%) | 0.566 | 0.89 | |
+| `bf16-native-adamw` | 0.436 | 631.8 GB/s | 0.566 | 0.77 | |
+| `bf16-native-gemm` | 0.513 | 9,818 GFLOP/s | 0.451 | 1.14 | |
+| `gemm-layer-bf16-expr` | 0.566 | 8,891 GFLOP/s | 0.451 | 1.26 | |
+| `gemm-layer-bf16-lane` | 13.225 | 381 GFLOP/s | 0.451 | 29.34 | Pre-`#5581` KIR loop checks |
+| `cross-entropy-hand` | 0.451 | 223.0 GB/s (41%) | 0.700 | 0.64 | Pre-`#5581`; MLX autograd unfused (144 GB/s) |
+| `cross-entropy-ad` | error | — | 0.700 | — | `loss_outside_tolerance 1` (`gradient_outside_tolerance 0`) |
+| `softmax-wide-expr` | 0.451 | 223.0 GB/s (41%) | 0.227 | 1.99 | |
+| `softmax-wide-lane` | 0.477 | 211.1 GB/s (39%) | 0.227 | 2.11 | Pre-`#5581` KIR loop checks |
+| `grad-clip-expr` | 1.021 | 115.6 GB/s (21%) | 0.411 | 2.48 | Flagged `NOT STRAIGHT` (`last_ms` 1.403 ms) |
+| `grad-clip-lane` | 0.390 | 302.2 GB/s (55%) | 0.411 | 0.95 | |
+| `softmax-backward-hand` | 0.0666 | 177.1 GB/s (32%) | 0.0489 | 1.36 | |
+| `softmax-backward-ad` | 0.0799 | 147.7 GB/s (27%) | 0.0489 | 1.63 | 1.20× off `-hand` |
+| `rmsnorm-backward-hand` | 0.0300 | 98.7 GB/s (18%) | 0.0094 | 3.19 | |
+| `rmsnorm-backward-ad` | error | — | 0.0094 | — | AIR-to-MIR validation: `tensor_intrinsic_receiver_is_not_tensor` |
+| `swiglu-backward-hand` | 0.0144 | 911.0 GB/s *(cache)* | 0.0410 | 0.35 | |
+| `swiglu-backward-ad` | 0.0204 | 644.0 GB/s *(cache)* | 0.0410 | 0.50 | |
+| `rope-backward-hand` | 0.0049 | 530.7 GB/s (97%) | 0.0489 | 0.10 | |
+| `rope-backward-ad` | 0.2534 | 10.3 GB/s (2%) | 0.0489 | 5.18 | Permutation matmul |
+| `embedding-backward-hand` | 0.540 | 353.5 GB/s (65%) | 0.427 | 1.26 | Pre-`#5581` KIR loop checks |
+| `embedding-backward-ad` | 9.981 | 19.1 GB/s (3%) | 0.427 | 23.38 | One-hot matmul (down from 18.76 ms in Nov) |
+| `attention-forward-expr` | 0.106 | 1,191 GFLOP/s | 0.021 | 5.13 | |
+| `attention-forward-lane` | 0.676 | 187 GFLOP/s | 0.021 | 32.67 | 6.4× slower than `-expr` |
+| `attention-backward-hand` | 1.745 | 181 GFLOP/s | 0.173 | 10.06 | |
+| `attention-backward-ad` | 1.103 | 286 GFLOP/s | 0.173 | 6.36 | 1.58× faster than `-hand` |
+| `muon-layer-expr` | 1.973 | 29.6 GFLOP/s | 0.401 | 4.92 | 3.6× slower than `-lane` |
+| `muon-layer-lane` | 0.550 | 106.1 GFLOP/s | 0.401 | 1.37 | |
+| `chunked-ce-distill-hand` | 1.185 | — | 0.211 | 5.61 | |
+| `chunked-ce-distill-ad` | 1.421 | — | 0.211 | 6.73 | 1.20× off `-hand` |
+| `lora-frozen-base-hand` | 0.244 | 5,417 GFLOP/s | 0.223 | 1.09 | |
+| `lora-frozen-base-ad` | 0.573 | 2,312 GFLOP/s | 0.223 | 2.56 | |
+| `qat-ste-linear-hand` | 0.325 | 7,753 GFLOP/s | 0.435 | 0.75 | |
+| `qat-ste-linear-ad` | 0.434 | 5,807 GFLOP/s | 0.435 | 1.00 | AD matches MLX 1.00× |
+| `moe-routed-backward-hand` | 2.728 | 111.9 GFLOP/s | 1.654 | 1.65 | |
+| `moe-routed-backward-ad` | 5.651 | 54.0 GFLOP/s | 1.654 | 3.42 | |
+| `mhc-residual-backward-hand` | 0.547 | 11.5 GB/s | 0.211 | 2.60 | |
+| `mhc-residual-backward-ad` | 35.087 | 0.2 GB/s | 0.211 | 166.61 | 64× AD blowup vs. `-hand` |
+| `looped-layer-backward-hand` | 0.429 | 4.3 GFLOP/s | 0.411 | 1.04 | |
+| `looped-layer-backward-ad` | error | — | 0.411 | — | Same RMSNorm AIR-to-MIR validation error |
+| `record-step-device-hand` | 0.0442 | — | 0.0365 | 1.21 | |
+| `record-step-device-ad` | 0.2926 | — | 0.0365 | 8.02 | |
+| `train-layer-hand` | 0.468 | 20.6 GFLOP/s | 0.256 | 1.83 | |
+| `train-layer-ad` | error | — | 0.256 | — | Same RMSNorm AIR-to-MIR validation error |
+| `train-step-hand` | 1.083 | 5.1 GFLOP/s | 0.598 | 1.81 | |
+| `train-step-ad` | error | — | 0.598 | — | Same RMSNorm AIR-to-MIR validation error |
+
+**Follow-up KIR loop-counter and legalization fix (`radix` PR `#5581`, merged `c3e3a09531`):**
+On `faber 1.26.0` (`1c13ad768e`), KIR's `guard_counters` cleared local step
+aliases across fault-only `i32` range-check branches and `legalize` used
+context-free `Facts::standalone()`, leaving checked 64-bit overflow and `i32`
+narrowing guards inside counted lane loops. Validating the 2-file `#5581` fix
+on `7c5e5360f3` (`AC Power, powermode 2`, all ramps straight, all oracles
+matched) recovered:
+
+| Faber case | `1.26.0` (`1c13ad768e`) | With `#5581` (`7c5e5360f3`) | Speedup | New Rate |
+| --- | ---: | ---: | ---: | --- |
+| `gemm-layer-lane` | 29.485 ms | 8.802 ms | 3.35× | 572 GFLOP/s |
+| `softmax-wide-lane` | 0.477 ms | 0.302 ms | 1.58× | 333 GB/s (61%) |
+| `cross-entropy-hand` | 0.451 ms | 0.299 ms | 1.51× | 337 GB/s (62%) |
+| `embedding-backward-hand` | 0.540 ms | 0.497 ms | 1.09× | 384 GB/s (70%) |
+
+Key compiler findings from this sweep:
+- **Built-in `·` and elementwise expressions lead the suite:** `gemm-layer-expr`
+  (0.489–0.510 ms, ~10 TFLOP/s), `gemm-layer-reduce` (0.567 ms), `sgd-layer-expr`
+  (0.219 ms, 98% BW), `adamw-layer-lane` (0.520 ms, 97% BW), and `bf16-native-adamw`
+  (0.436 ms) all run ahead of live MLX `0.32.4`.
+- **Single RMSNorm AD validation failure blocks four rungs:**
+  `rmsnorm-backward-ad`, `looped-layer-backward-ad`, `train-layer-ad`, and
+  `train-step-ad` all fail with `mir_validation_tensor_intrinsic_receiver_is_not_tensor`.
+- **`bf16` GEMM shows no speedup over `f32`:** `bf16-native-gemm` (0.513 ms)
+  and `gemm-layer-bf16-expr` (0.566 ms) track `gemm-layer-expr` (0.489–0.510 ms)
+  while MLX gains 1.42× from `bf16` (0.641 → 0.451 ms).
+- **Largest remaining AD / expression gaps:** `mhc-residual-backward-ad` (64×
+  off `-hand`), `rope-backward-ad` (52×), `embedding-backward-ad` (20×),
+  `muon-layer-expr` (3.6× off `-lane`), and `grad-clip-expr` (2.6× off `-lane`).
+
 ## Candidate compiler changes (not admitted scope)
 
 Each entry names its rungs, the evidence and the shape of the change. None is

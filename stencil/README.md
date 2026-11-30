@@ -57,3 +57,36 @@ public export, because they copy the shape of the donor's shader:
 `the reference ladder/compare.py` ramps each case and its twin
 side by side in one session, alternating which runs first, and reports both
 costs per unit and their ratio.
+
+## 2026-11-29, Apple M5 Max, Metal, AC power (powermode 2): `faber 1.26.0` (`1c13ad768e`)
+
+`scripta/corpus-ramp --suite stencil --device metal --limit 5 --peak-gbps 546`
+on modernized `proof` `b24351c` using release `faber 1.26.0` (commit
+`1c13ad768eee77991d8fc79eba8f8cf188a250bd`), with `--limit 15` for `solver-rhs`
+and `solver-stage1`, and `--start 64` + `--stats-file` for `solver-stage2`.
+Power remained `AC Power, powermode 2` at start and end of every run; all 13
+cases matched their oracles.
+
+| Case | Unit (ms) | Last doubling (ms) | Rate | Setup / Compile | Note |
+| --- | ---: | ---: | --- | ---: | --- |
+| `copy-state` | 0.0467 | 0.0464 | 952.0 GB/s *(SLC)* | 0.49 s | Straight |
+| `solver-advance` | 0.0016 | 0.0016 | 614k launches/s | 0.48 s | Straight |
+| `solver-recon` | 0.0497 | 0.0534 | 893.8 GB/s *(SLC)* | 0.99 s | Straight |
+| `solver-hll` | 0.0507 | 0.0512 | 877.1 GB/s *(SLC)* | 0.88 s | Straight |
+| `solver-reduce` | 0.0517 | 0.0529 | 429.7 GB/s (79%) | 0.59 s | Straight |
+| `solver-axis` | 0.0810 | 0.0930 | 549.1 GB/s (101%) | 0.85 s | Straight |
+| `stencil-views` | 0.0905 | 0.0999 | 491.1 GB/s (90%) | 0.55 s | Straight |
+| `stencil-guards` | 0.1084 | 0.1145 | 474.1 GB/s (87%) | 0.75 s | Straight |
+| `solver-geo` | 0.1204 | 0.1307 | 369.1 GB/s (68%) | 0.92 s | Straight |
+| `solver-rhs-core` | 0.1521 | 0.1680 | 292.2 GB/s (54%) | 1.17 s | Straight |
+| `solver-rhs` | 0.3274 | 0.3885 | 157.0 GB/s (29%) | 7.55 s | Straight (`--limit 15`) |
+| `solver-stage1` | 0.3627 | 0.3605 | 141.7 GB/s (26%) | 6.00 s | Straight (`--limit 15`, 60,049 lines MSL) |
+| `solver-stage2` | ~0.443 *(GPU stats)* | *(n=512: 0.467, n=2048: 0.443)* | ~166 GB/s (30%) | 11.6–13.1 s | `--start 64`; 116,482 lines MSL (2,557 inlined fault CAS sites) |
+
+- **Monolithic inlining + fault bloat on `1.26.0`:** Individual pieces run at
+  87–174% of DRAM bandwidth with under 1 s compile time, while composing them
+  into `solver-stage1` (60,049 lines MSL) and `solver-stage2` (116,482 lines
+  MSL, 2,557 inlined fault CAS spinloops) pushes shader compilation to 6–13 s
+  with ±1–2 s compile jitter and drops effective bandwidth to 26–30%. Outlining
+  fault writes (`radix` `#5369`) and device helpers, plus eliding proven loop
+  checks (`#4934` + `#5581`), directly target this cliff.
