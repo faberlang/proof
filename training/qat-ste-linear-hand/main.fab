@@ -25,13 +25,13 @@ args = ["1"]
 #   s_g     = limit_g / 7.0 = 0.125 * amax_g        (exact dyadic power-of-two)
 #   q       = clamp(round_half_even(W_master / s_g), -7, 7)
 #   W_q     = q * s_g
-#   Y       = X · W_q
+#   Y       = X ⋅ W_q
 #
 # Hand-written Clipped Straight-Through Estimator (STE) backward:
 #   1. `group_scales`  : per-group absmax scale s_g [960, 160] (1 lane/group)
 #   2. `quant_apply`   : W_q [960, 2560] and clip mask [960, 2560] (1 lane/weight)
-#   3. `grad_x`        : dX = dY · W_qᵀ        (1,258,291,200 FLOP)
-#   4. `grad_w`        : dW_q = Xᵀ · dY        (1,258,291,200 FLOP)
+#   3. `grad_x`        : dX = dY ⋅ W_q⊺        (1,258,291,200 FLOP)
+#   4. `grad_w`        : dW_q = X⊺ ⋅ dY        (1,258,291,200 FLOP)
 #   5. `apply_ste_mask`: dW_master = dW_q ⊙ mask   (2,457,600 FLOP)
 #
 # Comparison vs `qat-ste-linear-ad`:
@@ -39,7 +39,7 @@ args = ["1"]
 #     `quant_apply`, right-transposed `grad_x`, `grad_w`, `apply_ste_mask`).
 #   - `-ad` must keep quantization and STE masking outside AIR (no `abs`,
 #     `max`, `round`, `clamp`, `detach`, or custom-VJP in `@ radix backward`),
-#     calling `@ radix backward` only on bare `X · W_q`.
+#     calling `@ radix backward` only on bare `X ⋅ W_q`.
 #   - Compare runtime launch counts and device time between twins via
 #     `faber run --device metal --stats <file> -- <n>`.
 #
@@ -95,15 +95,15 @@ kernel quant_apply(tensor<f32, [960, 2560]> w, tensor<f32, [960, 160]> scales, m
         let i32 g ← n / 16
         mut f32 s ← 0.0
 
-        if g ≥ 0 and g ≺ 160 {
+        if g ≽ 0 and g ≺ 160 {
             s ← scales[[k, g]]
         }
 
         if s ≻ 0.0 {
-            let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0).minimum(7.0)
+            let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0 ∷ f32).minimum(7.0 ∷ f32)
             w_q[[k, n]] ← q * s
 
-            if v.abs() ≤ s * 7.0 {
+            if v.abs() ≼ s * 7.0 {
                 mask[[k, n]] ← 1.0
             }
             else {
@@ -150,7 +150,7 @@ fn dy_f64(int t, int n) → f64 {
 
 @ public
 fn quant_level_f64(f64 v, f64 s) → f64 {
-    if s ≤ 0.0 then return 0.0
+    if s ≼ 0.0 then return 0.0
 
     let f64 q ← (⌊v / s⌉ ↦ f64).maximum(-7.0).minimum(7.0)
     return q * s
@@ -248,7 +248,7 @@ main args args {
                 let f64 v ← wm_f64(k, g * 16 + j)
                 wq_ref.append(quant_level_f64(v, s))
 
-                if v.abs() ≤ limit {
+                if v.abs() ≼ limit {
                     mask_ref.append(1.0)
                 }
                 else {

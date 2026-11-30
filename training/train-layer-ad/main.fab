@@ -21,10 +21,10 @@ args = ["1"]
 # forward kernel under `@ radix { lane = "air" }` with `@ radix backward`, and
 # the layer backward chains the compiler-generated companions:
 #   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
-#   - `projection`   -> `projection_backward`   (`x · w`, generic over M, K, N)
+#   - `projection`   -> `projection_backward`   (`x ⋅ w`, generic over M, K, N)
 #   - `rope_q` / `rope_k` -> `rope_q_backward` / `rope_k_backward`
-#                                               (`x ⊙ c + x · p ⊙ s`)
-#   - `attend_group` -> `attend_group_backward` (`(q · kt * 0.25 + m).softmax() · v`)
+#                                               (`x ⊙ c + x ⋅ p ⊙ s`)
+#   - `attend_group` -> `attend_group_backward` (`(q ⋅ kt * 0.25 + m).softmax() ⋅ v`)
 #   - `swiglu`       -> `swiglu_backward`       (`g.silu() ⊙ u`)
 # Small lane kernels handle residual additions, head packing/unpacking between
 # [16, 96] / [16, 32] and the 2 KV groups ([48, 16] and [16, 16]), K transpose,
@@ -34,7 +34,7 @@ args = ["1"]
 # whole-layer `@ radix backward` kernel):
 #   1. Monolithic 16-parameter decoder-layer `@ radix backward` kernel panics in
 #      `crates/radix-types/src/types.rs:574` (`index out of bounds` on TypeId).
-#   2. Composing `rms_norm` + `silu` + `·` + residual inside one `@ radix backward`
+#   2. Composing `rms_norm` + `silu` + `⋅` + residual inside one `@ radix backward`
 #      kernel fails KIR lowering on both CPU and Metal with:
 #      `E_DEVICE_UNSUPPORTED: lane kernel form not lowered to KIR: an axis
 #      reduction whose result is not of the reduced shape`.
@@ -240,7 +240,7 @@ kernel widen_sin<size C>(tensor<f32, [16, 8]> sn, mut tensor<f32, [16, C]> sw) �
 @ public
 kernel fill_mask(mut tensor<f32, [48, 16]> m) → void {
     for from m at [r, c] thread lane let old {
-        if c ≤ r % 16 {
+        if c ≼ r % 16 {
             m[[r, c]] ← 0.0
         }
         else {
@@ -258,14 +258,14 @@ kernel pack_q_group(tensor<f32, [16, 96]> q, mut tensor<f32, [48, 16]> qg, i32 g
         if g ≡ 0 {
             let i32 col ← h * 16 + d
 
-            if col ≥ 0 and col ≺ 96 {
+            if col ≽ 0 and col ≺ 96 {
                 qg[[r, d]] ← q[[t, col]]
             }
         }
         else {
             let i32 col ← (3 + h) * 16 + d
 
-            if col ≥ 0 and col ≺ 96 {
+            if col ≽ 0 and col ≺ 96 {
                 qg[[r, d]] ← q[[t, col]]
             }
         }
@@ -309,14 +309,14 @@ kernel unpack_o_groups(tensor<f32, [48, 16]> o0, tensor<f32, [48, 16]> o1, mut t
         if head ≺ 3 {
             let i32 row ← head * 16 + t
 
-            if row ≥ 0 and row ≺ 48 {
+            if row ≽ 0 and row ≺ 48 {
                 o[[t, c]] ← o0[[row, d]]
             }
         }
         else {
             let i32 row ← (head - 3) * 16 + t
 
-            if row ≥ 0 and row ≺ 48 {
+            if row ≽ 0 and row ≺ 48 {
                 o[[t, c]] ← o1[[row, d]]
             }
         }

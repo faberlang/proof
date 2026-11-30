@@ -30,13 +30,13 @@ args = ["1"]
 #   h1 = decoder_layer_0(x0)                   (RMSNorm -> QKV -> RoPE -> causal GQA -> O + res -> RMSNorm -> SwiGLU -> Down + res)
 #   h2 = decoder_layer_1(h1)
 #   hn = rmsnorm(h2, g_final)
-#   logits = hn · E^T                          (tied output projection)
+#   logits = hn ⋅ E^T                          (tied output projection)
 #   loss = masked mean next-token cross-entropy over active positions (t < 14)
 #
 # Backward + clip + AdamW per unit:
 #   - Masked cross-entropy gradient: dlogits[t] = (softmax(logits[t]) - onehot(target[t])) / 14
 #     for t < 14, and 0 for t >= 14.
-#   - Tied lm_head backward: dE_unembed = dlogits^T · hn.
+#   - Tied lm_head backward: dE_unembed = dlogits^T ⋅ hn.
 #   - Final RMSNorm backward -> Layer 1 backward -> Layer 0 backward -> dx0.
 #   - Embedding backward: scatter-add (written as gather) of dx0 rows into dE_embed.
 #   - Tied-weight accumulation: dE = dE_unembed + dE_embed.
@@ -298,14 +298,14 @@ kernel rope_fwd<size C>(tensor<f32, [16, C]> x, tensor<f32, [16, 8]> cs, tensor<
         if j ≺ 8 {
             let i32 partner ← c + 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 y[[t, c]] ← x[[t, c]] * cs[[t, p]] - x[[t, partner]] * sn[[t, p]]
             }
         }
         else {
             let i32 partner ← c - 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 y[[t, c]] ← x[[t, c]] * cs[[t, p]] + x[[t, partner]] * sn[[t, p]]
             }
         }
@@ -321,14 +321,14 @@ kernel rope_bwd<size C>(tensor<f32, [16, C]> d, tensor<f32, [16, 8]> cs, tensor<
         if j ≺ 8 {
             let i32 partner ← c + 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 dx[[t, c]] ← d[[t, c]] * cs[[t, p]] + d[[t, partner]] * sn[[t, p]]
             }
         }
         else {
             let i32 partner ← c - 8
 
-            if partner ≥ 0 and partner ≺ C {
+            if partner ≽ 0 and partner ≺ C {
                 dx[[t, c]] ← d[[t, c]] * cs[[t, p]] - d[[t, partner]] * sn[[t, p]]
             }
         }
@@ -338,14 +338,14 @@ kernel rope_bwd<size C>(tensor<f32, [16, C]> d, tensor<f32, [16, 8]> cs, tensor<
 @ public
 kernel attn_scores_probs(tensor<f32, [16, 48]> qr, tensor<f32, [16, 16]> kr, mut tensor<f32, [3, 16, 16]> p) → void {
     for from p at [h, i, j] thread lane let old {
-        if j ≤ i {
+        if j ≼ i {
             let i32 hi ← h
             let i32 qbase ← hi * 16
             mut f32 m ← -3.0e38
             mut f32 s_ij ← 0.0
 
             for exclusive 16 let c {
-                if c ≤ i {
+                if c ≼ i {
                     mut f32 acc ← 0.0
 
                     for exclusive 16 let d {
@@ -368,7 +368,7 @@ kernel attn_scores_probs(tensor<f32, [16, 48]> qr, tensor<f32, [16, 16]> kr, mut
             mut f32 total ← 0.0
 
             for exclusive 16 let c {
-                if c ≤ i {
+                if c ≼ i {
                     mut f32 acc ← 0.0
 
                     for exclusive 16 let d {
@@ -396,9 +396,9 @@ kernel attn_context(tensor<f32, [3, 16, 16]> p, tensor<f32, [16, 16]> v, mut ten
         let i32 d ← ci % 16
         mut f32 acc ← 0.0
 
-        if h ≥ 0 and h ≺ 3 {
+        if h ≽ 0 and h ≺ 3 {
             for exclusive 16 let j {
-                if j ≤ i {
+                if j ≼ i {
                     acc ← acc + p[[h, i, j]] * v[[j, d]]
                 }
             }
@@ -411,14 +411,14 @@ kernel attn_context(tensor<f32, [3, 16, 16]> p, tensor<f32, [16, 16]> v, mut ten
 @ public
 kernel attn_bwd_ds(tensor<f32, [3, 16, 16]> p, tensor<f32, [16, 48]> gdo, tensor<f32, [16, 16]> v, mut tensor<f32, [3, 16, 16]> ds) → void {
     for from ds at [h, i, j] thread lane let old {
-        if j ≤ i {
+        if j ≼ i {
             let i32 hi ← h
             let i32 qbase ← hi * 16
             mut f32 dp_ij ← 0.0
             mut f32 row_dot ← 0.0
 
             for exclusive 16 let c {
-                if c ≤ i {
+                if c ≼ i {
                     mut f32 dp_ic ← 0.0
 
                     for exclusive 16 let d {
@@ -450,9 +450,9 @@ kernel attn_bwd_dq(tensor<f32, [3, 16, 16]> ds, tensor<f32, [16, 16]> kr, mut te
         let i32 d ← ci % 16
         mut f32 acc ← 0.0
 
-        if h ≥ 0 and h ≺ 3 {
+        if h ≽ 0 and h ≺ 3 {
             for exclusive 16 let j {
-                if j ≤ i {
+                if j ≼ i {
                     acc ← acc + ds[[h, i, j]] * kr[[j, d]]
                 }
             }
@@ -474,7 +474,7 @@ kernel attn_bwd_dkv(tensor<f32, [3, 16, 16]> p, tensor<f32, [3, 16, 16]> ds, ten
             let i32 qc ← hi * 16 + di
 
             for exclusive 16 let i {
-                if i ≥ j {
+                if i ≽ j {
                     ak ← ak + ds[[h, i, j]] * qr[[i, qc]]
                     av ← av + p[[h, i, j]] * gdo[[i, qc]]
                 }
@@ -527,7 +527,7 @@ kernel ce_row_stats(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32
         lse[[t]] ← lv
         let i32 tok ← tgt[[t]]
 
-        if tok ≥ 0 and tok ≺ 128 {
+        if tok ≽ 0 and tok ≺ 128 {
             row_loss[[t]] ← msk[[t]] * (lv - lg[[t, tok]])
         }
     }

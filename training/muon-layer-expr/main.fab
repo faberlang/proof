@@ -29,10 +29,10 @@ args = ["1"]
 #   X_0 = b' / (||b'||_F + eps)
 #   if R > C: transpose X_0 to [C, R] so inner Gram matrix A is [min(R,C), min(R,C)]
 #   5 quintic Newton-Schulz iterations (a = 3.4445, b = -4.7750, c = 2.0315):
-#     A  = X · Xᵀ
-#     A2 = A · A
+#     A  = X ⋅ X⊺
+#     A2 = A ⋅ A
 #     B  = b_ns * A + c_ns * A2
-#     X  = a_ns * X + B · X
+#     X  = a_ns * X + B ⋅ X
 #   if R > C: transpose X_5 back to [R, C]
 #   scale = sqrt(max(1.0, R / C))   (1.0 for square/wide, sqrt(2) for [128, 64])
 #   p' = p * (1 - lr * wd) - (lr * scale) * X_5
@@ -57,12 +57,12 @@ args = ["1"]
 #   Floor: compute (Newton-Schulz matmuls) plus launch latency.
 #
 # Compiler gaps exposed by this rung:
-#   1. Self-product refusal in KIR (`a ⇇ x · x.transpose()` and `a2 ⇇ a · a`):
-#      Idiomatic spelling: `let _ xt ← x.transpose(); a ⇇ x · xt` and `a2 ⇇ a · a`
+#   1. Self-product refusal in KIR (`a ⇇ x ⋅ x.transpose()` and `a2 ⇇ a ⋅ a`):
+#      Idiomatic spelling: `let _ xt ← x.transpose(); a ⇇ x ⋅ xt` and `a2 ⇇ a ⋅ a`
 #      Diagnostic: `error[PKG001:E_DEVICE_UNSUPPORTED]: kernel ... cannot launch through KIR:
 #        plan shape: a product whose operands share a buffer`
 #      Workaround: materialize `xt` into a separate transpose buffer and copy `a` into a
-#      separate buffer `ac` before calling `·`.
+#      separate buffer `ac` before calling `⋅`.
 #   2. Multi-output whole-tensor kernel refusal (known from adamw-layer-expr):
 #      1D AdamW must split `m'`, `v'`, `p'` across 3 whole-tensor kernels per norm vector
 #      (6 launches for 2 norms); muon-layer-lane fuses 1D AdamW into 1 class-parameterized
@@ -96,8 +96,8 @@ args = ["1"]
 #     up to ~3e-5 in X_5 and ~1e-6 in p' (scaled by lr = 0.02); a missing iteration, wrong
 #     coefficient, or skipped transpose moves p' by >1e-3.
 #   - AdamW 1D p', m', v': abs <= 1e-6 + 1e-6 * abs(ref) (matching adamw-layer-expr).
-#   - Orthogonality improvement: verifies for all 7 matrices that ||X_5 X_5ᵀ - I||_F < ||X_0 X_0ᵀ - I||_F
-#     (using Xᵀ X for tall matrices), proving Newton-Schulz genuinely orthogonalizes.
+#   - Orthogonality improvement: verifies for all 7 matrices that ||X_5 X_5⊺ - I||_F < ||X_0 X_0⊺ - I||_F
+#     (using X⊺ X for tall matrices), proving Newton-Schulz genuinely orthogonalizes.
 
 class MuonParam<size R, size C> {
     let tensor<f32, [R, C]> p

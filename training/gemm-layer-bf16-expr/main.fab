@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "gemm"
-summary = "One decoder layer's seven projections forward over T tokens with bf16 operands and results (two bf16 per u32 word): unpack to f32, the `⇇ ·` matrix product with f32 accumulation, pack back to bf16, repeated N times."
+summary = "One decoder layer's seven projections forward over T tokens with bf16 operands and results (two bf16 per u32 word): unpack to f32, the `⇇ ⋅` matrix product with f32 accumulation, pack back to bf16, repeated N times."
 work = "N layers of 7 mixed-precision GEMMs over T tokens; 5.03 GFLOP per layer at T = 256; 23 kernel launches"
 
 [case]
@@ -9,14 +9,14 @@ args = ["1"]
 
 +++ faber
 # Training rung: one decoder layer's projections forward over T tokens, X, W and Y
-# stored in bf16, products accumulated in f32, with the `⇇ ·` glyph doing the product.
+# stored in bf16, products accumulated in f32, with the `⇇ ⋅` glyph doing the product.
 #
 #   faber run --device metal training/gemm-layer-bf16-expr/main.fab -- <n>
 #
 # Same shapes as gemm-layer-expr: weights [in, out]: q and o [960, 960], k and v
 # [960, 320], gate and up [960, 2560], down [2560, 960]; X is [T, 960] for the six
 # 960-wide projections and H is [T, 2560] for down. T is 256, fixed in the source.
-# 9.83 M weights, 2 · T · 9,830,400 FLOP per layer.
+# 9.83 M weights, 2 ⋅ T ⋅ 9,830,400 FLOP per layer.
 #
 # STATUS (2026-11-28): passes on both CPU (`clif-jit`) and Metal (`--device metal`).
 # The bit-packing helpers use 32-bit `b32`/`u32` operations (avoiding bare `int`
@@ -28,7 +28,7 @@ args = ["1"]
 # Historical finding (2026-11-10): Faber had no usable half-precision tensor on Metal
 # when this case was written, so bf16 values were stored as bit patterns, two per u32
 # word. The 2026-11-10 refusals that forced this layout:
-#   * `tensor<bf16, [T, N]> y ⇇ x · w` (bf16 × bf16 → bf16) is refused:
+#   * `tensor<bf16, [T, N]> y ⇇ x ⋅ w` (bf16 × bf16 → bf16) is refused:
 #       MIR-to-Metal unsupported: matmul requires f32 tensors or BF16-left/F32-right tensors
 #     Only a bf16 left operand over an f32 right operand is admitted, and even that
 #     fails: `tbf16[32, 64] x`, `tf32[64] w` into `tf32[32] y` (the corpus's own
@@ -59,12 +59,12 @@ args = ["1"]
 # x16 [T / 2, K], W is w16 [K / 2, N] and Y is y16 [T / 2, N]. A lane owns one word
 # of the pair kernels below, so it reads or writes only its own coordinate.
 #
-# The product is the language form: each projection is `y ⇇ x · w` over f32 tensors,
-# the same kernel as gemm-layer-expr. The bf16 operands cannot be handed to `·` (the
+# The product is the language form: each projection is `y ⇇ x ⋅ w` over f32 tensors,
+# the same kernel as gemm-layer-expr. The bf16 operands cannot be handed to `⋅` (the
 # refusals above), so a unit unpacks X and H to f32 buffers (2 launches), and for each
 # projection unpacks its W, runs the product and packs Y back to bf16 (3 launches):
 # 23 launches. This is the unfused "cast, then multiply" form. The extra f32 passes
-# over the 9.83 M weights are what having no bf16 operand in `·` costs; the fused
+# over the 9.83 M weights are what having no bf16 operand in `⋅` costs; the fused
 # twin is gemm-layer-bf16-lane.
 #
 # Floor: compute. Weights are multiples of 1/4 in [-1.25, 1.25], inputs multiples of
@@ -128,7 +128,7 @@ kernel pack_rows<size R, size RH, size N>(tensor<f32, [R, N]> y, mut tensor<u32,
         let i32 r0 ← tp * 2
         let i32 r1 ← r0 + 1
 
-        if r0 ≥ 0 and r0 ≺ R and r1 ≥ 0 and r1 ≺ R {
+        if r0 ≽ 0 and r0 ≺ R and r1 ≽ 0 and r1 ≺ R {
             let b32 lo ← bf16_bits(y[[r0, c]])
             let b32 hi ← bf16_bits(y[[r1, c]])
             p[[tp, c]] ← (lo ∨ hi ⇐ 16) ↦ u32
@@ -141,7 +141,7 @@ kernel unpack_rows<size R, size RH, size N>(tensor<u32, [RH, N]> p, mut tensor<f
     for from y at [t, c] thread lane let old {
         let i32 rh ← t / 2
 
-        if rh ≥ 0 and rh ≺ RH {
+        if rh ≽ 0 and rh ≺ RH {
             let b32 word ← p[[rh, c]] ↦ b32
             y[[t, c]] ← bf16_value(t % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
         }

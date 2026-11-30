@@ -20,11 +20,11 @@ args = ["1"]
 # Every differentiable gradient (`dX`, `dW_router`, `dW_gate`, `dW_up`,
 # `dW_down`) is produced by two `@ radix { lane = "air" }` backward companions:
 #   1. `router_backward(x, w_router, mask, ones_te, ones_e, nil(), dw_dense)`
-#      differentiates `ms ⊘ (ms · ones_e)` where `s = exp(r) ⊘ (1 + exp(r))`
+#      differentiates `ms ⊘ (ms ⋅ ones_e)` where `s = exp(r) ⊘ (1 + exp(r))`
 #      and `ms = s ⊙ mask`, producing exact `(dX_router, dW_router)` with zero
 #      gradient on all unselected `(t, e)` slots (and bias detached outside AD).
 #   2. `expert_backward(x, wg_e, wu_e, wd_e, nil(), do_e)`
-#      differentiates `((x · wg_e).silu() ⊙ (x · wu_e)) · wd_e` for each expert
+#      differentiates `((x ⋅ wg_e).silu() ⊙ (x ⋅ wu_e)) ⋅ wd_e` for each expert
 #      `e`, given masked upstream `do_e[t, d] = w_dense[t, e] * dy[t, d]`,
 #      producing exact `(dX_e, dW_gate_e, dW_up_e, dW_down_e)` — including exact
 #      0.0 gradients for unselected experts where `do_e` is identically zero.
@@ -53,7 +53,7 @@ args = ["1"]
 #      router sigmoid is written algebraically as `er ⊘ (ones_te + er)` where
 #      `er = r.exp()` (safe here because `|r| < 1.1`).
 #   6. No broadcast division with `sum(axis 1)` (`SEM011:glyph_hadamard_shapes_mismatch`):
-#      normalization across experts uses `ms ⊘ (ms · ones_e)`.
+#      normalization across experts uses `ms ⊘ (ms ⋅ ones_e)`.
 #
 # `bytes_per_unit` and `flops_per_unit` report the useful routed work (identical
 # to moe-routed-backward-hand) so both twins share one oracle and compare on
@@ -135,7 +135,7 @@ kernel fill_bias(mut tensor<f32, [16]> bias) → void {
     for from bias at [e] thread lane let old {
         let i32 ei ← e ↦ i32
 
-        if ei ≥ 14 {
+        if ei ≽ 14 {
             bias[[e]] ← -0.35
         }
         else {
@@ -370,7 +370,7 @@ fn wrval(int d, int e) → f64 {
 }
 
 fn biasval(int e) → f64 {
-    if e ≥ 14 then return -0.35
+    if e ≽ 14 then return -0.35
 
     return (((e * 5 + 2) % 7 - 3) ↦ f64) * 0.045
 }
