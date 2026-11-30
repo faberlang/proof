@@ -21,7 +21,7 @@ def _load_tolerance(case_id: str) -> tuple[float, float]:
     if not TOLERANCES.is_file():
         return 1e-6, 1e-6
     data = tomllib.loads(TOLERANCES.read_text(encoding="utf-8"))
-    row = data.get("cases", {}).get(case_id, {})
+    row = data.get("case", {}).get(case_id, {})
     return float(row.get("atol", 1e-6)), float(row.get("rtol", 1e-6))
 
 
@@ -29,7 +29,7 @@ def _parse_params(tokens: list[str]) -> tuple[int, int, int, dict[str, int]]:
     # The Faber variant needs its output path as argv[0]. Its parameter file
     # carries the `{output}` marker, which the runner substitutes for each
     # candidate; the Python reference consumes only benchmark parameters.
-    if tokens and tokens[0] == "{output}":
+    if tokens and tokens[0] in ("{output}", "{out}"):
         tokens = tokens[1:]
     # Format: reps windows warmup key=val ...
     reps = int(tokens[0])
@@ -109,9 +109,10 @@ def cmd_oracle(script: str, input_path: str, output_path: str) -> int:
     _reps, _windows, _warmup, params = _parse_params(tokens)
     py = _venv_python()
     with tempfile.TemporaryDirectory() as tmp:
+        raw_out = Path(tmp) / "oracle.f64"
         req = Path(tmp) / "req_oracle.json"
         req.write_text(
-            json.dumps({"mode": "oracle", "params": params, "out_path": output_path}),
+            json.dumps({"mode": "oracle", "params": params, "out_path": str(raw_out)}),
             encoding="utf-8",
         )
         done = subprocess.run(
@@ -124,6 +125,10 @@ def cmd_oracle(script: str, input_path: str, output_path: str) -> int:
             sys.stderr.write(done.stderr)
             return done.returncode
         sys.stdout.write(done.stdout)
+        ref_bytes = raw_out.read_bytes()
+        n_ref = len(ref_bytes) // 8
+        ref_vals = struct.unpack(f"<{n_ref}d", ref_bytes)
+        Path(output_path).write_bytes(struct.pack(f"<{n_ref}f", *ref_vals))
     return 0
 
 
