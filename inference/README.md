@@ -440,3 +440,46 @@ not fuse, and the CUDA image still contains two product units.
   on the spelling first. The paired timing against the pre-KIR base
   `d5248bd789` is not recoverable: both classes, their lowering and their tests
   are entirely post-base.
+
+### 2026-11-29, Apple M5 Max, Metal, AC power (powermode 2): `faber 1.26.0` (`1c13ad768e`) full sweep
+
+`scripta/corpus-ramp --suite inference --device metal --limit 5 --peak-gbps 546`
+on modernized `proof` `b24351c` using release `faber 1.26.0` (commit
+`1c13ad768eee77991d8fc79eba8f8cf188a250bd`), plus extra forms for
+`prefill-layer` (`64 1`, `512 1`) and `softmax-decode` form 3 (`out ⇇ x.softmax()`
+at context 64, 512, 2048). Power remained `AC Power, powermode 2` at start and
+end of every run; all 22 runs matched their oracles and were straight
+(`gemv-token` re-verified with `--repeat 3` after a single-point spike on pass 1).
+
+| Case | Unit | Last doubling | Rate / Floor | Note |
+| --- | ---: | ---: | --- | --- |
+| `launch-chain` | 1.1 µs | 1.1 µs | 910k launches/s | |
+| `launch-cost 1` | 1.2 µs | 1.3 µs | 861k launches/s | |
+| `qkv-glyph` | 5.4 µs | 5.3 µs | 1,135 GB/s *(cache)* | 1.00× parity with `qkv-stacked`; 6.7× faster than `qkv-split` |
+| `qkv-stacked` | 5.4 µs | 6.1 µs | 1,146 GB/s *(cache)* | |
+| `qkv-split` | 36.0 µs | 36.0 µs | 171 GB/s (31%) | |
+| `gemv-layer` | 51.9 µs | 51.9 µs | 759 GB/s *(cache)* | 4.7× faster than `-split`, 17.6× faster than `-lane` |
+| `gemv-layer-split` | 241.5 µs | 243.2 µs | 163 GB/s (30%) | |
+| `gemv-layer-lane` | 913.2 µs | 934.8 µs | 43 GB/s (8%) | Pre-`#5581` KIR loop checks |
+| `gemv-output-head` | 0.401 ms | 0.439 ms | 471.2 GB/s (86%) | |
+| `gemv-token` (`--repeat 3`) | 3.585 ms | 3.590 ms | 404.3 GB/s (74%) | 2.4× faster than `gemv-token-split` |
+| `gemv-token-split` | 8.736 ms | 8.774 ms | 165.9 GB/s (30%) | |
+| `softmax-decode 64 0` | 27.4 µs | 27.2 µs | — | 3-kernel split form |
+| `softmax-decode 64 3` | 2.0 µs | 2.1 µs | 490k/s | Built-in `out ⇇ x.softmax()`, 13.7× faster than form 0 |
+| `softmax-decode 512 3` | 3.0 µs | 3.1 µs | 331k/s | Default-tier `kir_math_exp` |
+| `softmax-decode 2048 3` | 7.2 µs | 7.3 µs | 138k/s | Default-tier `kir_math_exp` |
+| `attention-decode 512` | 304.8 µs | 305.8 µs | — | Unsplit serial KV loop |
+| `attention-decode-split 512` | 84.5 µs | 89.1 µs | — | 3.6× faster than unsplit |
+| `decode-layer 64` | 129.8 µs | 135.8 µs | — | `--stats-file`: `scores` 30.9 µs, attention total ~51 µs (~40%) |
+| `decode-token 64 0` | 5.112 ms | 5.376 ms | 283.0 GB/s (52%) | 195.6 tokens/s |
+| `prefill-layer 64 0` | 0.651 ms | 0.671 ms | — | −20% vs. Nov 2026 (`0.81 ms`) |
+| `prefill-layer 64 1` | 0.566 ms | 0.616 ms | — | |
+| `prefill-layer 512 1` | 5.416 ms | 5.777 ms | — | `--stats-file`: 7 GEMMs 1.24 ms; `scores_rows`+`context_rows` 4.63 ms (85%) |
+
+- **Attention dominates prefill and decode:** On `prefill-layer 512 1`, all seven
+  built-in `·` GEMMs finish in 1.24 ms while the hand-written `scores_rows`
+  (1.92 ms) and `context_rows` (2.71 ms) lane loops take 4.63 ms (85% of the
+  layer) under `1.26.0` pre-`#5581` loop checks and an unfused score matrix.
+- **Shared-input GEMV fusion gap in decode:** `qkv-glyph` matches `qkv-stacked`
+  1.00× (5.4 µs), while `decode-layer` / `decode-token` still dispatch separate
+  `gemv` launches for `q`/`k`/`v` and `gate`/`up`.
