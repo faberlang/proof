@@ -185,3 +185,104 @@ JSON receipts between revisions, with keep-or-discard verdicts.
 - Run it on every target. Pin a target failure in the header with its reason;
   never change the program to avoid a target's bug, unless the failing
   construct is incidental to the feature under test.
+
+## 2026-11-29, Apple M5 Max, AC power (powermode 2): `faber shell` (`edge 9bf148f61c`) vs. `python` target (`Python 3.15.2`)
+
+Cold-start script-vs-script comparison on `proof` `eace529` using `faber-edge`
+(`faber 1.26.0`, commit `9bf148f61cf4bbd2cf234a955b33e66213813981`) and CPython
+`3.15.2`: `faber shell <case>/main.fab` vs. `python3 <emitted>.py` (emitted via
+`faber emit --target python`), 1 discarded warmup + 3 interleaved timed reps per
+case, stdout oracle checked on every run. Power remained `AC Power, powermode 2`
+at start and end.
+
+> **Important methodological note:** The `python` column below times **Faber's
+> own `python` compilation target**, not hand-written idiomatic Python. Because
+> `radix-hir-python` preserves Faber's exact checked `i64` trapping semantics,
+> it wraps arithmetic in `_faber_store(_faber_int(...))` / `_faber_div` /
+> `_faber_mod`, allocates `lambda` closures in `_faber_conv_trap(lambda: ...)`,
+> emits pure-Python `_FaberTensor.lift` loops for tensors, and calls
+> `__import__("asyncio")` inside hot loops. On scalar loops this makes emitted
+> Python ~1.4×–3.3× slower than idiomatic Python (see calibration table below).
+
+**Summary:** 51/51 cases pass on `faber shell` (48 default `--device auto`, 3
+`f64`-kernel `lanes-*` cases with `--device cpu`). Cold startup is at parity
+(`runtime-startup`: **14.5 ms** `faber shell` vs. **13.8 ms** `python3`). Across
+44 completed head-to-head pairs, `faber shell` median speedup over the `python`
+target is **20.4×** (geomean **19.0×**), plus 2 `lanes-*` cases where emitted
+Python timed out at >60 s.
+
+| Case | `faber shell` (ms) | `python` target (ms) | Target / `faber shell` | Note |
+| --- | ---: | ---: | ---: | --- |
+| `lanes-memory` | 231.5 | >60,000 | >259× | `--device cpu` (`f64` kernel); Python timed out |
+| `async-await-chain` | 132.9 | 14,903.4 | 112.1× | Emitted Python calls `__import__("asyncio")` per iter |
+| `tensor-elementwise` | 368.4 | 37,091.4 | 100.7× | Emitted Python uses `_FaberTensor.lift` loops |
+| `bits-xorshift` | 30.4 | 2,865.8 | 94.4× | Emitted Python allocates 2 `lambda`s/iter |
+| `queue-priority` | 310.5 | 21,836.3 | 70.3× | |
+| `lanes-small` | 867.2 | >60,000 | >69× | `--device cpu` (`f64` kernel); Python timed out |
+| `policy-wrapping-hash` | 28.0 | 1,740.9 | 62.2× | |
+| `error-channel` | 51.5 | 2,630.2 | 51.1× | |
+| `policy-trapping-narrow` | 42.9 | 1,966.6 | 45.8× | |
+| `float-nbody` | 41.7 | 1,800.5 | 43.2× | |
+| `policy-saturating-blend` | 27.2 | 1,161.8 | 42.7× | |
+| `workload-bytecode` | 51.0 | 2,092.1 | 41.0× | |
+| `workload-heat2d` | 52.4 | 2,146.1 | 41.0× | |
+| `workload-bfs` | 48.8 | 1,821.6 | 37.3× | |
+| `workload-raytrace` | 60.2 | 2,095.7 | 34.8× | |
+| `workload-dot` | 50.2 | 1,734.6 | 34.6× | |
+| `integer-collatz` | 40.8 | 1,362.8 | 33.4× | |
+| `workload-life` | 56.1 | 1,832.2 | 32.7× | |
+| `float-mandelbrot` | 54.0 | 1,598.8 | 29.6× | |
+| `workload-nqueens` | 58.4 | 1,597.4 | 27.4× | |
+| `loop-host-map` | 77.2 | 1,859.9 | 24.1× | |
+| `lanes-compute` | 46.5 | 1,102.3 | 23.7× | `--device cpu` (`f64` kernel) |
+| `list-sieve` | 63.3 | 1,475.0 | 23.3× | |
+| `call-fibonacci` | 83.2 | 1,757.2 | 21.1× | |
+| `call-chain` | 41.1 | 806.7 | 19.6× | |
+| `integer-loop` | 32.3 | 569.7 | 17.6× | |
+| `optional-lookup` | 97.6 | 1,668.2 | 17.1× | |
+| `union-shapes` | 94.4 | 1,575.3 | 16.7× | |
+| `float-accum` | 33.3 | 552.5 | 16.6× | |
+| `workload-smith-waterman` | 113.9 | 1,764.7 | 15.5× | |
+| `map-histogram` | 107.6 | 1,641.6 | 15.3× | |
+| `lista-fold` | 25.8 | 377.8 | 14.6× | |
+| `decimal-ledger` | 114.4 | 1,638.4 | 14.3× | |
+| `genus-particles` | 153.2 | 2,150.5 | 14.0× | |
+| `list-sort` | 163.5 | 1,959.0 | 12.0× | |
+| `closure-pipeline` | 225.1 | 2,580.4 | 11.5× | |
+| `list-copy-share` | 192.2 | 2,203.3 | 11.5× | |
+| `text-char-scan` | 166.8 | 1,913.6 | 11.5× | |
+| `sort-keyed-records` | 190.3 | 1,849.1 | 9.7× | |
+| `set-membership` | 255.5 | 2,288.6 | 9.0× | |
+| `text-concat-format` | 164.6 | 1,431.7 | 8.7× | |
+| `recursion-tree` | 250.1 | 2,082.6 | 8.3× | |
+| `text-split-wordcount` | 373.9 | 1,856.4 | 5.0× | |
+| `closure-variable-callback` | 24.3 | 24.3 | 1.0× | Startup-bound |
+| `runtime-startup` | 14.5 | 13.8 | 0.95× | Cold startup floor |
+| `integer-inf` | 2,622.3 | 2,154.3 | 0.82× | CPython `PyLong` faster than `handroll::Magnus` |
+| `tensor-matmul` | 30.9 | — | — | `python` target unsupported |
+| `regex-record-scan` | 52.5 | — | — | `python` target oracle mismatch |
+| `thread-host-map` | 77.5 | — | — | `python` target unsupported |
+| `queue-fifo` | 121.1 | — | — | `python` target unsupported |
+| `json-roundtrip` | 373.7 | — | — | `python` target runtime `TypeError` |
+
+### Idiomatic hand-written Python calibration (3 cases, `Python 3.15.2`, same session)
+
+To separate `radix-hir-python` wrapper overhead from genuine JIT-vs-CPython
+speedup, three cases were also timed against clean hand-written idiomatic Python
+3.15.2 (same checksums; adding ~14 ms CPython startup for cold-start parity):
+
+| Case | `faber shell` (ms) | Idiomatic Python 3.15 (ms) | Emitted `python` target (ms) | vs. Idiomatic Python |
+| --- | ---: | ---: | ---: | ---: |
+| `integer-collatz` | 40.8 | ~605 *(591 compute + 14 startup)* | 1,362.8 | **14.8× faster** |
+| `bits-xorshift` | 30.4 | ~888 *(874 compute + 14 startup)* | 2,865.8 | **29.2× faster** |
+| `list-sort` | 163.5 | ~1,422 *(1,408 compute + 14 startup)* | 1,959.0 | **8.7× faster** |
+
+Compiler opportunities surfaced:
+- **`handroll::Magnus` (`integer-inf`, 0.82×):** the only case slower than
+  CPython (`PyLong` is 22% faster).
+- **String/collection runtime overhead:** `text-split-wordcount` (5.0×),
+  `recursion-tree` (8.3×), `text-concat-format` (8.7×), `set-membership` (9.0×).
+- **`radix-hir-python` codegen:** hoists `import asyncio` instead of calling
+  `__import__("asyncio")` per iteration; avoid per-iteration `lambda` allocation
+  in `_faber_conv_trap`; fix `json-roundtrip` (`TypeError`) and
+  `regex-record-scan` (oracle mismatch).
