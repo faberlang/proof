@@ -30,11 +30,11 @@ Mainstream C-family languages overload ASCII punctuation heavily: \code{=} denot
 \end{tabularx}
 \end{table}
 
-Crucially, legacy ASCII muscle-memory forms fail closed with targeted diagnostics rather than silently parsing with unintended precedence: writing \code{x = 5} as a statement yields \code{PARSE030:expected\_expression}; writing \code{==}, \code{!=}, \code{\&\&}, or \code{||} yields immediate lexer or parser refusals pointing to \code{≡}, \code{≢}, \code{and}, and \code{or}; and writing \code{<} or \code{>} as value comparisons is rejected (\code{PARSE030:comparison\_ascii\_retired}) in favor of strict mathematical ordering glyphs (\code{≺}, \code{≻}, \code{≤}, \code{≥}), reserving \code{<...>} exclusively for generic parameter and argument lists so the grammar requires zero lexer-hack lookahead.
+Habits carried over from C-family languages are rejected with targeted diagnostics instead of parsing with a different meaning: writing \code{x = 5} as a statement yields \code{PARSE030:expected\_expression}; \code{==}, \code{!=}, \code{\&\&}, and \code{||} are refused with a pointer to \code{≡}, \code{≢}, \code{and}, and \code{or}; and \code{<} and \code{>} are not value comparisons, since ordering uses the glyphs \code{≺}, \code{≻}, \code{≼}, and \code{≽}, reserving \code{<...>} exclusively for generic parameter and argument lists so the grammar requires zero lexer-hack lookahead.
 
 \subsection{Orthogonal Bindings, Holes, and Acquisition}
 
-Faber eliminates overlapping declaration forms (\code{var} and \code{static} are retired with named diagnostics) in favor of four orthogonal binding keywords, every one of which requires an explicit type slot:
+Faber has four orthogonal binding keywords, each of which requires an explicit type slot:
 \begin{itemize}[leftmargin=*,nosep]
   \item \code{const T X = expr}: compile-time constant evaluated without flow-sensitive optimizer dependence.
   \item \code{let T x ← expr}: write-once runtime value binding (with \code{let \_ x ← expr} opting into local type inference via the explicit type hole \code{\_}).
@@ -43,7 +43,7 @@ Faber eliminates overlapping declaration forms (\code{var} and \code{static} are
 \end{itemize}
 
 \paragraph{Type hole \code{\_} vs.\ name hole \code{?}.}
-Most languages overload \code{\_} for both wildcard type inference and discarded variable bindings, creating visual ambiguity in typed patterns. Faber strictly separates the two slots: \code{\_} is exclusively a \emph{type or shape inference hole} (\code{let \_ x ← expr}, \code{tf32[\_]}), whereas \code{?} is exclusively a \emph{positional name hole} that binds nothing and may repeat within a scope (\code{let int ? ← expr}, \code{let [first, ?] ← pair}, \code{for from xs let ? \{ \dots \}}). Writing \code{let int \_ ← expr} is statically refused (\code{PARSE010:underscore\_name\_slot\_retired}), and \code{mut ?} is refused because an unnamed slot cannot be mutated.
+Most languages overload \code{\_} for both wildcard type inference and discarded variable bindings, creating visual ambiguity in typed patterns. Faber strictly separates the two slots: \code{\_} is exclusively a \emph{type or shape inference hole} (\code{let \_ x ← expr}, \code{tf32[\_]}), whereas \code{?} is exclusively a \emph{positional name hole} that binds nothing and may repeat within a scope (\code{let int ? ← expr}, \code{let [first, ?] ← pair}, \code{for from xs let ? \{ \dots \}}). Writing \code{let int \_ ← expr} is a compile error, and \code{mut ?} is refused because an unnamed slot cannot be mutated.
 
 \paragraph{Sharing vs.\ deep copy and ownership}
 Container and class values in Faber (\code{list<T>}, \code{map<K, V>}, \code{tensor<T, S>}, \code{class}) bind by sharing storage on an unmarked \code{let} assignment, while read-only protection is deep: passing or binding a \code{let} or \code{ref} container into a \code{mut} slot is rejected (\code{SEM065:const\_shared\_into\_var}) unless the author explicitly writes \code{copy} (deep duplication) or \code{own} (ownership transfer consuming the source). Bounded-capacity buffers additionally forbid implicit closure capture (\code{SEM067:bounded\_buffer\_capture}), preventing hidden heap promotion.
@@ -59,7 +59,7 @@ Nullability and recoverable failure are distinct types rather than ambient runti
 
 \begin{figure}[t]
 \centering
-\resizebox{\columnwidth}{!}{%
+\fitwidth{%
 \begin{tikzpicture}[
   font=\scriptsize\sffamily,
   pack/.style={draw=faberrule, fill=faberbg, rounded corners=2pt, minimum width=1.95cm, minimum height=0.54cm, align=center},
@@ -90,7 +90,6 @@ Nullability and recoverable failure are distinct types rather than ambient runti
   \draw[arr] (diag.east) -- (dloc.west);
 \end{tikzpicture}%
 }
-\vspace{-6pt}
 \caption{Sealed single-locale architecture. Each file selects exactly one \code{LocalePack} before lexing; cross-locale keywords, types, or library member names are rejected immediately (\code{PARSE040}), while all packs lower to identical semantic identities and target artifacts.}
 \label{fig:locales}
 \end{figure}
@@ -108,7 +107,6 @@ A distinctive feature of Faber is first-class, compiler-enforced \emph{code loca
 \textbf{\footnotesize (b) Latin surface (\code{la}, generated via \code{faber convert --to la})}
 \VerbatimInput{examples/02_locale_la.fab}
 \end{minipage}
-\vspace{-6pt}
 \caption{Bijective single-locale surfaces (\code{examples/02\_locale\_en.fab} and \code{02\_locale\_la.fab}). Both programs lower to the exact same \code{HIR} and \code{MIR}, discharge the \code{xs.at(i)} / \code{xs.apud(i)} bounds proof identically, and print \code{20.0}.}
 \label{fig:locale-pair}
 \end{figure*}
