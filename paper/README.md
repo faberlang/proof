@@ -6,7 +6,7 @@ Living, academic-oriented LaTeX technical report describing the **Faber** progra
 
 ```text
 paper/
-├── main.tex              # Two-column ACM sigplan preprint root (XeLaTeX / LuaLaTeX)
+├── main.tex              # Single-column ACM acmsmall preprint root (XeLaTeX / LuaLaTeX)
 ├── references.bib        # Peer-reviewed PL, compiler, AD, and GPU bibliography
 ├── CLAIMS.md             # Maps every prose and table claim to its repo source of truth
 ├── faber-whitepaper.pdf  # Compiled whitepaper artifact
