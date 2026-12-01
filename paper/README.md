@@ -26,6 +26,8 @@ paper/
     └── build             # Verifies examples/*.fab, compiles PDF via Tectonic/XeLaTeX, runs hygiene
 ```
 
+The paper carries no Faber version numbers: nightly builds bump the version every day, so any number in the text would be stale within a day. Snapshots are identified by the radix, gradus and proof commit SHAs plus the build date, and each benchmark run by its date and commit. Historical generated tables should not be read as release-sweep results.
+
 ## Building & Refreshing
 
 Requirements:
