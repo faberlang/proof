@@ -39,7 +39,7 @@ Every quantitative, semantic, architectural, and empirical claim in `paper/secti
 | KIR three-point uniformity lattice (`Uniform`, `SubgroupUniform`, `Varying`) & fault-before-barrier deadlock rejection | `radix` `crates/radix-kir/src/uniformity.rs`, `crates/radix-kir/src/validate/` |
 | Cranelift host root arena (`__faber_clif_v1_main`) & steady-loop zero-allocation device promise (`R7`, `SteadyProbe`) | `radix` `docs/design/allocation-and-memory-lifecycle.md`, `runtime/clif/src/arena_region.rs`, `crates/faber/src/package/device/session_dispatch.rs` |
 | Runtime-ID `table.gather(ids)` -> `ScatterAdd` VJP & uniform out-of-range fault | `radix` `docs/design/runtime-id-gather.md`, `crates/radix-air/src/reverse_ad/` |
-| Three-way boundary law (`gradus` vs. `radix` vs. hosts; `ENGINE001`/`ENGINE002` fail-closed) | `gradus/AGENTS.md`, `radix` `skills/faber/SKILL.md`, `gradus/src/model/{gguf_manifest,safetensors,linear_weight}.fab` |
+| Three-way boundary law (`gradus` library vs. `radix` compiler vs. host/device runtimes; `ENGINE001`/`ENGINE002` fail-closed) | `gradus/AGENTS.md`, `radix` `skills/faber/SKILL.md`, `gradus/src/model/{gguf_manifest,safetensors,linear_weight}.fab` |
 
 ## 4. Empirical Evaluation & Limitations (`06-evaluation.tex`, `08-limitations.tex`)
 
