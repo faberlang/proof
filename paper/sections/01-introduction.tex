@@ -15,17 +15,16 @@ Contrary to early prototypes that explored source-to-source transpilation as a b
 
 \begin{figure}[t]
 \VerbatimInput{examples/01_motivating_stencil.fab}
-\vspace{-6pt}
 \caption{A complete, compiler-verified Faber program (\code{examples/01\_motivating\_stencil.fab}, \code{en} locale) defining a size-generic 1D periodic diffusion kernel and native host driver. Running \code{faber run --device metal} (or \code{--device cpu}) executes \code{main} on \code{clif-jit}, dispatches \code{step\_diffuse} through \code{KIR}, discharges all bounds checks via \code{ProvenIndex}, and prints \code{[1.0, 2.0, 1.0, 0.0]}.}
 \label{fig:motivating}
 \end{figure}
 
 \subsection{Motivating Example}
 
-Figure~\ref{fig:motivating} illustrates how Faber unifies readable mathematical notation, static safety proofs, and multi-target GPU execution in 20 lines of verified code:
+Figure~\ref{fig:motivating} illustrates how Faber unifies readable mathematical notation, static safety proofs, and multi-target GPU execution in 17 lines of verified code:
 \begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
   \item \textbf{Type-first, directional surface.} Declarations place types before names (\code{tensor<f32, [N]> u}, \code{f32 alpha}), and every binding or assignment arrow encodes its exact operational role: \code{←} binds or stores a runtime value of matching type, \code{↤} converts the literal list \code{[0.0, 4.0, 0.0, 0.0]} into the destination's declared type \code{tensor<f32, [4]>} without repeating the type annotation, and \code{→ void} marks the return channel.
-  \item \textbf{Zero-copy stencil neighbor views.} Rather than allocating halo buffers or writing error-prone modular index arithmetic \code{(i + 1) \% N}, lines 4--7 bind shifted views with an explicit compile-time boundary policy (\code{.shift([1]).edge<wrap>()}). Inside the lane loop, neighbors are read at the lane's own coordinate \code{[[i]]}, fusing directly into register-offset or wrapped loads in \code{KIR} with zero intermediate tensor allocation.
+  \item \textbf{Zero-copy stencil neighbor views.} Rather than allocating halo buffers or writing error-prone modular index arithmetic \code{(i + 1) \% N}, lines 3--4 bind shifted views with an explicit compile-time boundary policy (\code{.shift([1]).edge<wrap>()}). Inside the lane loop, neighbors are read at the lane's own coordinate \code{[[i]]}, fusing directly into register-offset or wrapped loads in \code{KIR} with zero intermediate tensor allocation.
   \item \textbf{Local static proofs without annotations or SMT.} Iterating \code{for from u at [i] thread lane} establishes two static facts in \code{radix-semantic}: (a)~the flow-range pass records $0 \le i < \mathsf{Axis}(u, 0) = N$, proving that \code{left[[i]]}, \code{right[[i]]}, and \code{next[[i]]} are in-bounds and lowering them to \code{ProvenIndex} (eliminating GPU bounds-check branches); and (b)~the affine lane-independence pass proves that lane $i$ writes exclusively to \code{next[[i]]} and never aliases \code{u}, admitting parallel execution across CPU threads, Metal SIMD-groups, and CUDA warps.
 \end{enumerate}
 
