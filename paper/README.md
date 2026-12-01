@@ -26,6 +26,8 @@ paper/
     └── build             # Verifies examples/*.fab, compiles PDF via Tectonic/XeLaTeX, runs hygiene
 ```
 
+The metadata stamp reports the Radix checkout's package version, not necessarily the latest released compiler. At the audited snapshots the package version is `1.27.0` and the latest published release is `1.26.0`; benchmark results identify the binary used separately. Historical generated tables should not be read as release-sweep results.
+
 ## Building & Refreshing
 
 Requirements:
