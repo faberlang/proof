@@ -26,7 +26,7 @@ paper/
     └── build             # Verifies examples/*.fab, compiles PDF via Tectonic/XeLaTeX, runs hygiene
 ```
 
-The metadata stamp reports the Radix checkout's package version, not necessarily the latest released compiler. At the audited snapshots the package version is `1.27.0` and the latest published release is `1.26.0`; benchmark results identify the binary used separately. Historical generated tables should not be read as release-sweep results.
+The paper carries no Faber version numbers: nightly builds bump the version every day, so any number in the text would be stale within a day. Snapshots are identified by the radix, gradus and proof commit SHAs plus the build date, and each benchmark run by its date and commit. Historical generated tables should not be read as release-sweep results.
 
 ## Building & Refreshing
 

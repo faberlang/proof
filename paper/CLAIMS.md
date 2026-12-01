@@ -6,7 +6,6 @@ Every quantitative, semantic, architectural, and empirical claim in `paper/secti
 
 | Macro / Claim | Authoritative Source | Refresh Mechanism |
 | --- | --- | --- |
-| `\FaberVersion` (`1.27.0` at the audited snapshot; latest published release `1.26.0`) | `radix` `crates/faber/Cargo.toml` (`[package].version`); release metadata | `paper/scripta/refresh-data` (package version only) |
 | `\RadixGitSha`, `\GradusGitSha`, `\ProofGitSha` | `git rev-parse --short=10 HEAD` across the 3 checkouts | `paper/scripta/refresh-data` |
 | `\GrammarRuleCount` (`295` productions) | `radix` `grammar/EBNF.md` (`# [NNN]` headers from `grammar/sources/source.fg`) | `paper/scripta/refresh-data` |
 | `\LocalePackCount` (`8` sealed packs) | `radix` `locale/*/pack.toml` (`ar`, `en`, `hi`, `la`, `th-TH`, `vi`, `zh-Hans`, `zh-Hant`) | `paper/scripta/refresh-data` |
@@ -48,9 +47,9 @@ Every quantitative, semantic, architectural, and empirical claim in `paper/secti
 | --- | --- |
 | Multi-target compatibility matrix (`634/634` on `faber`, `rust`, `ts`, etc.) | `radix` `corpus/reference/measurement/compat/*.json` (`data/corpus.tex`) |
 | `ProvenIndex` GPU speedup (`193 us -> 121 us` on `attention-forward-lane`) | `proof/training/README.md` ("attention forward" findings) |
-| Historical SmolLM2 Metal GPU ramp vs. MLX ceiling; 1.26.0 sweep and follow-up | `proof/training/README.md` (2026-11-29 full sweep and `#5581` follow-up; historical `data/benchmarks.tex`) |
-| 1.26.0 inference and stencil Metal sweeps, shader expansion and setup costs | `proof/inference/README.md` and `proof/stencil/README.md` (2026-11-29 sweeps) |
-| Historical `prefill-layer` transposed-view anomaly and 1.26.0 plain-layout measurement | `proof/inference/README.md` ("Prefill" and 2026-11-29 sweep) |
+| Historical SmolLM2 Metal GPU ramp vs. MLX ceiling; 2026-11-29 release sweep and follow-up | `proof/training/README.md` (2026-11-29 full sweep and `#5581` follow-up; historical `data/benchmarks.tex`) |
+| 2026-11-29 release inference and stencil Metal sweeps, shader expansion and setup costs | `proof/inference/README.md` and `proof/stencil/README.md` (2026-11-29 sweeps) |
+| Historical `prefill-layer` transposed-view anomaly and 2026-11-29 plain-layout measurement | `proof/inference/README.md` ("Prefill" and 2026-11-29 sweep) |
 | External baselines (`numba-grayscott2d` `0.018x` med / `0.071x` large; `numba-particles` CPU `t4`..`t18` `0.90x` & Metal `0.59x` / `56.9 ms` GPU) | `radix` `corpus/bench-gpu/{numba-grayscott2d,numba-particles}/` JSONL & `REPORT.md`, `proof/bench-gpu/README.md` |
 | Gradus Stage-4 `full` AC-gated baseline & 4 non-comparability exit codes (`3`..`6`) | `gradus/bench/baselines/baseline-20260827-re792964-hc9cfb5a-g536b7ab.{json,md}`, `gradus/docs/benchmark-method.md` |
 | Ruled / in-progress boundaries (`#4952`, `#4951`, `#4936`/`#5232`, `#4939`--`#4944`, `#3910`, `#3086`) | `faberlang/radix` `language:ruled` GitHub issues & `proof/training/README.md` |
