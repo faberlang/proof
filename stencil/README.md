@@ -90,3 +90,38 @@ cases matched their oracles.
   with ±1–2 s compile jitter and drops effective bandwidth to 26–30%. Outlining
   fault writes (`radix` `#5369`) and device helpers, plus eliding proven loop
   checks (`#4934` + `#5581`), directly target this cliff.
+
+## 2026-12-02, Apple M5 Max, Metal, AC power (powermode 2): `faber 1.28.0`
+
+Commands run sequentially on `proof` `30df04c` (`macOS 27.2.1`, `Apple M5 Max`, `AC Power`, `powermode 2`, `faber 1.28.0`):
+
+```bash
+./scripta/check-smoke --device cpu
+./scripta/check-smoke --device metal
+./scripta/corpus-ramp --suite stencil --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --json /tmp/proof-bench-v1.28.0-stencil.json
+./scripta/corpus-ramp --suite stencil --device metal --limit 15 --peak-gbps 546 \
+  --faber "$FABER_BIN" --case solver-rhs --case solver-stage1
+./scripta/corpus-ramp --suite stencil --device metal --start 64 --limit 25 --peak-gbps 546 \
+  --faber "$FABER_BIN" --case solver-stage2
+```
+
+Smoke summary: **`13/13` passed on both CPU (`clif-jit`) and Metal** (`0` refused, `0` failed — CPU no longer refuses the `vector<f32, size 4>` stores or `advance` record parameter). Ramp summary: **`13/13` passed** (`solver-stage2` requires `--start 64` for fixed-point convergence and `--limit 25` to clear its ~15.7 s shader compile setup; `copy-state` was also re-checked with `--repeat 3` after a single-point cache-spill transition on pass 1).
+
+| Case | Unit (ms) | Last doubling (ms) | Rate | Setup / Compile | Note |
+| --- | ---: | ---: | --- | ---: | --- |
+| `copy-state` | 0.0444 | 0.0302 | 1,001.2 GB/s *(SLC)* | 0.60 s | Pass 1 (`n=131072`, `NOT STRAIGHT`); `--repeat 3`: 0.1108 ms / 401.2 GB/s (73%, straight at `n=65536` DRAM spill) |
+| `solver-advance` | 0.0018 | 0.0018 | 556k launches/s | 0.49 s | Straight |
+| `solver-recon` | 0.0439 | 0.0450 | 1,011.6 GB/s *(SLC)* | 0.81 s | Straight (1.13× faster than `1.26.0`) |
+| `solver-hll` | 0.0445 | 0.0460 | 998.7 GB/s *(SLC)* | 0.82 s | Straight (1.14× faster than `1.26.0`) |
+| `solver-reduce` | 0.0425 | 0.0424 | 523.4 GB/s (96%) | 0.53 s | Straight (1.22× faster than `1.26.0`) |
+| `solver-axis` | 0.0607 | 0.0663 | 731.7 GB/s *(SLC)* | 1.05 s | Straight (1.33× faster than `1.26.0`) |
+| `stencil-views` | 0.0601 | 0.0639 | 739.4 GB/s *(SLC)* | 0.56 s | Straight (1.51× faster than `1.26.0`) |
+| `stencil-guards` | 0.0639 | 0.0693 | 804.6 GB/s *(SLC)* | 0.82 s | Straight (1.70× faster than `1.26.0`) |
+| `solver-geo` | 0.0921 | 0.0975 | 482.8 GB/s (88%) | 0.88 s | Straight (1.31× faster than `1.26.0`) |
+| `solver-rhs-core` | 0.1200 | 0.1271 | 370.3 GB/s (68%) | 1.21 s | Straight (1.27× faster than `1.26.0`) |
+| `solver-rhs` | 0.2283 | 0.2403 | 225.1 GB/s (41%) | 7.42 s | Straight (`--limit 15`; 1.43× faster than `1.26.0`) |
+| `solver-stage1` | 0.2455 | 0.2646 | 209.3 GB/s (38%) | 7.56 s | Straight (`--limit 15`; 1.48× faster than `1.26.0`) |
+| `solver-stage2` | 0.2830 | 0.2991 | 260.1 GB/s (48%) | 15.67 s | Straight (`--start 64 --limit 25`; `--stats-file` GPU kernel `0.287 ms` at `n=512`, `0.275 ms` at `n=2048`; 1.57× faster than `1.26.0`) |
+
+- **Substantial throughput gains across all stencil and composite solver rungs:** `stencil-guards` (1.70×), `solver-stage2` (1.57×, up from 166 to 260.1 GB/s), `stencil-views` (1.51×), `solver-stage1` (1.48×, up from 141.7 to 209.3 GB/s), and `solver-rhs` (1.43×, up from 157.0 to 225.1 GB/s) all improved markedly, while cold Metal compile time on `solver-stage1`/`solver-stage2` remains 7.6–15.7 s.

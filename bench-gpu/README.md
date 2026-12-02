@@ -219,6 +219,51 @@ Captured with `faber perf bench-gpu/<case> --size medium|large` (`protocol = "wi
 ¹ `05-gemv` was previously refused by KIR (`PKG001:E_DEVICE_UNSUPPORTED`: `a run-time product with a vector operand`) on `faber 1.26.0` and `faber-edge 9bf148f61c`; lowered through KIR direct GEMV classes in `faberlang/radix` (`27aea32cdb`, PR `#5753` / `#5736`) and measured on the same Apple M5 Max host (`AC Power`, `powermode 2`, `mlx 0.32.4`, `torch 2.8.0 MPS`). Smoke (`531×407`, ragged `.gemv` fallback): **0.249 ms** (**0.76×** MLX, PASS). On `medium` (`960×960`, 3.69 MB cache-resident, 2,000 reps), `mlx_idiomatic.py` pays per-step Python `mx.async_eval` dispatch overhead (28.75 ms vs 6.15 ms when batching 20 ops per `async_eval`); on `large` (`49,152×960`, 188.7 MB DRAM-bound, 200 reps), Faber reaches **581 GB/s** vs MLX **538 GB/s** batched (**491 GB/s** idiomatic) and PyTorch MPS **527 GB/s**. Full audit in [`05-gemv/NOTES.md`](05-gemv/NOTES.md).
 ² `07-a2-microsim` passes `smoke` (`20×36, S=16`) within `allclose(1e-6, 1e-6)`; at the 1,000-step `medium`/`large` perf sizes, all three `f32` implementations (Faber Metal, MLX idiomatic, and MLX compiled) agree with each other (`0.468744844`) and exceed the `1e-6` `f64`-oracle policy by `1.55e-6`, matching the documented note in [`tolerances.toml`](tolerances.toml).
 
+### Metal GPU sweep (Apple M5 Max, `faber 1.28.0`, 2026-12-02)
+
+Commands run sequentially on `proof` `30df04c` (`macOS 27.2.1`, **Apple M5 Max**, `AC Power`, `powermode 2`, **`faber 1.28.0`**, **`Python 3.12.15`**, **`MLX 0.32.4`**, **`PyTorch 2.8.0` (MPS)**, **`NumPy 2.5.4`**):
+
+```bash
+./scripta/check-smoke --device cpu
+./scripta/check-smoke --device metal
+for case in 01-saxpy 02-grid-reduce 03-scan 04-gemm 05-gemv 06-rows 07-a2-microsim 09-placement metal-counted-lane-loops; do
+  "$FABER_BIN" perf "bench-gpu/$case" --size medium || true
+  "$FABER_BIN" perf "bench-gpu/$case" --size large || true
+done
+```
+
+Smoke summary: `[bench-gpu/cpu]` `22 case(s): 19 passed, 2 refused (0 designed, 1 not-yet, 1 never), failed: 1`; `[bench-gpu/metal]` `22 case(s): 20 passed, 1 refused (0 designed, 1 not-yet, 0 never), failed: 1`. Perf summary (`protocol = "window_ns"`): **8 / 9 scenarios PASS** on both `medium` and `large` (16 / 18 runs PASS); `07-a2-microsim` fails the strict `1e-6` `f64`-oracle check at 1,000 steps on both `metal` and `mlx_compiled` (`tolerance exceeded at index 50: |0.46874484419822693 - 0.46874329135579057| > 1e-06 + 1e-06*|0.46874329135579057|`, matching note² above). Ratio = Faber Metal median / baseline median (below `1.00×` means Faber is faster).
+
+#### Medium size
+
+| Case | Faber Metal | MLX idiomatic | MLX compiled | MLX Metal kernel | PyTorch MPS | Ratio vs MLX | Ratio vs MPS | Oracle |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `01-saxpy` (`n=1,048,576`, 5,000 reps) | **127.32 ms** | 115.37 ms | 78.01 ms | 79.01 ms | 167.23 ms | 1.10× | **0.76×** | PASS |
+| `02-grid-reduce` | **104.10 ms** | 78.68 ms | — | — | 209.01 ms | 1.32× | **0.50×** | PASS |
+| `03-scan` | **39.70 ms** | 111.44 ms | — | — | 13.50 ms | **0.36×** | 2.94× | PASS |
+| `04-gemm` (`256×256×256`, 5,000 reps) | **107.40 ms** | 72.64 ms | — | — | 95.29 ms | 1.48× | 1.13× | PASS |
+| `05-gemv` (`960×960`, 2,000 reps) | **7.42 ms** | 29.04 ms | — | — | 65.02 ms | **0.26×** | **0.11×** | PASS |
+| `06-rows` (`[1, 960]`, 800 reps) | **6.61 ms** | 14.23 ms | — | — | 15.09 ms | **0.46×** | **0.44×** | PASS |
+| `07-a2-microsim` (1,000 steps) | **50.35 ms** | 381.44 ms | 238.32 ms | — | — | **0.13×** | — | FAIL (`1.55e-6` vs `f64`, note²) |
+| `09-placement` (`n=16,777,216`, 200 reps) | `p1`: 97.08 ms / `p8`: 100.08 ms / `p32`: 105.74 ms / `p128`: 148.10 ms | — | — | — | — | — | — | PASS (exact f32) |
+| `metal-counted-lane-loops` (24 launches) | **5.24 ms** (`counted-range`) | 30.96 ms *(unrolled)* | — | — | — | **0.169×** vs unrolled | — | PASS |
+
+#### Large size
+
+| Case | Faber Metal | MLX idiomatic | MLX compiled | MLX Metal kernel | PyTorch MPS | Ratio vs MLX | Ratio vs MPS | Oracle |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `01-saxpy` (`n=67,108,864`, 125 reps) | **182.85 ms** | 302.49 ms | 182.55 ms | 182.35 ms | 312.12 ms | **0.60×** (`1.00×` compiled) | **0.59×** | PASS |
+| `02-grid-reduce` | **118.82 ms** | 108.18 ms | — | — | 133.09 ms | 1.10× | **0.89×** | PASS |
+| `03-scan` | **64.06 ms** | 144.85 ms | — | — | 16.60 ms | **0.44×** | 3.86× | PASS |
+| `04-gemm` (`2048×2048×2048`, 10 reps) | **13.37 ms** | 4.60 ms | — | — | 12.09 ms | 2.91× | 1.11× | PASS |
+| `05-gemv` (`49,152×960`, 200 reps) | **65.68 ms** | 75.18 ms | — | — | 72.72 ms | **0.87×** | **0.90×** | PASS |
+| `06-rows` (`[2048, 960]`, 500 reps) | **23.26 ms** | 19.59 ms | — | — | 30.50 ms | 1.19× | **0.76×** | PASS |
+| `07-a2-microsim` (1,000 steps) | **85.50 ms** | 558.78 ms | 359.24 ms | — | — | **0.15×** | — | FAIL (`1.55e-6` vs `f64`, note²) |
+| `09-placement` (`n=16,777,216`, 200 reps) | `p1`: 96.59 ms / `p8`: 99.79 ms / `p32`: 105.04 ms / `p128`: 149.47 ms | — | — | — | — | — | — | PASS (exact f32) |
+| `metal-counted-lane-loops` (96 launches) | **7.78 ms** (`counted-range`) | 98.23 ms *(unrolled)* | — | — | — | **0.079×** vs unrolled | — | PASS |
+
+- **Movements vs. `faber-edge 9bf148f61c`:** Official `faber 1.28.0` now ships the KIR direct GEMV support for `05-gemv` (`7.42 ms` medium / `0.26×` MLX; `65.68 ms` large / `0.87×` MLX, `0.90×` MPS), improves `02-grid-reduce` medium (`146.78 → 104.10 ms`, 1.41× faster), `06-rows` large (`26.32 → 23.26 ms`, 1.13× faster), and `07-a2-microsim` (`60.01 → 50.35 ms` medium, `98.06 → 85.50 ms` large), and matches custom Metal/compiled MLX `1.00×` on `01-saxpy` large (`182.85 ms` vs. `182.55 ms` / `182.35 ms`).
+
 | Directory | Primary production baseline | Required scenario | Initial state |
 | --- | --- | --- | --- |
 | `numpy-array-add` | NumPy | Large contiguous array addition | case.toml converted; smoke checks pass; runner retired |

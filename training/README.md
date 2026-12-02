@@ -893,6 +893,84 @@ Key compiler findings from this sweep:
   off `-hand`), `rope-backward-ad` (52×), `embedding-backward-ad` (20×),
   `muon-layer-expr` (3.6× off `-lane`), and `grad-clip-expr` (2.6× off `-lane`).
 
+### 2026-12-02, Apple M5 Max, Metal, AC power (powermode 2): `faber 1.28.0` full sweep
+
+Commands run sequentially on `proof` `30df04c` (`macOS 27.2.1`, `Apple M5 Max`, `AC Power`, `powermode 2`, `faber 1.28.0`, `Python 3.15.2`, `mlx 0.32.4`):
+
+```bash
+./scripta/check-smoke --device cpu
+./scripta/check-smoke --device metal
+./scripta/corpus-ramp --suite training --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --json /tmp/proof-bench-v1.28.0-training.json
+PATH="/opt/homebrew/bin:$PATH" ./scripta/training-ceiling \
+  --compare /tmp/proof-bench-v1.28.0-training.json
+```
+
+Smoke summary (`clif-jit` CPU and Metal): `58 case(s): 55 passed, 1 refused (1 designed, 0 not-yet, 0 never), 0 not-applicable, failed: 2`. Ramp summary: **`53 passed, 0 refused, 3 skipped, 2 errors`** (up from `50 passed, 5 errors` on `faber 1.26.0`). MLX `0.32.4` device rows in the same session: `device-gemm-4096` `11.495 ms` (`11,956.4 GFLOP/s`), `device-stream-256mb` `0.992 ms` (`541.1 GB/s`). Nine passing cases flagged `NOT STRAIGHT` on pass 1 were each re-run once with `--repeat 3`; eight became straight (medians shown below with pass-1 values noted), while `looped-layer-backward-ad` remained superlinear at large `n`.
+
+| Faber case | Faber ms | Rate | MLX ms | Faber / MLX | Note |
+| --- | ---: | --- | ---: | ---: | --- |
+| `gemm-layer-expr` | 0.857 | 5,873 GFLOP/s | 0.517 | 1.66 | Straight (`last_ms` 0.694 ms / 7,250 GFLOP/s) |
+| `gemm-layer-reduce` | 0.723 | 6,964 GFLOP/s | 0.517 | 1.40 | `--repeat 3` straight (pass 1: 0.810 ms, `NOT STRAIGHT`) |
+| `gemm-layer-lane` | 15.704 | 321 GFLOP/s | 0.517 | 30.37 | 1.88× faster than `1.26.0` (29.485 ms) |
+| `gemm-layer-backward-hand` | 1.385 | 7,271 GFLOP/s | 0.984 | 1.41 | `--repeat 3` straight (pass 1: 1.713 ms, `NOT STRAIGHT`) |
+| `gemm-layer-backward-ad` | 1.485 | 6,781 GFLOP/s | 0.984 | 1.51 | `--repeat 3` straight (pass 1: 1.887 ms); 1.07× off `-hand` |
+| `sgd-layer-expr` | 0.276 | 427.1 GB/s (78%) | 0.234 | 1.18 | |
+| `sgd-layer-lane` | 0.279 | 422.3 GB/s (77%) | 0.234 | 1.19 | |
+| `adamw-layer-expr` | 0.611 | 450.8 GB/s (83%) | 0.544 | 1.12 | |
+| `adamw-layer-lane` | 0.544 | 506.3 GB/s (93%) | 0.544 | 1.00 | 1.00× parity with MLX |
+| `adamw-layer-mixed-expr` | 1.105 | 249.1 GB/s (46%) | 0.589 | 1.88 | |
+| `adamw-layer-mixed-lane` | 0.569 | 483.7 GB/s (89%) | 0.589 | 0.97 | `--repeat 3` straight (pass 1: 0.417 ms, `NOT STRAIGHT`) |
+| `bf16-native-adamw` | 0.524 | 525.4 GB/s (96%) | 0.589 | 0.89 | `--repeat 3` straight (pass 1: 0.828 ms, `NOT STRAIGHT`) |
+| `bf16-native-gemm` | 0.793 | 6,347 GFLOP/s | 0.436 | 1.82 | |
+| `gemm-layer-bf16-expr` | 0.830 | 6,064 GFLOP/s | 0.436 | 1.90 | |
+| `gemm-layer-bf16-lane` | 5.139 | 979 GFLOP/s | 0.436 | 11.79 | 2.57× faster than `1.26.0` (13.225 ms) |
+| `cross-entropy-hand` | 0.334 | 301.4 GB/s (55%) | 0.693 | 0.48 | `--repeat 3` straight (pass 1: 0.675 ms); 1.35× faster than `1.26.0` |
+| `cross-entropy-ad` | error | — | 0.693 | — | Oracle mismatch at `n=1`: `loss_e3 11099` (expected `11108`), `loss_outside_tolerance 1` (`gradient_outside_tolerance 0`) |
+| `softmax-wide-expr` | 0.419 | 240.1 GB/s (44%) | 0.211 | 1.98 | |
+| `softmax-wide-lane` | 0.309 | 325.6 GB/s (60%) | 0.211 | 1.46 | 1.54× faster than `1.26.0` (0.477 ms) |
+| `grad-clip-expr` | 0.503 | 234.5 GB/s (43%) | 0.374 | 1.35 | 2.03× faster than `1.26.0` (1.021 ms) and now straight |
+| `grad-clip-lane` | 0.394 | 299.6 GB/s (55%) | 0.374 | 1.05 | |
+| `softmax-backward-hand` | 0.0347 | 340.3 GB/s (62%) | 0.0451 | 0.77 | 1.92× faster than `1.26.0` (0.0666 ms) |
+| `softmax-backward-ad` | 0.0700 | 168.4 GB/s (31%) | 0.0451 | 1.55 | |
+| `rmsnorm-backward-hand` | 0.0205 | 144.5 GB/s (26%) | 0.0088 | 2.33 | 1.46× faster than `1.26.0` (0.0300 ms) |
+| `rmsnorm-backward-ad` | 0.0337 | 87.6 GB/s (16%) | 0.0088 | 3.83 | Unblocked on `1.28.0` (errored in `1.26.0`); 1.64× off `-hand` |
+| `swiglu-backward-hand` | 0.0155 | 846.6 GB/s *(cache)* | 0.0394 | 0.39 | |
+| `swiglu-backward-ad` | 0.0193 | 679.3 GB/s *(cache)* | 0.0394 | 0.49 | |
+| `rope-backward-hand` | 0.0051 | 518.6 GB/s (95%) | 0.0432 | 0.12 | |
+| `rope-backward-ad` | 0.3368 | 7.8 GB/s (1%) | 0.0432 | 7.80 | Permutation matmul |
+| `embedding-backward-hand` | 0.553 | 345.0 GB/s (63%) | 0.411 | 1.34 | |
+| `embedding-backward-ad` | 11.197 | 17.0 GB/s (3%) | 0.411 | 27.24 | One-hot matmul |
+| `attention-forward-expr` | 0.152 | 833 GFLOP/s | 0.0207 | 7.33 | |
+| `attention-forward-lane` | 0.429 | 295 GFLOP/s | 0.0207 | 20.71 | 1.58× faster than `1.26.0` (0.676 ms) |
+| `attention-backward-hand` | 1.269 | 249 GFLOP/s | 0.158 | 8.05 | 1.38× faster than `1.26.0` (1.745 ms) |
+| `attention-backward-ad` | 0.856 | 369 GFLOP/s | 0.158 | 5.43 | 1.29× faster than `1.26.0` (1.103 ms); 1.48× faster than `-hand` |
+| `muon-layer-expr` | 2.349 | 24.8 GFLOP/s | 0.417 | 5.64 | |
+| `muon-layer-lane` | 0.855 | 68.2 GFLOP/s | 0.417 | 2.05 | |
+| `chunked-ce-distill-hand` | 0.816 | — | 0.213 | 3.83 | 1.45× faster than `1.26.0` (1.185 ms) |
+| `chunked-ce-distill-ad` | 1.340 | — | 0.213 | 6.29 | |
+| `lora-frozen-base-hand` | 0.927 | 1,428 GFLOP/s | 0.234 | 3.97 | |
+| `lora-frozen-base-ad` | 1.450 | 913 GFLOP/s | 0.234 | 6.21 | |
+| `qat-ste-linear-hand` | 0.368 | 6,855 GFLOP/s | 0.484 | 0.76 | |
+| `qat-ste-linear-ad` | 0.466 | 5,405 GFLOP/s | 0.484 | 0.96 | Ahead of MLX (0.96×) |
+| `moe-routed-backward-hand` | 1.426 | 214.0 GFLOP/s | 1.847 | 0.77 | 1.91× faster than `1.26.0` (2.728 ms); beats MLX (0.77×) |
+| `moe-routed-backward-ad` | 4.699 | 64.9 GFLOP/s | 1.847 | 2.54 | `--repeat 3` straight (pass 1: 3.102 ms); 1.20× faster than `1.26.0` |
+| `mhc-residual-backward-hand` | 0.234 | 26.9 GB/s (5%) | 0.156 | 1.50 | 2.34× faster than `1.26.0` (0.547 ms) |
+| `mhc-residual-backward-ad` | 40.891 | 0.2 GB/s | 0.156 | 262.62 | `--repeat 3` straight (`last_ms` 41.177 ms; pass 1 stopped at `n=128` `17.376 ms`, `NOT STRAIGHT`) |
+| `looped-layer-backward-hand` | 0.428 | 4.3 GFLOP/s | 0.565 | 0.76 | Beats MLX (0.76×) |
+| `looped-layer-backward-ad` | 5.576 | 0.3 GFLOP/s | 0.565 | 9.87 | Unblocked on `1.28.0`; `--repeat 3` still `NOT STRAIGHT` (`last_ms` 7.825 ms; pass 1: 6.903 ms) |
+| `record-step-device-hand` | 0.0289 | — | 0.0453 | 0.64 | 1.53× faster than `1.26.0` (0.0442 ms) |
+| `record-step-device-ad` | 0.3006 | — | 0.0453 | 6.64 | |
+| `train-layer-hand` | 0.456 | 21.1 GFLOP/s | 0.251 | 1.82 | |
+| `train-layer-ad` | error | — | 0.251 | — | Compiles & passes all tolerance checks (`loss_outside_tolerance 0`, `fd_grad_outside_tolerance 0`, `adamw_outside_tolerance 0`), but `dir_grad_e4 41482` differs by 1 from oracle `41483` |
+| `train-step-hand` | 0.717 | 7.7 GFLOP/s | 0.581 | 1.23 | 1.51× faster than `1.26.0` (1.083 ms) |
+| `train-step-ad` | 1.278 | 4.3 GFLOP/s | 0.581 | 2.20 | Unblocked on `1.28.0` (errored in `1.26.0`); 1.78× off `-hand` |
+
+Key movements vs. `faber 1.26.0`:
+- **RMSNorm AD validation blocker resolved:** All four rungs previously blocked by `tensor_intrinsic_receiver_is_not_tensor` now compile and run on CPU and Metal. `rmsnorm-backward-ad` (0.0337 ms), `looped-layer-backward-ad` (5.576 ms), and end-to-end `train-step-ad` (1.278 ms, 2.20× MLX) pass their oracles; `train-layer-ad` passes all three numerical tolerance checks (`0` misses) and misses only on the rounded `dir_grad_e4` integer line (`41482` vs. `41483`).
+- **Broad lane-loop and composite speedups:** `gemm-layer-bf16-lane` (2.57×), `mhc-residual-backward-hand` (2.34×), `grad-clip-expr` (2.03×), `softmax-backward-hand` (1.92×), `moe-routed-backward-hand` (1.91×, now faster than MLX at 0.77×), `gemm-layer-lane` (1.88×), `attention-forward-lane` (1.58×), `softmax-wide-lane` (1.54×), `record-step-device-hand` (1.53×), and `train-step-hand` (1.51×).
+- **LoRA and GEMM regression on single-run / warm ramps:** `lora-frozen-base-hand` (`0.244 → 0.927 ms`) and `lora-frozen-base-ad` (`0.573 → 1.450 ms`) slowed substantially compared to `1.26.0`, and forward `gemm-layer-expr` (`0.489 → 0.857 ms`, `last_ms` `0.694 ms`) / `bf16-native-gemm` (`0.513 → 0.793 ms`) ran slower than the `1.26.0` sweep.
+
 ## Candidate compiler changes (not admitted scope)
 
 Each entry names its rungs, the evidence and the shape of the change. None is
