@@ -1,0 +1,15 @@
+# Faber Technical Papers
+
+This directory hosts the numbered technical paper series for the **Faber** programming language, its **Radix** compiler, the **Gradus** ML library, and the **Proof** verification and workload suite.
+
+## Series Governance
+
+- **Paper 00 (*Introducing Faber*)** is the permanent **living overview** of the language. It is revised in place (`Rev 1`, `Rev 2`, …) as core language pillars or edition milestones evolve, keeping the entry point durable without coupling it to per-commit benchmark churn.
+- **Numbered topic papers (`01`, `02`, `03`, …)** are **pinned point-in-time technical reports** assigned sequentially as subsystems mature (tensors & kernels, destination-owned numerics, compile-time AD & Gradus, empirical authoring studies, etc.). Minor errata or clarifications revise the same number in place; generational redesigns receive a new number with a superseding banner on the earlier report.
+- **Exhaustive syntax & grammar authority** lives outside this paper series in the Faber language skill (`SKILL.md`) and generated `EBNF.md`.
+
+## Index
+
+| # | Title | Kind | Status | PDF |
+| :---: | --- | --- | --- | --- |
+| `00` | [Introducing Faber](00-introducing-faber/README.md) | Living overview | Rev 1 (`balbus`) | [00-introducing-faber.pdf](00-introducing-faber/00-introducing-faber.pdf) |

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PAPER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PAPERS_ROOT="$(cd "$PAPER_DIR/.." && pwd)"
+PROOF_DIR="$(cd "$PAPERS_ROOT/.." && pwd)"
+
+SKIP_FABER=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --skip-faber)
+      SKIP_FABER=1
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--skip-faber]" >&2
+      exit 64
+      ;;
+  esac
+done
+
+# 1. Ensure JuliaMono + NotoSansMonoCJKsc fonts are cached in proof/papers/.cache/fonts/
+FONT_DIR="$PAPERS_ROOT/.cache/fonts"
+mkdir -p "$FONT_DIR"
+
+if [ ! -f "$FONT_DIR/JuliaMono-Regular.ttf" ]; then
+  if [ -f "$PROOF_DIR/paper/.cache/fonts/JuliaMono-Regular.ttf" ]; then
+    cp "$PROOF_DIR/paper/.cache/fonts"/JuliaMono-*.ttf "$FONT_DIR/"
+  else
+    echo "[build] Downloading JuliaMono v0.059..."
+    tmp_tar="$(mktemp -t juliamono.XXXXXX.tar.gz)"
+    trap 'rm -f "$tmp_tar"' EXIT
+    curl -fsSL -o "$tmp_tar" "https://github.com/cormullion/juliamono/releases/download/v0.059/JuliaMono-ttf.tar.gz"
+    tar -xzf "$tmp_tar" -C "$FONT_DIR" \
+      JuliaMono-Regular.ttf \
+      JuliaMono-Bold.ttf \
+      JuliaMono-RegularItalic.ttf \
+      JuliaMono-BoldItalic.ttf
+    rm -f "$tmp_tar"
+    trap - EXIT
+  fi
+fi
+
+if [ ! -f "$FONT_DIR/NotoSansMonoCJKsc-Regular.otf" ]; then
+  echo "[build] Downloading NotoSansMonoCJKsc-Regular.otf..."
+  curl -fsSL -o "$FONT_DIR/NotoSansMonoCJKsc-Regular.otf" \
+    "https://github.com/notofonts/noto-cjk/raw/main/Sans/Mono/NotoSansMonoCJKsc-Regular.otf"
+fi
+
+if [ ! -f "$FONT_DIR/NotoSansMonoCJKsc-Bold.otf" ]; then
+  echo "[build] Downloading NotoSansMonoCJKsc-Bold.otf..."
+  curl -fsSL -o "$FONT_DIR/NotoSansMonoCJKsc-Bold.otf" \
+    "https://github.com/notofonts/noto-cjk/raw/main/Sans/Mono/NotoSansMonoCJKsc-Bold.otf"
+fi
+
+# 2. Live-verify every .fab example and assert EN/ZH output identity
+if [ "$SKIP_FABER" -eq 0 ]; then
+  FABER="${FABER_BIN:-}"
+  if [ -z "$FABER" ]; then
+    for cand in \
+      "$PROOF_DIR/../radix/target/debug/faber" \
+      "$PROOF_DIR/../radix/target/release/faber" \
+      "$(command -v faber 2>/dev/null || true)"; do
+      if [ -n "$cand" ] && [ -x "$cand" ]; then
+        FABER="$cand"
+        break
+      fi
+    done
+  fi
+
+  if [ -n "$FABER" ]; then
+    echo "[build] Verifying examples/*.fab with $FABER..."
+    for f in "$PAPER_DIR"/examples/*.fab; do
+      "$FABER" check --deny-warnings "$f" >/dev/null
+      if grep -qE '(^|\s)(kernel|内核)\s' "$f"; then
+        "$FABER" run --device cpu "$f" >/dev/null
+      else
+        "$FABER" run "$f" >/dev/null
+      fi
+    done
+
+    EN_HEAT="$PAPER_DIR/examples/02_heat_diffusion_en.fab"
+    ZH_HEAT="$PAPER_DIR/examples/03_heat_diffusion_zh.fab"
+    if [ -f "$EN_HEAT" ] && [ -f "$ZH_HEAT" ]; then
+      en_out="$("$FABER" run --device cpu "$EN_HEAT" 2>/dev/null | tail -n 1)"
+      zh_out="$("$FABER" run --device cpu "$ZH_HEAT" 2>/dev/null | tail -n 1)"
+      if [ -z "$en_out" ] || [ "$en_out" != "$zh_out" ]; then
+        echo "error: EN/ZH heat diffusion outputs differ!" >&2
+        echo "  en: $en_out" >&2
+        echo "  zh: $zh_out" >&2
+        exit 1
+      fi
+      echo "[build] Verified identical EN/ZH CPU output: $en_out"
+    fi
+    echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples verified."
+  else
+    echo "[build] Warning: faber binary not found; skipping live .fab verification (pass FABER_BIN=...)" >&2
+  fi
+fi
+
+# 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
+cd "$PAPER_DIR"
+BUILD_TMP="$(mktemp -d -t faber-paper00-build.XXXXXX)"
+trap 'rm -rf "$BUILD_TMP"' EXIT
+
+if command -v tectonic >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with tectonic..."
+  tectonic -X compile main.tex --keep-logs --outdir "$BUILD_TMP"
+elif command -v xelatex >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with xelatex + bibtex..."
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  (cd "$BUILD_TMP" && bibtex main)
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+else
+  echo "error: tectonic or xelatex is required" >&2
+  exit 69
+fi
+
+# 4. Audit log for missing Unicode/CJK glyphs or undefined refs
+LOG_FILE="$BUILD_TMP/main.log"
+if [ -f "$LOG_FILE" ]; then
+  if grep -E "Missing character: There is no" "$LOG_FILE" >&2; then
+    echo "error: missing Unicode/CJK glyph detected in main.log" >&2
+    exit 1
+  fi
+  if grep -E "LaTeX Warning: (Citation|Reference) .* undefined" "$LOG_FILE" >&2; then
+    echo "error: undefined citation or cross-reference detected in main.log" >&2
+    exit 1
+  fi
+fi
+
+cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
+echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
+
+# 5. Public repository hygiene gate
+"$PROOF_DIR/scripta/check-public-hygiene"

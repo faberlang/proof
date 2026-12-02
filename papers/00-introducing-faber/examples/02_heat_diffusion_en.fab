@@ -1,0 +1,21 @@
+import from "norma:console"
+
+@ public
+kernel diffuse_plate<size H, size W>(tf32[H, W] temp, mut tf32[H, W] next, f32 rate) → void {
+    let tf32[H, W] up ← temp.shift([1, 0]).edge<clamp>()
+    let tf32[H, W] down ← temp.shift([-1, 0]).edge<clamp>()
+    let tf32[H, W] left ← temp.shift([0, 1]).edge<clamp>()
+    let tf32[H, W] right ← temp.shift([0, -1]).edge<clamp>()
+
+    for from temp at [row, col] thread lane let center {
+        let f32 neighbors ← up[[row, col]] + down[[row, col]] + left[[row, col]] + right[[row, col]]
+        next[[row, col]] ← center + rate * (neighbors - 4.0 * center)
+    }
+}
+
+main {
+    let tf32[3, 3] initial ↤ [[0.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 0.0]]
+    mut tf32[3, 3] step ← empty
+    diffuse_plate(initial, mut step, 0.2)
+    console.print("§"(step.flatten()))
+}
