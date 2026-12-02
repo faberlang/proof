@@ -286,3 +286,94 @@ Compiler opportunities surfaced:
   `__import__("asyncio")` per iteration; avoid per-iteration `lambda` allocation
   in `_faber_conv_trap`; fix `json-roundtrip` (`TypeError`) and
   `regex-record-scan` (oracle mismatch).
+
+## 2026-12-02, Apple M5 Max, AC power (powermode 2): `faber 1.28.0` cross-target sweep
+
+Commands run sequentially on `proof` `30df04c` (`macOS 27.2.1`, `Apple M5 Max`, `AC Power`, `powermode 2`, `faber 1.28.0`, `Homebrew clang 23.1.5`, `rustc 1.99.1`, `go 1.27.3`, `Apple Swift 6.4.2`, `Node.js v24.22.1` / `tsc 6.0.3`, `Python 3.15.2`):
+
+```bash
+./scripta/check-smoke --device cpu
+"$FABER_BIN" perf bench
+PATH="/opt/homebrew/bin:$PATH" "$FABER_BIN" perf bench \
+  --targets c,rust,clif-jit,go,swift,ts,python \
+  --json /tmp/proof-bench-v1.28.0-bench.json
+```
+
+- **CPU smoke gate:** `[bench/cpu] corpus clif-jit summary: 51 case(s): 51 passed, 0 refused, failed: 0 [pass]`.
+- **Standalone `clif` AOT target diagnostic:** Bare `faber perf bench` fails on `clif` (`bench/corpus.toml`'s 4th default target) when using the published standalone binary outside a compiler source checkout: `standard target clif needs the build checkout (scripta/clif-link and runtime/clif are not embedded); pin [targets.clif] in corpus.toml` (`error: corpus clif: produced no case rows ()`).
+- **7-target sweep (`warmup = 1`, `repetitions = 5`, `threads = [1, 8]`):** 1-minute load average `5.69` at start, `2.04` at end (`max_load = 9.0`); `AC Power, powermode 2` throughout.
+
+| Target | Passed | Refused | Failed | Geomean ratio | Non-passing cells & diagnostics |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `go` | 49 / 51 | 2 | 0 | **1.32×** | Refused: `json-roundtrip` (`CODEGEN001:go_type_assertion_concrete_source_unsupported_not_yet`), `thread-host-map` (`CODEGEN001:emitted_kernel_parallel_lowering_unavailable_not_yet`) |
+| `clif-jit@1` | 51 / 51 | 0 | 0 | **1.93×** | — |
+| `clif-jit@8` | 51 / 51 | 0 | 0 | **1.96×** | — |
+| `clif-jit` | 51 / 51 | 0 | 0 | **2.00×** | — |
+| `ts` | 50 / 51 | 0 | 1 | **6.33×** | Failed: `regex-record-scan` (`stdout mismatch`) |
+| `rust` | 50 / 51 | 0 | 1 | **6.71×** | Failed: `set-membership` (`rustc E0308: mismatched types` on `&((...) as i64)`) |
+| `c` | 48 / 51 | 3 | 0 | **7.56×** | Refused (`CODEGEN001:c_target_unsupported_not_yet`): `async-await-chain`, `integer-inf`, `json-roundtrip` |
+| `swift` | 45 / 51 | 4 | 2 | **20.60×** | Refused: `async-await-chain` (`CODEGEN001:swift_promissum_unsupported_not_yet`), `json-roundtrip` (`CODEGEN001:swift_import_unsupported_not_yet`), `tensor-elementwise` & `tensor-matmul` (`CODEGEN001:swift_type_unsupported_not_yet`); Failed: `integer-inf` (`timeout >120s`), `regex-record-scan` (`stdout mismatch`) |
+| `python` | 44 / 51 | 3 | 4 | **22.03×** | Refused (`CODEGEN001:python_target_unsupported_not_yet`): `queue-fifo`, `tensor-matmul`, `thread-host-map`; Failed: `json-roundtrip` (exit 1 runtime error), `lanes-memory` & `lanes-small` (`timeout >120s`), `regex-record-scan` (`stdout mismatch`) |
+| `clif` | 0 / 51 | 0 | 51 | — | Standalone binary lacks embedded `scripta/clif-link` and `runtime/clif` |
+
+Median wall time in milliseconds (with ratio to fastest target on each row):
+
+| Case | `c` | `rust` | `clif-jit` | `clif-jit@1` | `clif-jit@8` | `go` | `swift` | `ts` | `python` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `async-await-chain` | refused | 1,372.1 (13.8×) | 101.4 (1.0×) | 100.8 (1.0×) | 99.1 (1.0×) | 111.1 (1.1×) | refused | 1,436.6 (14.5×) | 9,040.3 (91.2×) |
+| `bits-xorshift` | 185.6 (12.0×) | 169.9 (10.9×) | 24.4 (1.6×) | 23.7 (1.5×) | 21.3 (1.4×) | 15.5 (1.0×) | 301.2 (19.4×) | 261.0 (16.8×) | 793.8 (51.1×) |
+| `call-chain` | 159.0 (8.8×) | 96.4 (5.3×) | 30.3 (1.7×) | 30.3 (1.7×) | 30.3 (1.7×) | 18.0 (1.0×) | 393.9 (21.8×) | 105.7 (5.9×) | 443.1 (24.5×) |
+| `call-fibonacci` | 367.3 (6.0×) | 312.8 (5.1×) | 63.4 (1.0×) | 63.3 (1.0×) | 61.6 (1.0×) | 88.3 (1.4×) | 1,859.3 (30.2×) | 160.4 (2.6×) | 1,308.4 (21.2×) |
+| `closure-pipeline` | 508.7 (8.9×) | 370.8 (6.5×) | 167.5 (2.9×) | 167.2 (2.9×) | 167.2 (2.9×) | 57.3 (1.0×) | 1,702.8 (29.7×) | 180.8 (3.2×) | 1,649.0 (28.8×) |
+| `closure-variable-callback` | 12.5 (4.6×) | 3.2 (1.2×) | 15.3 (5.6×) | 15.3 (5.6×) | 15.2 (5.6×) | 5.2 (1.9×) | 2.7 (1.0×) | 65.1 (23.8×) | 17.8 (6.5×) |
+| `decimal-ledger` | 285.2 (3.4×) | 275.5 (3.3×) | 85.5 (1.0×) | 83.0 (1.0×) | 85.6 (1.0×) | 350.1 (4.2×) | 684.6 (8.2×) | 416.7 (5.0×) | 1,033.5 (12.4×) |
+| `error-channel` | 200.2 (5.3×) | 89.9 (2.4×) | 43.2 (1.1×) | 37.9 (1.0×) | 37.9 (1.0×) | 40.5 (1.1×) | 1,071.8 (28.3×) | 194.5 (5.1×) | 1,046.0 (27.6×) |
+| `float-accum` | 35.5 (2.9×) | 33.3 (2.8×) | 25.3 (2.1×) | 25.3 (2.1×) | 25.3 (2.1×) | 12.1 (1.0×) | 135.8 (11.2×) | 73.9 (6.1×) | 122.4 (10.1×) |
+| `float-mandelbrot` | 89.7 (3.0×) | 63.4 (2.1×) | 40.4 (1.4×) | 40.4 (1.4×) | 40.4 (1.4×) | 29.8 (1.0×) | 127.7 (4.3×) | 119.2 (4.0×) | 871.7 (29.3×) |
+| `float-nbody` | 192.4 (25.0×) | 107.0 (13.9×) | 30.3 (3.9×) | 30.4 (3.9×) | 30.4 (3.9×) | 7.7 (1.0×) | 323.4 (41.9×) | 101.3 (13.1×) | 527.8 (68.5×) |
+| `genus-particles` | 367.9 (4.0×) | 113.9 (1.2×) | 143.3 (1.5×) | 148.2 (1.6×) | 146.7 (1.6×) | 93.0 (1.0×) | 987.1 (10.6×) | 212.0 (2.3×) | 1,652.5 (17.8×) |
+| `integer-collatz` | 108.8 (2.7×) | 161.8 (4.0×) | 40.4 (1.0×) | 40.4 (1.0×) | 40.3 (1.0×) | 45.5 (1.1×) | 1,682.1 (41.8×) | 181.8 (4.5×) | 728.5 (18.1×) |
+| `integer-inf` | refused | 42,826.5 (43.2×) | 2,494.3 (2.5×) | 2,432.8 (2.5×) | 2,703.5 (2.7×) | 992.2 (1.0×) | fail | 990.6 (1.0×) | 1,906.3 (1.9×) |
+| `integer-loop` | 51.3 (3.3×) | 130.8 (8.5×) | 30.3 (2.0×) | 30.3 (2.0×) | 30.4 (2.0×) | 15.3 (1.0×) | 410.6 (26.8×) | 91.1 (5.9×) | 344.7 (22.5×) |
+| `json-roundtrip` | refused | 2,257.6 (18.3×) | 378.9 (3.1×) | 409.1 (3.3×) | 372.6 (3.0×) | refused | refused | 123.2 (1.0×) | fail |
+| `lanes-compute` | 44.8 (1.4×) | 144.8 (4.6×) | 47.9 (1.5×) | 258.2 (8.1×) | 54.3 (1.7×) | 31.7 (1.0×) | 430.6 (13.6×) | 153.3 (4.8×) | 853.1 (26.9×) |
+| `lanes-memory` | 24,085.2 (91.5×) | 24,776.3 (94.2×) | 263.1 (1.0×) | 531.2 (2.0×) | 277.9 (1.1×) | 28,924.6 (109.9×) | 70,584.5 (268.3×) | 52,526.5 (199.7×) | fail |
+| `lanes-small` | 2,622.2 (39.2×) | 3,160.0 (47.2×) | 2,387.5 (35.7×) | 66.9 (1.0×) | 1,594.2 (23.8×) | 445.3 (6.7×) | 3,500.3 (52.3×) | 2,038.6 (30.5×) | fail |
+| `list-copy-share` | 87.1 (5.7×) | 15.2 (1.0×) | 187.4 (12.3×) | 188.9 (12.4×) | 190.1 (12.5×) | 58.3 (3.8×) | 57.8 (3.8×) | 303.7 (19.9×) | 1,999.5 (131.2×) |
+| `list-sieve` | 235.6 (12.2×) | 119.0 (6.2×) | 68.1 (3.5×) | 65.5 (3.4×) | 63.0 (3.3×) | 19.3 (1.0×) | 443.7 (23.0×) | 236.7 (12.3×) | 1,284.4 (66.5×) |
+| `list-sort` | 784.7 (5.1×) | 1,921.5 (12.4×) | 154.9 (1.0×) | 154.8 (1.0×) | 161.2 (1.0×) | 412.6 (2.7×) | 3,178.7 (20.5×) | 1,701.1 (11.0×) | 1,492.5 (9.6×) |
+| `lista-fold` | 57.4 (4.5×) | 86.2 (6.7×) | 25.3 (2.0×) | 25.0 (1.9×) | 25.3 (2.0×) | 12.9 (1.0×) | 329.0 (25.6×) | 84.0 (6.5×) | 216.9 (16.9×) |
+| `loop-host-map` | 171.1 (2.5×) | 471.5 (7.0×) | 75.4 (1.1×) | 80.5 (1.2×) | 74.3 (1.1×) | 67.8 (1.0×) | 1,771.1 (26.1×) | 441.1 (6.5×) | 1,113.3 (16.4×) |
+| `map-histogram` | 594.0 (7.0×) | 816.2 (9.6×) | 105.4 (1.2×) | 105.7 (1.2×) | 105.7 (1.2×) | 85.2 (1.0×) | 2,047.3 (24.0×) | 606.3 (7.1×) | 981.4 (11.5×) |
+| `optional-lookup` | 226.0 (3.6×) | 190.9 (3.0×) | 95.4 (1.5×) | 100.1 (1.6×) | 95.6 (1.5×) | 62.8 (1.0×) | 1,845.9 (29.4×) | 336.6 (5.4×) | 838.3 (13.3×) |
+| `policy-saturating-blend` | 277.5 (18.6×) | 216.2 (14.5×) | 27.1 (1.8×) | 25.4 (1.7×) | 25.3 (1.7×) | 14.9 (1.0×) | 605.3 (40.6×) | 94.0 (6.3×) | 523.5 (35.1×) |
+| `policy-trapping-narrow` | 328.4 (8.1×) | 329.6 (8.2×) | 40.4 (1.0×) | 40.3 (1.0×) | 42.5 (1.1×) | 60.1 (1.5×) | 2,131.0 (52.8×) | 416.7 (10.3×) | 742.5 (18.4×) |
+| `policy-wrapping-hash` | 171.0 (8.5×) | 104.4 (5.2×) | 30.1 (1.5×) | 30.4 (1.5×) | 30.4 (1.5×) | 20.0 (1.0×) | 552.8 (27.6×) | 269.4 (13.4×) | 556.3 (27.8×) |
+| `queue-fifo` | 418.0 (8.3×) | 386.5 (7.7×) | 120.6 (2.4×) | 120.5 (2.4×) | 120.5 (2.4×) | 50.1 (1.0×) | 2,927.9 (58.5×) | 551.5 (11.0×) | refused |
+| `queue-priority` | 3,344.1 (23.4×) | 2,260.8 (15.8×) | 299.3 (2.1×) | 291.8 (2.0×) | 307.2 (2.2×) | 142.7 (1.0×) | 7,936.8 (55.6×) | 1,115.5 (7.8×) | 13,263.0 (93.0×) |
+| `recursion-tree` | 428.6 (5.0×) | 522.7 (6.1×) | 240.9 (2.8×) | 228.3 (2.7×) | 229.9 (2.7×) | 85.6 (1.0×) | 1,984.7 (23.2×) | 196.1 (2.3×) | 1,845.5 (21.6×) |
+| `regex-record-scan` | 2,303.3 (54.5×) | 398.1 (9.4×) | 60.2 (1.4×) | 60.6 (1.4×) | 57.5 (1.4×) | 42.2 (1.0×) | fail | fail | fail |
+| `runtime-startup` | 12.5 (4.7×) | 3.2 (1.2×) | 17.8 (6.7×) | 15.3 (5.8×) | 15.3 (5.8×) | 2.7 (1.0×) | 2.7 (1.0×) | 63.3 (23.8×) | 12.8 (4.8×) |
+| `set-membership` | 476.2 (2.6×) | fail | 350.7 (1.9×) | 461.4 (2.5×) | 293.3 (1.6×) | 183.3 (1.0×) | 2,207.7 (12.0×) | 677.0 (3.7×) | 1,070.2 (5.8×) |
+| `sort-keyed-records` | 1,361.8 (4.8×) | 2,058.2 (7.3×) | 282.1 (1.0×) | 288.1 (1.0×) | 344.0 (1.2×) | 429.9 (1.5×) | 6,511.1 (23.1×) | 1,018.2 (3.6×) | 1,144.8 (4.1×) |
+| `tensor-elementwise` | 1,397.2 (13.7×) | 1,082.5 (10.6×) | 478.6 (4.7×) | 406.4 (4.0×) | 438.5 (4.3×) | 101.8 (1.0×) | refused | 483.5 (4.8×) | 35,154.9 (345.4×) |
+| `tensor-matmul` | 412.1 (11.6×) | 190.6 (5.4×) | 35.4 (1.0×) | 35.4 (1.0×) | 35.7 (1.0×) | 47.5 (1.3×) | refused | 124.1 (3.5×) | refused |
+| `text-char-scan` | 180.0 (5.6×) | 180.9 (5.7×) | 175.7 (5.5×) | 181.2 (5.7×) | 172.5 (5.4×) | 31.9 (1.0×) | 176.7 (5.5×) | 211.4 (6.6×) | 755.9 (23.7×) |
+| `text-concat-format` | 1,351.0 (7.6×) | 653.2 (3.7×) | 178.1 (1.0×) | 182.8 (1.0×) | 196.2 (1.1×) | 343.8 (1.9×) | 1,278.8 (7.2×) | 726.7 (4.1×) | 763.5 (4.3×) |
+| `text-split-wordcount` | 1,750.9 (5.5×) | 1,788.2 (5.6×) | 485.5 (1.5×) | 401.2 (1.3×) | 417.3 (1.3×) | 321.0 (1.0×) | 4,943.6 (15.4×) | 495.0 (1.5×) | 871.9 (2.7×) |
+| `thread-host-map` | 173.2 (2.3×) | 469.6 (6.3×) | 75.7 (1.0×) | 75.0 (1.0×) | 81.0 (1.1×) | refused | 1,764.2 (23.5×) | 441.1 (5.9×) | refused |
+| `union-shapes` | 331.4 (8.9×) | 200.5 (5.4×) | 118.0 (3.2×) | 119.3 (3.2×) | 122.9 (3.3×) | 37.0 (1.0×) | 688.3 (18.6×) | 201.0 (5.4×) | 1,254.1 (33.9×) |
+| `workload-bfs` | 285.8 (9.7×) | 204.8 (6.9×) | 62.6 (2.1×) | 64.9 (2.2×) | 62.8 (2.1×) | 29.5 (1.0×) | 660.7 (22.4×) | 208.4 (7.1×) | 943.6 (32.0×) |
+| `workload-bytecode` | 404.8 (11.8×) | 246.3 (7.2×) | 65.9 (1.9×) | 68.0 (2.0×) | 69.9 (2.0×) | 34.4 (1.0×) | 1,177.4 (34.3×) | 294.0 (8.6×) | 1,454.5 (42.3×) |
+| `workload-dot` | 538.1 (14.4×) | 362.0 (9.7×) | 65.8 (1.8×) | 65.7 (1.8×) | 65.7 (1.8×) | 37.5 (1.0×) | 1,415.6 (37.8×) | 199.4 (5.3×) | 1,340.2 (35.8×) |
+| `workload-heat2d` | 821.8 (18.5×) | 374.1 (8.4×) | 63.3 (1.4×) | 62.9 (1.4×) | 63.2 (1.4×) | 44.5 (1.0×) | 1,711.1 (38.4×) | 151.7 (3.4×) | 1,747.4 (39.3×) |
+| `workload-life` | 641.6 (14.3×) | 435.1 (9.7×) | 68.1 (1.5×) | 68.2 (1.5×) | 70.8 (1.6×) | 44.9 (1.0×) | 2,111.7 (47.0×) | 201.1 (4.5×) | 1,376.1 (30.7×) |
+| `workload-nqueens` | 258.5 (4.9×) | 353.6 (6.7×) | 73.3 (1.4×) | 70.7 (1.3×) | 70.8 (1.3×) | 52.6 (1.0×) | 1,211.4 (23.0×) | 216.7 (4.1×) | 1,240.2 (23.6×) |
+| `workload-raytrace` | 200.3 (8.8×) | 201.4 (8.9×) | 78.7 (3.5×) | 67.7 (3.0×) | 73.4 (3.2×) | 22.8 (1.0×) | 655.5 (28.8×) | 156.4 (6.9×) | 1,300.5 (57.2×) |
+| `workload-smith-waterman` | 785.5 (13.6×) | 457.8 (7.9×) | 136.1 (2.4×) | 117.2 (2.0×) | 117.5 (2.0×) | 57.9 (1.0×) | 1,959.5 (33.8×) | 221.1 (3.8×) | 1,610.9 (27.8×) |
+| **geomean ratio** | **7.56×** (48/51) | **6.71×** (50/51) | **2.00×** (51/51) | **1.93×** (51/51) | **1.96×** (51/51) | **1.32×** (49/51) | **20.60×** (45/51) | **6.33×** (50/51) | **22.03×** (44/51) |
+
+Notable findings on `faber 1.28.0`:
+- **`clif-jit` passes 51/51 cases cleanly** with a `2.00×` geomean ratio against the fastest AOT target per case (**11.0× faster** than the `python` target geomean across passing rows), even though `clif-jit` includes cold compilation + JIT linking inside each measurement.
+- **Emitted `python` improved ~1.5×–3.3× on scalar/async loops vs. `1.26.0`:** `bits-xorshift` (`2,865.8 → 793.8 ms`, 3.61× faster), `error-channel` (`2,630.2 → 1,046.0 ms`, 2.51×), `policy-trapping-narrow` (`1,966.6 → 742.5 ms`, 2.65×), `integer-collatz` (`1,362.8 → 728.5 ms`, 1.87×), and `async-await-chain` (`14,903.4 → 9,040.3 ms`, 1.65×).
+- **New / remaining target defects surfaced:** `rust` fails to compile `set-membership` (`rustc E0308` type mismatch on `&((...) as i64)`), `regex-record-scan` mismatches stdout on `swift`, `ts`, and `python`, and `json-roundtrip` still exits 1 at runtime on `python`.

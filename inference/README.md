@@ -483,3 +483,54 @@ end of every run; all 22 runs matched their oracles and were straight
 - **Shared-input GEMV fusion gap in decode:** `qkv-glyph` matches `qkv-stacked`
   1.00× (5.4 µs), while `decode-layer` / `decode-token` still dispatch separate
   `gemv` launches for `q`/`k`/`v` and `gate`/`up`.
+
+### 2026-12-02, Apple M5 Max, Metal, AC power (powermode 2): `faber 1.28.0` full sweep
+
+Commands run sequentially on `proof` `30df04c` (`macOS 27.2.1`, `Apple M5 Max`, `AC Power`, `powermode 2`, `faber 1.28.0`, `Python 3.15.2`):
+
+```bash
+./scripta/check-smoke --device cpu
+./scripta/check-smoke --device metal
+./scripta/corpus-ramp --suite inference --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --json /tmp/proof-bench-v1.28.0-inference.json
+./scripta/corpus-ramp --suite inference --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --case prefill-layer --extra "64 1"
+./scripta/corpus-ramp --suite inference --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --case prefill-layer --extra "512 1"
+./scripta/corpus-ramp --suite inference --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --case softmax-decode --extra "64 3"
+./scripta/corpus-ramp --suite inference --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --case softmax-decode --extra "512 3"
+./scripta/corpus-ramp --suite inference --device metal --limit 5 --peak-gbps 546 \
+  --faber "$FABER_BIN" --case softmax-decode --extra "2048 3"
+```
+
+Smoke summary (`clif-jit` CPU and Metal): `17 case(s): 17 passed, 0 refused, failed: 0`. Ramp summary: **`17/17` base cases + `5/5` extra forms passed (`22/22` passed, `0` refused, `0` errors)**, with `AC Power, powermode 2` unchanged at start and end and **zero** `NOT STRAIGHT` flags on pass 1.
+
+| Case | Unit | Last doubling | Rate / Floor | Note |
+| --- | ---: | ---: | --- | --- |
+| `launch-chain` | 0.9 µs | 0.9 µs | 1,117k launches/s | 1.22× faster than `1.26.0` (1.1 µs) |
+| `launch-cost 1` | 1.0 µs | 0.9 µs | 1,040k launches/s | 1.20× faster than `1.26.0` (1.2 µs) |
+| `qkv-glyph` | 4.8 µs | 5.0 µs | 1,278 GB/s *(cache)* | 1.02× parity with `qkv-stacked`; 3.4× faster than `qkv-split` |
+| `qkv-stacked` | 4.7 µs | 5.0 µs | 1,304 GB/s *(cache)* | |
+| `qkv-split` | 16.2 µs | 17.0 µs | 379 GB/s (69%) | 2.22× faster than `1.26.0` (36.0 µs) |
+| `gemv-layer` | 52.5 µs | 53.0 µs | 750 GB/s *(cache)* | 2.17× faster than `-split`, 4.57× faster than `-lane` |
+| `gemv-layer-split` | 113.8 µs | 114.4 µs | 346 GB/s (63%) | 2.12× faster than `1.26.0` (241.5 µs) |
+| `gemv-layer-lane` | 239.7 µs | 245.8 µs | 164 GB/s (30%) | 3.81× faster than `1.26.0` (913.2 µs) |
+| `gemv-output-head` | 0.405 ms | 0.423 ms | 466.1 GB/s (85%) | |
+| `gemv-token` | 3.014 ms | 2.923 ms | 480.9 GB/s (88%) | 1.19× faster than `1.26.0` (3.585 ms); 1.59× faster than `-split` |
+| `gemv-token-split` | 4.778 ms | 4.764 ms | 303.4 GB/s (56%) | 1.83× faster than `1.26.0` (8.736 ms) |
+| `softmax-decode 64 0` | 19.5 µs | 19.7 µs | 51.4k/s | 1.41× faster than `1.26.0` (27.4 µs) |
+| `softmax-decode 64 3` | 1.7 µs | 1.7 µs | 600k/s | Built-in `out ⇇ x.softmax()`, 11.5× faster than form 0 |
+| `softmax-decode 512 3` | 2.6 µs | 2.6 µs | 386k/s | 1.15× faster than `1.26.0` (3.0 µs) |
+| `softmax-decode 2048 3` | 6.0 µs | 6.0 µs | 167k/s | 1.20× faster than `1.26.0` (7.2 µs) |
+| `attention-decode 512` | 178.8 µs | 181.1 µs | 5.59k/s | 1.70× faster than `1.26.0` (304.8 µs) |
+| `attention-decode-split 512` | 51.1 µs | 51.9 µs | 19.57k/s | 1.65× faster than `1.26.0` (84.5 µs); 3.5× faster than unsplit |
+| `decode-layer 64` | 98.1 µs | 106.4 µs | 10.19k/s | 1.32× faster than `1.26.0` (129.8 µs) |
+| `decode-token 64 0` | 4.337 ms | 4.631 ms | 333.7 GB/s (61%) | **230.6 tokens/s** (+17.9% over `1.26.0`'s 195.6 tokens/s) |
+| `prefill-layer 64 0` | 0.845 ms | 0.931 ms | 46.5 GB/s (9%) | Slower than `1.26.0` (0.651 ms) |
+| `prefill-layer 64 1` | 0.859 ms | 0.911 ms | 45.8 GB/s (8%) | Slower than `1.26.0` (0.566 ms), matching single-GEMM shift in `training` |
+| `prefill-layer 512 1` | 3.073 ms | 3.573 ms | 12.8 GB/s (2%) | 1.76× faster than `1.26.0` (5.416 ms) |
+
+- **Counted lane-loop improvements lift every hand-written decode and prefill rung:** `gemv-layer-lane` (3.81×), `qkv-split` (2.22×), `gemv-layer-split` (2.12×), `gemv-token-split` (1.83×), `prefill-layer 512 1` (1.76×), `attention-decode 512` (1.70×), and `attention-decode-split 512` (1.65×) all advance sharply, bringing end-to-end SmolLM2-360M `decode-token` from 195.6 to **230.6 tokens/s** (4.337 ms/token) and `gemv-token` to **480.9 GB/s** (88% of 546 GB/s).
+- **Short-prompt `prefill-layer 64` regressed:** `prefill-layer 64 0` (`0.651 → 0.845 ms`) and `prefill-layer 64 1` (`0.566 → 0.859 ms`) slowed while `prefill-layer 512 1` improved 1.76× (`5.416 → 3.073 ms`), consistent with the small-M GEMM shift observed on `gemm-layer-expr` in `training/`.
