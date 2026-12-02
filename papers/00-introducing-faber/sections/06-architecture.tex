@@ -1,0 +1,74 @@
+\section{Compiler and Ecosystem Architecture}
+\label{sec:arch}
+
+Rather than forcing host systems code, automatic differentiation, and SIMT GPU code generation through one compromised intermediate representation, the \textbf{Radix} compiler splits compilation into \textbf{four purpose-built IRs} paired with a strict three-way boundary across the wider Faber ecosystem.
+
+\subsection{The Four-IR Compiler Pipeline (\code{radix})}
+
+Figure~\ref{fig:four-ir} illustrates the directional geometry of Radix. After lexing against the file's sealed \code{LocalePack}, parsing, name resolution, and semantic/static-fact analysis, compilation branches around a central imperative spine (\code{MIR}) with two specialized IRs positioned on opposite sides of it:
+
+\begin{figure}[h]
+\centering
+\fitwidth{%
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  box/.style={draw=black!65, rounded corners=2pt, minimum height=0.75cm, inner sep=5pt, align=center},
+  ora/.style={draw=black!50, dashed, fill=codebg, rounded corners=2pt, minimum height=0.55cm, inner sep=4pt, align=center, font=\scriptsize\sffamily},
+  arr/.style={-{Stealth[length=4.5pt]}, semithick, draw=black!75},
+  darr/.style={-{Stealth[length=4pt]}, densely dashed, draw=black!55}
+]
+  \node[box, fill=codebg] (src) at (0.0, 1.8) {\texttt{.fab} + \texttt{LocalePack}\\{\scriptsize Sealed Lex \& Parse}};
+  \node[box, fill=hircolor] (hir) at (3.6, 1.8) {\textbf{HIR}\\{\scriptsize Typed AST + Static Facts}};
+  \node[box, fill=aircolor] (air) at (8.2, 1.8) {\textbf{AIR} (\emph{above MIR})\\{\scriptsize Pure Value Graph + Compile-Time VJP}};
+
+  \node[box, fill=codebg] (hiremit) at (0.0, 0.2) {\texttt{faber convert}\\{\scriptsize Lossless Locale Re-Emit}};
+  \node[box, fill=mircolor] (mir) at (4.2, 0.2) {\textbf{MIR}\\{\scriptsize Control Flow + \texttt{ProvenIndex}}};
+  \node[box, fill=mircolor] (clif) at (8.8, 0.2) {Cranelift Host\\{\scriptsize JIT / AOT + Root Arena}};
+
+  \node[box, fill=kircolor] (kir) at (4.2, -1.4) {\textbf{KIR} (\emph{below MIR})\\{\scriptsize Structured Kernel IR + Uniformity}};
+  \node[box, fill=kircolor] (printers) at (8.8, -1.4) {Device Backends\\{\scriptsize Metal $\cdot$ Direct PTX $\cdot$ AMDGCN $\cdot$ WGSL $\cdot$ CPU}};
+
+  \node[ora] (airora) at (11.6, 2.75) {Isolated \texttt{AIR} Oracle};
+  \node[ora] (kirora) at (0.0, -1.4) {Isolated \texttt{KIR} Oracle};
+
+  \draw[arr] (src) -- (hir);
+  \draw[arr] (hir) -- node[above, font=\scriptsize]{lower} (air);
+  \draw[arr] (air.south west) -- node[right, font=\scriptsize, pos=0.45]{companions} (mir.north east);
+  \draw[arr] (hir) -- (mir);
+  \draw[arr] (hir.south west) -- (hiremit.north east);
+  \draw[arr] (mir) -- (clif);
+  \draw[arr] (mir) -- node[right, font=\scriptsize]{kernels + lanes} (kir);
+  \draw[arr] (kir) -- (printers);
+  \draw[darr] (printers.north) -- node[right, font=\scriptsize]{launch metadata} (clif.south);
+
+  \draw[darr] (air.north east) -- (airora.south west);
+  \draw[darr] (kir.west) -- (kirora.east);
+\end{tikzpicture}%
+}
+\caption{Radix's four-IR compilation pipeline. \code{AIR} sits \emph{above} \code{MIR} to synthesize pure compile-time derivative companions; \code{KIR} sits \emph{below} \code{MIR} to emit structured multi-vendor device code without LLVM dependencies on the default host, Metal, or NVIDIA PTX routes.}
+\label{fig:four-ir}
+\end{figure}
+
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{\code{HIR} (High-Level IR):} Preserves locale-neutral semantic identities, resolved types, policy parameters, callable qualifiers, and static-fact annotations. Powers lossless locale translation (\code{faber convert}) and formatting alongside optional secondary portability emitters.
+  \item \textbf{\code{AIR} (Autodiff IR, \emph{above} \code{MIR}):} A pure-functional tensor value graph with no side effects or in-place aliasing. Performs compile-time reverse-mode automatic differentiation and lowers synthesized vector-Jacobian product (VJP) companion functions back into \code{MIR} without runtime autograd tapes.
+  \item \textbf{\code{MIR} (Mid-Level IR):} The central imperative representation carrying explicit control flow and \code{ProvenIndex} witnesses. Feeds Cranelift~\cite{bytecodealliance2024cranelift} in two complementary modes—ahead-of-time native binary compilation (\code{faber build}) and instant in-memory JIT scripting (\code{faber run} and \code{fsh} shebang scripts, including full GPU and CPU kernel dispatch)—alongside portable \code{FMIR} images and linked WebAssembly emission.
+  \item \textbf{\code{KIR} (Kernel IR, \emph{below} \code{MIR}):} A structured, strongly typed kernel IR in which every expression is pure and every effect is a statement. Preserving structured control flow (\code{If}, \code{For}, \code{Loop}), memory spaces, matrix-tile register fragments, and uniformity lattices allows \code{KIR} to emit Apple Metal Shading Language, direct LLVM-free NVIDIA PTX, AMD AMDGCN, WebGPU WGSL, and Cranelift CPU worker chunks from one validated kernel representation.
+\end{enumerate}
+
+Two compiler-engineering invariants protect correctness across this pipeline:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Fail-closed named refusals (zero silent fallback):} Requesting native execution or a GPU route (\code{--device metal}, \code{--device cuda}) never silently falls back to an interpreter or CPU emulation when a construct is unsupported on that target; the compiler or runtime refuses with a named diagnostic code.
+  \item \textbf{Build-graph oracle isolation:} The \code{AIR} and \code{KIR} reference test oracles are structurally forbidden by Cargo crate dependencies from importing production lowering crates, ensuring lowering bugs cannot quietly contaminate verification oracles.
+\end{itemize}
+
+\subsection{The Three-Way Ecosystem Boundary}
+
+Faber separates language implementation, machine-learning libraries, and workloads across three repositories with a strict architectural boundary:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Radix / Faber Open-Source Core} owns the compiler, CLI, host and device runtimes, and the \code{norma:*} standard library. It contains no hidden neural-network runtime and no silent CPU fallback. The complete language compiler—frontend, semantic analysis, \code{HIR}, \code{MIR}, canonical locale re-emitter, reference MIR interpreter, C11 emitter, native Cranelift compiler and root-arena runtime, grammar, locale packs, and \code{norma:*}—is exported open source (MIT / Apache-2.0) to the public \code{faber} repository (\url{https://github.com/faberlang/faber}); only the additional backend emitters (GPU/device \code{KIR} printers, \code{AIR} lowering, and secondary target-language code generators) remain private source, distributed via official prebuilt release binaries.
+  \item \textbf{Gradus} is a self-contained ML and autograd library written purely in Faber (\code{gradus:*} modules), with zero foreign C++, Rust, Metal, or PTX source and zero \code{norma:*} dependencies. Gradus owns device-neutral ML semantics, parameter trees, model checkpoint admission, and resident quantization kernel source.
+  \item \textbf{Proof} hosts real-world physical simulations, systems applications, inference/training stress suites, cross-backend benchmarks, and this technical paper series.
+\end{itemize}
+
+Optional secondary source portability emitters (e.g., Rust, TypeScript, Go, WebAssembly) exist behind opt-in feature flags for interoperability and validation, but the default product identity of Faber is native Cranelift host execution paired with unified \code{KIR} device compilation.

@@ -1,0 +1,83 @@
+\section{Types, Values, Conversations, and Control Flow}
+\label{sec:values}
+
+To keep code review strictly local, a reader inspecting a function body should be able to tell—without chasing declarations across files—how data is structured, whether a value may be absent, whether a call can fail, whether a binding copies or aliases storage, and whether a callable allocates or captures outer state.
+
+\subsection{Data Modeling and Polymorphism}
+
+Faber separates nominal identity, behavioral polymorphism, closed algebraic variants, and anonymous structural shapes into five distinct constructs—with no class inheritance hierarchies:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Nominal \code{class}:} Every field declares an explicit modifier (\code{let} write-once, \code{mut} reassignable, or type-level compile-time \code{const T X = expr}) and constructs with runtime \code{←}/\code{↤} initializers (\code{Point \{ x ← 1, y ← 2 \}}).
+  \item \textbf{Behavioral \code{interface} and \code{∩} bounds:} Classes adopt explicit interfaces (\code{class Matrix implements Printable ∩ Normed}), and generic type parameters compose multiple interface requirements with set intersection (\code{<T implements A ∩ B>}).
+  \item \textbf{Closed algebraic \code{union} and \code{enum}:} Tagged payload variants (\code{union}) and discrete member sets (\code{enum}) participate in exhaustive \code{match} dispatch alongside ad-hoc closed type unions (\code{A ∪ B}).
+  \item \textbf{Structural \code{record<...>}:} Anonymous labeled tuples (\code{record<x: int, y: f64>}) compare structurally by label and value regardless of field order and convert field-for-field in either direction (\code{r ↦ Point}, \code{p ↦ record<...>}) with any \code{class} sharing the exact field set.
+\end{itemize}
+
+\subsection{Explicit Absence, Indexing, Contracts, and \code{⇥} Errors}
+
+Nullability, preconditions, and recoverable failure are explicit in the syntax and type system:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Closed union absence:} Optional values are written \code{T ∪ none} (with literal \code{null}); there is no \code{T?} suffix. Accessing a member requires explicit optional chaining (\code{x?.field}), coalescing, or flow-narrowing after a \code{x ≢ null} guard.
+  \item \textbf{Three-way indexed access:} Across \code{list<T>} and all text/ASCII carriers (\code{string}, \code{string[N]}, \code{ascii}, \code{ascii[N]}, whose scalar elements are \code{char}), indexing exposes three distinct contracts: \code{xs[i]} terminates on out-of-bounds; \code{xs.get(i)} returns \code{T ∪ none}; and \code{xs.at(i)} (like \code{.slice(a, b)}) reports bounds failure on the typed error channel \code{⇥} unless static range analysis (\S\ref{sec:facts}) proves the access safe, discharging the error obligation automatically.
+  \item \textbf{Typed recoverable errors (\code{⇥ E}) and contract statements:} Functions declaring \code{→ T ⇥ E} require callers outside \code{main} to handle \code{E} via inline fallback (\code{call() ⊥ fallback}), a local \code{do \{ ... \} catch err \{ ... \}} block, or propagation into an enclosing \code{⇥ E2} channel (with non-transitive \code{@ conversion} seams between distinct error types). Preconditions and invariants are first-class statements: \code{require cond throw err} and \code{reject cond throw err} route recoverable failures onto \code{⇥} while refining flow-narrowing facts, \code{guard \{ if ... \}} groups early exits cleanly, and \code{assert cond panic msg} enforces fatal invariants.
+\end{itemize}
+
+\subsection{Three-Tier Value Acquisition and Host Memory Lifecycle}
+
+Rather than imposing lifetime parameters (\code{'a}) on every signature or delegating everything to a tracing garbage collector, Faber partitions types into three explicit acquisition classes:
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{Register-class values:} Scalars and small register \code{vector}/\code{matrix} values carry no storage handle, copy silently on every bind or store, and statically refuse \code{ref}, \code{copy}, and \code{own}.
+  \item \textbf{Bounded non-aliasing buffers:} Most dynamic container families also offer fixed- or upper-bounded forms (\code{list<T, [N]>}, \code{list<T, [lo … hi]>}, \code{string[N]}, \code{ascii[N]}, \code{queue<T, [N]>}, \code{stack<T, [N]>}) whose statically known capacities allow inline/stack-sized storage without unbounded heap growth. Bounded buffers never alias silently: acquiring one from a named place requires an explicit marker---\code{copy} (deep duplicate), \code{own} (zero-allocation move), or \code{ref} (borrowed read-only view freezing the source against writes and moves until last use)---and they cannot be captured into closures.
+  \item \textbf{Aliasing containers and classes:} Unbounded containers (\code{list<T>}, \code{map<K, V>}, \code{set<T>}, \code{tensor<T, S>}) and \code{class} instances share storage handles on unmarked \code{let} binds with zero copy, while enforcing deep read-only discipline: binding a \code{let} or \code{ref} container into a \code{mut} cell is statically rejected without an explicit \code{copy} or \code{own}.
+\end{enumerate}
+
+\paragraph{How host memory is allocated and reclaimed}
+On the native Cranelift host runtime, every program execution creates one stack-owned \textbf{root arena} inside \code{main} and threads its pointer explicitly as the hidden first ABI argument—with no global or \code{thread\_local!} allocator selector. Arena regions manage root-owned bump chunks using intrusive power-of-two size-class free lists for $O(1)$ lock-free allocation and recycling, while heap-owning payloads (arbitrary-precision integers, compiled regexes) register explicit drop glue executed before chunks release. For host-side tensor storage, the root arena owns a \code{TensorHost} backed by a generational handle registry and a \textbf{root-frame collector} that drops unreachable tensors and recycles their storage into the size-class free lists mid-run rather than leaking dead buffers until program exit. For unbounded non-tensor containers, root-owned bump chunks currently retain their per-size-class high-water mark until program exit (child regions are not yet implemented; fixed-size loops that want strictly bounded host memory can use the statically bounded container forms above). On GPU/device routes, the session dispatcher pairs this with pooled device residency and weak-handle drop queues so steady-state fixed-shape loops reuse pre-parked buffers with zero driver allocations after iteration~1.
+
+\subsection{Conversations as the Effect and Concurrency Boundary (\code{call} / \code{@ answer})}
+\label{sec:conversations}
+
+Rather than scattering raw thread-spawning, shared-memory mutexes, and ad-hoc foreign-function callbacks across host code, Faber models both \emph{external effects} and \emph{concurrent host work} through a single abstraction: typed \textbf{conversations} between \code{call} (Latin \code{ad}) and \code{@ answer} (Latin \code{@ responsum}) over named routes (\code{'prefix:name'}).
+
+\begin{figure}[h]
+\VerbatimInput{examples/07_call_answer.fab}
+\caption{Live-verified typed conversation (\code{examples/07\_call\_answer.fab}). Annotating \code{double\_val} with \code{@ answer 'math:double'} registers the unique program-wide handler for that route; \code{call 'math:double' (21)} produces a typed \code{channel<int, int>} handle materialized via \code{↦ int} to print \code{42} on native \code{clif-jit}.}
+\label{fig:conversations}
+\end{figure}
+
+Every \code{call} evaluates to an opaque \code{channel<O, R>} (Latin \code{sermo<O, R>}) handle, where \code{O} is the opener value sent by the caller and \code{R} is the reply item type returned (Figure~\ref{fig:conversations}). Callers either materialize a reply directly via postfix conversion (\code{ch ↦ R}) or stream frames bidirectionally through typed \code{send<O>()} and \code{receive<R>()} views. On the serving side, \code{@ answer 'prefix:name'} binds a top-level function into one program-wide static route table where duplicate routes are a compile error, and the compiler fills \code{O} and \code{R} directly from any statically visible handler's signature.
+
+Three design consequences follow directly from this model:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Race-free by construction:} Concurrent handlers share no mutable host memory and exchange only frames across routes, eliminating data races without a separate lock or mutex primitive family.
+  \item \textbf{Honest cost boundary:} Every \code{call} crosses the conversation router explicitly—there is no hidden fast path pretending a cross-boundary effect is free. Ordinary function calls remain the zero-overhead local path.
+  \item \textbf{Path to zero-allocation static channels and stack-based \code{static async}:} Because routes form a closed, static 1-to-1 table and Faber already separates bounded fixed-capacity buffers and allocation-free \code{static} callables, the \code{call}/\code{@ answer} architecture naturally extends to compile-time static ring-buffer channels (\code{channel<O, R, size N>}) and stack-allocated \code{static async} state machines—enabling embedded firmware, interrupt/DMA handlers, and allocation-free concurrent pipelines without heap-boxed futures or C-style mutable globals. (Static ring channels and \code{static async} remain an active design direction rather than shipped \code{balbus} features; see \S\ref{sec:status}.)
+\end{itemize}
+
+\subsection{Callable Signature Anatomy, Modifiers, and Control Flow}
+
+Mainstream languages often pile visibility, concurrency, unsafety, and linkage adjectives in front of a declaration (\code{pub async unsafe fn ...}), pushing the function name away from the left margin. Faber instead partitions every callable signature into fixed, non-overlapping visual slots:
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Slot} & \textbf{Syntax Example} & \textbf{Role} \\
+\midrule
+Annotations (above) & \code{@ public}, \code{@ answer 'svc:op'}, \code{@ conversion} & External visibility, route wiring, and contracts \\
+Header (prefix) & \code{fn name<T, size N, via P>(params)} & Kind (\code{fn}/\code{kernel}), name, stratified generics, typed params \\
+Discipline (postfix) & \code{pure}, \code{static}, \code{readonly}, \code{capture} & Side-effect, allocation, mutation, and capture bounds \\
+Posture (postfix) & \code{async}, \code{generator} \;(\code{relaxed}/\code{unsafe} on kernels) & Runtime execution mode \\
+Outcome channels & \code{→ ReturnType ⇥ ErrorType} & Normal return value and typed recoverable failure \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Closures are \emph{capture-free by default}: reading an outer runtime binding is rejected unless opted in via the postfix modifier \code{capture}, while \code{pure} (side-effect-free), \code{static} (allocation-free), and \code{readonly} occupy the same postfix discipline slot across functions, methods, closures, and function types. Putting external metadata above the declaration and behavioral contracts in one fixed postfix slot keeps the function name anchored on the left for human scanning while giving the compiler explicit machine-checkable guarantees—allowing the compiler to qualify and inline eligible \code{pure static} helpers into device contexts without C++/CUDA-style \code{\_\_host\_\_ \_\_device\_\_} duplication (detailed in companion papers).
+
+Other control-flow and collection constructs follow the same uniformity rule:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Structured \code{for} loops:} All iteration shares one head grammar: \code{for from xs let x}, zero-based \code{for exclusive n let i} / \code{inclusive n}, lockstep \code{with}, coordinate binding \code{at [r, c]}, optional \code{until cond} stop guards (checked before entry and feeding $\neg\mathit{cond}$ into flow narrowing), optional \code{if cond} filters, host-only unbounded \code{for ∞}, and parallel \code{thread lane} / \code{thread group} directives.
+  \item \textbf{Unified reduction, scan, and sort expressions:} Reductions (\code{∑}, \code{∏}, \code{∀}, \code{∃}, or \code{reduce via op}), parallel prefix scans (\code{scan via op}), and stable keyed sorts (\code{sort via asc|desc}) are first-class expressions built from the exact same \code{from}/\code{at}/\code{if}/\code{∴} clause vocabulary as \code{for} loops, admitting compile-time \code{<via P>} policy generics directly.
+  \item \textbf{Closed \code{match} vs.\ open \code{switch}:} \code{match} is strictly reserved for closed sets (unions, enums, variants, bounded policy parameters) with exhaustiveness verification; open scalar/string dispatch uses \code{switch}.
+  \item \textbf{Await-directed binding:} Calling an \code{async} function yields \code{promise<T>} (or \code{promise<T ⇥ E>}), resolved strictly at declaration sites via the await-bind arrow \code{let T x ↢ fut}.
+\end{itemize}

@@ -1,0 +1,42 @@
+\section{Maximizing Static Facts: Policy Generics, Verification, and Structured Parallelism}
+\label{sec:facts}
+
+A recurring theme throughout Faber's evolution is \textbf{maximizing the static facts visible to the compiler} so the compiler—not the programmer—manages mechanical execution overhead. In mainstream languages, authors routinely write fragile boilerplate to reconstruct structure that the syntax discarded: modular index arithmetic and halo buffers because stencils have no boundary-policy surface; manual thread-ID math and workgroup tiling because loops do not express lane geometry; boolean flags or copy-pasted variants because algorithmic policies are not a generic kind; and \code{unsafe} unchecked indexing because loop bounds are opaque to the checker. Whenever an author is forced to manage mechanical structure that the compiler could decide automatically if the intent were explicit, Faber elevates that intent directly into the language surface.
+
+At the same time, both an automated author iterating against diagnostics and a human reviewing a diff need verification that is \emph{fast, local, and deterministic}. Rather than shelling out to external SMT solvers whose quantifier heuristics and timeouts can swing across minor edits~\cite{mccormick2015spark}, Faber restricts its built-in verification to syntax-directed abstract interpretations~\cite{cousot1977abstract} that run in milliseconds and fail predictably with named diagnostics.
+
+\subsection{Unified Range and Null Narrowing (\code{ProvenIndex})}
+
+A single flow-sensitive refinement table tracks both narrowed union types (e.g., proving \code{weight : int ∪ none} is \code{int} on the taken branch of \code{weight ≢ null}) and symbolic integer intervals across control-flow edges, \code{until} loop stop guards, \code{⊔}/\code{⊓} clamps, and modular remainders. Interval endpoints are strictly syntactic keys: compile-time constants, immutable bindings, static tensor axes, or versioned container lengths $\mathsf{LiveLen}(xs, \nu)$.
+
+\begin{figure}[h]
+\VerbatimInput{examples/05_flow_narrowing.fab}
+\caption{Live-verified unified null and range narrowing (\code{examples/05\_flow\_narrowing.fab}). One refinement pass narrows \code{weight} on line~6 and proves $0 \le i < \mathsf{LiveLen}(\code{xs}, \nu_0)$ from \code{n ← k ⊓ xs.length()} and \code{for exclusive n}, discharging \code{xs.at(i)}'s error handler without \code{⊥} or \code{do/catch}.}
+\label{fig:narrowing}
+\end{figure}
+
+When an index $i$ is proven inside $[0, \mathsf{LiveLen}(xs, \nu))$ at the container's current version $\nu$, \code{xs.at(i)} requires no error handler and lowers directly to \code{ProvenIndex}, eliminating runtime bounds checks on both host and GPU (Figure~\ref{fig:narrowing}). Soundness under aliasing is maintained conservatively: shape-mutating operations on a \code{mut} container mint a fresh monotonic length version $\nu'$, stripping stale $\mathsf{LiveLen}$ facts at mutation points and control-flow joins; meanwhile, read-only \code{let} and \code{ref} aliases cannot legally bind into \code{mut} storage without an explicit \code{copy} or \code{own}.
+
+\subsection{Scoped Compile-Time Policy Generics (\code{<via P>})}
+
+Generic parameter lists stratify cleanly into three orthogonal slots: \emph{type parameters} (including family-constrained \code{float F}, \code{signed I}, \code{unsigned U}, and \code{bits B}), \emph{static dimension parameters} (\code{size N}), and \emph{scoped compile-time policy parameters} (\code{via P ∈ Domain = default}).
+
+\begin{figure}[h]
+\VerbatimInput{examples/06_policy_generics.fab}
+\caption{Live-verified compile-time policy generic (\code{examples/06\_policy\_generics.fab}). \code{match Mode} is checked for exhaustiveness once against \code{[sum, peak]} at definition time and folded away during monomorphization, emitting zero runtime branching.}
+\label{fig:policy}
+\end{figure}
+
+Policy parameters eliminate both boolean/string runtime flags and combinatorial function duplication. Bounded policy parameters support definition-time subset checking when forwarded across generic call graphs (including into built-in tensor operations such as \code{.softmax<via Mask>()}, \code{reduce via V}, \code{scan via V}, \code{sort via V}, and conversions \code{↦ T via V}), call-site witness inference (\code{via \_}), and exhaustive compile-time \code{match P} dispatch that folds away completely during specialization (Figure~\ref{fig:policy}).
+
+\subsection{Structured Parallelism, Lane Separation, and Kernel Qualification}
+
+Because tensor algebra and parallel loops are first-class grammar rather than opaque library calls, the compiler sees the full structural geometry of numerical workloads:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Out-of-the-box device optimization from high-level constructs:} Rank-dispatched inner products (\code{a ⋅ b}), Hadamard ops (\code{⊙}, \code{⊘}), outer products (\code{⊗}), transpose (\code{A ⊺}), zero-copy stencil shifts (\code{.shift(...).edge<Policy>()}), reductions (\code{∑}), and built-in tensor methods (\code{.softmax<via Mask>()}, \code{.rms\_norm(...)}) express algorithms directly without implicit broadcasting surprises. When an author uses these concise language-level constructs instead of hand-rolling matrix multiplications, softmax reduction trees, or halo index buffers, the compiler sees the full algebraic and shape structure and emits pre-optimized, tiled, and fused GPU or multicore code automatically.
+  \item \textbf{Effortless lane spreading and guaranteed separation:} Writing \code{for from temp at [row, col] thread lane let center} declares the iteration geometry and lane coordinates directly in the loop header—the author never manages thread IDs, grid-stride arithmetic, or manual partition slicing. An affine lane-independence pass checks storage provenance through slices and transposes so each lane owns disjoint physical output coordinates. That language-level separation guarantee allows the runtime to spread execution seamlessly across multicore CPU workers, GPU SIMT threads, or partitioned multi-machine cluster executors over a network protocol—all sharing one deterministic \emph{lowest-failing-lane} fault rule when a lane throws.
+  \item \textbf{Callable qualifiers and kernel boundaries:} Postfix qualifiers (\code{readonly}, \code{capture}, \code{pure}, \code{static}) and static eligibility analysis allow side-effect-free, allocation-free routines to be certified at compile time so they never violate device execution boundaries. On GPU kernels, a three-point uniformity lattice ($\mathsf{Uniform} \sqsubset \mathsf{SubgroupUniform} \sqsubset \mathsf{Varying}$) statically rejects workgroup barriers under divergent branches or after non-uniform returns and faults, ruling out SIMT barrier deadlocks before any shader code is emitted.
+  \item \textbf{Explicit determinism tiers:} Device execution distinguishes default bounded floating-point execution (permitting FMA contraction and hardware reduction order within tight error bounds) from \code{--deterministic} mode (disabling contraction and enforcing a fixed-order partial-tree reduction for bit-identical results across partition counts on a target).
+\end{itemize}
+
+The full tensor lowering pipeline, kernel IR design, tiling strategies, and multi-device performance evaluation are substantial topics of their own and are covered in depth in companion technical reports (\textbf{Paper~01} onward).
