@@ -9,27 +9,51 @@
 \newcommand{\ParticlesLargeNumbaSec}{6.56}
 \newcommand{\ParticlesLargeMetalRatio}{0.59}
 
-% Table: SmolLM2-360M Metal GPU Rungs vs. MLX Ceiling (Apple M5 Max, AC powermode 2)
+% Table: SmolLM2-360M Metal GPU Rungs vs. MLX Ceiling (2026-11-29 sweep, radix@1c13ad768e + 7c5e5360f3)
 \newcommand{\TrainingCeilingTable}{%
 \begin{tabular}{@{}llrrrr@{}}
 \toprule
 \textbf{Workload Rung ($T=256$, SmolLM2-360M)} & \textbf{Floor Class} & \textbf{Faber (ms)} & \textbf{Achieved Rate} & \textbf{MLX (ms)} & \textbf{Faber / MLX} \\
 \midrule
-\texttt{gemm-layer-expr} (7 proj., \texttt{$\cdot$} SIMD-group 32$\times$16) & Compute & 0.625 & 8,051 GFLOP/s & 0.534 & $1.17\times$ \\
-\texttt{gemm-layer-reduce} (\texttt{reduce via sum} recognized) & Compute & 0.766 & 6,574 GFLOP/s & 0.534 & $1.43\times$ \\
-\texttt{gemm-layer-lane} (un-tiled scalar accumulator loop) & Compute & 4.710 & 1,068 GFLOP/s & 0.534 & $8.82\times$ \\
-\texttt{gemm-layer-backward-hand} ($dX$ + $dW$, 14 products) & Compute & 1.263 & 7,973 GFLOP/s & 1.023 & $1.23\times$ \\
-\texttt{sgd-layer-expr} (9.83M weights, 118 MB) & Bandwidth & 0.238 & 497 GB/s (91\%) & 0.225 & $1.06\times$ \\
-\texttt{sgd-layer-lane} (9.83M weights, lane kernel) & Bandwidth & 0.241 & 489 GB/s (90\%) & 0.225 & $1.07\times$ \\
-\texttt{adamw-layer-expr} (275 MB, 21 single-out launches) & Bandwidth & 0.615 & 448 GB/s (82\%) & 0.686 & $0.90\times$ \\
-\texttt{adamw-layer-lane} (275 MB, 7 fused lane launches) & Bandwidth & 0.515 & 535 GB/s (98\%) & 0.686 & $0.75\times$ \\
-\texttt{softmax-wide-expr} ($[256, 49152]$, 128-partial tree) & Bandwidth & 0.415 & 242 GB/s (44\%) & 0.207 & $2.00\times$ \\
-\texttt{softmax-wide-lane} ($[256, 49152]$, hand row kernel) & Bandwidth & 0.257 & 392 GB/s (72\%) & 0.207 & $1.24\times$ \\
-\texttt{embedding-backward-hand} (token-ID table update) & Bandwidth & 0.370 & 515 GB/s (94\%) & 0.369 & $1.00\times$ \\
-\texttt{attention-forward-expr} (causal GQA, 25 launches) & Compute+BW & 0.110 & 1,151 GFLOP/s & 0.018 & $6.03\times$ \\
-\texttt{prefill-layer} ($T=64$, form 1 \texttt{[in,out]} plain) & Compute & 0.490 & --- & 0.331$^\dagger$ & $1.48\times$ \\
-\texttt{prefill-layer} ($T=512$, form 0 \texttt{.transpose()} copy) & Host/Pool & 1156.000 & \emph{materialized view} & 0.547$^\dagger$ & $2113\times$ \\
-\texttt{prefill-layer} ($T=512$, form 1 \texttt{[in,out]} plain) & Compute & 1.340 & --- & 0.547$^\dagger$ & $2.45\times$ \\
+\texttt{gemm-layer-expr} (7 proj., \texttt{$\cdot$} SIMD-group 32$\times$16) & Compute & 0.489 & 10,297 GFLOP/s & 0.641 & $0.76\times$ \\
+\texttt{gemm-layer-reduce} (\texttt{reduce via sum} recognized) & Compute & 0.567 & 8,880 GFLOP/s & 0.641 & $0.88\times$ \\
+\texttt{gemm-layer-lane} (scalar loop; \texttt{7c5e5360f3}$^\ddagger$) & Compute & 8.802 & 572 GFLOP/s & 0.641 & $13.73\times$ \\
+\texttt{bf16-native-gemm} (native \texttt{tensor<bf16>} \texttt{$\cdot$}) & Compute & 0.513 & 9,818 GFLOP/s & 0.451 & $1.14\times$ \\
+\texttt{gemm-layer-backward-hand} ($dX$ + $dW$, 14 products) & Compute & 1.161 & 8,673 GFLOP/s & 1.045 & $1.11\times$ \\
+\texttt{gemm-layer-backward-ad} (\texttt{radix-air} VJP companion) & Compute & 1.393 & 7,225 GFLOP/s & 1.045 & $1.33\times$ \\
+\texttt{sgd-layer-expr} (9.83M weights, 118 MB) & Bandwidth & 0.219 & 537.8 GB/s (98\%) & 0.277 & $0.79\times$ \\
+\texttt{sgd-layer-lane} (9.83M weights, lane kernel) & Bandwidth & 0.305 & 386.4 GB/s (71\%) & 0.277 & $1.10\times$ \\
+\texttt{adamw-layer-expr} (275 MB, 21 single-out launches) & Bandwidth & 0.598 & 460.0 GB/s (84\%) & 0.615 & $0.97\times$ \\
+\texttt{adamw-layer-lane} (275 MB, 7 fused lane launches) & Bandwidth & 0.520 & 529.7 GB/s (97\%) & 0.615 & $0.85\times$ \\
+\texttt{bf16-native-adamw} (\texttt{f32} master + \texttt{tensor<bf16>}) & Bandwidth & 0.436 & 631.8 GB/s & 0.566 & $0.77\times$ \\
+\texttt{softmax-wide-expr} ($[256, 49152]$, 128-partial tree) & Bandwidth & 0.451 & 223.0 GB/s (41\%) & 0.227 & $1.99\times$ \\
+\texttt{softmax-wide-lane} ($[256, 49152]$; \texttt{7c5e5360f3}$^\ddagger$) & Bandwidth & 0.302 & 333.0 GB/s (61\%) & 0.227 & $1.33\times$ \\
+\texttt{qat-ste-linear-ad} (4-bit group-16 STE VJP) & Compute & 0.434 & 5,807 GFLOP/s & 0.435 & $1.00\times$ \\
+\texttt{lora-frozen-base-ad} (rank-16 frozen-base VJP) & Compute & 0.573 & 2,312 GFLOP/s & 0.223 & $2.56\times$ \\
+\texttt{attention-forward-expr} (causal GQA, 25 launches) & Compute+BW & 0.106 & 1,191 GFLOP/s & 0.021 & $5.13\times$ \\
+\texttt{attention-backward-ad} (causal GQA VJP companion) & Compute+BW & 1.103 & 286 GFLOP/s & 0.173 & $6.36\times$ \\
+\texttt{mhc-residual-backward-ad} (8-iter Sinkhorn VJP) & Bandwidth & 35.087 & 0.2 GB/s & 0.211 & $166.61\times$ \\
+\bottomrule
+\end{tabular}%
+}
+
+% Table: Window-Timed Metal GPU Kernel & Microsim Sweep (`bench-gpu/README.md`, protocol = window_ns)
+\newcommand{\MetalBenchGpuTable}{%
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+\textbf{Case (\texttt{bench-gpu/})} & \textbf{Size / Workload} & \textbf{Faber (ms)} & \textbf{MLX (ms)} & \textbf{MPS (ms)} & \textbf{Faber / MLX} & \textbf{Faber / MPS} \\
+\midrule
+\texttt{01-saxpy} & medium ($n=2^{20}$, 5k reps) & 91.38 & 122.02 & 170.57 & $0.75\times$ & $0.54\times$ \\
+\texttt{01-saxpy} & large ($n=2^{26}$, 125 reps) & 183.16 & 309.74 & 315.97 & $0.59\times$ & $0.58\times$ \\
+\texttt{02-grid-reduce} & large (whole-grid fold) & 120.47 & 110.61 & 133.98 & $1.09\times$ & $0.90\times$ \\
+\texttt{03-scan} & medium / large (prefix scan) & 29.07 / 66.87 & 110.82 / 144.53 & 16.71 / 16.38 & $0.26\times$ / $0.46\times$ & $1.74\times$ / $4.08\times$ \\
+\texttt{04-gemm} & medium ($256^3$, 5k reps) & 110.43 & 102.87 & 122.98 & $1.07\times$ & $0.90\times$ \\
+\texttt{04-gemm} & large ($2048^3$, 10 reps) & 13.53 & 4.44 & 12.47 & $3.05\times$ & $1.08\times$ \\
+\texttt{05-gemv}$^\S$ & medium ($960\times 960$, 2k reps) & 7.45 & 28.75 & 66.58 & $0.26\times$ & $0.11\times$ \\
+\texttt{05-gemv}$^\S$ & large ($49{,}152\times 960$, 200 reps) & 64.98 & 76.90 & 71.62 & $0.84\times$ & $0.91\times$ \\
+\texttt{06-rows} & medium ($[1, 960]$, 800 reps) & 6.64 & 18.77 & 25.85 & $0.35\times$ & $0.26\times$ \\
+\texttt{06-rows} & large ($[2048, 960]$, 500 reps) & 26.32 & 19.73 & 33.42 & $1.33\times$ & $0.79\times$ \\
+\texttt{07-a2-microsim} & medium / large (1,000 steps) & 60.01 / 98.06 & 716.82 / 555.36 & --- & $0.08\times$ / $0.18\times$ & --- \\
 \bottomrule
 \end{tabular}%
 }
@@ -46,7 +70,7 @@
 \texttt{numba-particles/cpu-t4} (large, AC) & Numba \texttt{prange} & 4,657.30 & 4,608--4,790 & 2,554.03 & $1.82\times$ & $\le 2.0\times$ (4 workers) \\
 \texttt{numba-particles/cpu-t8} (large, AC) & Numba \texttt{prange} & 2,810.18 & 2,703--3,151 & 2,339.36 & $1.20\times$ & $\le 1.25\times$ (8 workers) \\
 \texttt{numba-particles/cpu-t18} (large, AC) & Numba \texttt{prange} & 1,867.49 & 1,848--2,026 & 2,076.25 & $0.90\times$ & $\le 1.25\times$ (18 workers) \\
-\texttt{numba-particles/metal} (large, batt.) & Numba \texttt{prange} & 3,901.02 & 3,656--4,178 & 6,559.11 & $0.59\times$ & 56.9 ms GPU (8 launches) \\
+\texttt{numba-particles/metal} (large, batt.) & Numba \texttt{prange} & 3,901.00 & 3,656--4,178 & 6,559.00 & $0.59\times$ & 56.9 ms GPU (8 launches) \\
 \texttt{numpy-matmul/release} (smoke) & NumPy BLAS & 3.34 & 3.33--3.37 & 74.20 & $0.045\times$ & Process wall incl. startup \\
 \texttt{numpy-float-dot/tensor} (smoke) & NumPy \texttt{dot} & 3.36 & 3.32--3.67 & 101.94 & $0.033\times$ & Process wall incl. startup \\
 \texttt{scipy-fft/release} (smoke) & SciPy FFT & 3.39 & 3.36--3.82 & 153.95 & $0.022\times$ & Process wall incl. startup \\

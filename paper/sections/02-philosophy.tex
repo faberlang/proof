@@ -3,23 +3,23 @@
 
 Faber's surface syntax is governed by a single ergonomic premise: \emph{source code is generated at machine speed, read at human speed, and audited locally}. Every syntactic construct is designed so that a human reviewer inspecting a diff without IDE hover state can determine control flow, allocation, mutability, numerical rounding, and failure channels directly from the tokens on the page---while an automated author encounters immediate, deterministic parser or checker refusals whenever mainstream-language priors leak into generated code.
 
-\subsection{One-Sign-One-Job Directional Glyphs}
+\subsection{One-Sign-One-Job Directional \& Relational Glyphs}
 
 Mainstream C-family languages overload ASCII punctuation heavily: \code{=} denotes both compile-time constant definition and destructive runtime mutation; \code{->} and \code{=>} alternate between return types, pointer dereferences, and lambda bodies; \code{?} denotes ternary branching, nullable suffixes, or error propagation. Faber partitions compile-time facts from runtime effects through unambiguous Unicode glyphs:
 
 \begin{table}[h]
 \centering
-\caption{Faber's partition between compile-time punctuation and runtime directional glyphs.}
+\caption{Faber's partition between compile-time punctuation, runtime directional glyphs, and reserved conversion slots.}
 \label{tab:glyphs}
 \footnotesize
-\begin{tabularx}{\columnwidth}{@{}llX@{}}
+\begin{tabularx}{\linewidth}{@{}llX@{}}
 \toprule
 \textbf{Glyph} & \textbf{Phase} & \textbf{Single Semantic Role} \\
 \midrule
 \code{=} / \code{:} & Static & Compile-time constant (\code{const size N = 64}), field default/init, type alias; record type labels. Never a runtime store. \\
 \code{←} & Runtime & Runtime store or write-once binding (\code{let int x ← 5}, \code{x ← x + 1}). Refuses implicit family/type conversion. \\
 \code{↤} / \code{↦} & Runtime & Conversion-directed store (\code{let tf32[4] t ↤ xs}) vs.\ inline expression conversion (\code{n ↦ f64}). \\
-\code{↞} / \code{↠} & Runtime & Shaped elementwise tensor conversion store (\code{dst ↞ src}) vs.\ shaped expression cast (\code{x ↠ f32}), fusible into MMA. \\
+\code{↞} / \code{↠} & Reserved & Grammar-reserved shaped elementwise conversion store/cast slots; execution fails closed (\code{shaped\_conversion\_execution\_unsupported}). \\
 \code{⇇} & Runtime & Copy-into / sink delivery: writes in-place into existing writable tensor storage or delivers an item to \code{Sink<T>}. \\
 \code{↢} & Runtime & Await-directed initializer (\code{let int x ↢ fut}); legal only in \code{async} bodies over \code{promise<T>}. \\
 \code{→} / \code{⇥} & Signature & Normal return type (\code{→ T}) vs.\ typed recoverable error channel (\code{⇥ E}). \\
@@ -30,30 +30,40 @@ Mainstream C-family languages overload ASCII punctuation heavily: \code{=} denot
 \end{tabularx}
 \end{table}
 
-Habits carried over from C-family languages are rejected with targeted diagnostics instead of parsing with a different meaning: writing \code{x = 5} as a statement yields \code{PARSE030:expected\_expression}; \code{==}, \code{!=}, \code{\&\&}, and \code{||} are refused with a pointer to \code{≡}, \code{≢}, \code{and}, and \code{or}; and \code{<} and \code{>} are not value comparisons, since ordering uses the glyphs \code{≺}, \code{≻}, \code{≼}, and \code{≽}, reserving \code{<...>} exclusively for generic parameter and argument lists so the grammar requires zero lexer-hack lookahead.
+Habits carried over from C-family languages fail closed with targeted diagnostics rather than parsing with unintended precedence: writing \code{x = 5} as a statement is a parse error; \code{==}, \code{!=}, \code{\&\&}, and \code{||} are refused with pointers to \code{≡}, \code{≢}, \code{and}, and \code{or}; and \code{<}, \code{>}, \code{<=}, \code{>=}, \code{≤}, and \code{≥} are rejected in value comparisons in favor of the canonical strict and inclusive ordering glyphs (\code{≺}, \code{≻}, \code{≼}, \code{≽}), reserving \code{<...>} exclusively for generic parameter and argument lists so the grammar requires zero lexer-hack lookahead.
 
-\subsection{Orthogonal Bindings, Holes, and Acquisition}
-
-Faber has four orthogonal binding keywords, each of which requires an explicit type slot:
+Relational operators maintain an equally strict distinction between \emph{whole-value} predicates and \emph{elementwise masks}:
 \begin{itemize}[leftmargin=*,nosep]
-  \item \code{const T X = expr}: compile-time constant evaluated without flow-sensitive optimizer dependence.
+  \item \textbf{Whole-aggregate equality vs.\ elementwise masks:} Equality operators (\code{≡}, \code{≢}, promoted \code{≅}, \code{≇}, and shaped fuzzy \code{≈}, \code{≉}) always compare entire values and return a single scalar \code{bool}---including cross-carrier sequence equality across \code{string} and \code{ascii}. Per-element boolean mask construction on shaped numeric aggregates (\code{tensor}, \code{vector}, \code{matrix}) uses the dedicated methods \code{.eq()} and \code{.neq()} alongside elementwise ordering masks (\code{≺}, \code{≼}, \code{≻}, \code{≽}).
+  \item \textbf{Shaped all-element lattice comparisons (\code{⊏}, \code{⊑}, \code{⊐}, \code{⊒}):} Numeric \code{tensor}, \code{vector}, and \code{matrix} values expose the square lattice glyphs \code{⊏}, \code{⊑}, \code{⊐}, and \code{⊒} (paired 1-for-1 with locale-invariant methods \code{.below()}, \code{.beloweq()}, \code{.above()}, and \code{.aboveeq()}), evaluating universal elementwise ordering ($\forall i,\, a_i < b_i$, etc.) directly into a scalar \code{bool} via a fused boolean reduction without allocating an intermediate mask buffer.
+  \item \textbf{Set and interval inclusion (\code{⊂}, \code{⊆}, \code{⊃}, \code{⊇}):} Both \code{set<T>} and unit-step \code{range<T>} support strict and reflexive inclusion (\code{⊂}, \code{⊆}, \code{⊃}, \code{⊇}, paired with \code{.subset()}, \code{.subseteq()}, \code{.supset()}, and \code{.supseteq()}), comparing represented point sets across normalized inclusive (\code{…}), half-open (\code{‥}), descending, and empty intervals without endpoint overflow.
+\end{itemize}
+
+\subsection{Orthogonal Bindings, Holes, Acquisition, and Callable Discipline}
+
+Faber provides four orthogonal binding keywords, each requiring an explicit type slot, while unified bracket syntax \code{[...]} expresses static widths, bounded capacities, and tensor shapes (\code{string[N]}, \code{ascii[N]}, \code{list<T, [N]>}, length-ranged \code{list<T, [lo ‥ hi]>}, and fixed-length byte views \code{list<b8>.slice<size N>(off)}):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \code{const T X = expr}: compile-time constant evaluated without flow-sensitive optimizer dependence (also used for type-level \code{class} constants; prefix \code{static} variable/member declarations do not exist).
   \item \code{let T x ← expr}: write-once runtime value binding (with \code{let \_ x ← expr} opting into local type inference via the explicit type hole \code{\_}).
   \item \code{mut T x ← expr}: mutable runtime binding; mutability is deep on containers and class receivers.
-  \item \code{ref T x ← place}: re-pointable read-only view over a reference-typed place (statically refused on register-class scalars and small vectors via \code{SEM008:scalar\_access\_marker}).
+  \item \code{ref T x ← place}: read-only place binding whose operational discipline follows the receiver's value class: a re-pointable read-only cursor over aliasing containers and \code{class} instances, a borrowed read-only view over bounded-capacity buffers that freezes the source place until last use, and a static error on register scalars and small \code{vector}/\code{matrix} values.
 \end{itemize}
 
 \paragraph{Type hole \code{\_} vs.\ name hole \code{?}.}
-Most languages overload \code{\_} for both wildcard type inference and discarded variable bindings, creating visual ambiguity in typed patterns. Faber strictly separates the two slots: \code{\_} is exclusively a \emph{type or shape inference hole} (\code{let \_ x ← expr}, \code{tf32[\_]}), whereas \code{?} is exclusively a \emph{positional name hole} that binds nothing and may repeat within a scope (\code{let int ? ← expr}, \code{let [first, ?] ← pair}, \code{for from xs let ? \{ \dots \}}). Writing \code{let int \_ ← expr} is a compile error, and \code{mut ?} is refused because an unnamed slot cannot be mutated.
+Most languages overload \code{\_} for both wildcard type inference and discarded variable bindings, creating visual ambiguity in typed patterns. Faber strictly separates the two slots: \code{\_} is exclusively a \emph{type, capacity, shape, or policy inference hole} (\code{let \_ x ← expr}, \code{string[\_]}, \code{list<int, [\_]>}, \code{tf32[\_]}, \code{f<via \_>(x)}), whereas \code{?} is exclusively a \emph{positional name hole} that binds nothing and may repeat within a scope (\code{let int ? ← expr}, \code{let [first, ?] ← pair}, \code{for from xs let ? \{ \dots \}}). Writing \code{let int \_ ← expr} is a compile error, and \code{mut ?} is refused because an unnamed slot cannot be mutated.
 
-\paragraph{Sharing vs.\ deep copy and ownership}
-Container and class values in Faber (\code{list<T>}, \code{map<K, V>}, \code{tensor<T, S>}, \code{class}) bind by sharing storage on an unmarked \code{let} assignment, while read-only protection is deep: passing or binding a \code{let} or \code{ref} container into a \code{mut} slot is rejected (\code{SEM065:const\_shared\_into\_var}) unless the author explicitly writes \code{copy} (deep duplication) or \code{own} (ownership transfer consuming the source). Bounded-capacity buffers additionally forbid implicit closure capture (\code{SEM067:bounded\_buffer\_capture}), preventing hidden heap promotion.
+\paragraph{Three-tier value acquisition: register values, bounded buffers, and aliasing containers.}
+Acquisition and mutability rules partition types into three disjoint classes: (1)~scalars and register-class \code{vector}/\code{matrix} values copy silently on every bind and refuse \code{ref}, \code{copy}, and \code{own}; (2)~\emph{bounded buffers} (\code{list<T, [N]>}, upper-bounded \code{list<T, [lo … hi]>}, \code{string[N]}, \code{ascii[N]}, \code{queue<T, [N]>}, \code{stack<T, [N]>}) are explicit non-aliasing values whose acquisition from a named place requires an explicit \code{copy} (deep duplicate), \code{own} (ownership move), or \code{ref} (borrowed read-only view freezing the source against writes and moves until last use); and (3)~\emph{aliasing containers} (unbounded \code{list<T>}, \code{map<K, V>}, \code{set<T>}, \code{tensor<T, S>}, \code{pages<size N>}) and \code{class} instances share storage handles on unmarked \code{let}, while enforcing deep read-only protection so rebinding a \code{let} or \code{ref} container into a \code{mut} cell is rejected without \code{copy} or \code{own}. Bounded buffers never escape into closures by capture.
+
+\paragraph{Capture-free closures by default \& postfix \code{static} callables.}
+To keep allocation and environment dependencies locally visible at every signature, closures and function types are \emph{capture-free by default}: an unmarked closure reading an outer runtime binding is statically rejected unless opted in via the postfix modifier \code{capture} (Latin \code{captura}, with subtyping $\text{capture-free} <: \text{capturing}$). Orthogonally, contextual \code{static} (Latin \code{generis}) serves in the postfix callable modifier slot (\code{readonly capture pure static}) across functions, methods, closures, and function types to classify allocation-free callables ($\text{static} <: \text{allocating}$), preserved across \code{HIR} and \code{FHIR} module interfaces.
 
 \subsection{Typed Absence, Three-Tier Indexing, and \code{⇥} Errors}
 
 Nullability and recoverable failure are distinct types rather than ambient runtime traps:
 \begin{itemize}[leftmargin=*,nosep]
   \item \textbf{Explicit union absence:} There is no \code{T?} suffix; optional values are written as the closed union \code{T ∪ none} (with literal value \code{null}), requiring explicit optional chaining (\code{x?.field}), coalescing (\code{x coalesce default}), or flow-narrowed branch guards before member access.
-  \item \textbf{Three-way indexed reads:} Collection indexing exposes three explicit contracts on \code{list<T>}: \code{xs[i]} is an unchecked-signature contract that terminates the run out of range; \code{xs.get(i)} returns \code{T ∪ none}; and \code{xs.at(i)} fails on the typed recoverable error channel \code{⇥} unless the compiler's flow-range analysis (\S\ref{sec:arch-facts}) statically proves $0 \le i < \mathsf{len}(xs)$, in which case the handler obligation is discharged automatically.
+  \item \textbf{Three-way indexed reads \& unified text/ASCII slicing:} Across \code{list<T>} and all four text/ASCII carriers (\code{string}, \code{string[N]}, \code{ascii}, \code{ascii[N]}, where scalar reads yield \code{char} alongside Unicode classification methods \code{digit()}, \code{letter()}, \code{space()}, \code{upper()}, \code{lower()}, \code{control()}, \code{ascii()}), indexing exposes three contracts: \code{xs[i]} terminates the run out of range; \code{xs.get(i)} returns \code{T ∪ none}; and \code{xs.at(i)} (as well as \code{.slice(a, b)}) fails on the typed error channel \code{⇥} unless flow-range analysis (\S\ref{sec:arch-facts}) statically proves $0 \le i < \mathsf{len}(xs)$ (or $0 \le a \le b \le \mathsf{len}(xs)$), discharging the handler obligation automatically.
   \item \textbf{Direct error-conversion seams:} Functions declaring \code{→ T ⇥ E} require callers outside \code{main} to handle \code{E} via \code{⊥ fallback}, a local \code{do \{ \dots \} catch err \{ \dots \}}, or propagation into an enclosing \code{⇥ E2} signature. Cross-module error translation uses pure standalone \code{@ conversion} functions enrolled once per concrete $(E_1, E_2)$ pair---never transitive implicit chains that obscure failure provenance.
 \end{itemize}
 
@@ -62,27 +72,27 @@ Nullability and recoverable failure are distinct types rather than ambient runti
 \fitwidth{%
 \begin{tikzpicture}[
   font=\scriptsize\sffamily,
-  pack/.style={draw=faberrule, fill=faberbg, rounded corners=2pt, minimum width=1.95cm, minimum height=0.54cm, align=center},
-  core/.style={draw=black!60, fill=hircolor, rounded corners=2pt, minimum width=3.3cm, minimum height=0.70cm, align=center, font=\scriptsize\sffamily\bfseries},
-  outbox/.style={draw=black!50, fill=mircolor, rounded corners=2pt, minimum width=2.45cm, minimum height=0.56cm, align=center},
+  pack/.style={draw=faberrule, fill=faberbg, rounded corners=2pt, minimum width=2.55cm, minimum height=0.52cm, align=center},
+  core/.style={draw=black!60, fill=hircolor, rounded corners=2pt, minimum width=3.4cm, minimum height=0.72cm, align=center, font=\scriptsize\sffamily\bfseries},
+  outbox/.style={draw=black!50, fill=mircolor, rounded corners=2pt, minimum width=2.55cm, minimum height=0.56cm, align=center},
   arr/.style={-{Stealth[length=4pt]}, semithick, draw=black!70}
 ]
-  \node[pack] (en) at (0, 1.05) {\texttt{en} pack (\texttt{fn}, \texttt{int})};
-  \node[pack] (la) at (0, 0.35) {\texttt{la} pack (\texttt{functio})};
-  \node[pack] (zh) at (0, -0.35) {\texttt{zh-Hans} / \texttt{zh-Hant}};
-  \node[pack] (ar) at (0, -1.05) {\texttt{ar}, \texttt{hi}, \texttt{th-TH}, \texttt{vi}};
+  \node[pack] (enla) at (0, 1.08) {\texttt{en}, \texttt{la} (\texttt{fn}/\texttt{functio})};
+  \node[pack] (eur) at (0, 0.36) {\texttt{de}, \texttt{es}, \texttt{fr}, \texttt{pt-BR}, \texttt{ru}};
+  \node[pack] (zh) at (0, -0.36) {\texttt{zh-Hans}, \texttt{zh-Hant}};
+  \node[pack] (as) at (0, -1.08) {\texttt{ar}, \texttt{hi}, \texttt{th-TH}, \texttt{vi}};
 
-  \node[core] (ast) at (3.35, 0.35) {Locale-Neutral AST \& HIR\\{\normalfont\tiny Latin-keyed semantic identities}};
-  \node[core, fill=aircolor] (diag) at (3.35, -0.75) {Structured Diagnostics\\{\normalfont\tiny \texttt{CODE:issue} + named args}};
+  \node[core] (ast) at (3.65, 0.36) {Locale-Neutral AST \& HIR\\{\normalfont\tiny Latin-keyed semantic identities}};
+  \node[core, fill=aircolor] (diag) at (3.65, -0.76) {Immutable Diagnostic Registry\\{\normalfont\tiny \texttt{[EWI]nnnn} IDs + named args}};
 
-  \node[outbox] (conv) at (6.75, 0.75) {\texttt{faber convert}\\{\tiny lossless re-emit}};
-  \node[outbox] (mir) at (6.75, 0.0) {MIR / AIR / KIR\\{\tiny identical codegen}};
-  \node[outbox, fill=kircolor] (dloc) at (6.75, -0.75) {\texttt{--diagnostics-locale}\\{\tiny independent prose}};
+  \node[outbox] (conv) at (7.15, 0.76) {\texttt{faber convert}\\{\tiny lossless re-emit}};
+  \node[outbox] (mir) at (7.15, 0.0) {MIR / AIR / KIR\\{\tiny identical codegen}};
+  \node[outbox, fill=kircolor] (dloc) at (7.15, -0.76) {\texttt{--diagnostics-locale}\\{\tiny independent prose}};
 
-  \draw[arr] (en.east) -- (ast.west);
-  \draw[arr] (la.east) -- (ast.west);
+  \draw[arr] (enla.east) -- (ast.west);
+  \draw[arr] (eur.east) -- (ast.west);
   \draw[arr] (zh.east) -- (ast.west);
-  \draw[arr] (ar.east) -- (ast.west);
+  \draw[arr] (as.east) -- (ast.west);
 
   \draw[arr] (ast.south) -- (diag.north);
   \draw[arr] (ast.east) -- (conv.west);
@@ -90,13 +100,13 @@ Nullability and recoverable failure are distinct types rather than ambient runti
   \draw[arr] (diag.east) -- (dloc.west);
 \end{tikzpicture}%
 }
-\caption{Sealed single-locale architecture. Each file selects exactly one \code{LocalePack} before lexing; cross-locale keywords, types, or library member names are rejected immediately (\code{PARSE040}), while all packs lower to identical semantic identities and target artifacts.}
+\caption{Sealed single-locale architecture across \LocalePackCount{} reader packs. Each file selects one \code{LocalePack} before lexing; cross-locale keywords, types, or library member names are rejected immediately, while all packs lower to identical semantic identities and target artifacts.}
 \label{fig:locales}
 \end{figure}
 
-\subsection{Sealed Multi-Locale Syntax \& Structured Diagnostics}
+\subsection{Sealed Multi-Locale Syntax \& Code-Keyed Diagnostics}
 
-A distinctive feature of Faber is first-class, compiler-enforced \emph{code localization} across \LocalePackCount{} embedded reader packs (\code{ar}, \code{en}, \code{hi}, \code{la}, \code{th-TH}, \code{vi}, \code{zh-Hans}, \code{zh-Hant}), illustrated in Figure~\ref{fig:locales}. Internally, every grammar keyword, primitive type, receiver intrinsic, and diagnostic template is keyed by a single canonical Latin registry identity (e.g., \code{functio}, \code{numerus}, \code{textus}, \code{itera}). Before lexing a file, the driver binds exactly one active \code{LocalePack} (resolved from CLI \code{--locale}, file TOML frontmatter, package \code{faber.toml}, or the product default \code{en}).
+A distinctive feature of Faber is first-class, compiler-enforced \emph{code localization} across \LocalePackCount{} embedded reader packs (\code{ar}, \code{de}, \code{en}, \code{es}, \code{fr}, \code{hi}, \code{la}, \code{pt-BR}, \code{ru}, \code{th-TH}, \code{vi}, \code{zh-Hans}, and \code{zh-Hant}), illustrated in Figure~\ref{fig:locales}. Internally, every grammar keyword, primitive type, receiver intrinsic, and diagnostic template is keyed by a single canonical Latin registry identity (e.g., \code{functio}, \code{numerus}, \code{textus}, \code{itera}). Before lexing a file, the driver binds exactly one active \code{LocalePack} (resolved from CLI \code{--locale}, file TOML frontmatter, package \code{faber.toml}, or the product default \code{en}).
 
 \begin{figure*}[t]
 \begin{minipage}[t]{0.48\textwidth}
@@ -111,4 +121,4 @@ A distinctive feature of Faber is first-class, compiler-enforced \emph{code loca
 \label{fig:locale-pair}
 \end{figure*}
 
-Crucially, \textbf{locale packs are mutually sealed}: using a Latin type name such as \code{textus} or keyword \code{functio} inside an \code{en} source file is a hard compile error (\code{PARSE040:wrong\_locale\_type}), eliminating the most common LLM failure mode in multi-surface languages---blending tokens seen across different training examples. Because glyphs (\code{←}, \code{→}, \code{⇥}, \code{⊓}, \code{÷}, \code{⊥}) are universal across all packs while words map bijectively through \code{radix-hir-faber}, \code{faber convert --to <locale>} translates complete source units losslessly across human languages (Figure~\ref{fig:locale-pair}). Likewise, every compiler diagnostic is identified structurally by $(\mathit{code}, \mathit{issue}, \mathit{args})$ rather than English prose---enforced workspace-wide by a hygiene gate forbidding prose-matching assertions---and rendered independently via \code{--diagnostics-locale}.
+Crucially, \textbf{locale packs are mutually sealed}: using a Latin type name such as \code{textus} or keyword \code{functio} inside an \code{en} source file is a hard compile error, eliminating the most common LLM failure mode in multi-surface languages---blending tokens seen across different training examples. Because glyphs (\code{←}, \code{→}, \code{⇥}, \code{⊓}, \code{÷}, \code{⊥}) are universal across all packs while words map bijectively through \code{radix-hir-faber}, \code{faber convert --to <locale>} translates complete source units losslessly across human languages (Figure~\ref{fig:locale-pair}). Likewise, every compiler diagnostic owns an immutable five-character \code{[EWI]nnnn} identifier (\code{E0001}--\code{E9999} errors, \code{W0001}--\code{W9999} warnings, \code{I0001}--\code{I9999} advisories; \DiagCodeCount{} cataloged entries in the English pack) with typed named arguments and a 1-for-1 transitional bridge to legacy phase/issue labels, rendered independently of source locale via \code{--diagnostics-locale}.
