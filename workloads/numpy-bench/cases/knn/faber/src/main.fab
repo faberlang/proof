@@ -19,9 +19,61 @@ import from "norma:process"
 
 const int NQ = 20000
 
+# Pick a hoisted query coordinate by candidate-loop index, so the candidate scan
+# never reloads p[[q, c]].
+kernel query_coord(i32 c, f32 x0, f32 x1, f32 x2, f32 x3, f32 x4, f32 x5, f32 x6, f32 x7, f32 x8, f32 x9, f32 x10, f32 x11, f32 x12, f32 x13, f32 x14, f32 x15) → f32 {
+    if c ≡ 0 then return x0
+
+    if c ≡ 1 then return x1
+
+    if c ≡ 2 then return x2
+
+    if c ≡ 3 then return x3
+
+    if c ≡ 4 then return x4
+
+    if c ≡ 5 then return x5
+
+    if c ≡ 6 then return x6
+
+    if c ≡ 7 then return x7
+
+    if c ≡ 8 then return x8
+
+    if c ≡ 9 then return x9
+
+    if c ≡ 10 then return x10
+
+    if c ≡ 11 then return x11
+
+    if c ≡ 12 then return x12
+
+    if c ≡ 13 then return x13
+
+    if c ≡ 14 then return x14
+
+    return x15
+}
+
 @ public
 kernel knn(tensor<f32, [20000, 16]> p, tensor<f32, [20000]> dom, mut tensor<f32, [20000]> o0, mut tensor<f32, [20000]> o1, mut tensor<f32, [20000]> o2, mut tensor<f32, [20000]> o3, mut tensor<f32, [20000]> o4, mut tensor<f32, [20000]> o5, mut tensor<f32, [20000]> o6, mut tensor<f32, [20000]> o7) → void {
     for from dom at [q] thread lane let z {
+        let f32 x0 ← p[[q, 0]]
+        let f32 x1 ← p[[q, 1]]
+        let f32 x2 ← p[[q, 2]]
+        let f32 x3 ← p[[q, 3]]
+        let f32 x4 ← p[[q, 4]]
+        let f32 x5 ← p[[q, 5]]
+        let f32 x6 ← p[[q, 6]]
+        let f32 x7 ← p[[q, 7]]
+        let f32 x8 ← p[[q, 8]]
+        let f32 x9 ← p[[q, 9]]
+        let f32 x10 ← p[[q, 10]]
+        let f32 x11 ← p[[q, 11]]
+        let f32 x12 ← p[[q, 12]]
+        let f32 x13 ← p[[q, 13]]
+        let f32 x14 ← p[[q, 14]]
+        let f32 x15 ← p[[q, 15]]
         mut f32 b0 ← 1.0e30
         mut f32 b1 ← 1.0e30
         mut f32 b2 ← 1.0e30
@@ -41,11 +93,9 @@ kernel knn(tensor<f32, [20000, 16]> p, tensor<f32, [20000]> dom, mut tensor<f32,
 
         for exclusive 20000 let j {
             if j ≇ q {
-                mut f32 s ← 0.0
-
-                for exclusive 16 let c {
-                    let f32 t ← p[[j, c]] - p[[q, c]]
-                    s ← s + t * t
+                let f32 s ← reduce via sum from 0 ‥ 16 let c {
+                    let f32 d ← p[[j, c]] - query_coord(c, x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15)
+                    return d * d
                 }
 
                 if s ≺ b7 {
