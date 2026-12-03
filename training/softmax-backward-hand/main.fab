@@ -29,9 +29,11 @@ args = ["2"]
 # (its row reduction refuses rank 3: "tensor sum_axis requires rank 1 or 2").
 #
 # Form: three launches. `dot_part` runs P = 8 lanes per row, each striding
-# the row for its share of sum(dy * y). `finish` sums the eight partials once
-# per row into a row-dot buffer; `dx_pass` is one lane per element and writes
-# y * (dy - dots[r]), so no lane repeats the eight-term reduction.
+# the row for its share of sum(dy * y) so neighbouring lanes read neighbouring
+# floats; P = 8 was the least of P = 4, 8, 16 and 32 measured on 2026-11-09.
+# `finish` sums the eight partials once per row into a row-dot buffer;
+# `dx_pass` is one lane per element and writes y * (dy - dots[r]), so no lane
+# repeats the eight-term reduction.
 #
 # The scores that y comes from are masked with a large negative fill, as
 # inference/decode-token does: score(h, t, c) = ((7h + 3t + 5c) % 13) / 4
