@@ -43,6 +43,14 @@ def load_bench_checker():
     return checker
 
 
+def load_chem_baseline():
+    path = SIM / 'reference/chem_baseline.py'
+    spec = importlib.util.spec_from_file_location('chem_baseline', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def run_package(package, case, shape, steps, dt):
     command = [str(FABER), 'run', '--device', 'cpu', str(package), '--',
                case, str(steps), dt, shape]
@@ -108,6 +116,30 @@ class OracleCheckTests(unittest.TestCase):
             write()
             with self.assertRaises(ValueError):
                 oracle_check.check(path, 'coupled', 'small', 1, 0.1)
+
+
+@unittest.skipUnless(importlib.util.find_spec('numpy'), 'numpy not available')
+class NumpyBaselineTests(unittest.TestCase):
+    """Cross-check the stdlib oracle against the independent NumPy f64 baseline."""
+
+    def test_oracle_agrees_with_numpy_f64_baseline_for_all_cases(self):
+        chem_baseline = load_chem_baseline()
+        for case in oracle_check.CASES:
+            for shape in ('small', 'medium'):
+                rows, cols = oracle_check.SHAPES[shape][:2]
+                for steps in (40, 999, 1000):
+                    with self.subTest(case=case, shape=shape, steps=steps):
+                        expected_u, expected_v = chem_baseline.simulate_numpy(
+                            case, rows, cols, steps, 0.1)
+                        u, v = oracle_check.oracle(case, shape, steps, 0.1)
+                        for field, actual, expected in (
+                                ('u', u, expected_u.ravel().tolist()),
+                                ('v', v, expected_v.ravel().tolist())):
+                            for i, (a, e) in enumerate(zip(actual, expected)):
+                                if abs(a - e) > 2e-5 + 2e-5 * abs(e):
+                                    self.fail(
+                                        f'{field} cell {i} of {case} {shape} '
+                                        f'{steps} steps: {a} != {e}')
 
 
 @unittest.skipUnless(FABER.is_file() and os.access(FABER, os.X_OK),
