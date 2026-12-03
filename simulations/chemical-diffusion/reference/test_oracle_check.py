@@ -1,5 +1,6 @@
 """Regression checks for the standalone CSV oracle."""
 import csv
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +9,20 @@ import oracle_check
 
 
 class OracleCheckTests(unittest.TestCase):
+    def test_coupled_matches_independent_coordinate_oracle(self):
+        root = Path(__file__).resolve().parents[3]
+        path = root / 'bench-gpu/numba-grayscott2d/checker.py'
+        spec = importlib.util.spec_from_file_location('bench_checker', path)
+        checker = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checker)
+        config = checker.read_input(path.parent / 'inputs/smoke.txt')
+        expected = checker.oracle(config)
+        u, v = oracle_check.oracle('coupled', 'small', 4, 0.1)
+        cols = config['cols']
+        for (row, col), (eu, ev) in expected.items():
+            self.assertAlmostEqual(u[row * cols + col], eu, places=14)
+            self.assertAlmostEqual(v[row * cols + col], ev, places=14)
+
     def test_complete_output_and_invalid_values(self):
         rows, cols, _, _ = oracle_check.SHAPES['small']
         u, v = oracle_check.oracle('coupled', 'small', 1, 0.1)
