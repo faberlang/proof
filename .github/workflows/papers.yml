@@ -1,0 +1,142 @@
+name: Papers (Build & Publish Pages)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "papers/**"
+      - "paper/**"
+      - ".github/workflows/papers.yml"
+  pull_request:
+    paths:
+      - "papers/**"
+      - "paper/**"
+      - ".github/workflows/papers.yml"
+  workflow_dispatch:
+    inputs:
+      verify_faber:
+        description: "Verify examples/*.fab with faber from faberlang/releases"
+        type: boolean
+        default: false
+      faber_tag:
+        description: "faberlang/releases tag (used when verify_faber is true)"
+        type: string
+        default: faber-edge
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: papers-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install poppler-utils (pdftotext)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils
+
+      - name: Cache Tectonic bundle and paper fonts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/Tectonic
+            papers/.cache/fonts
+            paper/.cache/fonts
+          key: papers-tex-fonts-v1-${{ runner.os }}
+          restore-keys: |
+            papers-tex-fonts-v1-
+
+      - name: Install Tectonic
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/tectonic"
+          mkdir -p "$d"
+          gh release download --repo tectonic-typesetting/tectonic --dir "$d" \
+            --pattern "tectonic-*-x86_64-unknown-linux-gnu.tar.gz"
+          tar xzf "$d"/tectonic-*.tar.gz -C "$d"
+          echo "$d" >> "$GITHUB_PATH"
+          "$d/tectonic" --version
+
+      - name: Download faber (optional live verification)
+        if: ${{ inputs.verify_faber == true }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FABER_TAG: ${{ inputs.faber_tag || 'faber-edge' }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/faber"
+          mkdir -p "$d"
+          gh release download "$FABER_TAG" --repo faberlang/releases --dir "$d" \
+            --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz" \
+            --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz.sha256"
+          (cd "$d" && sha256sum -c ./*.tar.gz.sha256)
+          tar xzf "$d"/*.tar.gz -C "$d"
+          echo "FABER_BIN=$d/bin/faber" >> "$GITHUB_ENV"
+          "$d/bin/faber" --version
+
+      - name: Build numbered paper series (papers/*)
+        run: |
+          set -euo pipefail
+          flags="--skip-faber"
+          if [ "${{ inputs.verify_faber == true }}" = "true" ]; then
+            flags=""
+          fi
+          for build_script in papers/*/scripta/build; do
+            echo "::group::Building $build_script"
+            "$build_script" $flags
+            echo "::endgroup::"
+          done
+
+      - name: Build monolithic technical whitepaper (paper/)
+        run: |
+          set -euo pipefail
+          flags="--skip-faber"
+          if [ "${{ inputs.verify_faber == true }}" = "true" ]; then
+            flags=""
+          fi
+          ./paper/scripta/build $flags
+
+      - name: Assemble Pages site
+        run: |
+          python3 papers/scripta/assemble-pages.py --out "$RUNNER_TEMP/pages-site"
+          ls -la "$RUNNER_TEMP/pages-site" "$RUNNER_TEMP/pages-site/papers" "$RUNNER_TEMP/pages-site/paper"
+
+      - name: Upload built PDFs artifact (PR preview)
+        uses: actions/upload-artifact@v4
+        with:
+          name: papers-pdfs
+          path: ${{ runner.temp }}/pages-site
+          retention-days: 14
+
+      - name: Configure Pages
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ runner.temp }}/pages-site
+
+  deploy:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
