@@ -47,3 +47,48 @@ kernel diffuse<size R, size C>(tensor<f32, [R, C]> center_u, tensor<f32, [R, C]>
         }
     }
 }
+
+@ public
+kernel react_diffuse<size R, size C>(tensor<f32, [R, C]> old_u, tensor<f32, [R, C]> old_v, mut tensor<f32, [R, C]> next_u, mut tensor<f32, [R, C]> next_v, f32 dt) → void {
+    let tensor<f32, [R, C]> up_u ← old_u.shift([1, 0]).edge<wrap>()
+    let tensor<f32, [R, C]> down_u ← old_u.shift([-1, 0]).edge<wrap>()
+    let tensor<f32, [R, C]> left_u ← old_u.shift([0, 1]).edge<wrap>()
+    let tensor<f32, [R, C]> right_u ← old_u.shift([0, -1]).edge<wrap>()
+    let tensor<f32, [R, C]> up_v ← old_v.shift([1, 0]).edge<wrap>()
+    let tensor<f32, [R, C]> down_v ← old_v.shift([-1, 0]).edge<wrap>()
+    let tensor<f32, [R, C]> left_v ← old_v.shift([0, 1]).edge<wrap>()
+    let tensor<f32, [R, C]> right_v ← old_v.shift([0, -1]).edge<wrap>()
+
+    for from old_u at [row, col] thread lane let u {
+        let f32 v ← old_v[[row, col]]
+        let f32 center_u0 ← u
+        let f32 center_v0 ← v
+        let f32 center_uvv ← center_u0 * center_v0 * center_v0
+        let f32 center_ru ← center_u0 + dt * (-center_uvv + 0.04 * (1.0 - center_u0))
+        let f32 center_rv ← center_v0 + dt * (center_uvv - 0.10 * center_v0)
+        let f32 up_u0 ← up_u[[row, col]]
+        let f32 up_v0 ← up_v[[row, col]]
+        let f32 up_uvv ← up_u0 * up_v0 * up_v0
+        let f32 up_ru ← up_u0 + dt * (-up_uvv + 0.04 * (1.0 - up_u0))
+        let f32 up_rv ← up_v0 + dt * (up_uvv - 0.10 * up_v0)
+        let f32 down_u0 ← down_u[[row, col]]
+        let f32 down_v0 ← down_v[[row, col]]
+        let f32 down_uvv ← down_u0 * down_v0 * down_v0
+        let f32 down_ru ← down_u0 + dt * (-down_uvv + 0.04 * (1.0 - down_u0))
+        let f32 down_rv ← down_v0 + dt * (down_uvv - 0.10 * down_v0)
+        let f32 left_u0 ← left_u[[row, col]]
+        let f32 left_v0 ← left_v[[row, col]]
+        let f32 left_uvv ← left_u0 * left_v0 * left_v0
+        let f32 left_ru ← left_u0 + dt * (-left_uvv + 0.04 * (1.0 - left_u0))
+        let f32 left_rv ← left_v0 + dt * (left_uvv - 0.10 * left_v0)
+        let f32 right_u0 ← right_u[[row, col]]
+        let f32 right_v0 ← right_v[[row, col]]
+        let f32 right_uvv ← right_u0 * right_v0 * right_v0
+        let f32 right_ru ← right_u0 + dt * (-right_uvv + 0.04 * (1.0 - right_u0))
+        let f32 right_rv ← right_v0 + dt * (right_uvv - 0.10 * right_v0)
+        let f32 lap_u ← up_ru + down_ru + left_ru + right_ru - 4.0 * center_ru
+        let f32 lap_v ← up_rv + down_rv + left_rv + right_rv - 4.0 * center_rv
+        next_u[[row, col]] ← center_ru + dt * 0.16 * lap_u
+        next_v[[row, col]] ← center_rv + dt * 0.08 * lap_v
+    }
+}
