@@ -10,6 +10,8 @@ This directory hosts the numbered technical paper series for the **Faber** progr
 
 ## Index
 
+PDFs are built automatically from LaTeX sources and published inline via [GitHub Pages](https://faberlang.github.io/proof/) (never committed to Git).
+
 | # | Title | Kind | Status | PDF |
 | :---: | --- | --- | --- | --- |
-| `00` | [Introducing Faber](00-introducing-faber/README.md) | Living overview | Rev 1 (`balbus`) | [00-introducing-faber.pdf](00-introducing-faber/00-introducing-faber.pdf) |
+| `00` | [Introducing Faber](00-introducing-faber/README.md) | Living overview | Rev 1 (`balbus`) | [00-introducing-faber.pdf](https://faberlang.github.io/proof/papers/00-introducing-faber.pdf) |

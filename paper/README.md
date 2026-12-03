@@ -9,7 +9,7 @@ paper/
 ├── main.tex              # Single-column ACM acmsmall preprint root (XeLaTeX / LuaLaTeX)
 ├── references.bib        # Peer-reviewed PL, compiler, AD, and GPU bibliography
 ├── CLAIMS.md             # Maps every prose and table claim to its repo source of truth
-├── faber-whitepaper.pdf  # Compiled whitepaper artifact
+├── faber-whitepaper.pdf  # Generated locally (gitignored; published via GitHub Pages)
 ├── sections/             # Hand-authored prose (updated on language rulings / architecture shifts)
 │   ├── 01-introduction.tex
 │   ├── 02-philosophy.tex
