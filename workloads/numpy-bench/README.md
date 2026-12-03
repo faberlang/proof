@@ -399,8 +399,8 @@ runner sanity: correct
     at 10^8. A kernel returning `f32` fails the same way (`kernel parameter and return types must match`),
     and `reduce via sum from x at [i] thread lane let v { return v }` in a lane helper fails with
     `MIR-to-Metal unsupported: lane kernel statement other than assign: RuntimeCall FilumReduce`. What works,
-    and is what the benchmark times: one lane per row writing a row partial sum, then `part.sum()` on the
-    host over 100000 partials. *Update: one spelling now has device evidence for reducing to a scalar on
+    and is what the historical `device-metal` variant times: one lane per row writing a row partial sum,
+    then `part.sum()` on the host over 100000 partials. *Update: one spelling now has device evidence for reducing to a scalar on
     Metal — the rank-2 grid form `out[[0]] ← reduce via sum from x at [r, c] thread lane let v ∴ v` into
     `tensor<f32,[1]>` (`workloads/numpy-bench/cases/sum-reduce/faber/src/main.fab:47-49`, `kernel allsum`) measured
     on Metal at 10^8: printed sum 49996730.0 (2.48 ms against the row-partials 3.01 ms), timed as the
