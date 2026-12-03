@@ -21,7 +21,7 @@ product, and this case is the fast version to compare against.
 | [gemv-token](gemv-token/main.fab) | every GEMV of a token: 32 layers on distinct weights plus the head, `⇇ ·` | one token, 1.45 GB read, 225 launches | memory bandwidth |
 | [gemv-token-split](gemv-token-split/main.fab) | the same in Gradus's split-K form | one token, 1.45 GB read, 450 launches | memory bandwidth |
 | [decode-layer](decode-layer/main.fab) | one complete decoder layer at a given context: RMSNorm, glyph q/k/v, RoPE, cache write, attention (masked scores, `.softmax()`, split-K context), glyph o + residual, RMSNorm, glyph gate/up, SwiGLU, glyph down + residual | one layer, 21 launches | memory bandwidth plus launch cost |
-| [decode-token](decode-token/main.fab) | one complete token: 32 layers on distinct weights, final norm, glyph head GEMV, on-device argmax | one token, 1.45 GB of weights, 676 launches | memory bandwidth plus launch cost |
+| [decode-token](decode-token/main.fab) | one complete token: 32 layers on distinct weights, final norm, glyph head GEMV, on-device argmax | one token, 1.45 GB of weights, 611 launches | memory bandwidth plus launch cost |
 | [qkv-glyph](qkv-glyph/main.fab) | one layer's q, k and v from one input as three `⇇ ·` statements in one kernel, the plain spelling | one step, 6.1 MB read | memory bandwidth (one shared-input GEMV launch on Metal) |
 | [qkv-split](qkv-split/main.fab) | the same step in Gradus's hand-fused split-K form (`qkv_part` without the norm) | one step, 2 launches | memory bandwidth |
 | [qkv-stacked](qkv-stacked/main.fab) | the same step as one `⇇ ·` GEMV over the three matrices stacked: the one-launch cost a fused qkv-glyph should reach | one step, 1 launch | memory bandwidth |
@@ -38,6 +38,15 @@ form alone. `attention-decode` copies Gradus's attention kernels as written;
 Shapes follow SmolLM2-360M (hidden width 960, 15 query heads and 5 KV heads of
 width 64, feed-forward width 2560, 32 layers, vocabulary 49,152), the model
 Inferentia runs, so a rung's cost maps straight onto a decoded token.
+
+### Optional comparison: grouped decode-token projections
+
+In the Metal audit at Faber 1.28.0, applying `qkv-glyph` grouping to QKV and
+gate/up in `decode-token` reduced launches from 19 to 16 per layer (96 fewer
+per token), with exact argmax and sampled-head parity. At context 64 the full
+token moved from 4.828 to 4.797 ms buffered and 5.266 to 5.224 ms streaming,
+less than 1% in each case. This is an optional comparison, not a primary
+optimization target; the checked-in `decode-token` remains ungrouped.
 
 ## Prefill (2026-11-10, M5 Max, Metal, AC, shared GPU: indicative)
 

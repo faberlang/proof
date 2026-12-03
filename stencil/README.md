@@ -25,9 +25,12 @@ an imported module and kernels in the entry file are not yet compiled alike
 | 8 | [solver-geo](solver-geo/src/main.fab) | the geo frame per cell: the lattice interpolated bilinearly and renormalized | one pass |
 | 9 | [solver-rhs](solver-rhs/src/main.fab) | the whole right-hand side as stage 1 computes it: open-edge ghosts, both axes, the geo frame, the flip force | one pass |
 | 10 | [solver-stage1](solver-stage1/src/main.fab) | the solver's stage 1 kernel, unchanged | one launch |
-| 11 | [solver-stage2](solver-stage2/src/main.fab) | the solver's stage 2 kernel with the fused wave-speed maximum, unchanged | one launch |
+| 11 | [solver-stage2](solver-stage2/src/main.fab) | the solver's stage 2 kernel unchanged; wave speed is computed once in setup, not in the repeated stage | one launch |
 | 12 | [solver-reduce](solver-reduce/src/main.fab) | the solver's wave-speed reduction alone (`reduce via max` into the clock) | one launch |
 | 13 | [solver-advance](solver-advance/src/main.fab) | the solver's one-lane clock kernel, launch after dependent launch | one launch |
+
+The A2 flood driver launches `stage2` and `wave_speed` separately each step;
+CFL reduction cost belongs to the reduction, not the stage-2 rung.
 
 Rungs 4-13 share one copy of the solver in [solver/](solver/): the A2 kernels
 copied unchanged with each rung's entry kernel appended (`kernels.fab`), the
