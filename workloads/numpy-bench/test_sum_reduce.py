@@ -1,3 +1,4 @@
+import os
 import unittest
 
 import numpy as np
@@ -34,6 +35,21 @@ class SumReduceTest(unittest.TestCase):
         self.assertLessEqual(ma, 4.0)   # one f32 ulp at ~5e7
         self.assertLess(mr, 1e-6)
         self.assertEqual(n, 1)
+
+    def test_case_source_matches_variant_modes(self):
+        """Each non-host mode bench.py dispatches for sum-reduce has a branch in the case source, and
+        the grid branch still calls the rank-2 kernel while the historical row-partial route stays."""
+        path = os.path.join(bench.HERE, "cases", "sum-reduce", "faber", "src", "main.fab")
+        with open(path, encoding="utf-8") as f:
+            src = f.read()
+        modes = {mode for _, _, _, mode in bench.FABER["sum-reduce"]}
+        self.assertEqual(modes, {None, "host", "kernel", "grid"})
+        for mode in modes - {None, "host"}:      # host is the else branch, not a mode constant
+            self.assertIn('mode ≡ "%s"' % mode, src)
+        self.assertIn("kernel allsum(tensor<f32, [100000, 1000]> x, mut tensor<f32, [1]> out)", src)
+        self.assertIn("out[[0]] ← reduce via sum from x at [r, c] thread lane let v ∴ v", src)
+        self.assertIn("rowsum(x, dom, mut part)", src)
+        self.assertIn("s ← part.sum()", src)
 
 
 if __name__ == "__main__":
