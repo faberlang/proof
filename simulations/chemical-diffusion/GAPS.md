@@ -64,7 +64,7 @@ timing had the host on the interpreter". The Metal route now runs the whole
 process compiled (`--device metal` exits 0: no interpreter
 landing), and the run artifact shows the transfers priced, not assumed:
 2000 launches, 2 command submits, 1 blocking wait (the final readback) for
-the 1000-step coupled run. The host loop still passes the state tensors per
-step, so one host->device upload per participating tensor per step remains
-part of the measurement (A3); no transfer-elimination claim is made.
+the pre-fusion 1000-step coupled run. These measurements predate the fused
+kernel, which launches once per step without an intermediate reaction pair.
+No post-fusion transfer-elimination claim is made.
 
