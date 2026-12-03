@@ -90,7 +90,7 @@ def main():
             (package/'src').mkdir(parents=True)
             (package/'src'/'main.fab').write_text((HERE/('locale-'+locale+'.fab')).read_text())
             (package/'faber.toml').write_text(
-                '[package]\nname = "db2-locale-'+locale+'"\nversion = "0.1.0"\nedition = "2026"\n\n'
+                '[package]\nname = "db2-locale-'+locale+'"\nversion = "0.1.0"\nedition = "balbus"\n\n'
                 '[paths]\nsource = "src"\nentry = "main.fab"\n'
             )
             localized = command('locale-'+locale, [str(compiler), 'run', str(package)], 20)
