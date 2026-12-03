@@ -15,13 +15,17 @@ class OracleCheckTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('bench_checker', path)
         checker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(checker)
-        config = checker.read_input(path.parent / 'inputs/smoke.txt')
-        expected = checker.oracle(config)
-        u, v = oracle_check.oracle('coupled', 'small', 4, 0.1)
-        cols = config['cols']
-        for (row, col), (eu, ev) in expected.items():
-            self.assertAlmostEqual(u[row * cols + col], eu, places=14)
-            self.assertAlmostEqual(v[row * cols + col], ev, places=14)
+        fixtures = (('smoke', 'small', 4), ('medium', 'medium', 40),
+                    ('large', 'medium', 1000))
+        for name, shape, steps in fixtures:
+            with self.subTest(fixture=name):
+                config = checker.read_input(path.parent / f'inputs/{name}.txt')
+                expected = checker.oracle(config)
+                u, v = oracle_check.oracle('coupled', shape, steps, 0.1)
+                cols = config['cols']
+                for (row, col), (eu, ev) in expected.items():
+                    self.assertAlmostEqual(u[row * cols + col], eu, places=14)
+                    self.assertAlmostEqual(v[row * cols + col], ev, places=14)
 
     def test_complete_output_and_invalid_values(self):
         rows, cols, _, _ = oracle_check.SHAPES['small']
