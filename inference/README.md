@@ -21,7 +21,7 @@ product, and this case is the fast version to compare against.
 | [gemv-token](gemv-token/main.fab) | every GEMV of a token: 32 layers on distinct weights plus the head, `⇇ ·` | one token, 1.45 GB read, 225 launches | memory bandwidth |
 | [gemv-token-split](gemv-token-split/main.fab) | the same in Gradus's split-K form | one token, 1.45 GB read, 450 launches | memory bandwidth |
 | [decode-layer](decode-layer/main.fab) | one complete decoder layer at a given context: RMSNorm, glyph q/k/v, RoPE, cache write, attention (masked scores, `.softmax()`, split-K context), glyph o + residual, RMSNorm, glyph gate/up, SwiGLU, glyph down + residual | one layer, 21 launches | memory bandwidth plus launch cost |
-| [decode-token](decode-token/main.fab) | one complete token: 32 layers on distinct weights, final norm, glyph head GEMV, on-device argmax | one token, 1.45 GB of weights, 676 launches | memory bandwidth plus launch cost |
+| [decode-token](decode-token/main.fab) | one complete token: 32 layers on distinct weights, final norm, glyph head GEMV, on-device argmax | one token, 1.45 GB of weights, 611 launches (19 a layer, `19 * 32 + 3`) | memory bandwidth plus launch cost |
 | [qkv-glyph](qkv-glyph/main.fab) | one layer's q, k and v from one input as three `⇇ ·` statements in one kernel, the plain spelling | one step, 6.1 MB read | memory bandwidth (one shared-input GEMV launch on Metal) |
 | [qkv-split](qkv-split/main.fab) | the same step in Gradus's hand-fused split-K form (`qkv_part` without the norm) | one step, 2 launches | memory bandwidth |
 | [qkv-stacked](qkv-stacked/main.fab) | the same step as one `⇇ ·` GEMV over the three matrices stacked: the one-launch cost a fused qkv-glyph should reach | one step, 1 launch | memory bandwidth |
@@ -191,6 +191,14 @@ An additional hardware regression compares two fused products of shapes
 The launch geometry rejects mismatched shapes; the existing dispatcher rejects
 written-buffer overlap before launch. A different shared-vector identity does
 not fuse, and the CUDA image still contains two product units.
+
+**Optional comparison rung (audit of `proof` `06ad493`, `faber 1.28.0`, Metal):
+grouping `decode-token`'s q/k/v and gate/up GEMVs this way** cuts a layer from
+19 to 16 launches (96 fewer launches per token), with exact argmax and
+sampled-head parity, but moved full-token time by less than 1% at context 64
+(`4.828 → 4.797 ms/token` buffered, `5.266 → 5.224 ms/token` streaming). The
+grouped form stays an optional comparison rung rather than a primary
+optimization target.
 
 ### Range loops whose bound is not a literal
 
