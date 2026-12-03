@@ -322,7 +322,7 @@ steps are in `vectors/mpeg1/README.md`.
 
 ## Faber port (step 2)
 
-`src/` is a package (`faber.toml`, `edition 2026`, locale `en`), 1040 lines:
+`src/` is a package (`faber.toml`, `edition balbus`, locale `en`), 1040 lines:
 
 | file | what |
 | --- | --- |
