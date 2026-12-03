@@ -4,7 +4,7 @@ locale = "en"
 +++ faber
 # numpy-bench case sum-reduce: the sum of 10^8 f32.
 #
-#   main <data-dir> <reps> <mode>      mode: host (host reductions) | kernel (a device `reduce via sum … thread lane`)
+#   main <data-dir> <reps> <mode>      mode: host (host reductions) | kernel (row partials) | grid (rank-2 device reduction)
 #
 # TIME is the f32 reduction (host: the tensor `sum()`; kernel: the device reduction).  In host mode
 # TIMEN is an f64-accumulator fold on the host (`reduce via sum` over elements converted to f64).
@@ -43,6 +43,11 @@ kernel rowsum(tensor<f32, [100000, 1000]> x, tensor<f32, [100000]> dom, mut tens
     }
 }
 
+@ public
+kernel allsum(tensor<f32, [100000, 1000]> x, mut tensor<f32, [1]> out) → void {
+    out[[0]] ← reduce via sum from x at [r, c] thread lane let v ∴ v
+}
+
 fn secs(int t0, int t1) → string {
     return "§"(((t1 - t0) ↦ float) / 1.0e9)
 }
@@ -61,6 +66,7 @@ main {
     mut f64 sn ← 0.0
     let tensor<f32, [100000]> dom ← tf32[100000] {}
     mut tensor<f32, [100000]> part ← tf32[100000] {}
+    mut tensor<f32, [1]> total ← tf32[1] {}
 
     for exclusive reps let r {
         let int t0 ← time.monotonic()
@@ -68,6 +74,10 @@ main {
         if mode ≡ "kernel" {
             rowsum(x, dom, mut part)
             s ← part.sum()
+        }
+        else if mode ≡ "grid" {
+            allsum(x, mut total)
+            s ← total[[0]]
         }
         else {
             s ← sum_host(x)
@@ -77,7 +87,7 @@ main {
         print "TIME," + "§"(r) + "," + secs(t0, t1)
     }
 
-    if mode ≢ "kernel" {
+    if mode ≢ "kernel" and mode ≢ "grid" {
         for exclusive reps let r {
             let int t0 ← time.monotonic()
             sn ← sum_host64(x)

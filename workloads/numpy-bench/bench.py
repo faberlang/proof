@@ -56,7 +56,8 @@ FABER = {
     # sequential state machine: no kernel form, so only the compiled host targets
     "hysteresis": [("rust", "faber", "rust", None), ("clif", "faber-clif", "clif", None)],
     "sum-reduce": [("rust", "faber", "rust", "host"), ("clif", "faber-clif", "clif", None),
-                   ("device-metal", "faber", "device:metal", "kernel")],
+                   ("device-metal", "faber", "device:metal", "kernel"),
+                   ("device-metal-grid", "faber", "device:metal", "grid")],
     # unit C.  rust-list is the clif package (list<f32>, in-program generation) built for the rust target
     "stencil-branch": [("rust", "faber", "rust", None), ("rust-list", "faber-clif", "rust", None),
                        ("clif", "faber-clif", "clif", None), ("device-metal", "faber", "device:metal", None)],
