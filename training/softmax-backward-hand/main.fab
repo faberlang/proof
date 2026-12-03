@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "attention"
-summary = "Causal attention softmax backward for one layer, 15 heads of 256 x 256 rows: dx = y * (dy - rowsum(dy * y)), written as two hand kernels."
+summary = "Causal attention softmax backward for one layer, 15 heads of 256 x 256 rows: dx = y * (dy - rowsum(dy * y)), written as three hand kernels."
 work = "N softmax backwards over 15 heads of [256, 256] probabilities"
 
 [case]
@@ -28,16 +28,10 @@ args = ["2"]
 # uses the same layout because the generated backward needs a rank 2 tensor
 # (its row reduction refuses rank 3: "tensor sum_axis requires rank 1 or 2").
 #
-# Form: two launches. `dot_part` runs P = 8 lanes per row, each striding the row
-# for its share of sum(dy * y) so neighbouring lanes read neighbouring floats;
-# `dx_pass` is one lane per element, summing the row's 8 partials (the same 8
-# values for every lane of a row, read from cache) and writing y * (dy - dot).
-# Measured 2026-11-09 on an Apple M5 Max, AC power, quiet GPU, as the ramp's unit
-# cost: P = 4 16.1 us, P = 8 15.4 us, P = 16 17.0 us, P = 32 23.0 us, and a single
-# launch with one lane per row and two serial passes 17.9 us (the lanes of that
-# form read rows 1 KB apart, but the data is cache-resident, so it loses only
-# 15%). P = 8 is the least of these. No unit feeds the next: every unit reads the
-# same y and dy and rewrites the same dx.
+# Form: three launches. `dot_part` runs P = 8 lanes per row, each striding
+# the row for its share of sum(dy * y). `finish` sums the eight partials once
+# per row; `dx_pass` uses that dot for each element. No unit feeds the next:
+# every unit reads the same y and dy and rewrites the same dx.
 #
 # The scores that y comes from are masked with a large negative fill, as
 # inference/decode-token does: score(h, t, c) = ((7h + 3t + 5c) % 13) / 4
@@ -111,15 +105,22 @@ kernel dot_part(tensor<f32, [3840, 8]> dom, tensor<f32, [3840, 256]> y, tensor<f
 }
 
 @ public
-kernel dx_pass(tensor<f32, [3840, 256]> y, tensor<f32, [3840, 256]> dy, tensor<f32, [3840, 8]> part, mut tensor<f32, [3840, 256]> dx) → void {
-    for from y at [r, c] thread lane let yv {
+kernel finish(tensor<f32, [3840, 8]> part, mut tensor<f32, [3840]> dots) → void {
+    for from dots at [r] thread lane let old {
         mut f32 dot ← 0.0
 
         for exclusive 8 let p {
             dot ← dot + part[[r, p]]
         }
 
-        dx[[r, c]] ← yv * (dy[[r, c]] - dot)
+        dots[[r]] ← dot
+    }
+}
+
+@ public
+kernel dx_pass(tensor<f32, [3840, 256]> y, tensor<f32, [3840, 256]> dy, tensor<f32, [3840]> dots, mut tensor<f32, [3840, 256]> dx) → void {
+    for from y at [r, c] thread lane let yv {
+        dx[[r, c]] ← yv * (dy[[r, c]] - dots[[r]])
     }
 }
 
@@ -155,6 +156,7 @@ main args args {
     mut tensor<f32, [3840, 256]> dx ← empty
     let tensor<f32, [3840, 8]> dom ← empty
     mut tensor<f32, [3840, 8]> part ← empty
+    mut tensor<f32, [3840]> dots ← empty
     fill_scores(mut x)
     fill_dy(mut dy)
     row_softmax(x, mut y)
@@ -162,7 +164,8 @@ main args args {
     do device {
         for exclusive n let step {
             dot_part(dom, y, dy, mut part)
-            dx_pass(y, dy, part, mut dx)
+            finish(part, mut dots)
+            dx_pass(y, dy, dots, mut dx)
         }
     }
     catch err {
