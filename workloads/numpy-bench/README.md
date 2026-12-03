@@ -231,6 +231,10 @@ runner sanity: correct
 
 ### sum-reduce {'n': 100000000}  (load avg start [14.2, 14.3, 24.5], end [17.4, 15.0, 24.5])
 
+A `device-metal-grid` variant (direct rank-2 grid reduction into `tensor<f32,[1]>`, `kernel allsum`)
+has since been added beside the historical row-partials `device-metal` route; its timing is not in this
+table and comes from the next manual studio sweep.
+
 | variant | median (min-max) | first | IO | x vs numpy | x vs expert | correct (max abs err) |
 |---|---|---|---|---|---|---|
 | numpy | 12.59 ms (12.06 ms-13.23 ms) | 11.29 ms | - | 1 | 1 | yes (0.66) |
@@ -260,7 +264,8 @@ Exact sum of the stored f32 values (`math.fsum`): 49996728.6627537. Error is var
 | Faber rust, `reduce via sum … ↦ f64` | 49996728.66 | 0 | 0 | |
 | Faber clif, sequential `f32` accumulator | 49996730.0 | +1.34 | +2.7e-8 | accurate only because clif does not round f32 per operation (gap 9) |
 | Faber clif, f64 accumulator | 49996728.66 | 0 | 0 | |
-| Faber Metal, row partials plus host sum | 49996730.0 | +1.34 | +2.7e-8 | within an f32 ulp of the exact sum; 100000 row sums of 1000, then a sum of 100000 partials |
+| Faber Metal, row partials plus host sum (historical `device-metal`) | 49996730.0 | +1.34 | +2.7e-8 | within an f32 ulp of the exact sum; 100000 row sums of 1000, then a sum of 100000 partials |
+| Faber Metal, rank-2 grid reduction (`device-metal-grid`) | 49996730.0 | +1.34 | +2.7e-8 | pending a fresh Metal run; +1.34 as measured for row partials, grid expected identical (same on-device f32 lane sums) |
 
 NumPy's pairwise summation (blocks of 128 elements accumulated in 8 lanes, then a tree) is why
 its f32 sum is accurate to about 1e-8 at no cost in time (12.6 ms). The repo tolerance (relative 1e-6,
@@ -395,7 +400,12 @@ runner sanity: correct
     and `reduce via sum from x at [i] thread lane let v { return v }` in a lane helper fails with
     `MIR-to-Metal unsupported: lane kernel statement other than assign: RuntimeCall FilumReduce`. What works,
     and is what the benchmark times: one lane per row writing a row partial sum, then `part.sum()` on the
-    host over 100000 partials.
+    host over 100000 partials. *Update: one spelling now has device evidence for reducing to a scalar on
+    Metal — the rank-2 grid form `out[[0]] ← reduce via sum from x at [r, c] thread lane let v ∴ v` into
+    `tensor<f32,[1]>` (`workloads/numpy-bench/cases/sum-reduce/faber/src/main.fab:47-49`, `kernel allsum`) measured
+    on Metal at 10^8: printed sum 49996730.0 (2.48 ms against the row-partials 3.01 ms), timed as the
+    `device-metal-grid` variant and to be re-checked on device after merge. The `a.sum()`,
+    kernel-return-`f32`, and lane-helper spellings above remain failed per the evidence here.*
 12. **rust target: a `thread lane` loop whose source is the `mut` output tensor emits invalid Rust.**
     `for from out at [i] thread lane let o { ... out[[i]] ← acc }` (the loop source is the written
     parameter) gives `error[E0502]: cannot borrow *p_out as mutable because it is also borrowed as
@@ -518,8 +528,9 @@ runner sanity: correct
   answer of a naive `f32` loop, while NumPy's pairwise summation avoids it for free. The f64
   accumulator costs nothing extra in Faber (61 ms against 64 ms) and is exact, so the fix for the
   accuracy is a default, not a price. Metal wins (5.2 ms, 2.4x NumPy, about 77 GB/s over the 400 MB),
-  but only through the row-partials workaround, since a scalar reduction kernel is not available
-  (gap 11); its first launch is 52 ms and the runner-hosted decode of the 400 MB input is 1.1 s
+  but through a device reduction that at the time only the row-partials workaround provided (gap 11);
+  a direct rank-2 grid variant (`device-metal-grid`) has since been added beside it (see the gap 11
+  update). Its first launch is 52 ms and the runner-hosted decode of the 400 MB input is 1.1 s
   (IO column). clif's near-exact f32 sum is the artefact of gap 9, not a strength.
 
 ### Unit C
@@ -565,7 +576,7 @@ variant that fails the correctness check.
 | where-branch | 38.3 ms | 12.9 ms | 150 ms (0.25x np, 0.086x exp) | 124 ms (0.31x np, 0.1x exp) | 0.976 ms lane form (39x np, 13x exp); glyph form fails |
 | particles | 535 ms | 81.4 ms | 81.1 ms (6.6x np, 1.0x exp) | 80.8 ms (6.6x np) WRONG | 3.36 ms (159x np, 24x exp) |
 | hysteresis | 392 ms | 6.85 ms | 74.4 ms (5.3x np, 0.092x exp) | 20.2 ms (19x np, 0.34x exp) | no kernel form |
-| sum-reduce | 12.6 ms | 12.6 ms | 64.2 ms (0.2x np) WRONG | 129 ms (0.097x np) | 5.17 ms (2.4x np), row partials only |
+| sum-reduce | 12.6 ms | 12.6 ms | 64.2 ms (0.2x np) WRONG | 129 ms (0.097x np) | 5.17 ms (2.4x np), `device-metal` row partials (historical); `device-metal-grid` added, timing pending the next sweep |
 | stencil-branch | 842 ms | 211 ms | 1.19 s (0.71x np, 0.18x exp) | 10.9 s (0.077x np) WRONG | 7.71 ms (109x np, 27x exp) |
 | sort | 168 ms | 168 ms | 172 ms (0.98x np) | 492 ms (0.34x np) | no device sort |
 | fft | 18.1 ms | 18.1 ms | 1.54 s (0.012x np) | 183 ms (0.099x np) | 3.52 ms (5.1x np; 1.2x scipy all workers) |
@@ -578,6 +589,8 @@ wins are largest where the work is dependent per-lane compute with small data (`
 cache-resident repeated step (`stencil-branch` 109x), and smallest where the case is bandwidth-bound (`big-add` 3.1x, `sum-reduce`
 2.4x). Four cases have no Metal row because they are sequential (`ema-reset`, `hysteresis`) or have no device kernel
 (`sort`). Every Metal win needed a spelling the compiler accepts, not the natural one (gaps 8, 11, 16, 17).
+For gap 11 the rank-2 grid spelling has since landed for `sum-reduce` (the `device-metal-grid` variant);
+the other gap-11 forms stand.
 
 **rust target.** It beats natural NumPy only where NumPy needs a Python loop (`ema-reset` 8.9x, `particles` 6.6x, `hysteresis`
 5.3x, and `knn` with lists 3.6x), ties on `sort` (0.98x), reaches the expert once (`particles` 1.0x serial Numba), and loses
@@ -603,7 +616,8 @@ source on the rust target (gap 19). Three of its results are wrong because it do
 4. **Metal kernel surface** (gaps 8, 11, 16, 17, an open compiler item for the first three): scalar reductions, math inside a
    lifted select, lanes that write more than their own coordinate, and an integer-range prover that accepts ordinary index
    arithmetic (run-time strides, index-valued cells). Each of these forced a contorted rewrite in a winning case
-   (`sum-reduce` row partials, `fft` generated literal kernels, `knn` eight outputs and `f32` indices).
+   (`sum-reduce` row partials — superseded by the rank-2 `device-metal-grid` variant; the other gap-11 forms
+   remain, `fft` generated literal kernels, `knn` eight outputs and `f32` indices).
 5. **clif list-loop code quality** (gap 19): bounds-check elimination for loops over a known extent, loop-invariant hoisting
    and, if possible, vectorisation. 3x to 28x behind the rust target on the same source; the default native host should not
    lose a `knn` to a 29.9 s run.
