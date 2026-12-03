@@ -54,18 +54,25 @@ fn initialize<size R, size C>(i32 case_id, i32 center_seed_cells, i32 corner_see
     }
 }
 
-fn advance_one<size R, size C>(i32 case_id, f32 dt, tensor<f32, [R, C]> old_u, tensor<f32, [R, C]> old_v, mut tensor<f32, [R, C]> next_u, mut tensor<f32, [R, C]> next_v, mut tensor<f32, [R, C]> reacted_u, mut tensor<f32, [R, C]> reacted_v) → void {
-    kernels.react(old_u, old_v, mut reacted_u, mut reacted_v, case_id, dt)
-    kernels.diffuse(reacted_u, reacted_v, mut next_u, mut next_v, case_id, dt)
+fn advance_one<size R, size C>(i32 case_id, f32 dt, tensor<f32, [R, C]> old_u, tensor<f32, [R, C]> old_v, mut tensor<f32, [R, C]> next_u, mut tensor<f32, [R, C]> next_v) → void {
+    if case_id ≡ 1 {
+        kernels.diffuse(old_u, old_v, mut next_u, mut next_v, case_id, dt)
+    }
+    elif case_id ≡ 3 {
+        kernels.react(old_u, old_v, mut next_u, mut next_v, case_id, dt)
+    }
+    else {
+        kernels.react_diffuse(old_u, old_v, mut next_u, mut next_v, dt)
+    }
 }
 
-fn advance<size R, size C>(int steps, i32 case_id, f32 dt, mut tensor<f32, [R, C]> current_u, mut tensor<f32, [R, C]> current_v, mut tensor<f32, [R, C]> next_u, mut tensor<f32, [R, C]> next_v, mut tensor<f32, [R, C]> reacted_u, mut tensor<f32, [R, C]> reacted_v) → void {
+fn advance<size R, size C>(int steps, i32 case_id, f32 dt, mut tensor<f32, [R, C]> current_u, mut tensor<f32, [R, C]> current_v, mut tensor<f32, [R, C]> next_u, mut tensor<f32, [R, C]> next_v) → void {
     for exclusive steps let step {
         if step % 2 ≡ 0 {
-            advance_one(case_id, dt, current_u, current_v, mut next_u, mut next_v, mut reacted_u, mut reacted_v)
+            advance_one(case_id, dt, current_u, current_v, mut next_u, mut next_v)
         }
         else {
-            advance_one(case_id, dt, next_u, next_v, mut current_u, mut current_v, mut reacted_u, mut reacted_v)
+            advance_one(case_id, dt, next_u, next_v, mut current_u, mut current_v)
         }
     }
 }
@@ -93,11 +100,9 @@ fn simulate_small(string selected_case, i32 case_id, int steps, float host_dt) �
     mut tensor<f32, [17, 19]> current_v ← tf32[17, 19] {}
     mut tensor<f32, [17, 19]> next_u ← tf32[17, 19] {}
     mut tensor<f32, [17, 19]> next_v ← tf32[17, 19] {}
-    mut tensor<f32, [17, 19]> reacted_u ← tf32[17, 19] {}
-    mut tensor<f32, [17, 19]> reacted_v ← tf32[17, 19] {}
     let f32 dt ← host_dt ↦ f32
     initialize(case_id, 2, 1, mut current_u, mut current_v)
-    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v, mut reacted_u, mut reacted_v)
+    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v)
 
     if steps % 2 ≡ 0 {
         verify_state(current_u, current_v)
@@ -114,11 +119,9 @@ fn simulate_medium(string selected_case, i32 case_id, int steps, float host_dt) 
     mut tensor<f32, [33, 35]> current_v ← tf32[33, 35] {}
     mut tensor<f32, [33, 35]> next_u ← tf32[33, 35] {}
     mut tensor<f32, [33, 35]> next_v ← tf32[33, 35] {}
-    mut tensor<f32, [33, 35]> reacted_u ← tf32[33, 35] {}
-    mut tensor<f32, [33, 35]> reacted_v ← tf32[33, 35] {}
     let f32 dt ← host_dt ↦ f32
     initialize(case_id, 2, 1, mut current_u, mut current_v)
-    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v, mut reacted_u, mut reacted_v)
+    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v)
 
     if steps % 2 ≡ 0 {
         verify_state(current_u, current_v)
@@ -139,11 +142,9 @@ fn simulate_refine1(string selected_case, i32 case_id, int steps, float host_dt)
     mut tensor<f32, [66, 70]> current_v ← tf32[66, 70] {}
     mut tensor<f32, [66, 70]> next_u ← tf32[66, 70] {}
     mut tensor<f32, [66, 70]> next_v ← tf32[66, 70] {}
-    mut tensor<f32, [66, 70]> reacted_u ← tf32[66, 70] {}
-    mut tensor<f32, [66, 70]> reacted_v ← tf32[66, 70] {}
     let f32 dt ← host_dt ↦ f32
     initialize(case_id, 4, 2, mut current_u, mut current_v)
-    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v, mut reacted_u, mut reacted_v)
+    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v)
 
     if steps % 2 ≡ 0 {
         verify_state(current_u, current_v)
@@ -160,11 +161,9 @@ fn simulate_refine2(string selected_case, i32 case_id, int steps, float host_dt)
     mut tensor<f32, [132, 140]> current_v ← tf32[132, 140] {}
     mut tensor<f32, [132, 140]> next_u ← tf32[132, 140] {}
     mut tensor<f32, [132, 140]> next_v ← tf32[132, 140] {}
-    mut tensor<f32, [132, 140]> reacted_u ← tf32[132, 140] {}
-    mut tensor<f32, [132, 140]> reacted_v ← tf32[132, 140] {}
     let f32 dt ← host_dt ↦ f32
     initialize(case_id, 8, 4, mut current_u, mut current_v)
-    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v, mut reacted_u, mut reacted_v)
+    advance(steps, case_id, dt, mut current_u, mut current_v, mut next_u, mut next_v)
 
     if steps % 2 ≡ 0 {
         verify_state(current_u, current_v)

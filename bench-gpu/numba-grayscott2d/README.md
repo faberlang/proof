@@ -8,8 +8,9 @@ The promoted simulation report records serial Numba at 1.67 ms versus NumPy at
 32.7 ms for the 33×35, 1,000-step case; this scenario carries Numba forward as
 the primary baseline. It does not compare NumPy or change `numba-diffusion1d`.
 
-The Faber program reuses the frozen chemical-diffusion lane's real two-stage
-kernel implementation and CLI. Its existing lane agreement study covers the
+The Faber program mirrors the chemical-diffusion lane's fused coupled kernel,
+single-physics dispatch, and CLI. The existing REPORT and performance receipts
+record the pre-fusion implementation and require regeneration for new timings. Its existing lane agreement study covers the
 33×35 `coupled 1000 0.1 medium` model against the Numba binary64 baseline at
 the published tolerance. Source provenance and the full equations are in
 [`simulations/chemical-diffusion/SCIENTIFIC_MODEL.md`](../../simulations/chemical-diffusion/SCIENTIFIC_MODEL.md)
