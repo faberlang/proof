@@ -15,10 +15,18 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
 FLOOR_PCT = 5.0
+_WORK_PREFIX_RE = re.compile(r"/[^\s]*/proof/")
+
+
+def _sanitize_reason(text: str) -> str:
+    s = str(text or "").replace("\n", " ").replace("|", "\\|")
+    s = _WORK_PREFIX_RE.sub("", s)
+    return s[:140]
 
 
 def load_rows(path: Path) -> dict[str, dict] | None:
@@ -131,8 +139,11 @@ def build_report(
         all_rows_md.append(f"| `{k}` | **{status}**{flag} | {mc_s} | {mb_s} | {delta_s} | {sc_s} |")
 
     host_busy = (not current) and (cmd_rc != 0) and _is_load_busy(stderr_text)
+    timed_out = cmd_rc == 124
     if host_busy:
         verdict = "HOST BUSY (SKIPPED)"
+    elif timed_out:
+        verdict = "TIMEOUT (>14m)"
     elif cmd_rc == 0 and not failed_rows and not stopped and not slower and current:
         verdict = "PASS"
     else:
@@ -153,6 +164,11 @@ def build_report(
 
     if host_busy:
         lines.append("> **Host busy:** `faber perf bench --max-load 4` skipped due to host load; not filing a regression issue.")
+        lines.append("")
+        if stderr_text:
+            lines.extend(["```", stderr_text[-1200:], "```", ""])
+    elif timed_out:
+        lines.append("> **Timeout:** `faber perf bench` exceeded the 14m cap (15m job hard stop) and was terminated.")
         lines.append("")
         if stderr_text:
             lines.extend(["```", stderr_text[-1200:], "```", ""])
@@ -200,7 +216,7 @@ def build_report(
             "|---|---|---|",
         ])
         for k, r in failed_rows[:40]:
-            reason = str(r.get("reason") or r.get("error") or "").replace("\n", " ").replace("|", "\\|")[:140]
+            reason = _sanitize_reason(r.get("reason") or r.get("error") or "")
             lines.append(f"| `{k}` | **{r.get('status')}** | {reason} |")
         if len(failed_rows) > 40:
             lines.append(f"| *(+{len(failed_rows) - 40} more)* | | |")
@@ -228,6 +244,7 @@ def build_report(
         "stopped_passing": len(stopped),
         "cmd_rc": cmd_rc,
         "host_busy": host_busy,
+        "timed_out": timed_out,
         "has_regression": bool(not host_busy and (cmd_rc != 0 or not current or failed_rows or stopped or slower)),
         "verdict": verdict,
     }
