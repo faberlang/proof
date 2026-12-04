@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "training"
-summary = "3-pass shared-weight looped Inkling-2-Mini core with depthwise AttnRes and cross-pass tanh forget/gain controller, differentiated via `@ radix { lane = \"air\" }` + `@ radix backward` companions and accumulating every shared weight's gradient across all 3 passes, verified against host f64 BPTT and central finite differences."
+summary = "3-pass shared-weight looped Inkling-2-Mini core with depthwise AttnRes and cross-pass tanh forget/gain controller, differentiated via `@ faber { lane = \"air\" }` + `@ faber backward` companions and accumulating every shared weight's gradient across all 3 passes, verified against host f64 BPTT and central finite differences."
 work = "N 3-pass looped-block forward + AD backward units over [16, 32] tokens with shared [32, 64]/[64, 32] MLP, [32, 32] controllers, [32] RMSNorm, and [32, 3] AttnRes queries (1.85 MFLOP per unit)"
 
 [case]
@@ -10,7 +10,7 @@ args = ["1"]
 +++ faber
 # Training rung: 3-pass shared-weight looped middle core + depthwise AttnRes backward, from AD.
 #
-#   faber run --device metal training/looped-layer-backward-ad/main.fab -- <n>
+#   faber run --device metal training/looped-layer-backward-ad -- <n>
 #
 # Forcing model: Inkling-2-Mini looped middle core (`PhysicalLayer != Visit`) + AttnRes.
 # Three sequential visits (pass 0, pass 1, pass 2) share ONE physical layer weight set:
@@ -40,8 +40,8 @@ args = ["1"]
 #        out = state + h ⋅ w2
 #
 # Backward (BPTT-in-depth, pass 2 -> pass 1 -> pass 0):
-#   Every differentiable stage calls a compiler-generated `@ radix { lane = "air" }` +
-#   `@ radix backward "..."` companion (zero hand-derived VJP formulas). Per-pass saved
+#   Every differentiable stage calls a compiler-generated `@ faber { lane = "air" }` +
+#   `@ faber backward "..."` companion (zero hand-derived VJP formulas). Per-pass saved
 #   activations are held in three distinct `PassCache` bundles (`PhysicalLayer != Visit`)
 #   and every shared physical weight's gradient is accumulated across all 3 passes:
 #   dW = dW_pass2 + dW_pass1 + dW_pass0.
@@ -76,7 +76,7 @@ args = ["1"]
 #      `E_DEVICE_UNSUPPORTED: kernel ... cannot launch through KIR: a rank-one outer update`.
 #      Here depthwise AttnRes uses `[32, 3]` slot query vectors (`K = 3`).
 #   6. Forward-to-backward saved intermediates ABI (`radix#2641`):
-#      Each generated `@ radix backward` companion takes a unit residual `nil()` and cannot
+#      Each generated `@ faber backward` companion takes a unit residual `nil()` and cannot
 #      reuse forward intermediates directly, so the 3-pass loop maintains explicit `PassCache`
 #      bundles and passes each visit's saved inputs into the stage companions.
 #
@@ -136,50 +136,50 @@ class PassCache {
 
 # --- Differentiable AIR primitives and their compiler-generated backward companions ---
 
-@ radix { lane = "air" }
-@ radix backward "rmsnorm_backward"
+@ faber { lane = "air" }
+@ faber backward "rmsnorm_backward"
 @ public
 kernel rmsnorm_fwd(tensor<f32, [16, 32]> x, tensor<f32, [32]> gamma) → tensor<f32, [16, 32]> {
     return x.rms_norm(axis 1, 1e-5, gamma)
 }
 
-@ radix { lane = "air" }
-@ radix backward "score3_backward"
+@ faber { lane = "air" }
+@ faber backward "score3_backward"
 @ public
 kernel score3_fwd(tensor<f32, [16, 32]> rn, tensor<f32, [32, 3]> q) → tensor<f32, [16, 3]> {
     return rn ⋅ q
 }
 
-@ radix { lane = "air" }
-@ radix backward "softmax3_backward"
+@ faber { lane = "air" }
+@ faber backward "softmax3_backward"
 @ public
 kernel softmax3_fwd(tensor<f32, [16, 3]> logits) → tensor<f32, [16, 3]> {
     return logits.softmax()
 }
 
-@ radix { lane = "air" }
-@ radix backward "bcast3_backward"
+@ faber { lane = "air" }
+@ faber backward "bcast3_backward"
 @ public
 kernel bcast3_fwd(tensor<f32, [16, 3]> alpha, tensor<f32, [3, 32]> p) → tensor<f32, [16, 32]> {
     return alpha ⋅ p
 }
 
-@ radix { lane = "air" }
-@ radix backward "attnres_mix_backward"
+@ faber { lane = "air" }
+@ faber backward "attnres_mix_backward"
 @ public
 kernel attnres_mix_fwd(tensor<f32, [16, 32]> a0, tensor<f32, [16, 32]> a1, tensor<f32, [16, 32]> a2, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> b1, tensor<f32, [16, 32]> b2) → tensor<f32, [16, 32]> {
     return a0 ⊙ b0 + a1 ⊙ b1 + a2 ⊙ b2
 }
 
-@ radix { lane = "air" }
-@ radix backward "proj32_backward"
+@ faber { lane = "air" }
+@ faber backward "proj32_backward"
 @ public
 kernel proj32_fwd(tensor<f32, [16, 32]> x, tensor<f32, [32, 32]> w) → tensor<f32, [16, 32]> {
     return x ⋅ w
 }
 
-@ radix { lane = "air" }
-@ radix backward "ctrl_blend_backward"
+@ faber { lane = "air" }
+@ faber backward "ctrl_blend_backward"
 @ public
 kernel ctrl_blend_fwd(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> fz, tensor<f32, [16, 32]> gz, tensor<f32, [16, 32]> zeros) → tensor<f32, [16, 32]> {
     let _ fep ← fz.exp()
@@ -191,15 +191,15 @@ kernel ctrl_blend_fwd(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tens
     return cur - fg ⊙ cur + gg ⊙ msg
 }
 
-@ radix { lane = "air" }
-@ radix backward "mlp_fc1_silu_backward"
+@ faber { lane = "air" }
+@ faber backward "mlp_fc1_silu_backward"
 @ public
 kernel mlp_fc1_silu_fwd(tensor<f32, [16, 32]> nh, tensor<f32, [32, 64]> w1) → tensor<f32, [16, 64]> {
     return (nh ⋅ w1).silu()
 }
 
-@ radix { lane = "air" }
-@ radix backward "mlp_fc2_backward"
+@ faber { lane = "air" }
+@ faber backward "mlp_fc2_backward"
 @ public
 kernel mlp_fc2_fwd(tensor<f32, [16, 64]> h, tensor<f32, [64, 32]> w2) → tensor<f32, [16, 32]> {
     return h ⋅ w2
@@ -349,7 +349,7 @@ fn forward_pass_ad(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, ten
 }
 
 fn backward_pass_ad(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, tensor<f32, [16, 32]> bk1, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> d_out, SharedWeights w, DepthBasis db, PassCache c, mut SharedGrads g, mut tensor<f32, [16, 32]> d_prelude_acc, mut tensor<f32, [16, 32]> d_bk0_acc, mut tensor<f32, [16, 32]> d_bk1_acc, mut tensor<f32, [16, 32]> d_msg_acc) → void {
-    # 3. Residual + MLP backward (all via generated @ radix backward companions)
+    # 3. Residual + MLP backward (all via generated @ faber backward companions)
     let [dh, dw2] ← mlp_fc2_backward(c.h, w.w2, nil(), d_out)
     add_into_2d(mut g.d_w2, dw2)
     let [dnh, dw1] ← mlp_fc1_silu_backward(c.nh, w.w1, nil(), dh)
@@ -999,10 +999,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.0001, 0.001) ≡ 1
+    assert outside(NaN, 0.0, 0.0001, 0.001) ≡ 1
     assert outside(∞, 1.0, 0.0001, 0.001) ≡ 1
     assert outside(-∞, 1.0, 0.0001, 0.001) ≡ 1
-    assert outside(1.0, nan, 0.0001, 0.001) ≡ 1
+    assert outside(1.0, NaN, 0.0001, 0.001) ≡ 1
     assert outside(1.0, 1.0, 0.0001, 0.001) ≡ 0
     assert outside(1.0, 0.0, 0.0001, 0.001) ≡ 1
 }

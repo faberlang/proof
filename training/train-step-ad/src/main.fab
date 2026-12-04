@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "training"
-summary = "End-to-end L = 2 decoder language-model training step (one-hot embedding, 2 SmolLM2-ratio decoder layers, final RMSNorm, tied lm_head, masked next-token cross-entropy, composed `@ radix backward` AD companions with tied-weight gradient accumulation, global L2 gradient clipping, out-of-place AdamW), verified by host f64 loss, full directional FD check, dedicated tied-embedding FD check, global norm check, and AdamW oracle."
+summary = "End-to-end L = 2 decoder language-model training step (one-hot embedding, 2 SmolLM2-ratio decoder layers, final RMSNorm, tied lm_head, masked next-token cross-entropy, composed `@ faber backward` AD companions with tied-weight gradient accumulation, global L2 gradient clipping, out-of-place AdamW), verified by host f64 loss, full directional FD check, dedicated tied-embedding FD check, global norm check, and AdamW oracle."
 work = "N complete 2-layer LM AD training steps at T = 16 (14 active), V = 128, D = 48, 3 Q / 1 KV heads of 16, F = 128 (5.49 MFLOP each)"
 
 [case]
@@ -10,7 +10,7 @@ args = ["1"]
 +++ faber
 # Training rung: end-to-end L-layer LM training step, from AD.
 #
-#   faber run --device metal training/train-step-ad/main.fab -- <n>
+#   faber run --device metal training/train-step-ad -- <n>
 #
 # Twin of train-step-hand: identical L = 2 SmolLM2-ratio geometry (T = 16 with
 # 14 active targets, V = 128, D = 48, 3 Q / 1 KV heads of 16, F = 128), identical
@@ -19,7 +19,7 @@ args = ["1"]
 # and identical stdout.
 #
 # Form: every differentiable LM stage is written as a forward kernel under
-# `@ radix { lane = "air" }` with `@ radix backward`, and the step chains the
+# `@ faber { lane = "air" }` with `@ faber backward`, and the step chains the
 # compiler-generated companions:
 #   - `embed`        -> `embed_backward`        (`onehot ⋅ table`)
 #   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
@@ -41,7 +41,7 @@ args = ["1"]
 #   2. `table.gather(ids)` backward generates `TensorScatterAdd`, which has no
 #      CPU/Metal KIR lowering yet, so embedding AD uses `onehot ⋅ table`
 #      (matching embedding-backward-ad).
-#   3. Monolithic multi-stage `@ radix backward` kernels hit the same compiler
+#   3. Monolithic multi-stage `@ faber backward` kernels hit the same compiler
 #      gaps documented in train-layer-ad (radix-types TypeId ICE on large
 #      signatures; KIR `an axis reduction whose result is not of the reduced
 #      shape` when composing `rms_norm` with `silu`/`⋅`; KIR `a kernel body that
@@ -61,43 +61,43 @@ const size KV = 16
 
 const size F = 128
 
-@ radix { lane = "air" }
-@ radix backward "embed_backward"
+@ faber { lane = "air" }
+@ faber backward "embed_backward"
 @ public
 kernel embed(tensor<f32, [16, 128]> onehot, tensor<f32, [128, 48]> table) → tensor<f32, [16, 48]> {
     return onehot ⋅ table
 }
 
-@ radix { lane = "air" }
-@ radix backward "rmsnorm_backward"
+@ faber { lane = "air" }
+@ faber backward "rmsnorm_backward"
 @ public
 kernel rmsnorm(tensor<f32, [16, 48]> x, tensor<f32, [48]> gamma) → tensor<f32, [16, 48]> {
     return x.rms_norm(axis 1, 1e-5, gamma)
 }
 
-@ radix { lane = "air" }
-@ radix backward "projection_backward"
+@ faber { lane = "air" }
+@ faber backward "projection_backward"
 @ public
 kernel projection<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [K, N]> w) → tensor<f32, [M, N]> {
     return x ⋅ w
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_q_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_q_backward"
 @ public
 kernel rope_q(tensor<f32, [16, 48]> x, tensor<f32, [48, 48]> p, tensor<f32, [16, 48]> c, tensor<f32, [16, 48]> s) → tensor<f32, [16, 48]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_k_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_k_backward"
 @ public
 kernel rope_k(tensor<f32, [16, 16]> x, tensor<f32, [16, 16]> p, tensor<f32, [16, 16]> c, tensor<f32, [16, 16]> s) → tensor<f32, [16, 16]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "attend_group_backward"
+@ faber { lane = "air" }
+@ faber backward "attend_group_backward"
 @ public
 kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f32, [16, 16]> v, tensor<f32, [48, 16]> m) → tensor<f32, [48, 16]> {
     let _ s ← q ⋅ kt
@@ -106,8 +106,8 @@ kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f3
     return p ⋅ v
 }
 
-@ radix { lane = "air" }
-@ radix backward "swiglu_backward"
+@ faber { lane = "air" }
+@ faber backward "swiglu_backward"
 @ public
 kernel swiglu(tensor<f32, [16, 128]> g, tensor<f32, [16, 128]> u) → tensor<f32, [16, 128]> {
     return g.silu() ⊙ u
@@ -1329,10 +1329,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.0001, 0.0001) ≡ 1
+    assert outside(NaN, 0.0, 0.0001, 0.0001) ≡ 1
     assert outside(∞, 1.0, 0.0001, 0.0001) ≡ 1
     assert outside(-∞, 1.0, 0.0001, 0.0001) ≡ 1
-    assert outside(1.0, nan, 0.0001, 0.0001) ≡ 1
+    assert outside(1.0, NaN, 0.0001, 0.0001) ≡ 1
     assert outside(1.0, 1.0, 0.0001, 0.0001) ≡ 0
     assert outside(1.0, 0.0, 0.0001, 0.0001) ≡ 1
 }

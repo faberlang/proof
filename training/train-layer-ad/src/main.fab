@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "training"
-summary = "One complete SmolLM2-ratio decoder layer training step (RMSNorm, QKV, RoPE, causal GQA, O + residual, RMSNorm, SwiGLU, Down + residual, MSE loss, composed `@ radix backward` AD companions, out-of-place AdamW), verified by host f64 loss, central finite-difference directional gradient check, and AdamW oracle."
+summary = "One complete SmolLM2-ratio decoder layer training step (RMSNorm, QKV, RoPE, causal GQA, O + residual, RMSNorm, SwiGLU, Down + residual, MSE loss, composed `@ faber backward` AD companions, out-of-place AdamW), verified by host f64 loss, central finite-difference directional gradient check, and AdamW oracle."
 work = "N complete decoder layer forward + AD backward + AdamW steps at T = 16, D = 96, 6 Q / 2 KV heads of 16, F = 256 (9.62 MFLOP each)"
 
 [case]
@@ -10,7 +10,7 @@ args = ["1"]
 +++ faber
 # Training rung: one complete decoder layer step (forward + backward + AdamW), from AD.
 #
-#   faber run --device metal training/train-layer-ad/main.fab -- <n>
+#   faber run --device metal training/train-layer-ad -- <n>
 #
 # Twin of train-layer-hand: identical geometry (T = 16, D = 96, H_q = 6,
 # H_kv = 2, head_dim = 16, F = 256), identical closed-form inputs and weights,
@@ -18,7 +18,7 @@ args = ["1"]
 # finite-difference gradient oracle, and identical stdout.
 #
 # Form: every differentiable sub-block of the decoder layer is written as a
-# forward kernel under `@ radix { lane = "air" }` with `@ radix backward`, and
+# forward kernel under `@ faber { lane = "air" }` with `@ faber backward`, and
 # the layer backward chains the compiler-generated companions:
 #   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
 #   - `projection`   -> `projection_backward`   (`x ⋅ w`, generic over M, K, N)
@@ -31,10 +31,10 @@ args = ["1"]
 # MSE loss + upstream gradient, and out-of-place AdamW.
 #
 # Compiler gaps documented (why modular AD companions instead of one monolithic
-# whole-layer `@ radix backward` kernel):
-#   1. Monolithic 16-parameter decoder-layer `@ radix backward` kernel panics in
+# whole-layer `@ faber backward` kernel):
+#   1. Monolithic 16-parameter decoder-layer `@ faber backward` kernel panics in
 #      `crates/radix-types/src/types.rs:574` (`index out of bounds` on TypeId).
-#   2. Composing `rms_norm` + `silu` + `⋅` + residual inside one `@ radix backward`
+#   2. Composing `rms_norm` + `silu` + `⋅` + residual inside one `@ faber backward`
 #      kernel fails KIR lowering on both CPU and Metal with:
 #      `E_DEVICE_UNSUPPORTED: lane kernel form not lowered to KIR: an axis
 #      reduction whose result is not of the reduced shape`.
@@ -60,36 +60,36 @@ const size KV = 32
 
 const size F = 256
 
-@ radix { lane = "air" }
-@ radix backward "rmsnorm_backward"
+@ faber { lane = "air" }
+@ faber backward "rmsnorm_backward"
 @ public
 kernel rmsnorm(tensor<f32, [16, 96]> x, tensor<f32, [96]> gamma) → tensor<f32, [16, 96]> {
     return x.rms_norm(axis 1, 1e-5, gamma)
 }
 
-@ radix { lane = "air" }
-@ radix backward "projection_backward"
+@ faber { lane = "air" }
+@ faber backward "projection_backward"
 @ public
 kernel projection<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [K, N]> w) → tensor<f32, [M, N]> {
     return x ⋅ w
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_q_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_q_backward"
 @ public
 kernel rope_q(tensor<f32, [16, 96]> x, tensor<f32, [96, 96]> p, tensor<f32, [16, 96]> c, tensor<f32, [16, 96]> s) → tensor<f32, [16, 96]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_k_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_k_backward"
 @ public
 kernel rope_k(tensor<f32, [16, 32]> x, tensor<f32, [32, 32]> p, tensor<f32, [16, 32]> c, tensor<f32, [16, 32]> s) → tensor<f32, [16, 32]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "attend_group_backward"
+@ faber { lane = "air" }
+@ faber backward "attend_group_backward"
 @ public
 kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f32, [16, 16]> v, tensor<f32, [48, 16]> m) → tensor<f32, [48, 16]> {
     let _ s ← q ⋅ kt
@@ -98,8 +98,8 @@ kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f3
     return p ⋅ v
 }
 
-@ radix { lane = "air" }
-@ radix backward "swiglu_backward"
+@ faber { lane = "air" }
+@ faber backward "swiglu_backward"
 @ public
 kernel swiglu(tensor<f32, [16, 256]> g, tensor<f32, [16, 256]> u) → tensor<f32, [16, 256]> {
     return g.silu() ⊙ u
@@ -940,10 +940,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.0001, 0.0001) ≡ 1
+    assert outside(NaN, 0.0, 0.0001, 0.0001) ≡ 1
     assert outside(∞, 1.0, 0.0001, 0.0001) ≡ 1
     assert outside(-∞, 1.0, 0.0001, 0.0001) ≡ 1
-    assert outside(1.0, nan, 0.0001, 0.0001) ≡ 1
+    assert outside(1.0, NaN, 0.0001, 0.0001) ≡ 1
     assert outside(1.0, 1.0, 0.0001, 0.0001) ≡ 0
     assert outside(1.0, 0.0, 0.0001, 0.0001) ≡ 1
 }

@@ -10,12 +10,12 @@ args = ["2"]
 +++ faber
 # Training rung: RMSNorm backward, from AD.
 #
-#   faber run --device metal training/rmsnorm-backward-ad/main.fab -- <n>
+#   faber run --device metal training/rmsnorm-backward-ad -- <n>
 #
 # The twin of rmsnorm-backward-hand: T = 256 tokens of D = 960, eps = 1e-5, the same
 # inputs and the same host check. The forward is `x.rms_norm(axis 1, 1e-5, gamma)`
-# (the en spelling of `rms_norm`) written once under `@ radix { lane = "air" }` with
-# `@ radix backward "rmsnorm_backward"`. One unit calls the generated companion
+# (the en spelling of `rms_norm`) written once under `@ faber { lane = "air" }` with
+# `@ faber backward "rmsnorm_backward"`. One unit calls the generated companion
 #
 #   rmsnorm_backward(x, g, nil(), dy) -> (dx, dg)
 #
@@ -40,8 +40,8 @@ const size T = 256
 
 const size D = 960
 
-@ radix { lane = "air" }
-@ radix backward "rmsnorm_backward"
+@ faber { lane = "air" }
+@ faber backward "rmsnorm_backward"
 @ public
 kernel rmsnorm(tensor<f32, [256, 960]> x, tensor<f32, [960]> gamma) → tensor<f32, [256, 960]> {
     return x.rms_norm(axis 1, 1e-5, gamma)
@@ -157,10 +157,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.0000002, 0.000001) ≡ 1
+    assert outside(NaN, 0.0, 0.0000002, 0.000001) ≡ 1
     assert outside(∞, 1.0, 0.0000002, 0.000001) ≡ 1
     assert outside(-∞, 1.0, 0.0000002, 0.000001) ≡ 1
-    assert outside(1.0, nan, 0.0000002, 0.000001) ≡ 1
+    assert outside(1.0, NaN, 0.0000002, 0.000001) ≡ 1
     assert outside(1.0, 1.0, 0.0000002, 0.000001) ≡ 0
     assert outside(1.0, 0.0, 0.0000002, 0.000001) ≡ 1
 }
