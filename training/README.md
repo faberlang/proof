@@ -193,6 +193,7 @@ differences on the host; raise the constants as the composite path scales up.
 | Case pair | Step | Unit | Floor | Status (2026-11-28) |
 | --- | --- | --- | --- | --- |
 | [`chunked-ce-distill-ad`](chunked-ce-distill-ad/main.fab) / [`-hand`](chunked-ce-distill-hand/main.fab) | token-chunked masked CE + KL distillation loss and `(dH, dW_lm_head)` without materializing full `[T, V]` logits (`T = 64` in 4 chunks of 16, `D = 32, V = 512`) | one chunked loss + backward | compute plus bandwidth | passes (`clif-jit` + Metal) |
+| [`chunked-ce-distill-single-loss`](chunked-ce-distill-single-loss/main.fab) | the same token-chunked masked CE + KL loss, with the combined scalar loss differentiated by one generated backward companion instead of handwritten probability cotangents (`T = 64` in 4 chunks of 16, `D = 32, V = 512`) | one chunked single-loss + backward | compute plus bandwidth | passes (`clif-jit` + Metal) |
 | [`lora-frozen-base-ad`](lora-frozen-base-ad/main.fab) / [`-hand`](lora-frozen-base-hand/main.fab) | frozen-base LoRA backward over `[256, 960] × [960, 2560]` with rank-16 adapters (zero `dW_base` work in `-hand`) | one LoRA backward, 1.324 GFLOP, 14.9 MB | compute | passes (`clif-jit` + Metal) |
 | [`qat-ste-linear-ad`](qat-ste-linear-ad/main.fab) / [`-hand`](qat-ste-linear-hand/main.fab) | QAT linear backward with group-16 symmetric 4-bit clipped STE over `[256, 960] × [960, 2560]` | one QAT/STE backward, 2.519 GFLOP, 24.2 MB | compute | passes (`clif-jit` + Metal) |
 | [`moe-routed-backward-ad`](moe-routed-backward-ad/main.fab) / [`-hand`](moe-routed-backward-hand/main.fab) | sigmoid-gated top-2 routed MoE forward + backward with loss-free load-balancing bias update (`T = 128, D = 256, E = 16, F = 256`) | one MoE backward, 305.1 MFLOP, 25.6 MB | compute plus bandwidth | passes (`clif-jit` + Metal) |
@@ -293,7 +294,7 @@ target/release/faber corpus training --target clif-jit
 target/release/faber corpus training --target clif-jit --device metal
 ```
 
-Both commands check all 58 cases (`56 passed, 2 refused (1 designed, 1 never),
+Both commands check all 59 cases (`57 passed, 2 refused (1 designed, 1 never),
 failed: 0`).
 
 ## The production ceiling
