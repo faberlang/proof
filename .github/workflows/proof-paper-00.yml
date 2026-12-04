@@ -1,0 +1,167 @@
+# Event-driven T0 Paper 00 Sync & Verification (`proof:paper-00`).
+#
+# Triggered when `proof:paper-00` is applied to an open tracking issue on `faberlang/proof`
+# (opened after new `faber-vX.Y.Z` releases by hub's `hub-proof-paper-00.timer` or manually)
+# or via `workflow_dispatch`.
+# Runs on a studio `faber-lang-review` lane with T0 `codex/gpt-6.2-astra` (`medium`, resolved
+# from `/Volumes/Lanes/vivi/cache/models.toml` role `paper-00`), updates `papers/00-introducing-faber/`
+# LaTeX prose and `.fab` examples if needed, verifies via `papers/00-introducing-faber/scripta/build`
+# against the latest published `faber-vX.Y.Z` release binary, opens a PR if edits were made,
+# posts `<!-- proof-paper-00-report -->`, removes `proof:paper-00`, and closes the issue.
+name: Proof Paper 00 Sync
+run-name: "Proof Paper 00 #${{ github.event_name == 'workflow_dispatch' && inputs.issue || github.event.issue.number }}"
+
+on:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Tracking issue number on faberlang/proof
+        required: true
+        type: number
+
+concurrency:
+  group: proof-paper-00
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  paper00:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.label.name == 'proof:paper-00' &&
+       github.event.issue.state == 'open' &&
+       !github.event.issue.pull_request)
+    runs-on: [self-hosted, faber-lang-review]
+    timeout-minutes: 60
+    steps:
+      - name: Validate tracking issue
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUM: ${{ github.event_name == 'workflow_dispatch' && inputs.issue || github.event.issue.number }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "run=false" >> "$GITHUB_OUTPUT"
+          echo "issue=${ISSUE_NUM}" >> "$GITHUB_OUTPUT"
+          gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUM}" > "$RUNNER_TEMP/issue.json"
+          rc=0
+          python3 - "$RUNNER_TEMP/issue.json" "$EVENT_NAME" <<'PY' || rc=$?
+          import json, os, subprocess, sys
+          iss = json.load(open(sys.argv[1]))
+          ev = sys.argv[2]
+          if iss.get("pull_request") or iss.get("state") != "open":
+              sys.exit(10)
+          labels = {l["name"] for l in (iss.get("labels") or [])}
+          if ev == "issues" and "proof:paper-00" not in labels:
+              sys.exit(10)
+          assoc = iss.get("author_association") or ""
+          author = (iss.get("user") or {}).get("login") or ""
+          trusted = assoc in ("OWNER", "MEMBER", "COLLABORATOR") or author in ("faber-romanus-agents[bot]", "github-actions[bot]")
+          if not trusted and author:
+              r = subprocess.run(
+                  ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/collaborators/{author}/permission", "-q", ".permission"],
+                  capture_output=True, text=True,
+              )
+              if r.returncode == 0 and r.stdout.strip() in ("admin", "maintain", "write"):
+                  trusted = True
+          if not trusted:
+              print(f"skip: untrusted author {author!r} ({assoc!r})")
+              sys.exit(10)
+          PY
+          if [ "$rc" -eq 10 ]; then exit 0; elif [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          req_tag=$(python3 -c 'import json, re, sys; t = json.load(open(sys.argv[1])).get("title") or ""; m = re.search(r"\b(faber-v\d+\.\d+\.\d+)\b", t); print(m.group(1) if m else "")' "$RUNNER_TEMP/issue.json")
+          echo "requested_tag=${req_tag}" >> "$GITHUB_OUTPUT"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Mint repo-scoped App token
+        id: app_token
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.FABER_APP_ID }}
+          private-key: ${{ secrets.FABER_APP_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-issues: write
+          permission-metadata: read
+          permission-pull-requests: write
+
+      - name: Check out proof main
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download target published faber-vX.Y.Z release
+        id: faber
+        if: steps.gate.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ steps.gate.outputs.requested_tag }}
+        run: |
+          set -euo pipefail
+          tag="${REQUESTED_TAG}"
+          if [ -z "$tag" ]; then
+            tag=$(gh api --paginate repos/faberlang/releases/releases \
+              -q '.[] | select((.prerelease | not) and (.draft | not) and (.tag_name | test("^faber-v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name' \
+              | sed 's/^faber-v//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1 | sed 's/^/faber-v/')
+          fi
+          [ -n "$tag" ] || { echo "::error::no published faber-vX.Y.Z release found"; exit 1; }
+          ver="${tag#faber-v}"
+          d="$RUNNER_TEMP/faber-release"
+          rm -rf "$d" && mkdir -p "$d"
+          gh release download "$tag" --repo faberlang/releases --pattern '*aarch64-apple-darwin*' --dir "$d"
+          (cd "$d" && shasum -a 256 -c ./*.tar.gz.sha256)
+          tar xzf "$d"/*.tar.gz -C "$d"
+          radix_sha=$(python3 -c 'import glob, json, sys; print(json.load(open(glob.glob(sys.argv[1] + "/*.identity.json")[0]))["sourceCommit"])' "$d")
+          echo "Using ${tag} (radix@${radix_sha:0:10}): $("$d/bin/faber" --version 2>&1 | head -n 1)"
+          {
+            echo "tag=$tag"
+            echo "version=$ver"
+            echo "radix_sha=$radix_sha"
+            echo "faber=$d/bin/faber"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run T0 Paper 00 sync and live verification
+        if: steps.gate.outputs.run == 'true'
+        env:
+          REPO: ${{ github.repository }}
+          ISSUE: ${{ steps.gate.outputs.issue }}
+          FABER_BIN: ${{ steps.faber.outputs.faber }}
+          FABER_TAG: ${{ steps.faber.outputs.tag }}
+          FABER_VERSION: ${{ steps.faber.outputs.version }}
+          RADIX_SHA: ${{ steps.faber.outputs.radix_sha }}
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          GH_READ_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python3 .github/proof/run-paper-00
+
+      - name: Failure cleanup (if runner aborted before posting)
+        if: steps.gate.outputs.run == 'true' && failure()
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          ISSUE_NUM: ${{ steps.gate.outputs.issue }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          has_lbl=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUM}" -q '[.labels[].name] | index("proof:paper-00") != null' 2>/dev/null || echo false)
+          if [ "$has_lbl" = "true" ]; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUM}/labels/proof:paper-00" >/dev/null 2>&1 || true
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${ISSUE_NUM}/labels" -f "labels[]=needs:human" >/dev/null 2>&1 || true
+            gh issue comment "$ISSUE_NUM" --repo "$GITHUB_REPOSITORY" --body-file - <<EOF
+          <!-- proof-paper-00-report status:abort -->
+          ### Paper 00 Sync — **ERROR**
+
+          Workflow failed before finishing ([run](${RUN_URL})). Removed \`proof:paper-00\` and flagged \`needs:human\`.
+          EOF
+          fi

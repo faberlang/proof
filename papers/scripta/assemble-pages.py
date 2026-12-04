@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble built PDFs from papers/ and paper/ into a static site directory for GitHub Pages."""
+"""Assemble built PDFs from papers/ into a static site directory for GitHub Pages."""
 
 from __future__ import annotations
 
@@ -49,28 +49,11 @@ def main() -> int:
         print("error: no numbered papers were assembled from papers/", file=sys.stderr)
         return 1
 
-    legacy_entry: tuple[str, str] | None = None
-    legacy_pdf = repo_root / "paper" / "faber-whitepaper.pdf"
-    if legacy_pdf.is_file():
-        (out_dir / "paper").mkdir(parents=True, exist_ok=True)
-        shutil.copy2(legacy_pdf, out_dir / "paper" / "faber-whitepaper.pdf")
-        legacy_entry = ("Faber Technical Whitepaper (monolithic preprint)", "paper/faber-whitepaper.pdf")
-
     items_html = "\n".join(
         f'      <li><a href="{html.escape(href)}">{html.escape(title)}</a> '
         f'<code>{html.escape(slug)}.pdf</code></li>'
         for slug, title, href in series_entries
     )
-    legacy_section = ""
-    if legacy_entry is not None:
-        l_title, l_href = legacy_entry
-        legacy_section = (
-            "\n    <h2>Monolithic Technical Whitepaper</h2>\n"
-            "    <ul>\n"
-            f'      <li><a href="{html.escape(l_href)}">{html.escape(l_title)}</a> '
-            f'<code>faber-whitepaper.pdf</code></li>\n'
-            "    </ul>\n"
-        )
 
     index_html = f"""<!doctype html>
 <html lang="en">
@@ -104,13 +87,13 @@ def main() -> int:
     <h2>Numbered Paper Series</h2>
     <ul>
 {items_html}
-    </ul>{legacy_section}
+    </ul>
   </body>
 </html>
 """
     (out_dir / "index.html").write_text(index_html, encoding="utf-8")
     (out_dir / ".nojekyll").write_text("", encoding="utf-8")
-    print(f"Assembled {len(series_entries)} series paper(s)" + (" + monolithic whitepaper" if legacy_entry else "") + f" into {out_dir}")
+    print(f"Assembled {len(series_entries)} series paper(s) into {out_dir}")
     return 0
 
 

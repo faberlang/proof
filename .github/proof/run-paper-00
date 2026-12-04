@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""run-paper-00: T0 Astra 6.2 Paper 00 sync & live verification runner for faberlang/proof.
+
+Env:
+  REPO             faberlang/proof
+  ISSUE            tracking issue number (carrying `proof:paper-00`)
+  FABER_BIN        path to verified released `faber` binary (latest `faber-vX.Y.Z`)
+  FABER_TAG        release tag (e.g. `faber-v1.31.0`)
+  FABER_VERSION    release version (e.g. `1.31.0`)
+  RADIX_SHA        source commit SHA of `faber-vX.Y.Z`
+  GH_TOKEN         App installation token (branch push, PR create, label mutations)
+  GH_READ_TOKEN    github.token (read-only API calls)
+  RUN_URL          GitHub Actions run URL
+  MODELS_TOML      optional path to synced models.toml (default /Volumes/Lanes/vivi/cache/models.toml)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from pathlib import Path
+
+REPO = os.environ["REPO"]
+ISSUE = int(os.environ["ISSUE"])
+FABER_BIN = os.environ["FABER_BIN"]
+FABER_TAG = os.environ["FABER_TAG"]
+FABER_VERSION = os.environ["FABER_VERSION"]
+RADIX_SHA = os.environ.get("RADIX_SHA", "unknown")
+RUN_ID = os.environ.get("RUN_ID", "")
+RUN_URL = os.environ.get("RUN_URL", "")
+MODELS_TOML = Path(os.environ.get("MODELS_TOML") or "/Volumes/Lanes/vivi/cache/models.toml")
+
+PAPER_PREFIX = "papers/00-introducing-faber/"
+FORBIDDEN_PREFIX = f"{PAPER_PREFIX}scripta/"
+BUILD_ARTIFACT_EXTS = (".pdf", ".aux", ".log", ".out", ".toc", ".synctex.gz", ".bbl", ".blg", ".xdv")
+BUILD_SCRIPT = Path(PAPER_PREFIX) / "scripta/build"
+MAX_FIX_ROUNDS = 2
+TOTAL_BUDGET_S = 45 * 60
+START_MONO = time.monotonic()
+LABEL_TRIGGER = "proof:paper-00"
+
+SCRUB_KEYS = (
+    "GH_TOKEN", "GITHUB_TOKEN", "GH_READ_TOKEN", "APP_TOKEN",
+    "GH_FALLBACK_TOKEN", "DISPATCH_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+)
+NOTES_BLOCK_RE = re.compile(
+    r"<!--\s*release-notes-start\s*-->(.*?)<!--\s*release-notes-end\s*-->",
+    re.DOTALL,
+)
+
+
+def scrub_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in SCRUB_KEYS}
+    path_parts = env.get("PATH", "").split(":")
+    for p in ("/opt/homebrew/bin", "/usr/local/bin"):
+        if p not in path_parts:
+            path_parts.insert(0, p)
+    env["PATH"] = ":".join(path_parts)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def gh(*args: str, read: bool = False, check: bool = True, timeout: int = 90) -> str:
+    env = dict(os.environ)
+    if read and env.get("GH_READ_TOKEN"):
+        env["GH_TOKEN"] = env["GH_READ_TOKEN"]
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout, env=env)
+    if proc.returncode != 0 and read and env.get("GH_TOKEN") != os.environ.get("GH_TOKEN") and os.environ.get("GH_TOKEN"):
+        # Fallback to App token if caller read scope is restricted.
+        proc = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=timeout)
+    if proc.returncode != 0:
+        if check:
+            raise RuntimeError(f"gh {' '.join(args[:4])}: {(proc.stderr or proc.stdout).strip()[:300]}")
+        return ""
+    return proc.stdout
+
+
+def drop_label(label: str) -> None:
+    gh("api", "-X", "DELETE", f"repos/{REPO}/issues/{ISSUE}/labels/{label}", check=False)
+
+
+def add_label(label: str) -> None:
+    gh("api", "-X", "POST", f"repos/{REPO}/issues/{ISSUE}/labels", "-f", f"labels[]={label}", check=False)
+
+
+def comment_issue(body: str) -> None:
+    gh("issue", "comment", str(ISSUE), "--repo", REPO, "--body", body)
+
+
+def close_issue() -> None:
+    gh("issue", "close", str(ISSUE), "--repo", REPO, "--reason", "completed")
+
+
+def resolve_paper_candidates() -> list[tuple[str, str, int]]:
+    try:
+        cfg = tomllib.loads(MODELS_TOML.read_text(encoding="utf-8"))
+        provs = cfg.get("providers") or {}
+        rows = sorted(
+            (
+                r for r in (cfg.get("roles") or [])
+                if r.get("name") == "paper-00"
+                and r.get("enabled", True)
+                and provs.get(r.get("provider"), {}).get("enabled", True)
+            ),
+            key=lambda r: r.get("order", 99),
+        )
+        out = []
+        for r in rows:
+            route = r.get("route") or r.get("provider")
+            if route and r.get("model"):
+                out.append((f"{route}/{r['model']}", str(r.get("reasoning") or ""), int(r.get("budget_min") or 25)))
+        if out:
+            return out
+    except (OSError, ValueError):
+        pass
+    return [("codex/gpt-6.2-astra", "medium", 25), ("zai/glm-5.3", "high", 25)]
+
+
+def extract_notes(issue_body: str) -> str:
+    m = NOTES_BLOCK_RE.search(issue_body or "")
+    if m:
+        s = m.group(1).strip()
+        fm = re.match(r"^(`{3,})[^\n]*\n(.*)\n\1\s*$", s, re.DOTALL)
+        extracted = (fm.group(2) if fm else s).strip().replace("--&gt;", "-->")
+        if extracted:
+            return extracted
+    # Manual trigger fallback: fetch release notes directly from faberlang/releases.
+    body = gh("release", "view", FABER_TAG, "-R", "faberlang/releases", "--json", "body", "-q", ".body", read=True, check=False)
+    return body.strip() or f"(No release notes body found for {FABER_TAG}.)"
+
+
+def run_build() -> tuple[bool, str]:
+    env = scrub_env({"FABER_BIN": FABER_BIN})
+    proc = subprocess.run(
+        ["bash", str(BUILD_SCRIPT)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+    )
+    out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    return proc.returncode == 0, out
+
+
+def run_pi(prompt: str, candidates: list[tuple[str, str, int]]) -> tuple[str, str]:
+    pi_bin = shutil.which("pi", path=scrub_env()["PATH"]) or "/opt/homebrew/bin/pi"
+    env = scrub_env()
+    last_err = ""
+    for model, thinking, budget_min in candidates:
+        rem_total = int(TOTAL_BUDGET_S - (time.monotonic() - START_MONO))
+        if rem_total < 120:
+            raise RuntimeError("paper-00 total wall-time budget exhausted before calling pi")
+        cmd = [
+            pi_bin, "--no-session", "--no-mcp",
+            "--model", model,
+            "--tools", "read,grep,find,ls,edit,write",
+        ]
+        if thinking:
+            cmd += ["--thinking", thinking]
+        cmd += ["-p", prompt]
+        call_timeout = min(max(300, budget_min * 60), rem_total)
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=call_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"{model} timed out after {call_timeout}s"
+            print(f"paper-00: {last_err}", file=sys.stderr)
+            continue
+        if proc.returncode == 0:
+            return model, (proc.stdout or "").strip()
+        last_err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-500:]
+        print(f"paper-00: {model} failed: {last_err}", file=sys.stderr)
+    raise RuntimeError(f"all paper-00 models failed: {last_err}")
+
+
+def _is_allowed_paper_path(path: str) -> bool:
+    return (
+        path.startswith(PAPER_PREFIX)
+        and not path.startswith(FORBIDDEN_PREFIX)
+        and not any(path.endswith(ext) for ext in BUILD_ARTIFACT_EXTS)
+    )
+
+
+def _revert_path(path: str, untracked: bool) -> None:
+    if untracked:
+        p = Path(path)
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p, ignore_errors=True)
+        elif p.is_symlink() or p.exists():
+            p.unlink(missing_ok=True)
+    else:
+        subprocess.run(["git", "reset", "-q", "HEAD", "--", path], check=False)
+        subprocess.run(["git", "checkout", "HEAD", "--", path], check=False)
+
+
+def enforce_paper_scope() -> list[str]:
+    """Revert any edits outside `papers/00-introducing-faber/` or inside `scripta/`, and remove generated PDFs."""
+    # Remove generated PDF (gitignored, never committed).
+    pdf = Path(PAPER_PREFIX) / "00-introducing-faber.pdf"
+    if pdf.is_file():
+        pdf.unlink()
+
+    raw = subprocess.check_output(
+        ["git", "-c", "core.quotepath=false", "status", "--porcelain", "-uall", "-z"],
+        text=True,
+    )
+    entries = raw.split("\0")
+    kept: list[str] = []
+    i = 0
+    while i < len(entries):
+        rec = entries[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        code = rec[:2]
+        path = rec[3:]
+        orig_path = None
+        if code[0] in ("R", "C") or code[1] in ("R", "C"):
+            if i < len(entries):
+                orig_path = entries[i]
+                i += 1
+        if orig_path is not None:
+            if _is_allowed_paper_path(path) and _is_allowed_paper_path(orig_path):
+                kept.extend([orig_path, path])
+            else:
+                _revert_path(path, untracked=False)
+                _revert_path(orig_path, untracked=False)
+            continue
+        if _is_allowed_paper_path(path):
+            kept.append(path)
+            continue
+        _revert_path(path, untracked=(code == "??"))
+    return sorted(set(kept))
+
+
+def _git_push_env(askpass: Path) -> dict[str, str]:
+    push_env = dict(os.environ)
+    push_env["GIT_ASKPASS"] = str(askpass)
+    push_env["GIT_TERMINAL_PROMPT"] = "0"
+    push_env["FABER_GIT_TOKEN"] = os.environ["GH_TOKEN"]
+    return push_env
+
+
+def push_and_open_pr(changed: list[str], model_used: str, summary_text: str) -> str:
+    base_branch = f"paper-00/v{FABER_VERSION}-issue-{ISSUE}"
+    existing_prs = json.loads(
+        gh("pr", "list", "-R", REPO, "--base", "main", "--state", "open", "--json", "url,headRefName", read=True, check=False)
+        or "[]"
+    )
+    for pr in existing_prs:
+        ref = pr.get("headRefName") or ""
+        if ref == base_branch or ref.startswith(f"{base_branch}-"):
+            return pr["url"]
+
+    url = f"https://github.com/{REPO}.git"
+    with tempfile.TemporaryDirectory(prefix="paper00-push-") as td:
+        askpass = Path(td) / "askpass.sh"
+        askpass.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  *Username*|*username*) printf "%s\\n" "x-access-token" ;;\n'
+            '  *) printf "%s\\n" "$FABER_GIT_TOKEN" ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        askpass.chmod(stat.S_IRWXU)
+        push_env = _git_push_env(askpass)
+
+        # Avoid non-fast-forward rejection if a previous run left base_branch on remote.
+        branch = base_branch
+        ls_rem = subprocess.run(
+            ["git", "ls-remote", "--heads", url, f"refs/heads/{branch}"],
+            capture_output=True, text=True, check=False, env=push_env,
+        )
+        if ls_rem.returncode == 0 and ls_rem.stdout.strip():
+            suffix = RUN_ID or str(int(time.time()))
+            branch = f"{base_branch}-r{suffix}"
+
+        subprocess.run(["git", "checkout", "-q", "-B", branch], check=True)
+        subprocess.run(["git", "add", "-A", "--", *changed], check=True)
+        if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode == 0:
+            return ""
+
+        commit_msg = (
+            f"docs(paper-00): sync Paper 00 with {FABER_TAG}\n\n"
+            f"- Reviewed against {FABER_TAG} (radix@{RADIX_SHA[:10]}) and verified with scripta/build.\n"
+            f"- Tracking issue: #{ISSUE}\n"
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c", "user.name=Ian Zepp",
+                "-c", "user.email=ian.zepp@protonmail.com",
+                "commit", "-q", "-m", commit_msg,
+            ],
+            check=True,
+        )
+        subprocess.run(["git", "push", "-q", "-u", url, f"HEAD:refs/heads/{branch}"], check=True, env=push_env)
+
+    pr_body = (
+        f"Automated Paper 00 sync against **`{FABER_TAG}`** (`radix@{RADIX_SHA[:10]}`) via `{model_used}`.\n\n"
+        f"### Verification\n"
+        f"- `FABER_BIN={FABER_TAG} papers/00-introducing-faber/scripta/build` passed "
+        f"(all `.fab` examples checked & run, EN/ZH output identity verified, Tectonic PDF compiled with 0 missing glyphs/refs, `verify-pdf-listings.py` round-trip passed, `check-public-hygiene` passed).\n\n"
+        f"### Summary\n"
+        f"{summary_text[:3000]}\n\n"
+        f"Refs #{ISSUE}" + (f" · [Run]({RUN_URL})" if RUN_URL else "") + "\n"
+    )
+    pr_url = gh(
+        "pr", "create", "-R", REPO,
+        "--base", "main",
+        "--head", branch,
+        "--title", f"docs(paper-00): sync Paper 00 with {FABER_TAG}",
+        "--label", "documentation",
+        "--body", pr_body,
+    ).strip()
+    return pr_url
+
+
+def main() -> int:
+    issue_data = json.loads(gh("api", f"repos/{REPO}/issues/{ISSUE}", read=True))
+    notes = extract_notes(issue_data.get("body") or "")
+    candidates = resolve_paper_candidates()
+
+    base_ok, base_out = run_build()
+    base_status = "PASS" if base_ok else "FAIL"
+    print(f"paper-00: baseline build against {FABER_TAG} -> {base_status}")
+
+    initial_prompt = f"""You are the T0 academic editor and technical verifier for Paper 00 (`papers/00-introducing-faber/`) in `faberlang/proof`.
+
+Target release: **`{FABER_TAG}`** (`radix@{RADIX_SHA[:10]}`).
+Baseline `papers/00-introducing-faber/scripta/build` result against `{FABER_TAG}`: **{base_status}**.
+
+## Release Notes ({FABER_TAG})
+{notes[:16000]}
+
+## Baseline Build Output (tail)
+```
+{base_out[-4000:]}
+```
+
+## Task
+1. Read `papers/00-introducing-faber/main.tex`, `papers/00-introducing-faber/sections/*.tex`, and `papers/00-introducing-faber/examples/*.fab`.
+2. Determine whether `{FABER_TAG}`'s language, syntax, semantics, architecture, or status changes require updating Paper 00's LaTeX prose, inline code listings, or `.fab` example files (or fixing any baseline build failure).
+3. If updates are needed:
+   - Edit ONLY files inside `papers/00-introducing-faber/`.
+   - Preserve high-level academic register, LaTeX formatting, citations, and Unicode/CJK listing conventions.
+   - Keep inline listings in `.tex` sections synchronized verbatim with `papers/00-introducing-faber/examples/*.fab` (remember `verify-pdf-listings.py` checks PDF text extraction verbatim against `examples/*.fab`).
+4. If Paper 00 is already completely accurate and the baseline build passed, make **NO** edits.
+5. Do NOT commit or run git commands. End with a concise bullet summary of what you verified and (if any) what you changed.
+"""
+
+    model_used, summary = run_pi(initial_prompt, candidates)
+    changed = enforce_paper_scope()
+
+    if not changed and base_ok:
+        comment_issue(
+            f"<!-- proof-paper-00-report tag:{FABER_TAG} sha:{RADIX_SHA[:10]} -->\n"
+            f"### Paper 00 Sync — **UP TO DATE** (`{FABER_TAG}`)\n\n"
+            f"- **Model:** `{model_used}` · **Release:** `{FABER_TAG}` (`radix@{RADIX_SHA[:10]}`)\n"
+            f"- **Verification:** `papers/00-introducing-faber/scripta/build` passed (`.fab` examples + EN/ZH identity + Tectonic PDF + `verify-pdf-listings.py` + `check-public-hygiene`).\n"
+            f"- **Result:** No paper drift detected; no PR needed." + (f" · [Run]({RUN_URL})" if RUN_URL else "") + "\n\n"
+            f"{summary[:2500]}\n\nClosing."
+        )
+        drop_label(LABEL_TRIGGER)
+        close_issue()
+        return 0
+
+    ok, build_out = run_build()
+    for fix_round in range(1, MAX_FIX_ROUNDS + 1):
+        if ok:
+            break
+        print(f"paper-00: build failed after edits; starting fix round {fix_round}/{MAX_FIX_ROUNDS}")
+        fix_prompt = f"""`papers/00-introducing-faber/scripta/build` FAILED against `{FABER_TAG}` (fix round {fix_round}/{MAX_FIX_ROUNDS}).
+
+Fix the error below cleanly inside `papers/00-introducing-faber/` ONLY (do NOT weaken scripts or skip checks):
+
+```
+{build_out[-5000:]}
+```
+
+Remember: inline listings in `sections/*.tex` must match `examples/*.fab` verbatim for `verify-pdf-listings.py`, and all `.fab` examples must pass `faber check --deny-warnings` + `faber run`.
+"""
+        model_used, summary = run_pi(fix_prompt, candidates)
+        changed = enforce_paper_scope()
+        ok, build_out = run_build()
+
+    changed = enforce_paper_scope()
+    if not ok:
+        comment_issue(
+            f"<!-- proof-paper-00-report tag:{FABER_TAG} sha:{RADIX_SHA[:10]} status:fail -->\n"
+            f"### Paper 00 Sync — **VERIFICATION FAILED** (`{FABER_TAG}`)\n\n"
+            f"`papers/00-introducing-faber/scripta/build` still failed after {MAX_FIX_ROUNDS} fix rounds (`{model_used}`)."
+            + (f" [Run]({RUN_URL})" if RUN_URL else "") + "\n\n"
+            f"```\n{build_out[-3500:]}\n```"
+        )
+        drop_label(LABEL_TRIGGER)
+        add_label("needs:human")
+        return 1
+
+    pr_url = push_and_open_pr(changed, model_used, summary) if changed else ""
+    if not pr_url:
+        comment_issue(
+            f"<!-- proof-paper-00-report tag:{FABER_TAG} sha:{RADIX_SHA[:10]} -->\n"
+            f"### Paper 00 Sync — **VERIFIED CLEAN** (`{FABER_TAG}`)\n\n"
+            f"- **Model:** `{model_used}` · **Release:** `{FABER_TAG}` (`radix@{RADIX_SHA[:10]}`)\n"
+            f"- **Result:** Verification passed with no net file changes." + (f" · [Run]({RUN_URL})" if RUN_URL else "") + "\n\nClosing."
+        )
+        drop_label(LABEL_TRIGGER)
+        close_issue()
+        return 0
+
+    files_md = ", ".join(f"`{p}`" for p in changed[:12])
+    comment_issue(
+        f"<!-- proof-paper-00-report tag:{FABER_TAG} sha:{RADIX_SHA[:10]} -->\n"
+        f"### Paper 00 Sync — **PR OPENED** (`{FABER_TAG}`)\n\n"
+        f"- **PR:** {pr_url}\n"
+        f"- **Model:** `{model_used}` · **Release:** `{FABER_TAG}` (`radix@{RADIX_SHA[:10]}`)\n"
+        f"- **Files updated ({len(changed)}):** {files_md}\n"
+        f"- **Verification:** `papers/00-introducing-faber/scripta/build` passed end-to-end against `{FABER_TAG}`."
+        + (f" · [Run]({RUN_URL})" if RUN_URL else "") + "\n\n"
+        f"{summary[:2500]}\n\nClosing."
+    )
+    drop_label(LABEL_TRIGGER)
+    close_issue()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

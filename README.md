@@ -19,7 +19,6 @@ Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com
 - `workloads/` — Curated end-to-end showcase workloads (`cad-slicer`, `bio-align`, `bio-md`, `qr-static`, `video-decode`, `fuse-filesystem`, `numpy-bench`, `db-hardening`)
 - `workload_profiles/` — Cloud GPU workload profile definitions
 - `papers/` — Numbered technical paper series ([Paper 00: Introducing Faber](https://faberlang.github.io/proof/papers/00-introducing-faber.pdf), published via [GitHub Pages](https://faberlang.github.io/proof/))
-- `paper/` — Monolithic LaTeX technical whitepaper ([`faber-whitepaper.pdf`](https://faberlang.github.io/proof/paper/faber-whitepaper.pdf))
 
 ## Running Suites & Drivers
 
