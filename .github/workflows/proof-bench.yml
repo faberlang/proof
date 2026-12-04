@@ -34,7 +34,7 @@ jobs:
        github.event.issue.state == 'open' &&
        !github.event.issue.pull_request)
     runs-on: [self-hosted, faber-perf]
-    timeout-minutes: 60
+    timeout-minutes: 15
     steps:
       - name: Validate tracking issue
         id: gate
@@ -111,7 +111,31 @@ jobs:
 
           start=$(date +%s)
           cmd_rc=0
-          "$faber" perf bench --targets clif-jit --max-load 4 --json "$receipt" 2> "$err" || cmd_rc=$?
+          python3 - "$faber" "$receipt" "$err" <<'PY' || cmd_rc=$?
+          import os, signal, subprocess, sys
+          faber, receipt, err_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          cmd = [faber, "perf", "bench", "--targets", "clif-jit", "--max-load", "4", "--json", receipt]
+          with open(err_path, "wb") as err_f:
+              proc = subprocess.Popen(cmd, stderr=err_f, start_new_session=True)
+              try:
+                  rc = proc.wait(timeout=840)
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(proc.pid, signal.SIGTERM)
+                  except ProcessLookupError:
+                      pass
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      try:
+                          os.killpg(proc.pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      proc.wait()
+                  err_f.write(b"\nproof-bench: exceeded 14m hard timeout (killed process group)\n")
+                  sys.exit(124)
+          sys.exit(rc)
+          PY
           wall_s=$(( $(date +%s) - start ))
           cat "$err" >&2 || true
 

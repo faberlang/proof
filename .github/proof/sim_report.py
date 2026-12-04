@@ -14,8 +14,17 @@ import argparse
 import glob
 import json
 import os
+import re
 import sys
 from pathlib import Path
+
+_WORK_PREFIX_RE = re.compile(r"/[^\s]*/proof/")
+
+
+def _sanitize_reason(text: str) -> str:
+    s = str(text or "").replace("\n", " ").replace("|", "\\|")
+    s = _WORK_PREFIX_RE.sub("", s)
+    return s[:200]
 
 
 def parse_jsonl_cases(path: Path) -> list[dict]:
@@ -94,7 +103,7 @@ def build_report(
         cases_map[name] = {
             "status": str(r.get("status") or "unknown"),
             "total_ms": round(ms, 2),
-            "reason": str(r.get("reason") or "").replace("\n", " ")[:200],
+            "reason": _sanitize_reason(r.get("reason") or ""),
         }
 
     receipt = {
