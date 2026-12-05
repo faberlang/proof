@@ -211,6 +211,12 @@ estimates per-addition cost. A depth step or refusal is the signal; do not
 compare the ladder with unrelated cases. The shared iteration count makes the
 Python runtime rise with depth rather than reaching two seconds at every rung.
 
+On the full 1.31.0 build, depths 1–4 also pin E1765 for C, Go, Swift,
+TypeScript and Python: their emitters report no carrier for `i128`. Rust
+reports no carrier for `i256` at depths 2–4, which pin that diagnostic.
+The Python corpus runner currently reports those pinned emit refusals as
+refused rather than judging the target-specific oracle.
+
 ## 2026-11-29, Apple M5 Max, AC power (powermode 2): `faber shell` (`edge 9bf148f61c`) vs. `python` target (`Python 3.15.2`)
 
 Cold-start script-vs-script comparison on `proof` `eace529` using `faber-edge`
