@@ -118,17 +118,25 @@ class ProofReportsTest(unittest.TestCase):
             self.assertIn("HOST BUSY", md2)
             self.assertFalse(busy_receipt.exists())
 
-            # Hard timeout (rc=124) reports TIMEOUT (>14m) and flags regression.
+            # Hard timeout (rc=124) reports TIMEOUT (>14m) and flags regression, even when
+            # load-related stderr would otherwise match the host-busy heuristic.
             to_receipt = d / "perf-eeeeeeeeee-20261206T070000Z.json"
             to_err = d / "to.err"
-            to_err.write_text("proof-bench: exceeded 14m hard timeout (killed process group)\n", encoding="utf-8")
+            to_err.write_text(
+                "proof-bench: exceeded 14m hard timeout (killed process group)\n"
+                "refusing to run: 1m load 5.4 exceeds --max-load 4\n",
+                encoding="utf-8",
+            )
             md3, meta3 = bench_report.build_report(
                 to_receipt, d, radix_sha="e" * 40, proof_sha="c" * 40,
                 faber_version="faber 1.31.0", wall_s=840, run_url="", cmd_rc=124, stderr_file=to_err,
             )
             self.assertTrue(meta3["has_regression"])
             self.assertTrue(meta3["timed_out"])
+            self.assertFalse(meta3["host_busy"])
             self.assertIn("TIMEOUT (>14m)", md3)
+            self.assertIn("exceeded the 14m cap", md3)
+            self.assertNotIn("HOST BUSY", md3)
 
     def test_sanitize_reason_strips_checkout_prefix(self):
         cleaned = sim_report._sanitize_reason(
