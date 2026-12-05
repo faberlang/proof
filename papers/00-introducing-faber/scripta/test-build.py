@@ -61,6 +61,14 @@ fi
 printf '%s\\n' "${FAKE_PDFTOTEXT_TEXT:-}"
 """
 
+FAKE_FABER = """#!/usr/bin/env bash
+set -euo pipefail
+if [ "$1" = check ] && [[ "$3" != */examples/* ]]; then
+  echo "rejected extracted listing" >&2
+  exit 1
+fi
+"""
+
 FAKE_HYGIENE = """#!/usr/bin/env bash
 set -euo pipefail
 exit "${FAKE_HYGIENE_RC:-0}"
@@ -93,7 +101,7 @@ class Sandbox:
 
         self.bins = root / "bin"
         self.bins.mkdir()
-        for name, body in (("tectonic", FAKE_TECTONIC), ("pdftotext", FAKE_PDFTOTEXT)):
+        for name, body in (("tectonic", FAKE_TECTONIC), ("pdftotext", FAKE_PDFTOTEXT), ("faber", FAKE_FABER)):
             exe = self.bins / name
             exe.write_text(body, encoding="utf-8")
             exe.chmod(0o755)
@@ -108,7 +116,7 @@ class Sandbox:
 
         self.pdftotext_log = root / "pdftotext-args.log"
 
-    def build(self, **env_overrides: str) -> subprocess.CompletedProcess[str]:
+    def build(self, *, skip_faber: bool = True, **env_overrides: str) -> subprocess.CompletedProcess[str]:
         # Drop shell/compiler hooks so only the sandbox fakes are used.
         env = {
             key: value
@@ -120,8 +128,10 @@ class Sandbox:
         env["FAKE_PDFTOTEXT_FILE"] = str(self.example)
         env["FAKE_PDFTOTEXT_LOG"] = str(self.pdftotext_log)
         env.update(env_overrides)
+        if not skip_faber:
+            env["FABER_BIN"] = str(self.bins / "faber")
         return subprocess.run(
-            [str(self.paper / "scripta" / "build"), "--skip-faber"],
+            [str(self.paper / "scripta" / "build")] + (["--skip-faber"] if skip_faber else []),
             env=env,
             capture_output=True,
             text=True,
@@ -153,6 +163,11 @@ def main() -> int:
             "published PDF becomes the verified candidate",
             failures,
         )
+        check(
+            ok.published.stat().st_mode & 0o777 == 0o644,
+            "published PDF is readable by other users",
+            failures,
+        )
         seen = [line for line in ok.pdftotext_log.read_text(encoding="utf-8").splitlines() if line]
         check(bool(seen), "listing round-trip ran", failures)
         check(
@@ -177,6 +192,13 @@ def main() -> int:
             failures,
         )
         check(not listing.staging_leftovers(), "no staging files left in the paper directory", failures)
+
+        print("extracted listing Faber failure: previous published PDF unchanged")
+        faber = Sandbox(tmp_root / "faber-fail")
+        result = faber.build(skip_faber=False)
+        check(result.returncode != 0, f"build exits nonzero (rc={result.returncode})", failures)
+        check("failed `faber check`" in result.stderr, "extracted listing check failed", failures)
+        check(faber.published.read_bytes() == PUBLISHED_OLD, "previous published PDF unchanged", failures)
 
         print("hygiene failure: previous published PDF unchanged")
         hygiene = Sandbox(tmp_root / "hygiene-fail")
