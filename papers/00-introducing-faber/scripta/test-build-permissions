@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Verify scripta/build publishes 00-introducing-faber.pdf as mode 0644 regardless of
+# umask or the previous PDF's mode, and leaves the previous PDF untouched on gate failure.
+# Uses a disposable fixture: no network, no TeX engine, no tracked PDF is regenerated.
+set -euo pipefail
+
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PAPER_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+WORK="$(mktemp -d -t faber-paper00-permissions.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+FIXTURE="$WORK/fixture"
+PAPERS="$FIXTURE/papers"
+PAPER="$PAPERS/00-introducing-faber"
+PDF="$PAPER/00-introducing-faber.pdf"
+mkdir -p "$PAPER/scripta" "$PAPER/examples" "$PAPERS/.cache/fonts" "$FIXTURE/scripta" "$FIXTURE/bin"
+
+cp "$PAPER_DIR/scripta/build" "$PAPER/scripta/build"
+
+# Cache the fonts the build would otherwise download.
+for font in JuliaMono-Regular.ttf NotoSansMonoCJKsc-Regular.otf NotoSansMonoCJKsc-Bold.otf; do
+  : > "$PAPERS/.cache/fonts/$font"
+done
+
+# Stand-in for the listing round-trip verifier: fails only when VERIFY_FAIL is set.
+cat > "$PAPER/scripta/verify-pdf-listings.py" <<'PY'
+import os
+import sys
+
+if os.environ.get("VERIFY_FAIL"):
+    print("verify-pdf-listings: forced failure", file=sys.stderr)
+    sys.exit(1)
+sys.exit(0 if os.path.isfile(sys.argv[1]) else 1)
+PY
+
+# Stand-in for the public hygiene gate: fails only when HYGIENE_FAIL is set.
+cat > "$FIXTURE/scripta/check-public-hygiene" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "${HYGIENE_FAIL:-}" ]; then
+  echo "check-public-hygiene: forced failure" >&2
+  exit 1
+fi
+exit 0
+SH
+
+# Stand-in for tectonic: writes deterministic PDF bytes into --outdir.
+cat > "$FIXTURE/bin/tectonic" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+outdir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --outdir) outdir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$outdir" ] || exit 64
+mkdir -p "$outdir"
+printf '%s\n' "${PDF_BYTES:-staged pdf}" > "$outdir/main.pdf"
+: > "$outdir/main.log"
+SH
+
+# Stand-in for pdftotext so the round-trip gate is exercised.
+cat > "$FIXTURE/bin/pdftotext" <<'SH'
+#!/usr/bin/env bash
+exit 0
+SH
+chmod +x "$FIXTURE/scripta/check-public-hygiene" "$FIXTURE/bin/tectonic" "$FIXTURE/bin/pdftotext"
+
+# Stand-ins that fail only the publication step, to prove staging protects the prior PDF.
+mkdir -p "$FIXTURE/bin-fail-cp" "$FIXTURE/bin-fail-chmod"
+for cmd in cp chmod; do
+  dir="$FIXTURE/bin-fail-$cmd"
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/$cmd"
+  chmod +x "$dir/$cmd"
+done
+
+mode_of() {
+  if stat -c %a "$1" >/dev/null 2>&1; then
+    stat -c %a "$1"
+  else
+    stat -f %Lp "$1"
+  fi
+}
+
+stage_count() {
+  find "$PAPER" -maxdepth 1 -name '.00-introducing-faber.pdf.*' | wc -l | tr -d ' '
+}
+
+build() {
+  build_with_path "" "$@"
+}
+
+build_with_path() {
+  local prefix="$1"
+  shift
+  local rc=0
+  ( cd "$PAPER" && env PATH="${prefix:+$prefix:}$FIXTURE/bin:$PATH" BASH_ENV=/dev/null "$@" bash scripta/build --skip-faber ) || rc=$?
+  return "$rc"
+}
+
+failures=0
+check() {
+  if [ "$2" = "$3" ]; then
+    echo "ok: $1"
+  else
+    echo "FAIL: $1: expected '$2', got '$3'" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+# 1. First publication under umask 077 must be exactly 0644.
+rc=0
+build PDF_BYTES="first publication" || rc=$?
+check "first publication exits 0" 0 "$rc"
+check "first publication mode" 644 "$(mode_of "$PDF")"
+check "first publication bytes" "first publication" "$(cat "$PDF")"
+check "first publication leaves no staging file" 0 "$(stage_count)"
+
+# 2. Replacement of a 0600 PDF must end up 0644 with the new bytes.
+printf '%s\n' "old publication" > "$PDF"
+chmod 0600 "$PDF"
+rc=0
+build PDF_BYTES="replacement publication" || rc=$?
+check "replacement exits 0" 0 "$rc"
+check "replacement mode" 644 "$(mode_of "$PDF")"
+check "replacement bytes" "replacement publication" "$(cat "$PDF")"
+check "replacement leaves no staging file" 0 "$(stage_count)"
+
+# 3. A failing listing verifier must leave the previous bytes and mode untouched.
+printf '%s\n' "prior publication" > "$PDF"
+chmod 0600 "$PDF"
+rc=0
+build PDF_BYTES="unpublished publication" VERIFY_FAIL=1 || rc=$?
+check "failed verifier exits nonzero" nonzero "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)"
+check "failed verifier keeps prior bytes" "prior publication" "$(cat "$PDF")"
+check "failed verifier keeps prior mode" 600 "$(mode_of "$PDF")"
+check "failed verifier leaves no staging file" 0 "$(stage_count)"
+
+# 4. A failing hygiene gate must leave the previous bytes and mode untouched.
+rc=0
+build PDF_BYTES="unpublished publication" HYGIENE_FAIL=1 || rc=$?
+check "failed hygiene gate exits nonzero" nonzero "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)"
+check "failed hygiene gate keeps prior bytes" "prior publication" "$(cat "$PDF")"
+check "failed hygiene gate keeps prior mode" 600 "$(mode_of "$PDF")"
+check "failed hygiene gate leaves no staging file" 0 "$(stage_count)"
+
+# 5. A failing copy into the stage must leave the previous bytes and mode untouched.
+rc=0
+build_with_path "$FIXTURE/bin-fail-cp" PDF_BYTES="unpublished publication" || rc=$?
+check "failed copy exits nonzero" nonzero "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)"
+check "failed copy keeps prior bytes" "prior publication" "$(cat "$PDF")"
+check "failed copy keeps prior mode" 600 "$(mode_of "$PDF")"
+check "failed copy leaves no staging file" 0 "$(stage_count)"
+
+# 6. A failing chmod on the stage must leave the previous bytes and mode untouched.
+rc=0
+build_with_path "$FIXTURE/bin-fail-chmod" PDF_BYTES="unpublished publication" || rc=$?
+check "failed chmod exits nonzero" nonzero "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)"
+check "failed chmod keeps prior bytes" "prior publication" "$(cat "$PDF")"
+check "failed chmod keeps prior mode" 600 "$(mode_of "$PDF")"
+check "failed chmod leaves no staging file" 0 "$(stage_count)"
+
+if [ "$failures" -ne 0 ]; then
+  echo "test-build-permissions: $failures check(s) failed" >&2
+  exit 1
+fi
+
+echo "test-build-permissions: all checks passed"

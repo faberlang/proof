@@ -89,7 +89,7 @@ if [ "$SKIP_FABER" -eq 0 ]; then
       fi
       echo "[build] Verified identical EN/ZH CPU output: $en_out"
     fi
-    echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples verified."
+    echo "[build] All $(find "$PAPER_DIR/examples" -maxdepth 1 -name '*.fab' | wc -l | tr -d ' ') .fab examples verified."
   else
     echo "[build] Warning: faber binary not found; skipping live .fab verification (pass FABER_BIN=...)" >&2
   fi
@@ -98,7 +98,14 @@ fi
 # 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
 cd "$PAPER_DIR"
 BUILD_TMP="$(mktemp -d -t faber-paper00-build.XXXXXX)"
-trap 'rm -rf "$BUILD_TMP"' EXIT
+PUBLISH_STAGE=""
+cleanup() {
+  rm -rf "$BUILD_TMP"
+  if [ -n "$PUBLISH_STAGE" ]; then
+    rm -f "$PUBLISH_STAGE"
+  fi
+}
+trap cleanup EXIT
 
 if command -v tectonic >/dev/null 2>&1; then
   echo "[build] Compiling main.tex with tectonic..."
@@ -127,19 +134,16 @@ if [ -f "$LOG_FILE" ]; then
   fi
 fi
 
-cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
-echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
-
 # 5. Verify PDF text extraction matches every listing verbatim (and passes faber check)
 if command -v pdftotext >/dev/null 2>&1; then
   if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$BUILD_TMP/main.pdf" \
       "$PAPER_DIR/examples" \
       --faber "$FABER"
   else
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$BUILD_TMP/main.pdf" \
       "$PAPER_DIR/examples"
   fi
 else
@@ -148,3 +152,11 @@ fi
 
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
+
+# 7. Publish the verified PDF with a public-readable mode, independent of umask and engine
+PUBLISH_STAGE="$(mktemp "$PAPER_DIR/.00-introducing-faber.pdf.XXXXXX")"
+cp "$BUILD_TMP/main.pdf" "$PUBLISH_STAGE"
+chmod 0644 "$PUBLISH_STAGE"
+mv -f "$PUBLISH_STAGE" "$PAPER_DIR/00-introducing-faber.pdf"
+PUBLISH_STAGE=""
+echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
