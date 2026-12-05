@@ -130,6 +130,24 @@ class ProofReportsTest(unittest.TestCase):
             self.assertTrue(meta3["timed_out"])
             self.assertIn("TIMEOUT (>14m)", md3)
 
+            # A timeout must outrank load-related stderr: no receipt, rc=124 stays a regression.
+            busy_to_receipt = d / "perf-ffffffffff-20261207T070000Z.json"
+            busy_to_err = d / "busy-to.err"
+            busy_to_err.write_text(
+                "proof-bench: exceeded 14m hard timeout (killed process group)\n"
+                "refusing to run: 1m load 5.4 exceeds --max-load 4\n",
+                encoding="utf-8",
+            )
+            md4, meta4 = bench_report.build_report(
+                busy_to_receipt, d, radix_sha="f" * 40, proof_sha="c" * 40,
+                faber_version="faber 1.31.0", wall_s=840, run_url="", cmd_rc=124, stderr_file=busy_to_err,
+            )
+            self.assertFalse(meta4["host_busy"])
+            self.assertTrue(meta4["timed_out"])
+            self.assertTrue(meta4["has_regression"])
+            self.assertIn("TIMEOUT (>14m)", md4)
+            self.assertNotIn("HOST BUSY", md4)
+
     def test_sanitize_reason_strips_checkout_prefix(self):
         cleaned = sim_report._sanitize_reason(
             "clif-jit refuses: error[E0002] /home/runner/work/proof/proof/simulations/a2-flood/src/main.fab"
