@@ -6,13 +6,13 @@ Living technical overview of the **Faber** programming language: its post-keyboa
 
 ## Building
 
-Requires [`tectonic`](https://tectonic-typesetting.github.io/) (or `xelatex` / `lualatex`) and optionally a `faber` compiler binary (`FABER_BIN=/path/to/faber`) to live-verify every `.fab` listing and assert exact output parity between the English and Simplified Chinese heat-diffusion programs:
+Requires [`tectonic`](https://tectonic-typesetting.github.io/) (or `xelatex` / `lualatex`), a `faber` compiler binary (`FABER_BIN=/path/to/faber`), and `pdftotext` from poppler-utils. The default build is **verified**: it live-verifies every `.fab` listing, asserts exact output parity between the English and Simplified Chinese heat-diffusion programs, and verifies the PDF-extracted listings against `faber`. It fails when the compiler or `pdftotext` is unavailable.
 
 ```bash
 ./scripta/build
 ```
 
-Pass `--skip-faber` to compile LaTeX without re-running `faber check` / `faber run`.
+Pass `--unverified` (or the legacy `--skip-faber` alias) for an explicitly unverified LaTeX-only build: it skips `faber` verification and does not require `faber` or `pdftotext`. Pass `--check-deps` to report whether the selected mode's dependencies are available and exit without building.
 
 ## Structure
 
