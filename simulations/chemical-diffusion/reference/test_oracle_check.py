@@ -13,7 +13,8 @@ import oracle_check
 ROOT = Path(__file__).resolve().parents[3]
 SIM = ROOT / 'simulations/chemical-diffusion'
 BASELINE = SIM / 'materialize'
-FABER = Path(os.environ.get('FABER_BIN', ROOT / 'target/debug/faber')).resolve()
+FABER_BIN = os.environ.get('FABER_BIN')
+FABER = Path(FABER_BIN or ROOT / 'target/debug/faber').resolve()
 BASELINE_BINARY = BASELINE / 'target/release/chemical-diffusion-materialize'
 # The measured grids, the odd ping-pong count, and the frozen 1,000-step run.
 FABER_RUNS = (
@@ -73,6 +74,19 @@ class OracleCheckTests(unittest.TestCase):
                 [sys.executable, '-c', 'import test_oracle_check; print(test_oracle_check.FABER)'],
                 cwd=reference, env=env, capture_output=True, text=True, check=True)
             self.assertEqual(Path(result.stdout.strip()), binary.resolve())
+
+    def test_explicit_faber_bin_must_be_executable(self):
+        reference = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / 'missing-faber'
+            result = subprocess.run(
+                [sys.executable, '-m', 'unittest',
+                 'test_oracle_check.FaberOutputTests.test_fused_csv_matches_binary64_oracle'],
+                cwd=reference, env=dict(os.environ, FABER_BIN=str(missing)),
+                capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f'FABER_BIN is not executable: {missing.resolve()}',
+                          result.stdout + result.stderr)
 
     def test_coupled_matches_independent_coordinate_oracle(self):
         checker = load_bench_checker()
@@ -142,10 +156,16 @@ class NumpyBaselineTests(unittest.TestCase):
                                         f'{steps} steps: {a} != {e}')
 
 
-@unittest.skipUnless(FABER.is_file() and os.access(FABER, os.X_OK),
-                     'faber binary not available')
 class FaberOutputTests(unittest.TestCase):
     """Run the real kernels, not just two Python oracles."""
+
+    @classmethod
+    def setUpClass(cls):
+        if FABER.is_file() and os.access(FABER, os.X_OK):
+            return
+        if FABER_BIN:
+            raise RuntimeError(f'FABER_BIN is not executable: {FABER}')
+        raise unittest.SkipTest('faber binary not available')
 
     def test_fused_csv_matches_retained_baseline_byte_for_byte(self):
         subprocess.run([str(FABER), 'build', '-t', 'rust', '--release', str(BASELINE)],
