@@ -130,6 +130,20 @@ class ProofReportsTest(unittest.TestCase):
             self.assertTrue(meta3["timed_out"])
             self.assertIn("TIMEOUT (>14m)", md3)
 
+            # Load-related stderr must not mask a timeout as a host-busy skip.
+            to_err.write_text("load exceeded --max-load 4\n", encoding="utf-8")
+            md4, meta4 = bench_report.build_report(
+                to_receipt, d, radix_sha="e" * 40, proof_sha="c" * 40,
+                faber_version="faber 1.31.0", wall_s=840, run_url="", cmd_rc=124, stderr_file=to_err,
+            )
+            self.assertTrue(meta4["has_regression"])
+            self.assertTrue(meta4["timed_out"])
+            self.assertFalse(meta4["host_busy"])
+            self.assertEqual(meta4["verdict"], "TIMEOUT (>14m)")
+            self.assertIn("**Timeout:**", md4)
+            self.assertNotIn("HOST BUSY", md4)
+            self.assertNotIn("not filing a regression", md4)
+
     def test_sanitize_reason_strips_checkout_prefix(self):
         cleaned = sim_report._sanitize_reason(
             "clif-jit refuses: error[E0002] /home/runner/work/proof/proof/simulations/a2-flood/src/main.fab"
