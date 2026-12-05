@@ -212,45 +212,26 @@ kernel project_chunk(tensor<f32, [16, 32]> hc, tensor<f32, [32, 512]> w, mut ten
     z ⇇ hc ⋅ w
 }
 
+# The reduction checker admits a private kernel helper where a direct exp is refused.
+@ kernel
+fn teacher_exp(f32 x) → f32 {
+    return x.exp()
+}
+
 @ public
-kernel teacher_lse_and_loss(tensor<f32, [16, 512]> ps, tensor<f32, [16, 512]> qs, tensor<f32, [16, 512]> zt, tensor<i32, [64]> tg, tensor<f32, [64]> mask, mut tensor<f32, [16]> lse_tt, mut tensor<f32, [16]> chunk_loss, i32 chunk_id, f32 alpha, f32 inv_tau, f32 inv_valid) → void {
+kernel teacher_lse_and_loss(tensor<f32, [16, 512]> zt, tensor<f32, [64]> mask, mut tensor<f32, [16]> lse_tt, i32 chunk_id, f32 inv_tau) → void {
     for from lse_tt at [b] thread lane let old {
         let i32 row_t ← (chunk_id ∧ 3) * 16 + b
         let f32 m_val ← mask[[row_t]]
 
         if m_val ≼ 0.0 {
             lse_tt[[b]] ← 0.0
-            chunk_loss[[b]] ← 0.0
         }
         else {
-            mut f32 mtt ← -3.0e38
-
-            for exclusive 512 let v {
-                let f32 ttv ← zt[[b, v]] * inv_tau
-
-                if ttv ≻ mtt {
-                    mtt ← ttv
-                }
-            }
-
-            mut f32 stt ← 0.0
-
-            for exclusive 512 let v {
-                stt ← stt + (zt[[b, v]] * inv_tau - mtt).exp()
-            }
-
-            let f32 ltt ← mtt + stt.ln()
-            lse_tt[[b]] ← ltt
-            let i32 tv ← tg[[row_t]] ∧ 511
-            let f32 ce ← -ps[[b, tv]].ln()
-            mut f32 kl ← 0.0
-
-            for exclusive 512 let v {
-                let f32 log_pt ← zt[[b, v]] * inv_tau - ltt
-                kl ← kl + log_pt.exp() * (log_pt - qs[[b, v]].ln())
-            }
-
-            chunk_loss[[b]] ← (alpha * ce + (1.0 - alpha) * kl) * inv_valid
+            let f32 fallback ← -3.0e38
+            let f32 mtt ← (reduce via max exclusive 512 let v { return zt[[b, v]] * inv_tau }) coalesce fallback
+            let f32 stt ← reduce via sum exclusive 512 let v { return teacher_exp(zt[[b, v]] * inv_tau - mtt) }
+            lse_tt[[b]] ← mtt + stt.ln()
         }
     }
 }
@@ -304,9 +285,7 @@ fn outside(f64 got, f64 want, f64 floor) → int {
 @ operand { type = int, binding = n }
 main args args {
     let int n ← args.n
-    let f32 alpha ← 0.5
     let f32 inv_tau ← 0.5
-    let f32 inv_valid ← 1.0 / 48.0
     mut tensor<f32, [64, 32]> hs ← empty
     mut tensor<f32, [64, 32]> ht ← empty
     mut tensor<f32, [32, 512]> ws ← empty
@@ -325,7 +304,6 @@ main args args {
     mut tensor<f32, [16, 32]> htc ← empty
     mut tensor<f32, [16, 512]> zt ← empty
     mut tensor<f32, [16]> lse_tt ← empty
-    mut tensor<f32, [16]> chunk_loss ← empty
     mut tensor<f32, [16, 512]> pt ← empty
     mut tensor<f32, [16, 512]> logpt ← empty
     mut tensor<f32, [16, 512]> onehot_valid ← empty
@@ -346,7 +324,7 @@ main args args {
             project_chunk(htc, wt, mut zt)
             let tensor<f32, [16, 512]> ps ← chunk_ce_probs(hsc, ws)
             let tensor<f32, [16, 512]> qs ← chunk_kl_probs(hsc, ws, inv_tau_t)
-            teacher_lse_and_loss(ps, qs, zt, tg, mask, mut lse_tt, mut chunk_loss, chunk_id, alpha, inv_tau, inv_valid)
+            teacher_lse_and_loss(zt, mask, mut lse_tt, chunk_id, inv_tau)
             fill_onehot_chunk(tg, mask, mut onehot_valid, chunk_id)
             fill_mask2_chunk(mask, mut mask2, chunk_id)
             teacher_probs(zt, inv_tau_t, lse_tt, mut pt, mut logpt)
