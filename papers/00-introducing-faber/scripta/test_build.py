@@ -85,6 +85,16 @@ exit "${FAIL_HYGIENE:-0}"
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.published.read_bytes(), NEW)
 
+    def test_missing_pdftotext_preserves_published_pdf(self):
+        (self.bin / 'pdftotext').unlink()
+        for name in ('bash', 'dirname', 'mkdir', 'mktemp', 'grep', 'rm'):
+            (self.bin / name).symlink_to(shutil.which(name))
+        result = self.run_build(PATH=str(self.bin))
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('pdftotext is required', result.stderr)
+        self.assertFalse(Path(self.env['VERIFIED']).exists())
+        self.assertEqual(self.published.read_bytes(), OLD)
+
     def test_failed_gates_preserve_published_pdf(self):
         for env in ({'FAIL_LISTING': '1'}, {'FAIL_HYGIENE': '1'},
                     {'LOG_CONTENT': 'Missing character: There is no glyph'},
