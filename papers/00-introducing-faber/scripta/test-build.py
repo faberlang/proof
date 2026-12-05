@@ -94,13 +94,18 @@ class BuildPublishTest(unittest.TestCase):
             blocks.append("\n".join(block))
         self.listings.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
 
-    def run_build(self) -> subprocess.CompletedProcess[str]:
+    def run_build(self, *, faber: Path | None = None) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         env["PATH"] = f"{self.bin}:{env['PATH']}"
         env.pop("FABER_BIN", None)
         env.pop("BASH_ENV", None)
+        args = ["bash", str(self.paper / "scripta" / "build")]
+        if faber is None:
+            args.append("--skip-faber")
+        else:
+            env["FABER_BIN"] = str(faber)
         return subprocess.run(
-            ["bash", str(self.paper / "scripta" / "build"), "--skip-faber"],
+            args,
             env=env,
             capture_output=True,
             text=True,
@@ -122,6 +127,18 @@ class BuildPublishTest(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("did not match all examples", result.stderr)
+        self.assertEqual(self.published.read_bytes(), b"old pdf")
+
+    def test_failed_extracted_faber_check_keeps_published_pdf(self) -> None:
+        faber = self.bin / "faber"
+        write_stub(
+            faber,
+            f'if [ "$1" = check ] && [[ "$*" != *"{self.paper}/examples/"* ]]; then echo "rejected extracted listing" >&2; exit 1; fi\n'
+            'echo "same output"\n',
+        )
+        result = self.run_build(faber=faber)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("rejected extracted listing", result.stderr)
         self.assertEqual(self.published.read_bytes(), b"old pdf")
 
     def test_failed_hygiene_gate_keeps_published_pdf(self) -> None:
