@@ -80,7 +80,7 @@ printf '%s\\n' "$PWD" > "$TRACE_DIR/bibtex-dir"
                 )
                 if extra_bibinputs is None:
                     env.pop("BIBINPUTS", None)
-                    expected = str(paper)
+                    expected = f"{paper}:"
                 else:
                     env["BIBINPUTS"] = extra_bibinputs
                     expected = f"{paper}:{extra_bibinputs}"
