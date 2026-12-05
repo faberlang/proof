@@ -37,6 +37,9 @@ import os
 import sys
 from pathlib import Path
 
+if Path(sys.argv[-2]).read_bytes() != b"freshly compiled temporary PDF\\n":
+    print("pdftotext did not receive the temporary PDF", file=sys.stderr)
+    sys.exit(1)
 if os.environ.get("TEST_PDFTOTEXT_MODE", "pass") != "pass":
     print("no numbered listing here")
     sys.exit(0)
