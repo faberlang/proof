@@ -31,6 +31,9 @@ class FallbackTest(unittest.TestCase):
             (scripts / "verify-pdf-listings.py").write_text("# stub PDF verification\n")
             tools = root / "bin"
             tools.mkdir()
+            # Only expose the utilities the build needs, never host TeX tools.
+            for name in ("bash", "dirname", "mkdir", "mktemp", "rm", "cp"):
+                (tools / name).symlink_to(shutil.which(name))
             def tool(name, content):
                 path = tools / name
                 path.write_text("#!/bin/sh\nset -eu\n" + content)
@@ -54,7 +57,7 @@ cp "$PAPER/references.bib" main.bbl
             tool("python3", 'exec "' + os.sys.executable + '" "$@"\n')
             for existing in (None, str(root / "custom bib") + ":"):
                 env = os.environ.copy()
-                env.update(PATH=str(tools) + ":/usr/bin:/bin", PAPER=str(paper))
+                env.update(PATH=str(tools), PAPER=str(paper))
                 env.pop("BASH_ENV", None)
                 if existing is None:
                     env.pop("BIBINPUTS", None)
