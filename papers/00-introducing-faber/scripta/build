@@ -98,7 +98,15 @@ fi
 # 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
 cd "$PAPER_DIR"
 BUILD_TMP="$(mktemp -d -t faber-paper00-build.XXXXXX)"
-trap 'rm -rf "$BUILD_TMP"' EXIT
+PUBLISHED_PDF="$PAPER_DIR/00-introducing-faber.pdf"
+PUBLISH_STAGE=""
+cleanup() {
+  rm -rf "$BUILD_TMP"
+  if [ -n "$PUBLISH_STAGE" ]; then
+    rm -f "$PUBLISH_STAGE"
+  fi
+}
+trap cleanup EXIT
 
 if command -v tectonic >/dev/null 2>&1; then
   echo "[build] Compiling main.tex with tectonic..."
@@ -127,19 +135,20 @@ if [ -f "$LOG_FILE" ]; then
   fi
 fi
 
-cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
-echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
+CANDIDATE_PDF="$BUILD_TMP/main.pdf"
 
-# 5. Verify PDF text extraction matches every listing verbatim (and passes faber check)
+# 5. Verify PDF text extraction matches every listing verbatim (and passes faber check).
+# The candidate stays in the temporary build directory: the published artifact is only
+# replaced once every gate below has passed.
 if command -v pdftotext >/dev/null 2>&1; then
   if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$CANDIDATE_PDF" \
       "$PAPER_DIR/examples" \
       --faber "$FABER"
   else
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$CANDIDATE_PDF" \
       "$PAPER_DIR/examples"
   fi
 else
@@ -148,3 +157,10 @@ fi
 
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
+
+# 7. Publish the verified candidate, replacing the previous artifact atomically
+PUBLISH_STAGE="$(mktemp "$PAPER_DIR/.00-introducing-faber.pdf.XXXXXX")"
+cp "$CANDIDATE_PDF" "$PUBLISH_STAGE"
+mv -f "$PUBLISH_STAGE" "$PUBLISHED_PDF"
+PUBLISH_STAGE=""
+echo "[build] Wrote $PUBLISHED_PDF"
