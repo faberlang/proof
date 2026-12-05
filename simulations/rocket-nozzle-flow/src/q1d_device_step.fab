@@ -134,9 +134,18 @@ kernel momentum_source_partials<size N, size F>(tensor<f32, [N]> cell_pressure, 
             let wrapping<u32> lane_index ← lane ↦ wrapping<u32>
             let wrapping<u32> wrapped_cell ← block_index * 32 + lane_index
             let i32 cell ← wrapped_cell ↦ i32 ⊥ 0
-            let f32 pressure ← cell_pressure.get([cell]) ⊥ 0.0
-            let f32 area_left ← face_area.get([cell]) ⊥ 0.0
-            let f32 area_right ← face_area.get([cell + 1]) ⊥ 0.0
+            mut f32 pressure ← 0.0
+            if cell ≽ 0 and cell ≺ N {
+                pressure ← cell_pressure[[cell]]
+            }
+            mut f32 area_left ← 0.0
+            if cell ≽ 0 and cell ≺ F {
+                area_left ← face_area[[cell]]
+            }
+            mut f32 area_right ← 0.0
+            if cell + 1 ≽ 0 and cell + 1 ≺ F {
+                area_right ← face_area[[cell + 1]]
+            }
             block_sum ← block_sum + pressure * (area_right - area_left)
         }
 
@@ -163,10 +172,16 @@ kernel gather_flux_pair<size F, size L>(tensor<f32, [F]> face_flux, f32 output_o
         let f32 selected_slot ← slot ↦ f32
 
         if selected_slot ≡ output_offset {
-            diagnostics[[slot]] ← face_flux.get([0]) ⊥ 0.0
+            diagnostics[[slot]] ← 0.0
+            if 0 ≺ F {
+                diagnostics[[slot]] ← face_flux[[0]]
+            }
         }
         elif selected_slot ≡ output_offset + 1.0 {
-            diagnostics[[slot]] ← face_flux.get([F - 1]) ⊥ 0.0
+            diagnostics[[slot]] ← 0.0
+            if F - 1 ≽ 0 and F - 1 ≺ F {
+                diagnostics[[slot]] ← face_flux[[F - 1]]
+            }
         }
     }
 }
@@ -190,40 +205,76 @@ kernel gather_step_diagnostics<size F, size L>(tensor<f32, [F]> current_mass_flu
             let i32 last ← F - 1
 
             if rel ≡ 0 {
-                diagnostics[[slot]] ← current_mass_flux.get([0]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if 0 ≺ F {
+                    diagnostics[[slot]] ← current_mass_flux[[0]]
+                }
             }
             elif rel ≡ 1 {
-                diagnostics[[slot]] ← current_mass_flux.get([last]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if last ≽ 0 and last ≺ F {
+                    diagnostics[[slot]] ← current_mass_flux[[last]]
+                }
             }
             elif rel ≡ 2 {
-                diagnostics[[slot]] ← current_momentum_flux.get([0]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if 0 ≺ F {
+                    diagnostics[[slot]] ← current_momentum_flux[[0]]
+                }
             }
             elif rel ≡ 3 {
-                diagnostics[[slot]] ← current_momentum_flux.get([last]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if last ≽ 0 and last ≺ F {
+                    diagnostics[[slot]] ← current_momentum_flux[[last]]
+                }
             }
             elif rel ≡ 4 {
-                diagnostics[[slot]] ← current_energy_flux.get([0]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if 0 ≺ F {
+                    diagnostics[[slot]] ← current_energy_flux[[0]]
+                }
             }
             elif rel ≡ 5 {
-                diagnostics[[slot]] ← current_energy_flux.get([last]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if last ≽ 0 and last ≺ F {
+                    diagnostics[[slot]] ← current_energy_flux[[last]]
+                }
             }
             elif rel ≡ 6 {
-                diagnostics[[slot]] ← stage_mass_flux.get([0]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if 0 ≺ F {
+                    diagnostics[[slot]] ← stage_mass_flux[[0]]
+                }
             }
             elif rel ≡ 7 {
-                diagnostics[[slot]] ← stage_mass_flux.get([last]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if last ≽ 0 and last ≺ F {
+                    diagnostics[[slot]] ← stage_mass_flux[[last]]
+                }
             }
             elif rel ≡ 8 {
-                diagnostics[[slot]] ← stage_momentum_flux.get([0]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if 0 ≺ F {
+                    diagnostics[[slot]] ← stage_momentum_flux[[0]]
+                }
             }
             elif rel ≡ 9 {
-                diagnostics[[slot]] ← stage_momentum_flux.get([last]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if last ≽ 0 and last ≺ F {
+                    diagnostics[[slot]] ← stage_momentum_flux[[last]]
+                }
             }
             elif rel ≡ 10 {
-                diagnostics[[slot]] ← stage_energy_flux.get([0]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if 0 ≺ F {
+                    diagnostics[[slot]] ← stage_energy_flux[[0]]
+                }
             }
             elif rel ≡ 11 {
-                diagnostics[[slot]] ← stage_energy_flux.get([last]) ⊥ 0.0
+                diagnostics[[slot]] ← 0.0
+                if last ≽ 0 and last ≺ F {
+                    diagnostics[[slot]] ← stage_energy_flux[[last]]
+                }
             }
             elif rel ≡ 12 {
                 diagnostics[[slot]] ← source_start[[0]]
@@ -253,7 +304,10 @@ kernel step_accepts<size L>(tensor<f32, [1]> stage_maximum, tensor<f32, [1]> can
     mut f32 halted_before ← 0.0
 
     if k ≢ 0 {
-        halted_before ← (status_log.get([k - 1 ∷ i32]) ⊥ 1 ∷ i32) ↦ f32
+        halted_before ← 1.0
+        if k ≻ 0 and k - 1 ≺ L {
+            halted_before ← status_log[[k - 1]] ↦ f32
+        }
     }
 
     return halted_before ≡ zero and dt_valid and flags_valid and endpoints_valid and spatial_valid
@@ -298,7 +352,11 @@ kernel commit_candidate<size N, size L>(tensor<i32, [L]> status_log, i32 k, tens
     let i32 halt_default ← 1 ∷ i32
 
     for from density at [cell] thread lane let unused {
-        if (status_log.get([k]) ⊥ halt_default) ≡ accepted {
+        mut i32 status ← halt_default
+        if k ≽ 0 and k ≺ L {
+            status ← status_log[[k]]
+        }
+        if status ≡ accepted {
             density[[cell]] ← candidate_density[[cell]]
             momentum_x[[cell]] ← candidate_momentum[[cell]]
             total_energy[[cell]] ← candidate_energy[[cell]]
@@ -310,8 +368,14 @@ kernel commit_candidate<size N, size L>(tensor<i32, [L]> status_log, i32 k, tens
 @ public
 kernel prepare_area_pairs<size N, size F>(tensor<f32, [F]> face_area, mut tensor<f32, [N]> area_left, mut tensor<f32, [N]> area_right) → void {
     for from area_left at [cell] thread lane let unused {
-        area_left[[cell]] ← face_area.get([cell]) ⊥ 0.0
-        area_right[[cell]] ← face_area.get([cell + 1]) ⊥ 0.0
+        area_left[[cell]] ← 0.0
+        if cell ≽ 0 and cell ≺ F {
+            area_left[[cell]] ← face_area[[cell]]
+        }
+        area_right[[cell]] ← 0.0
+        if cell + 1 ≽ 0 and cell + 1 ≺ F {
+            area_right[[cell]] ← face_area[[cell + 1]]
+        }
     }
 }
 
@@ -327,8 +391,14 @@ kernel residual_partial_component<size N>(tensor<f32, [N]> cell_volume, tensor<f
             let wrapping<u32> lane_index ← lane ↦ wrapping<u32>
             let wrapping<u32> wrapped_cell ← block_index * 32 + lane_index
             let i32 cell ← wrapped_cell ↦ i32 ⊥ 0
-            let f32 volume ← cell_volume.get([cell]) ⊥ 0.0
-            let f32 value ← component_rhs.get([cell]) ⊥ 0.0
+            mut f32 volume ← 0.0
+            if cell ≽ 0 and cell ≺ N {
+                volume ← cell_volume[[cell]]
+            }
+            mut f32 value ← 0.0
+            if cell ≽ 0 and cell ≺ N {
+                value ← component_rhs[[cell]]
+            }
             total ← total + volume * value.abs()
         }
 
@@ -367,11 +437,23 @@ kernel outlet_observables<size N, size F>(tensor<f32, [N]> density, tensor<f32, 
     for from observables at [slot] thread lane let unused {
         let i32 last_cell ← N - 1
         let i32 last_face ← F - 1
-        let f32 rho ← density.get([last_cell]) ⊥ 1.0
-        let f32 momentum ← momentum_x.get([last_cell]) ⊥ 0.0
-        let f32 energy ← total_energy.get([last_cell]) ⊥ 0.0
+        mut f32 rho ← 1.0
+        if last_cell ≽ 0 and last_cell ≺ N {
+            rho ← density[[last_cell]]
+        }
+        mut f32 momentum ← 0.0
+        if last_cell ≽ 0 and last_cell ≺ N {
+            momentum ← momentum_x[[last_cell]]
+        }
+        mut f32 energy ← 0.0
+        if last_cell ≽ 0 and last_cell ≺ N {
+            energy ← total_energy[[last_cell]]
+        }
         let f32 pressure ← (gamma - 1.0) * (energy - 0.5 * momentum * momentum / rho)
-        let f32 area ← face_area.get([last_face]) ⊥ 0.0
+        mut f32 area ← 0.0
+        if last_face ≽ 0 and last_face ≺ F {
+            area ← face_area[[last_face]]
+        }
 
         if slot ≡ 0 {
             observables[[slot]] ← momentum * area

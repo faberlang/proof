@@ -8,10 +8,22 @@ locale = "en"
 @ public
 kernel residual_component<size N, size F>(tensor<f32, [F]> face_flux, tensor<f32, [F]> face_area, tensor<f32, [N]> cell_volume, tensor<f32, [N]> cell_pressure, i32 component, mut tensor<f32, [N]> residual) → void {
     for from cell_volume at [cell] thread lane let volume {
-        let f32 flux_left ← face_flux.get([cell]) ⊥ 0.0
-        let f32 flux_right ← face_flux.get([cell + 1]) ⊥ 0.0
-        let f32 area_left ← face_area.get([cell]) ⊥ 0.0
-        let f32 area_right ← face_area.get([cell + 1]) ⊥ 0.0
+        mut f32 flux_left ← 0.0
+        if cell ≺ F {
+            flux_left ← face_flux[[cell]]
+        }
+        mut f32 flux_right ← 0.0
+        if cell + 1 ≺ F {
+            flux_right ← face_flux[[cell + 1]]
+        }
+        mut f32 area_left ← 0.0
+        if cell ≺ F {
+            area_left ← face_area[[cell]]
+        }
+        mut f32 area_right ← 0.0
+        if cell + 1 ≺ F {
+            area_right ← face_area[[cell + 1]]
+        }
 
         if component ≡ 1 {
             let f32 pressure ← cell_pressure[[cell]]
@@ -26,15 +38,39 @@ kernel residual_component<size N, size F>(tensor<f32, [F]> face_flux, tensor<f32
 @ public
 kernel residual_all<size N, size F>(tensor<f32, [F]> mass_flux, tensor<f32, [F]> momentum_flux, tensor<f32, [F]> energy_flux, tensor<f32, [F]> face_area, tensor<f32, [N]> cell_volume, tensor<f32, [N]> cell_pressure, mut tensor<f32, [N]> density_rhs, mut tensor<f32, [N]> momentum_rhs, mut tensor<f32, [N]> energy_rhs) → void {
     for from cell_volume at [cell] thread lane let volume {
-        let f32 area_left ← face_area.get([cell]) ⊥ 0.0
-        let f32 area_right ← face_area.get([cell + 1]) ⊥ 0.0
+        mut f32 area_left ← 0.0
+        if cell ≺ F {
+            area_left ← face_area[[cell]]
+        }
+        mut f32 area_right ← 0.0
+        if cell + 1 ≺ F {
+            area_right ← face_area[[cell + 1]]
+        }
         let f32 pressure ← cell_pressure[[cell]]
-        let f32 mf_l ← mass_flux.get([cell]) ⊥ 0.0
-        let f32 mf_r ← mass_flux.get([cell + 1]) ⊥ 0.0
-        let f32 pf_l ← momentum_flux.get([cell]) ⊥ 0.0
-        let f32 pf_r ← momentum_flux.get([cell + 1]) ⊥ 0.0
-        let f32 ef_l ← energy_flux.get([cell]) ⊥ 0.0
-        let f32 ef_r ← energy_flux.get([cell + 1]) ⊥ 0.0
+        mut f32 mf_l ← 0.0
+        if cell ≺ F {
+            mf_l ← mass_flux[[cell]]
+        }
+        mut f32 mf_r ← 0.0
+        if cell + 1 ≺ F {
+            mf_r ← mass_flux[[cell + 1]]
+        }
+        mut f32 pf_l ← 0.0
+        if cell ≺ F {
+            pf_l ← momentum_flux[[cell]]
+        }
+        mut f32 pf_r ← 0.0
+        if cell + 1 ≺ F {
+            pf_r ← momentum_flux[[cell + 1]]
+        }
+        mut f32 ef_l ← 0.0
+        if cell ≺ F {
+            ef_l ← energy_flux[[cell]]
+        }
+        mut f32 ef_r ← 0.0
+        if cell + 1 ≺ F {
+            ef_r ← energy_flux[[cell + 1]]
+        }
         density_rhs[[cell]] ← -(area_right * mf_r - area_left * mf_l) / volume
         momentum_rhs[[cell]] ← -(area_right * (pf_r - pressure) - area_left * (pf_l - pressure)) / volume
         energy_rhs[[cell]] ← -(area_right * ef_r - area_left * ef_l) / volume
