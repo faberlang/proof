@@ -27,3 +27,31 @@ are described in `SCIENTIFIC_MODEL.md`.
 The package requires native kernel execution (`--device cpu`, `--device metal`,
 or `--device cuda` on `sm_80+`). `--device cpu` selects Faber's CPU lane
 runtime; it does not replace the lane kernels with a host loop.
+
+## Post-merge comparison verification
+
+Before closing verification after a merge, run the complete comparison suite
+from `simulations/chemical-diffusion/reference` in Bash. Install NumPy for
+`python3`, and install the Rust toolchain (including Cargo). Set `FABER_BIN` to
+an absolute path to the executable Faber compiler with its Rust target. The
+command fails if a prerequisite is missing, a test fails, or any test is
+skipped; ordinary package runs do not perform these comparisons.
+
+```bash
+set -euo pipefail
+: "${FABER_BIN:?Set FABER_BIN to the absolute Faber executable path}"
+[[ "$FABER_BIN" = /* && -f "$FABER_BIN" && -x "$FABER_BIN" ]]
+python3 -c 'import numpy'
+cargo --version
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+python3 -m unittest -v test_oracle_check 2>&1 | tee "$log"
+grep -qx 'OK' "$log" # unittest reports skips as OK (skipped=...), not OK
+```
+
+The suite builds the retained materialized baseline in Rust release mode and
+checks ten configurations for CSV byte identity and complete-field binary64
+oracle agreement, plus three independent bench-oracle fixtures. The NumPy f64
+cross-check compares the Python oracles; it is not a Faber-output test. Record
+the command, working directory, proof revision, Faber identity, Rust/toolchain
+environment, and full test output with the verification results.
