@@ -27,6 +27,11 @@ Cases are grouped by feature: each names a `category`, and `corpus.toml`'s
 
 | Domain | Case | What it stresses | Work |
 | --- | --- | --- | --- |
+| numerics | [int-depth-0](int-depth-0/main.fab) | 0 chained integer additions | 9,006,001 iterations |
+| numerics | [int-depth-1](int-depth-1/main.fab) | 1 chained integer additions | 9,006,001 iterations |
+| numerics | [int-depth-2](int-depth-2/main.fab) | 2 chained integer additions | 9,006,001 iterations |
+| numerics | [int-depth-3](int-depth-3/main.fab) | 3 chained integer additions | 9,006,001 iterations |
+| numerics | [int-depth-4](int-depth-4/main.fab) | 4 chained integer additions | 9,006,001 iterations |
 | numerics | [integer-collatz](integer-collatz/main.fab) | integer `/`, `%`, branches, a `while` loop | 8.4 M loop steps |
 | numerics | [integer-inf](integer-inf/main.fab) | unbounded `inf` addition and multiplication | 470 K big additions, 14 K big multiplications |
 | numerics | [float-mandelbrot](float-mandelbrot/main.fab) | `f64` multiply-add and compare | 250 K points, up to 200 iterations each |
@@ -185,6 +190,26 @@ JSON receipts between revisions, with keep-or-discard verdicts.
 - Run it on every target. Pin a target failure in the header with its reason;
   never change the program to avoid a target's bug, unless the failing
   construct is incidental to the feature under test.
+
+## 2026-12-05, Apple M5 Max: integer expression-depth ladder
+
+`faber 1.31.0` lean build, macOS 27.2.1, AC power; one warm-up and
+three repetitions, default load gate (start/end 6.86, limit 9). Whole-process
+`clif-jit` median in milliseconds, including compilation and startup:
+
+| Case | `clif-jit` (ms) |
+| --- | ---: |
+| `int-depth-0` | 24.4 |
+| `int-depth-1` | 24.4 |
+| `int-depth-2` | 27.4 |
+| `int-depth-3` | 27.4 |
+| `int-depth-4` | 30.4 |
+
+Measured with `faber perf bench --case int-depth-0/main.fab,int-depth-1/main.fab,int-depth-2/main.fab,int-depth-3/main.fab,int-depth-4/main.fab --targets clif-jit --threads 1 --reps 3`.
+Compare depths within the same target: `(time at depth k − time at depth 0) / k`
+estimates per-addition cost. A depth step or refusal is the signal; do not
+compare the ladder with unrelated cases. The shared iteration count makes the
+Python runtime rise with depth rather than reaching two seconds at every rung.
 
 ## 2026-11-29, Apple M5 Max, AC power (powermode 2): `faber shell` (`edge 9bf148f61c`) vs. `python` target (`Python 3.15.2`)
 
