@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/../../.." && pwd)"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+paper="$tmp/proof/papers/00-introducing-faber"
+mkdir -p "$paper/scripta" "$tmp/proof/papers/.cache/fonts" "$tmp/proof/scripta" "$tmp/bin"
+cp "$root/papers/00-introducing-faber/scripta/build" "$paper/scripta/build"
+touch "$tmp/proof/papers/.cache/fonts/"{JuliaMono-Regular.ttf,NotoSansMonoCJKsc-Regular.otf,NotoSansMonoCJKsc-Bold.otf}
+cat > "$tmp/bin/tectonic" <<'MOCK'
+#!/usr/bin/env bash
+while [ "$1" != --outdir ]; do shift; done
+printf 'pdf\n' > "$2/main.pdf"
+chmod 600 "$2/main.pdf"
+MOCK
+printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/bin/python3"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/proof/scripta/check-public-hygiene"
+chmod +x "$tmp/bin/tectonic" "$tmp/bin/python3" "$tmp/proof/scripta/check-public-hygiene"
+
+for existing in no yes; do
+  pdf="$paper/00-introducing-faber.pdf"
+  rm -f "$pdf"
+  if [ "$existing" = yes ]; then
+    printf 'old\n' > "$pdf"
+    chmod 600 "$pdf"
+  fi
+  (umask 077; BASH_ENV=/dev/null PATH="$tmp/bin:$PATH" "$paper/scripta/build" --skip-faber)
+  [ "$(cat "$pdf")" = pdf ]
+  [ "$(stat -c %a "$pdf" 2>/dev/null || stat -f %Lp "$pdf")" = 644 ]
+done
+echo 'PDF publication permissions: passed'
