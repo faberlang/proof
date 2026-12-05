@@ -83,6 +83,43 @@ class BuildModeTests(unittest.TestCase):
         self.assertIn("Mode: verified", result.stdout)
         self.assertIn("Verified-build dependencies are available.", result.stdout)
 
+    def test_verified_build_fails_if_pdftotext_disappears_after_preflight(self) -> None:
+        proof = self.tmp / "proof"
+        paper = proof / "papers" / "paper"
+        scripts = paper / "scripta"
+        scripts.mkdir(parents=True)
+        build = scripts / "build"
+        shutil.copy(BUILD, build)
+        examples = paper / "examples"
+        examples.mkdir()
+        (examples / "example.fab").write_text("example\n", encoding="utf-8")
+        fonts = proof / "papers" / ".cache" / "fonts"
+        fonts.mkdir(parents=True)
+        for name in ("JuliaMono-Regular.ttf", "NotoSansMonoCJKsc-Regular.otf", "NotoSansMonoCJKsc-Bold.otf"):
+            (fonts / name).touch()
+        for name in ("mkdir", "mktemp", "rm", "grep", "ls", "wc", "tr", "cp"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        pdftotext = self.bin / "pdftotext"
+        pdftotext.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        pdftotext.chmod(0o755)
+        self.faber.write_text(
+            f'#!/bin/sh\nif [ "$1" = run ]; then rm -f "{pdftotext}"; fi\nexit 0\n',
+            encoding="utf-8",
+        )
+        tectonic = self.bin / "tectonic"
+        tectonic.write_text(
+            '#!/bin/sh\nwhile [ "$1" != "--outdir" ]; do shift; done\n'
+            'shift\nprintf pdf > "$1/main.pdf"\n', encoding="utf-8",
+        )
+        tectonic.chmod(0o755)
+        env = os.environ.copy()
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        env.update(PATH=str(self.bin), FABER_BIN=str(self.faber))
+        result = subprocess.run([BASH, str(build)], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(result.returncode, 69, self.output(result))
+        self.assertIn("verified build requires pdftotext for PDF listing", self.output(result))
+
     def test_unverified_check_deps_skips_dependencies(self) -> None:
         result = self.run_build("--check-deps", "--unverified")
         self.assertEqual(result.returncode, 0, self.output(result))
