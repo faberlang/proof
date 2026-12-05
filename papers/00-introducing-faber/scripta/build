@@ -127,19 +127,17 @@ if [ -f "$LOG_FILE" ]; then
   fi
 fi
 
-cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
-echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
-
-# 5. Verify PDF text extraction matches every listing verbatim (and passes faber check)
+# 5. Verify the temporary PDF's text extraction matches every listing verbatim
+# (and passes faber check) before it can replace the published artifact.
 if command -v pdftotext >/dev/null 2>&1; then
   if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$BUILD_TMP/main.pdf" \
       "$PAPER_DIR/examples" \
       --faber "$FABER"
   else
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$BUILD_TMP/main.pdf" \
       "$PAPER_DIR/examples"
   fi
 else
@@ -148,3 +146,8 @@ fi
 
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
+
+# 7. Publish the candidate only after every applicable gate passes, so a
+# rejected build leaves the previously published PDF unchanged.
+cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
+echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
