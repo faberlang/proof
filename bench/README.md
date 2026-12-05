@@ -29,6 +29,11 @@ Cases are grouped by feature: each names a `category`, and `corpus.toml`'s
 | --- | --- | --- | --- |
 | numerics | [integer-collatz](integer-collatz/main.fab) | integer `/`, `%`, branches, a `while` loop | 8.4 M loop steps |
 | numerics | [integer-inf](integer-inf/main.fab) | unbounded `inf` addition and multiplication | 470 K big additions, 14 K big multiplications |
+| numerics | [int-depth-0](int-depth-0/main.fab) | integer expression depth: loop and store only, no arithmetic (the baseline) | 9,006,001 iterations, 0 chained additions |
+| numerics | [int-depth-1](int-depth-1/main.fab) | integer expression depth: one chained addition per iteration | 9,006,001 iterations, 1 chained addition |
+| numerics | [int-depth-2](int-depth-2/main.fab) | integer expression depth: two chained additions per iteration | 9,006,001 iterations, 2 chained additions |
+| numerics | [int-depth-3](int-depth-3/main.fab) | integer expression depth: three chained additions per iteration | 9,006,001 iterations, 3 chained additions |
+| numerics | [int-depth-4](int-depth-4/main.fab) | integer expression depth: four chained additions per iteration | 9,006,001 iterations, 4 chained additions |
 | numerics | [float-mandelbrot](float-mandelbrot/main.fab) | `f64` multiply-add and compare | 250 K points, up to 200 iterations each |
 | numerics | [float-nbody](float-nbody/main.fab) | `f64` with `√` over lists | 116 K steps of 6 body pairs |
 | numerics | [decimal-ledger](decimal-ledger/main.fab) | `d64` multiply, sums, compares | 450 K ledger lines |
@@ -182,9 +187,11 @@ JSON receipts between revisions, with keep-or-discard verdicts.
   it in a separate plain Python program written from the algorithm, not from
   Faber's emitted Python.
 - Size the work so the `python` target runs it in about 2 s.
-- Run it on every target. Pin a target failure in the header with its reason;
-  never change the program to avoid a target's bug, unless the failing
-  construct is incidental to the feature under test.
+- Run it on every target. A target may refuse a construct by its declared
+  capability name; the report then says `refused` and the run status stays
+  successful. Do not pin a target's outcome in the header. Never change the
+  program to avoid a target's bug, unless the failing construct is incidental
+  to the feature under test.
 
 ## 2026-11-29, Apple M5 Max, AC power (powermode 2): `faber shell` (`edge 9bf148f61c`) vs. `python` target (`Python 3.15.2`)
 
@@ -377,3 +384,43 @@ Notable findings on `faber 1.28.0`:
 - **`clif-jit` passes 51/51 cases cleanly** with a `2.00×` geomean ratio against the fastest AOT target per case (**11.0× faster** than the `python` target geomean across passing rows), even though `clif-jit` includes cold compilation + JIT linking inside each measurement.
 - **Emitted `python` improved ~1.5×–3.3× on scalar/async loops vs. `1.26.0`:** `bits-xorshift` (`2,865.8 → 793.8 ms`, 3.61× faster), `error-channel` (`2,630.2 → 1,046.0 ms`, 2.51×), `policy-trapping-narrow` (`1,966.6 → 742.5 ms`, 2.65×), `integer-collatz` (`1,362.8 → 728.5 ms`, 1.87×), and `async-await-chain` (`14,903.4 → 9,040.3 ms`, 1.65×).
 - **New / remaining target defects surfaced:** `rust` fails to compile `set-membership` (`rustc E0308` type mismatch on `&((...) as i64)`), `regex-record-scan` mismatches stdout on `swift`, `ts`, and `python`, and `json-roundtrip` still exits 1 at runtime on `python`.
+
+## 2026-12-05, Apple M5 Max (18 CPUs), AC power (`lowpowermode` 0): `faber 1.31.0` integer expression-depth ladder
+
+Five-case ladder (`int-depth-0` … `int-depth-4`): the same nested inclusive
+loop (`9,006,001` iterations) and `acc ← …` store in every case, differing only
+in the number of chained additions. Whole-process wall time per case, as
+`clif-jit` times it, measured with a full `faber 1.31.0` build (commit
+`b4c863210061072ee4fbcc60823f94917de71950`) via
+`faber perf . --targets clif-jit --case int-depth-0/main.fab,int-depth-1/main.fab,int-depth-2/main.fab,int-depth-3/main.fab,int-depth-4/main.fab --max-load 20`
+run in this directory: 1 warm-up and 5 repetitions (the `[perf]` defaults),
+median of 5, 1-minute load average 9.75 at start and 9.53 at end, gate
+`max_load = 20`.
+
+| Case | `clif-jit` (ms) | `clif-jit@1` (ms) | `clif-jit@8` (ms) | Cost per further addition |
+| --- | ---: | ---: | ---: | ---: |
+| `int-depth-0` | 21.4 | 21.4 | 21.4 | — |
+| `int-depth-1` | 24.4 | 24.4 | 24.4 | 3.0 ms |
+| `int-depth-2` | 30.4 | 30.4 | 30.4 | 4.5 ms |
+| `int-depth-3` | 30.4 | 27.4 | 30.4 | 3.0 ms |
+| `int-depth-4` | 32.5 | 30.4 | 30.4 | 2.8 ms |
+
+The per-addition cost is `(time at depth k − time at depth 0) / k`, read within
+one column. On this release it stays flat at 3–5 ms and does not grow with
+depth, so the ladder adds 11 ms from depth 0 to depth 4. All five cases pass
+with the expected stdout on `clif-jit`, whose times include the compile, JIT
+link and run of one `faber run` process.
+
+Target coverage with the same build
+(`faber corpus bench --filter int-depth- --target <t> --device cpu`):
+`clif-jit` 5 passed; `c`, `go`, `swift`, `ts` and
+`python` 1 passed and 4 refused, and `rust` 2 passed and 3 refused. The
+refusals are a declared capability gap, not a checksum failure: the range
+analysis widens an addition chain past `i64`, and those backends report
+`E1765` for the wide width (`i128`, or `i256` on `rust`) as `not-yet`. Every
+target reported zero failed rows and a successful corpus status. AOT `clif`
+passed 5/5 as well, run from a suite copy whose `[targets.clif]` table named
+the available checkout's `scripta/clif-link` and `runtime/clif` (checkout
+`94000e5eb3`) and built the objects with the same `faber 1.31.0` binary; the
+standalone release binary does not embed those two assets (see the 2026-12-02
+diagnostic above), so the table is what made that run possible.
