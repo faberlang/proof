@@ -9,16 +9,43 @@ SKIP_FABER=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --skip-faber)
+    --unverified|--skip-faber)
       SKIP_FABER=1
       shift
       ;;
     *)
-      echo "usage: $0 [--skip-faber]" >&2
+      echo "usage: $0 [--unverified|--skip-faber]" >&2
       exit 64
       ;;
   esac
 done
+
+if [ "$SKIP_FABER" -eq 0 ]; then
+  echo "[build] Mode: verified"
+  FABER="${FABER_BIN:-}"
+  if [ -z "$FABER" ]; then
+    for cand in "$PROOF_DIR/../radix/target/debug/faber" \
+                "$PROOF_DIR/../radix/target/release/faber" \
+                "$(command -v faber 2>/dev/null || true)"; do
+      if [ -n "$cand" ] && [ -x "$cand" ]; then
+        FABER="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -z "$FABER" ] || ! "$FABER" --version >/dev/null 2>&1; then
+    echo "error: a usable Faber compiler is required for a verified build (set FABER_BIN)" >&2
+    exit 69
+  fi
+  FABER="$(command -v "$FABER")"
+  FABER="$(cd "$(dirname "$FABER")" && pwd)/$(basename "$FABER")"
+  if ! command -v pdftotext >/dev/null 2>&1; then
+    echo "error: pdftotext is required for a verified build" >&2
+    exit 69
+  fi
+else
+  echo "[build] Mode: UNVERIFIED (compiler verification disabled)"
+fi
 
 # 1. Ensure JuliaMono + NotoSansMonoCJKsc fonts are cached in proof/papers/.cache/fonts/
 FONT_DIR="$PAPERS_ROOT/.cache/fonts"
@@ -52,47 +79,30 @@ fi
 
 # 2. Live-verify every .fab example and assert EN/ZH output identity
 if [ "$SKIP_FABER" -eq 0 ]; then
-  FABER="${FABER_BIN:-}"
-  if [ -z "$FABER" ]; then
-    for cand in \
-      "$PROOF_DIR/../radix/target/debug/faber" \
-      "$PROOF_DIR/../radix/target/release/faber" \
-      "$(command -v faber 2>/dev/null || true)"; do
-      if [ -n "$cand" ] && [ -x "$cand" ]; then
-        FABER="$cand"
-        break
-      fi
-    done
-  fi
-
-  if [ -n "$FABER" ]; then
-    echo "[build] Verifying examples/*.fab with $FABER..."
-    for f in "$PAPER_DIR"/examples/*.fab; do
-      "$FABER" check --deny-warnings "$f" >/dev/null
-      if grep -qE '(^|\s)(kernel|内核)\s' "$f"; then
-        "$FABER" run --device cpu "$f" >/dev/null
-      else
-        "$FABER" run "$f" >/dev/null
-      fi
-    done
-
-    EN_HEAT="$PAPER_DIR/examples/02_heat_diffusion_en.fab"
-    ZH_HEAT="$PAPER_DIR/examples/03_heat_diffusion_zh.fab"
-    if [ -f "$EN_HEAT" ] && [ -f "$ZH_HEAT" ]; then
-      en_out="$("$FABER" run --device cpu "$EN_HEAT" 2>/dev/null | tail -n 1)"
-      zh_out="$("$FABER" run --device cpu "$ZH_HEAT" 2>/dev/null | tail -n 1)"
-      if [ -z "$en_out" ] || [ "$en_out" != "$zh_out" ]; then
-        echo "error: EN/ZH heat diffusion outputs differ!" >&2
-        echo "  en: $en_out" >&2
-        echo "  zh: $zh_out" >&2
-        exit 1
-      fi
-      echo "[build] Verified identical EN/ZH CPU output: $en_out"
+  echo "[build] Verifying examples/*.fab with $FABER..."
+  for f in "$PAPER_DIR"/examples/*.fab; do
+    "$FABER" check --deny-warnings "$f" >/dev/null
+    if grep -qE '(^|\s)(kernel|内核)\s' "$f"; then
+      "$FABER" run --device cpu "$f" >/dev/null
+    else
+      "$FABER" run "$f" >/dev/null
     fi
-    echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples verified."
-  else
-    echo "[build] Warning: faber binary not found; skipping live .fab verification (pass FABER_BIN=...)" >&2
+  done
+
+  EN_HEAT="$PAPER_DIR/examples/02_heat_diffusion_en.fab"
+  ZH_HEAT="$PAPER_DIR/examples/03_heat_diffusion_zh.fab"
+  if [ -f "$EN_HEAT" ] && [ -f "$ZH_HEAT" ]; then
+    en_out="$("$FABER" run --device cpu "$EN_HEAT" 2>/dev/null | tail -n 1)"
+    zh_out="$("$FABER" run --device cpu "$ZH_HEAT" 2>/dev/null | tail -n 1)"
+    if [ -z "$en_out" ] || [ "$en_out" != "$zh_out" ]; then
+      echo "error: EN/ZH heat diffusion outputs differ!" >&2
+      echo "  en: $en_out" >&2
+      echo "  zh: $zh_out" >&2
+      exit 1
+    fi
+    echo "[build] Verified identical EN/ZH CPU output: $en_out"
   fi
+  echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples verified."
 fi
 
 # 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
@@ -131,19 +141,14 @@ cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
 echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
 
 # 5. Verify PDF text extraction matches every listing verbatim (and passes faber check)
-if command -v pdftotext >/dev/null 2>&1; then
-  if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
-    python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
-      "$PAPER_DIR/examples" \
-      --faber "$FABER"
-  else
-    python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
-      "$PAPER_DIR/examples"
-  fi
+if [ "$SKIP_FABER" -eq 0 ]; then
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$PAPER_DIR/00-introducing-faber.pdf" "$PAPER_DIR/examples" --faber "$FABER"
+elif command -v pdftotext >/dev/null 2>&1; then
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$PAPER_DIR/00-introducing-faber.pdf" "$PAPER_DIR/examples"
 else
-  echo "[build] Warning: pdftotext not found; skipping PDF listing round-trip verification" >&2
+  echo "[build] UNVERIFIED: pdftotext unavailable; skipping PDF listing comparison" >&2
 fi
 
 # 6. Public repository hygiene gate
