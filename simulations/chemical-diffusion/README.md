@@ -15,6 +15,25 @@ target/debug/faber run --device cuda simulations/chemical-diffusion -- coupled 4
 target/debug/faber run --device cpu --threads 2 simulations/chemical-diffusion/smoke
 ```
 
+## Post-merge regression verification
+
+From the repository root, with Python 3, NumPy, a Rust toolchain and an
+executable Faber compiler with the Rust target installed, run:
+
+```sh
+: "${FABER_BIN:=$(command -v faber)}"
+export FABER_BIN
+test -n "$FABER_BIN" && test -x "$FABER_BIN" || { echo 'Faber unavailable' >&2; exit 1; }
+python3 -c 'import numpy' || exit 1
+python3 -m unittest discover -s simulations/chemical-diffusion/reference -p test_oracle_check.py -v
+```
+
+The Faber output tests build the retained materialized Rust baseline, compare
+CSV bytes for every `FABER_RUNS` case, and check complete fields against the
+binary64 oracle. The NumPy test independently cross-checks that oracle; the
+bench-oracle test also checks Faber output. Do not count a run with skipped
+tests as verification.
+
 Arguments are `CASE STEPS DT SHAPE`. Defaults are `coupled 40 0.1 medium`.
 Cases are `coupled`, `diffusion`, `equilibrium`, and `reaction`; shapes are
 `small` (17×19), `medium` (33×35), and the phase-2 refinement rungs
