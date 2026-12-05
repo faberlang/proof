@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Exercise the XeLaTeX/BibTeX fallback without a TeX installation by stubbing
+# both tools. The stubbed BibTeX fails unless it can open references.bib from
+# the paper directory through BIBINPUTS while running in the temporary output
+# directory.
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/paper00-build-test.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+
+paper="$tmp/papers/00-introducing-faber"
+mkdir -p "$paper/scripta" "$paper/examples" "$tmp/papers/.cache/fonts" "$tmp/scripta" "$tmp/bin"
+cp "$(dirname "$0")/build" "$paper/scripta/build"
+printf '\\bibliography{references}\n' > "$paper/main.tex"
+printf '@misc{sample, title={Sample}}\n' > "$paper/references.bib"
+for font in JuliaMono-Regular.ttf JuliaMono-Bold.ttf JuliaMono-RegularItalic.ttf JuliaMono-BoldItalic.ttf; do
+  : > "$tmp/papers/.cache/fonts/$font"
+done
+for font in NotoSansMonoCJKsc-Regular.otf NotoSansMonoCJKsc-Bold.otf; do
+  : > "$tmp/papers/.cache/fonts/$font"
+done
+printf '#!/usr/bin/env bash\nexit 0\n' > "$tmp/scripta/check-public-hygiene"
+chmod +x "$tmp/scripta/check-public-hygiene"
+
+cat > "$tmp/bin/xelatex" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+outdir=.
+for arg in "$@"; do
+  case "$arg" in
+    -output-directory=*) outdir="${arg#*=}" ;;
+  esac
+done
+mkdir -p "$outdir"
+printf '\\relax\n\\bibdata{references}\n' > "$outdir/main.aux"
+if [ -f "$outdir/main.bbl" ]; then
+  printf 'bibliography resolved\n' > "$outdir/main.pdf"
+else
+  printf 'bibliography missing\n' > "$outdir/main.pdf"
+fi
+EOF
+
+cat > "$tmp/bin/bibtex" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+found=0
+if [ -f references.bib ]; then
+  found=1
+else
+  IFS=: read -r first _ <<< "${BIBINPUTS:-}"
+  if [ -n "${first:-}" ] && [ -f "$first/references.bib" ]; then
+    found=1
+  fi
+fi
+if [ "$found" -ne 1 ]; then
+  echo "I couldn't open database file references.bib" >&2
+  exit 2
+fi
+printf '\\begin{thebibliography}{1}\n\\bibitem{sample} Sample.\n\\end{thebibliography}\n' > main.bbl
+EOF
+
+chmod +x "$tmp/bin/xelatex" "$tmp/bin/bibtex"
+
+env -u BASH_ENV PATH="$tmp/bin:/usr/bin:/bin" "$paper/scripta/build" --skip-faber > "$tmp/build.out" 2>&1 || {
+  cat "$tmp/build.out" >&2
+  exit 1
+}
+
+if ! grep -q 'bibliography resolved' "$paper/00-introducing-faber.pdf"; then
+  echo "error: fallback build did not resolve references.bib" >&2
+  exit 1
+fi
+leaked="$(find "$paper" -maxdepth 1 -type f \( -name '*.aux' -o -name '*.bbl' -o -name '*.log' \) -print -quit)"
+if [ -n "$leaked" ]; then
+  echo "error: fallback build leaked temporary files into the paper directory: $leaked" >&2
+  exit 1
+fi
+
+echo "[build-test] XeLaTeX fallback resolved references.bib with isolated outputs."
