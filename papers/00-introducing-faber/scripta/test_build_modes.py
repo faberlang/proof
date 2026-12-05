@@ -120,6 +120,55 @@ class BuildModeTests(unittest.TestCase):
         self.assertEqual(result.returncode, 69, self.output(result))
         self.assertIn("verified build requires pdftotext for PDF listing", self.output(result))
 
+    def test_full_build_passes_compiler_only_in_verified_mode(self) -> None:
+        proof = self.tmp / "proof"
+        paper = proof / "papers" / "paper"
+        scripts = paper / "scripta"
+        scripts.mkdir(parents=True)
+        build = scripts / "build"
+        shutil.copy(BUILD, build)
+        examples = paper / "examples"
+        examples.mkdir()
+        (examples / "example.fab").write_text("example\n", encoding="utf-8")
+        fonts = proof / "papers" / ".cache" / "fonts"
+        fonts.mkdir(parents=True)
+        for name in ("JuliaMono-Regular.ttf", "NotoSansMonoCJKsc-Regular.otf", "NotoSansMonoCJKsc-Bold.otf"):
+            (fonts / name).touch()
+        for name in ("mkdir", "mktemp", "rm", "grep", "ls", "wc", "tr", "cp"):
+            (self.bin / name).symlink_to(shutil.which(name))
+        log = self.tmp / "calls"
+        self.faber.write_text(f'#!/bin/sh\necho "faber $*" >> "{log}"\n', encoding="utf-8")
+        for name, body in {
+            "pdftotext": "exit 0",
+            "python3": f'echo "python $*" >> "{log}"',
+            "tectonic": 'while [ "$1" != "--outdir" ]; do shift; done; shift; echo pdf > "$1/main.pdf"',
+        }.items():
+            tool = self.bin / name
+            tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            tool.chmod(0o755)
+        hygiene = proof / "scripta" / "check-public-hygiene"
+        hygiene.parent.mkdir()
+        hygiene.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        hygiene.chmod(0o755)
+        env = os.environ.copy()
+        env.pop("BASH_ENV", None)
+        env.pop("ENV", None)
+        env.update(PATH=str(self.bin), FABER_BIN=str(self.faber))
+        for args in ((), ("--unverified",)):
+            log.unlink(missing_ok=True)
+            result = subprocess.run([BASH, str(build), *args], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(result.returncode, 0, self.output(result))
+            calls = log.read_text(encoding="utf-8")
+            self.assertIn("verify-pdf-listings.py", calls)
+            if args:
+                self.assertNotIn("faber ", calls)
+                self.assertNotIn("--faber", calls)
+                self.assertIn("Mode: UNVERIFIED", self.output(result))
+            else:
+                self.assertIn(f"faber check --deny-warnings {examples / 'example.fab'}", calls)
+                self.assertIn(f"--faber {self.faber}", calls)
+                self.assertIn("Mode: verified", self.output(result))
+
     def test_unverified_check_deps_skips_dependencies(self) -> None:
         result = self.run_build("--check-deps", "--unverified")
         self.assertEqual(result.returncode, 0, self.output(result))
