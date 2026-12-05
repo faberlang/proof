@@ -127,19 +127,23 @@ if [ -f "$LOG_FILE" ]; then
   fi
 fi
 
-cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
-echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
-
 # 5. Verify PDF text extraction matches every listing verbatim (and passes faber check)
+# Gates run against the temporary candidate, never against the published artifact.
+CANDIDATE_PDF="$BUILD_TMP/main.pdf"
+if [ ! -f "$CANDIDATE_PDF" ]; then
+  echo "error: compiler produced no PDF at $CANDIDATE_PDF" >&2
+  exit 1
+fi
+
 if command -v pdftotext >/dev/null 2>&1; then
   if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$CANDIDATE_PDF" \
       "$PAPER_DIR/examples" \
       --faber "$FABER"
   else
     python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
+      "$CANDIDATE_PDF" \
       "$PAPER_DIR/examples"
   fi
 else
@@ -148,3 +152,12 @@ fi
 
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
+
+# 7. Publish only once every gate has passed, replacing the artifact atomically so an
+# interrupted build cannot leave a rejected PDF at the publication path either.
+PUBLISHED_PDF="$PAPER_DIR/00-introducing-faber.pdf"
+STAGED_PDF="$PAPER_DIR/.$(basename "$PUBLISHED_PDF").tmp.$$"
+trap 'rm -rf "$BUILD_TMP"; rm -f "$STAGED_PDF"' EXIT
+cp "$CANDIDATE_PDF" "$STAGED_PDF"
+mv -f "$STAGED_PDF" "$PUBLISHED_PDF"
+echo "[build] Wrote $PUBLISHED_PDF"
