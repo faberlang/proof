@@ -215,7 +215,10 @@ On the full 1.31.0 build, depths 1–4 also pin E1765 for C, Go, Swift,
 TypeScript and Python: their emitters report no carrier for `i128`. Rust
 reports no carrier for `i256` at depths 2–4, which pin that diagnostic.
 The Python corpus runner currently reports those pinned emit refusals as
-refused rather than judging the target-specific oracle.
+refused rather than judging the target-specific oracle. The standalone full
+build could not verify `clif`: it requires the compiler checkout's
+`scripta/clif-link` and `runtime/clif`. The same build has no interpreter
+feature, so the interpreter remains unverified too.
 
 ## 2026-11-29, Apple M5 Max, AC power (powermode 2): `faber shell` (`edge 9bf148f61c`) vs. `python` target (`Python 3.15.2`)
 
