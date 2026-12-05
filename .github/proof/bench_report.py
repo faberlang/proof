@@ -138,12 +138,13 @@ def build_report(
         sc_s = f"{sc:.1f}%" if isinstance(mc, (int, float)) else "—"
         all_rows_md.append(f"| `{k}` | **{status}**{flag} | {mc_s} | {mb_s} | {delta_s} | {sc_s} |")
 
-    host_busy = (not current) and (cmd_rc != 0) and _is_load_busy(stderr_text)
     timed_out = cmd_rc == 124
-    if host_busy:
-        verdict = "HOST BUSY (SKIPPED)"
-    elif timed_out:
+    # A killed run can still leave load wording in stderr; the timeout verdict takes precedence.
+    host_busy = (not current) and (cmd_rc != 0) and not timed_out and _is_load_busy(stderr_text)
+    if timed_out:
         verdict = "TIMEOUT (>14m)"
+    elif host_busy:
+        verdict = "HOST BUSY (SKIPPED)"
     elif cmd_rc == 0 and not failed_rows and not stopped and not slower and current:
         verdict = "PASS"
     else:
