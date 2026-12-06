@@ -130,6 +130,38 @@ class ProofReportsTest(unittest.TestCase):
             self.assertTrue(meta3["timed_out"])
             self.assertIn("TIMEOUT (>14m)", md3)
 
+    def test_sim_report_isolates_per_scenario_receipts(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            results = d / "sim-results"
+            results.mkdir()
+            (results / "sim-fusion-containment-clif-jit-cpu-aaaaaaaaaa-20261203T080000Z.json").write_text(json.dumps({
+                "scenario": "fusion-containment",
+                "target": "clif-jit",
+                "device": "cpu",
+                "cases": {"fusion-containment/smoke": {"status": "pass", "total_ms": 1000.0, "reason": ""}},
+            }), encoding="utf-8")
+            (results / "sim-drone-mission-clif-jit-cpu-bbbbbbbbbb-20261203T090000Z.json").write_text(json.dumps({
+                "scenario": "drone-mission",
+                "target": "clif-jit",
+                "device": "cpu",
+                "cases": {"fusion-containment/smoke": {"status": "pass", "total_ms": 10.0, "reason": ""}},
+            }), encoding="utf-8")
+            jsonl = d / "out.jsonl"
+            jsonl.write_text(
+                json.dumps({"type": "case", "case": "fusion-containment/smoke", "status": "pass", "timing_ms": {"total": 1100.0}}) + "\n",
+                encoding="utf-8",
+            )
+            md, meta = sim_report.build_report(
+                jsonl, results, stamp="20261204T080000Z", radix_sha="c" * 40, proof_sha="d" * 40,
+                faber_version="faber 1.31.0", target="clif-jit", device="cpu", wall_s=2, run_url="", cmd_rc=0,
+                scenario="fusion-containment",
+            )
+            self.assertFalse(meta["has_failure"])
+            self.assertIn("+10.0%", md)
+            self.assertIn("`fusion-containment`", md)
+            self.assertTrue((results / "sim-fusion-containment-clif-jit-cpu-cccccccccc-20261204T080000Z.json").is_file())
+
     def test_sanitize_reason_strips_checkout_prefix(self):
         cleaned = sim_report._sanitize_reason(
             "clif-jit refuses: error[E0002] /home/runner/work/proof/proof/simulations/a2-flood/src/main.fab"
