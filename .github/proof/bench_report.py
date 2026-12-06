@@ -88,6 +88,50 @@ def find_previous_receipt(
     return None
 
 
+def find_passing_timing_fallback(
+    results_dir: Path,
+    current_path: Path,
+    baseline_path: Path,
+    *,
+    group: str = "",
+    keys: set[str] | None = None,
+) -> dict[str, dict]:
+    """Find the newest passing timing for keys the selected baseline cannot compare.
+
+    A newer receipt with a failed row can still be the baseline for other targets.
+    When that receipt has no usable timing for a key, an older passing row supplies
+    the comparison so a slowdown on recovery is not silently reported as PASS.
+    Status changes still come from the selected baseline, not from this fallback.
+    """
+    cur_name = current_path.name
+    base_stamp = baseline_path.name.rsplit("-", 1)[-1]
+    grp = group.strip()
+    if grp:
+        candidates = [Path(p) for p in glob.glob(str(results_dir / f"perf-{grp}-*.json"))]
+    else:
+        candidates = [
+            Path(p) for p in glob.glob(str(results_dir / "perf-*.json"))
+            if _UNGROUPED_RECEIPT_RE.match(Path(p).name)
+        ]
+    files = sorted(candidates, key=lambda p: p.name.rsplit("-", 1)[-1])
+    missing = set(keys or ())
+    found: dict[str, dict] = {}
+    for p in reversed(files):
+        if p.name == cur_name or p.name.rsplit("-", 1)[-1] >= base_stamp:
+            continue
+        rows = load_rows(p)
+        if not rows:
+            continue
+        for k in tuple(missing):
+            row = rows.get(k)
+            if row and row.get("status") == "pass" and isinstance(row.get("median_ms"), (int, float)):
+                found[k] = row
+                missing.discard(k)
+        if not missing:
+            break
+    return found
+
+
 def _is_load_busy(stderr_text: str) -> bool:
     low = stderr_text.lower()
     return ("max-load" in low or "load" in low) and ("exceed" in low or "refus" in low or "too high" in low or "busy" in low)
@@ -122,6 +166,10 @@ def build_report(
     grp = group.strip()
     prev_found = find_previous_receipt(results_dir, receipt_path, group=grp, match_keys=set(current)) if current else None
     prev_path, previous = prev_found if prev_found else (None, {})
+    fallback = (
+        find_passing_timing_fallback(results_dir, receipt_path, prev_path, group=grp, keys=set(current))
+        if prev_path else {}
+    )
 
     passed = sum(1 for r in current.values() if r.get("status") == "pass")
     failed_rows = [(k, r) for k, r in sorted(current.items()) if r.get("status") != "pass"]
@@ -139,17 +187,23 @@ def build_report(
         sc = spread_pct(rc.get("samples_ms") or [], mc)
         mb = rb.get("median_ms") if rb else None
         sb = spread_pct(rb.get("samples_ms") or [], mb) if rb else 0.0
+        cmp_med = mb if rb and rb.get("status") == "pass" else None
+        cmp_spread = sb if cmp_med is not None else 0.0
+        if cmp_med is None and k in fallback:
+            fb = fallback[k]
+            cmp_med = fb.get("median_ms")
+            cmp_spread = spread_pct(fb.get("samples_ms") or [], cmp_med)
 
         delta_s = "—"
         flag = ""
         if rb and rb.get("status") == "pass" and status != "pass":
             stopped.append(f"| `{k}` | pass | **{status}** |")
             flag = " [BROKEN]"
-        elif mb and mc and status == "pass" and rb and rb.get("status") == "pass":
-            pct = (mc - mb) / mb * 100.0
-            noise = max(sc, sb)
+        elif cmp_med and mc and status == "pass":
+            pct = (mc - cmp_med) / cmp_med * 100.0
+            noise = max(sc, cmp_spread)
             delta_s = f"{pct:+.1f}%"
-            row_cmp = f"| `{k}` | {mb:.2f} | {mc:.2f} | {pct:+.1f}% | {noise:.1f}% |"
+            row_cmp = f"| `{k}` | {cmp_med:.2f} | {mc:.2f} | {pct:+.1f}% | {noise:.1f}% |"
             if pct >= FLOOR_PCT and pct > noise:
                 slower.append(row_cmp)
                 flag = " [SLOWER]"

@@ -215,6 +215,82 @@ class ProofReportsTest(unittest.TestCase):
             self.assertIn("+25.0%", md)
             self.assertIn("perf-numerics-clif-jit-rust-aaaaaaaaaa-20261203T070000Z.json", md)
 
+    def test_bench_report_recovers_timing_after_a_failed_baseline_row(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Oldest receipt: a passing clif-jit timing that must stay comparable.
+            (d / "perf-runtime-clif-jit-aaaaaaaaaa-20261202T070000Z.json").write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "pass", "median_ms": 100.0, "samples_ms": [99.0, 100.0, 101.0]},
+                    }
+                }
+            }), encoding="utf-8")
+            # Newest earlier receipt: failed clif-jit row plus passing rust rows still
+            # qualifies as the baseline, but has no clif-jit timing to compare against.
+            (d / "perf-runtime-clif-jit-rust-bbbbbbbbbb-20261203T070000Z.json").write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "fail", "reason": "compile error"},
+                        "rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [20.0]},
+                    }
+                }
+            }), encoding="utf-8")
+            cur = d / "perf-runtime-clif-jit-rust-cccccccccc-20261204T070000Z.json"
+            cur.write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "pass", "median_ms": 125.0, "samples_ms": [124.0, 125.0, 126.0]},
+                        "rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [20.0]},
+                    }
+                }
+            }), encoding="utf-8")
+            md, meta = bench_report.build_report(
+                cur, d, radix_sha="c" * 40, proof_sha="d" * 40,
+                faber_version="faber 1.31.0", wall_s=15, run_url="", cmd_rc=0,
+                group="runtime", timeout_min=10,
+            )
+            self.assertEqual(meta["slower"], 1)
+            self.assertTrue(meta["has_regression"])
+            self.assertIn("+25.0%", md)
+            self.assertIn("perf-runtime-clif-jit-rust-bbbbbbbbbb-20261203T070000Z.json", md)
+
+    def test_bench_report_failed_row_does_not_repeat_stopped_passing(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "perf-runtime-clif-jit-aaaaaaaaaa-20261202T070000Z.json").write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "pass", "median_ms": 100.0, "samples_ms": [100.0]},
+                    }
+                }
+            }), encoding="utf-8")
+            (d / "perf-runtime-clif-jit-rust-bbbbbbbbbb-20261203T070000Z.json").write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "fail", "reason": "compile error"},
+                        "rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [20.0]},
+                    }
+                }
+            }), encoding="utf-8")
+            cur = d / "perf-runtime-clif-jit-rust-cccccccccc-20261204T070000Z.json"
+            cur.write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "fail", "reason": "compile error"},
+                        "rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [20.0]},
+                    }
+                }
+            }), encoding="utf-8")
+            md, meta = bench_report.build_report(
+                cur, d, radix_sha="c" * 40, proof_sha="d" * 40,
+                faber_version="faber 1.31.0", wall_s=15, run_url="", cmd_rc=0,
+                group="runtime", timeout_min=10,
+            )
+            self.assertEqual(meta["stopped_passing"], 0)
+            self.assertTrue(meta["has_regression"])
+            self.assertNotIn("Stopped passing", md)
+
     def test_sim_report_isolates_per_scenario_receipts(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
