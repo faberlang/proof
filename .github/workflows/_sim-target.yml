@@ -117,7 +117,33 @@ jobs:
           err="$RUNNER_TEMP/sim.err"
           start=$(date +%s)
           cmd_rc=0
-          "$FABER" corpus simulations --target "$TARGET" --device "$DEVICE" --case "${SCENARIO}/smoke" > "$out" 2> "$err" || cmd_rc=$?
+          python3 - "$FABER" "$TARGET" "$DEVICE" "${SCENARIO}/smoke" "$out" "$err" 1200 <<'PY' || cmd_rc=$?
+          import os, signal, subprocess, sys
+          faber, target, device, case_arg, out_path, err_path, timeout_s = sys.argv[1:8]
+          with open(out_path, "wb") as fout, open(err_path, "wb") as ferr:
+              proc = subprocess.Popen(
+                  [faber, "corpus", "simulations", "--target", target, "--device", device, "--case", case_arg],
+                  stdout=fout, stderr=ferr, start_new_session=True,
+              )
+              try:
+                  rc = proc.wait(timeout=float(timeout_s))
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(proc.pid, signal.SIGTERM)
+                  except OSError:
+                      pass
+                  try:
+                      proc.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      try:
+                          os.killpg(proc.pid, signal.SIGKILL)
+                      except OSError:
+                          pass
+                      proc.wait()
+                  ferr.write(f"\nsim-cadence: exceeded {int(float(timeout_s))}s hard timeout (killed process group)\n".encode())
+                  rc = 124
+          raise SystemExit(rc)
+          PY
           wall_s=$(( $(date +%s) - start ))
           cat "$err" >&2 || true
 
