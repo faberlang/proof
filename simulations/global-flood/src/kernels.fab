@@ -452,8 +452,9 @@ kernel hll_w(f64 f_l, f64 f_r, f64 u_l, f64 u_r, f64 s_l, f64 s_r) → f64 {
 
 # X-face fluxes (west faces; CONTRACT, "Fluxes"): per lane the x-face at
 # (i, j), between cells (i, j-1) [left] and (i, j) [right], normal along +a.
-# The row stencil runs (i, j-2) .. (i, j+1) through clamped shift views into
-# the ghost ring. The lane writes the six face planes already multiplied by
+# The row stencil runs (i, j-2) .. (i, j+1): the neighbours through clamped
+# shift views bound before the lane loop, the centre cell read directly at
+# the lane coordinate. The lane writes the six face planes already multiplied by
 # the open length (omega * len) for the fluxes and by their parts for pl/pr;
 # invalid faces (face_geometry wrote length 0 there) write zeros. Seam faces
 # (lc = 0 or N) are computed from this face's own ghosts; the update combines
@@ -465,8 +466,25 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
     let f64 n ← prm[PRM_N]
     let f64 p ← prm[PRM_P]
     let f64 gg ← prm[PRM_G]
+    # The row stencil's neighbour views (the nonzero clamped shifts); the
+    # centre cell of every plane is read directly at the lane coordinate.
+    let tensor<f64, [R, C]> h_a ← h.shift([0, -2]).edge<clamp>()
+    let tensor<f64, [R, C]> h_b ← h.shift([0, -1]).edge<clamp>()
+    let tensor<f64, [R, C]> h_d ← h.shift([0, 1]).edge<clamp>()
+    let tensor<f64, [R, C]> z_a ← bed.shift([0, -2]).edge<clamp>()
+    let tensor<f64, [R, C]> z_b ← bed.shift([0, -1]).edge<clamp>()
+    let tensor<f64, [R, C]> z_d ← bed.shift([0, 1]).edge<clamp>()
+    let tensor<f64, [R, C]> xa ← qx.shift([0, -2]).edge<clamp>()
+    let tensor<f64, [R, C]> xb ← qx.shift([0, -1]).edge<clamp>()
+    let tensor<f64, [R, C]> xd ← qx.shift([0, 1]).edge<clamp>()
+    let tensor<f64, [R, C]> ya ← qy.shift([0, -2]).edge<clamp>()
+    let tensor<f64, [R, C]> yb ← qy.shift([0, -1]).edge<clamp>()
+    let tensor<f64, [R, C]> yd ← qy.shift([0, 1]).edge<clamp>()
+    let tensor<f64, [R, C]> za ← qz.shift([0, -2]).edge<clamp>()
+    let tensor<f64, [R, C]> zb ← qz.shift([0, -1]).edge<clamp>()
+    let tensor<f64, [R, C]> zd ← qz.shift([0, 1]).edge<clamp>()
 
-    for from fm at [i, j] thread lane let old {
+    for from fm at [i, j] thread lane let ? {
         let f64 r ← i ↦ f64
         let f64 cf ← j ↦ f64
         let f64 fblk ← r / p - r / p % 1.0
@@ -475,33 +493,14 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
 
         if lr ≽ 0.0 and lr ≺ n and lc ≽ 0.0 and lc ≼ n {
             # The four stencil cells of the row: a = (i, j-2), b = (i, j-1)
-            # left, c = (i, j) right, d = (i, j+1).
-            let tensor<f64, [R, C]> h_a ← h.shift([0, -2]).edge<clamp>()
-            let tensor<f64, [R, C]> h_b ← h.shift([0, -1]).edge<clamp>()
-            let tensor<f64, [R, C]> h_d ← h.shift([0, 1]).edge<clamp>()
-            let tensor<f64, [R, C]> z_a ← bed.shift([0, -2]).edge<clamp>()
-            let tensor<f64, [R, C]> z_b ← bed.shift([0, -1]).edge<clamp>()
-            let tensor<f64, [R, C]> z_c ← bed.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> z_d ← bed.shift([0, 1]).edge<clamp>()
-            let tensor<f64, [R, C]> xa ← qx.shift([0, -2]).edge<clamp>()
-            let tensor<f64, [R, C]> xb ← qx.shift([0, -1]).edge<clamp>()
-            let tensor<f64, [R, C]> xc ← qx.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> xd ← qx.shift([0, 1]).edge<clamp>()
-            let tensor<f64, [R, C]> ya ← qy.shift([0, -2]).edge<clamp>()
-            let tensor<f64, [R, C]> yb ← qy.shift([0, -1]).edge<clamp>()
-            let tensor<f64, [R, C]> yc ← qy.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> yd ← qy.shift([0, 1]).edge<clamp>()
-            let tensor<f64, [R, C]> za ← qz.shift([0, -2]).edge<clamp>()
-            let tensor<f64, [R, C]> zb ← qz.shift([0, -1]).edge<clamp>()
-            let tensor<f64, [R, C]> zc ← qz.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> zd ← qz.shift([0, 1]).edge<clamp>()
+            # left, c = (i, j) right (the direct centre read), d = (i, j+1).
             let f64 ha ← h_a[[i, j]]
             let f64 hb ← h_b[[i, j]]
             let f64 hc ← h[[i, j]]
             let f64 hd ← h_d[[i, j]]
             let f64 ba ← z_a[[i, j]]
             let f64 bb ← z_b[[i, j]]
-            let f64 bc ← z_c[[i, j]]
+            let f64 bc ← bed[[i, j]]
             let f64 bd ← z_d[[i, j]]
             let f64 ea ← ha + ba
             let f64 eb ← hb + bb
@@ -510,15 +509,15 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
             # Velocities: zero on dry cells (A2 vel).
             let f64 uax ← ha ≺ h_dry ✓ 0.0 ✗ xa[[i, j]] / ha
             let f64 ubx ← hb ≺ h_dry ✓ 0.0 ✗ xb[[i, j]] / hb
-            let f64 ucx ← hc ≺ h_dry ✓ 0.0 ✗ xc[[i, j]] / hc
+            let f64 ucx ← hc ≺ h_dry ✓ 0.0 ✗ qx[[i, j]] / hc
             let f64 udx ← hd ≺ h_dry ✓ 0.0 ✗ xd[[i, j]] / hd
             let f64 uay ← ha ≺ h_dry ✓ 0.0 ✗ ya[[i, j]] / ha
             let f64 uby ← hb ≺ h_dry ✓ 0.0 ✗ yb[[i, j]] / hb
-            let f64 ucy ← hc ≺ h_dry ✓ 0.0 ✗ yc[[i, j]] / hc
+            let f64 ucy ← hc ≺ h_dry ✓ 0.0 ✗ qy[[i, j]] / hc
             let f64 udy ← hd ≺ h_dry ✓ 0.0 ✗ yd[[i, j]] / hd
             let f64 uaz ← ha ≺ h_dry ✓ 0.0 ✗ za[[i, j]] / ha
             let f64 ubz ← hb ≺ h_dry ✓ 0.0 ✗ zb[[i, j]] / hb
-            let f64 ucz ← hc ≺ h_dry ✓ 0.0 ✗ zc[[i, j]] / hc
+            let f64 ucz ← hc ≺ h_dry ✓ 0.0 ✗ qz[[i, j]] / hc
             let f64 udz ← hd ≺ h_dry ✓ 0.0 ✗ zd[[i, j]] / hd
             # MUSCL slopes (MC limiter), first order beside dry cells (A2
             # recon): the left cell's east face over (a, b, c), the right
@@ -627,9 +626,10 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
     }
 }
 
-# Y-face fluxes (south faces): the same computation from column stencils, the
-# y-face at (i, j) between cells (i-1, j) [left] and (i, j) [right], normal
-# along +b.
+# Y-face fluxes (south faces): the same computation from column stencils (the
+# neighbours through clamped shift views bound before the lane loop, the
+# centre read directly), the y-face at (i, j) between cells (i-1, j) [left]
+# and (i, j) [right], normal along +b.
 @ public
 kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> bed, tensor<f64, [R, C]> sill_y, tensor<f64, [R, C]> open_y, tensor<f64, [R, C]> yn_x, tensor<f64, [R, C]> yn_y, tensor<f64, [R, C]> yn_z, tensor<f64, [R, C]> y_len, mut tensor<f64, [R, C]> fm, mut tensor<f64, [R, C]> fqx, mut tensor<f64, [R, C]> fqy, mut tensor<f64, [R, C]> fqz, mut tensor<f64, [R, C]> pl, mut tensor<f64, [R, C]> pr) → void {
     let f64 g ← prm[PRM_GRAVITY]
@@ -637,8 +637,25 @@ kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
     let f64 n ← prm[PRM_N]
     let f64 p ← prm[PRM_P]
     let f64 gg ← prm[PRM_G]
+    # The column stencil's neighbour views (the nonzero clamped shifts); the
+    # centre cell of every plane is read directly at the lane coordinate.
+    let tensor<f64, [R, C]> h_a ← h.shift([-2, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> h_b ← h.shift([-1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> h_d ← h.shift([1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> z_a ← bed.shift([-2, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> z_b ← bed.shift([-1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> z_d ← bed.shift([1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> xa ← qx.shift([-2, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> xb ← qx.shift([-1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> xd ← qx.shift([1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> ya ← qy.shift([-2, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> yb ← qy.shift([-1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> yd ← qy.shift([1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> za ← qz.shift([-2, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> zb ← qz.shift([-1, 0]).edge<clamp>()
+    let tensor<f64, [R, C]> zd ← qz.shift([1, 0]).edge<clamp>()
 
-    for from fm at [i, j] thread lane let old {
+    for from fm at [i, j] thread lane let ? {
         let f64 r ← i ↦ f64
         let f64 cf ← j ↦ f64
         let f64 fblk ← r / p - r / p % 1.0
@@ -647,33 +664,14 @@ kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
 
         if lc ≽ 0.0 and lc ≺ n and lr ≽ 0.0 and lr ≼ n {
             # The four stencil cells of the column: a = (i-2, j), b = (i-1, j)
-            # left, c = (i, j) right, d = (i+1, j).
-            let tensor<f64, [R, C]> h_a ← h.shift([-2, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> h_b ← h.shift([-1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> h_d ← h.shift([1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> z_a ← bed.shift([-2, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> z_b ← bed.shift([-1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> z_c ← bed.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> z_d ← bed.shift([1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> xa ← qx.shift([-2, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> xb ← qx.shift([-1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> xc ← qx.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> xd ← qx.shift([1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> ya ← qy.shift([-2, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> yb ← qy.shift([-1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> yc ← qy.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> yd ← qy.shift([1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> za ← qz.shift([-2, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> zb ← qz.shift([-1, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> zc ← qz.shift([0, 0]).edge<clamp>()
-            let tensor<f64, [R, C]> zd ← qz.shift([1, 0]).edge<clamp>()
+            # left, c = (i, j) right (the direct centre read), d = (i+1, j).
             let f64 ha ← h_a[[i, j]]
             let f64 hb ← h_b[[i, j]]
             let f64 hc ← h[[i, j]]
             let f64 hd ← h_d[[i, j]]
             let f64 ba ← z_a[[i, j]]
             let f64 bb ← z_b[[i, j]]
-            let f64 bc ← z_c[[i, j]]
+            let f64 bc ← bed[[i, j]]
             let f64 bd ← z_d[[i, j]]
             let f64 ea ← ha + ba
             let f64 eb ← hb + bb
@@ -681,15 +679,15 @@ kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
             let f64 ed ← hd + bd
             let f64 uax ← ha ≺ h_dry ✓ 0.0 ✗ xa[[i, j]] / ha
             let f64 ubx ← hb ≺ h_dry ✓ 0.0 ✗ xb[[i, j]] / hb
-            let f64 ucx ← hc ≺ h_dry ✓ 0.0 ✗ xc[[i, j]] / hc
+            let f64 ucx ← hc ≺ h_dry ✓ 0.0 ✗ qx[[i, j]] / hc
             let f64 udx ← hd ≺ h_dry ✓ 0.0 ✗ xd[[i, j]] / hd
             let f64 uay ← ha ≺ h_dry ✓ 0.0 ✗ ya[[i, j]] / ha
             let f64 uby ← hb ≺ h_dry ✓ 0.0 ✗ yb[[i, j]] / hb
-            let f64 ucy ← hc ≺ h_dry ✓ 0.0 ✗ yc[[i, j]] / hc
+            let f64 ucy ← hc ≺ h_dry ✓ 0.0 ✗ qy[[i, j]] / hc
             let f64 udy ← hd ≺ h_dry ✓ 0.0 ✗ yd[[i, j]] / hd
             let f64 uaz ← ha ≺ h_dry ✓ 0.0 ✗ za[[i, j]] / ha
             let f64 ubz ← hb ≺ h_dry ✓ 0.0 ✗ zb[[i, j]] / hb
-            let f64 ucz ← hc ≺ h_dry ✓ 0.0 ✗ zc[[i, j]] / hc
+            let f64 ucz ← hc ≺ h_dry ✓ 0.0 ✗ qz[[i, j]] / hc
             let f64 udz ← hd ≺ h_dry ✓ 0.0 ✗ zd[[i, j]] / hd
             mut f64 sh_l ← 0.0
             mut f64 se_l ← 0.0
