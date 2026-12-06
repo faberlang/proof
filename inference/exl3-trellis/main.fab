@@ -1,7 +1,7 @@
 +++ toml
 locale = "en"
 category = "quant"
-summary = "EXL3 trellis-quantized 4096x4096 linear projection (3INST/MCG/MUL1 codebooks, 16x16 tail-biting tiles, block-128 FWHT, and fused on-the-fly Split-K / output-sharded GEMV), repeated N times."
+summary = "EXL3 trellis-quantized 4096x4096 linear projection (3INST/MCG/MUL1 codebooks, 16x16 tail-biting tiles, block-128 FWHT, and fused on-the-fly Split-K / output-sharded slab GEMV), repeated N times."
 work = "N EXL3 K=4 MUL1 4096x4096 linear projections; each unit reads 8.42 MB (8.39 MB packed trellis + 32 KB activations)"
 
 [case]
@@ -15,23 +15,35 @@ args = ["2", "0"]
 #
 # Single-source portable Faber implementation compiling to CPU, Metal, and PTX:
 #   - All 3 EXL3 procedural codebooks: 3INST (cb=0), MCG (cb=1), MUL1 (cb=2)
-#   - Exact 16x16 tail-biting trellis tile reconstruction + tensor_core_perm
+#   - Exact 16x16 tail-biting trellis tile reconstruction into native tensor<u16>
 #   - Race-free two-pass Kronecker block-128 Walsh-Hadamard transform (H_8 x H_16)
 #   - Fused on-the-fly K=4 MUL1 4096x4096 linear projection in four forms:
-#       0  specialized K=4 MUL1 Split-K (unsafe, KParts=16) + pre/post FWHT-128
-#       1  specialized K=4 MUL1 Split-K GEMV only (unsafe, no FWHT)
-#       2  output-tile-sharded [TN, TK*32] 1D-lane K=4 MUL1 GEMV (multi-GPU slab layout)
+#       0  specialized K=4 MUL1 Split-K (unsafe, coalesced [16, 2, 2048]) + pre/post FWHT-128
+#       1  specialized K=4 MUL1 Split-K GEMV only (unsafe, coalesced [16, 2, 2048], no FWHT)
+#       2  output-tile-sharded [TN, TK*32] Split-K K=4 MUL1 GEMV (multi-GPU slab layout)
 #       3  generic runtime-K checked K=4 MUL1 Split-K + pre/post FWHT-128
 #
 # Before the timed ramp loop, all 65,536 states of 3INST/MCG/MUL1 and three
 # 256x256 tile reconstructions (K=3 MCG, K=3 MUL1, K=4 MUL1) are hashed as raw
-# IEEE-754 f16 bit patterns (FNV-1a) and checked against reference.py. After
-# the timed loop, the host verifies the timed 4096x4096 output in f64 and
-# prints the mismatch count (0 on every valid backend and form).
+# IEEE-754 f16 bit patterns (native u16 buffers, FNV-1a) and checked against
+# reference.py. After the timed loop, the host verifies the timed 4096x4096
+# output in f64 and prints the mismatch count (0 on every backend and form).
 
 import from "norma:console"
 
 const f32 INV_SQRT_128 = 0.08838834764831845
+
+# Exact IEEE-754 f32 values for EXL3 MUL1:
+#   f16_from_bits(0x6400 + bsum) * f16(0x1eee) + f16(0xc931)
+# equals
+#   f32_from_bits(0x4B000000 + bsum) * MUL1_K_INV + MUL1_K_BIAS_32
+# rounded to f16 with 0/65,536 bit differences, because 0x4B000000 is exact
+# 2^23 = 8388608.0 (ULP = 1.0), 8388608 * (887 / 2^17) = 56768.0 is exact,
+# and MUL1_K_BIAS_32 = -10.3828125 - (8388608 - 1024) * 0.00676727294921875
+# = -56771.453125 is exact in binary f32 (0-cycle as_type<float> vs i64->f32).
+const f32 MUL1_K_INV = 0.00676727294921875
+const f32 MUL1_K_BIAS = -10.3828125
+const f32 MUL1_K_BIAS_32 = -56771.453125
 
 # -------------------------------------------------------------------------
 # 1. Exact EXL3 Procedural Codebooks (bit-exact IEEE-754 f16)
@@ -55,30 +67,31 @@ kernel decode_mcg_f16(u32 idx) → f16 {
     return lo + hi
 }
 
+# Exact EXL3 MUL1 decode: SWAR 4-byte sum + f32_from_bits(0x4B000000 + bsum)
+# avoids both 64-bit int-to-float conversion and u16 range clamps while
+# remaining 100% bit-identical to exllamav3 across all 65,536 codebook states.
 kernel decode_mul1_f16(u32 idx) → f16 {
     let wrapping<u32> w ← (idx ↦ wrapping<u32>) * 2212286765
     let u32 p ← w ↦ u32
-    let u32 b0 ← p ∧ 255 ∷ u32
-    let u32 b1 ← p ⇒ 8 ∷ u32 ∧ 255 ∷ u32
-    let u32 b2 ← p ⇒ 16 ∷ u32 ∧ 255 ∷ u32
-    let u32 b3 ← p ⇒ 24 ∷ u32 ∧ 255 ∷ u32
-    let u32 sum ← 25600 ∷ u32 + b0 + b1 + b2 + b3
-    let f16 h ← ((sum ↦ u16 ⊥ 0 ∷ u16) ↦ b16) ↦ f16
-    let f16 k_inv ← (7918 ∷ u16 ↦ b16) ↦ f16
-    let f16 k_bias ← (51505 ∷ u16 ↦ b16) ↦ f16
-    return (h ↦ f32).fma(k_inv ↦ f32, k_bias ↦ f32) ↦ f16
+    let u32 lo ← p ∧ 16711935 ∷ u32
+    let u32 hi ← p ⇒ 8 ∷ u32 ∧ 16711935 ∷ u32
+    let wrapping<u32> s ← ((lo + hi) ↦ wrapping<u32>) * 65537
+    let u32 bsum ← s ↦ u32 ⇒ 16 ∷ u32
+    let u32 fbits ← 1258291200 ∷ u32 + bsum
+    let f32 h ← (fbits ↦ b32) ↦ f32
+    return h.fma(MUL1_K_INV, MUL1_K_BIAS_32) ↦ f16
 }
 
 @ public
-kernel probe_codebooks(tensor<u32, [65536]> dom, mut tensor<u32, [65536]> out_3inst, mut tensor<u32, [65536]> out_mcg, mut tensor<u32, [65536]> out_mul1) → void {
+kernel probe_codebooks(tensor<u32, [65536]> dom, mut tensor<u16, [65536]> out_3inst, mut tensor<u16, [65536]> out_mcg, mut tensor<u16, [65536]> out_mul1) → void {
     for from dom at [i] thread lane {
         let u32 idx ← i ↦ u32 ⊥ 0 ∷ u32
         let f16 v0 ← decode_3inst_f16(idx)
         let f16 v1 ← decode_mcg_f16(idx)
         let f16 v2 ← decode_mul1_f16(idx)
-        out_3inst[[i]] ← ((v0 ↦ b16) ↦ u16) ↦ u32
-        out_mcg[[i]] ← ((v1 ↦ b16) ↦ u16) ↦ u32
-        out_mul1[[i]] ← ((v2 ↦ b16) ↦ u16) ↦ u32
+        out_3inst[[i]] ← (v0 ↦ b16) ↦ u16
+        out_mcg[[i]] ← (v1 ↦ b16) ↦ u16
+        out_mul1[[i]] ← (v2 ↦ b16) ↦ u16
     }
 }
 
@@ -105,8 +118,8 @@ kernel synth_trellis_k4_slab(tensor<u32, [256, 8192]> dom, mut tensor<u32, [256,
     for from dom at [tn, flat] thread lane {
         let u32 n ← tn ↦ u32 ⊥ 0 ∷ u32
         let u32 fl ← flat ↦ u32 ⊥ 0 ∷ u32
-        let u32 k ← fl / 32 ∷ u32
-        let u32 j ← fl % 32 ∷ u32
+        let u32 k ← fl ⇒ 5 ∷ u32
+        let u32 j ← fl ∧ 31 ∷ u32
         let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
         let wrapping<u32> x0 ← (k ↦ wrapping<u32>) * 2654435761 + (n ↦ wrapping<u32>) * 2246822519 + (j ↦ wrapping<u32>) * 3266489917 + (s ↦ wrapping<u32>) * 668265263
         let wrapping<u32> x1 ← x0 * 73244475 + 295559667
@@ -150,17 +163,17 @@ kernel fshift16(u32 a, u32 b, i32 shift) → u32 {
 
     if shift ≺ 32 {
         let i32 ls ← 32 - shift
-        let b32 hi ← (a ↦ b32) ⇐ ls
-        let b32 lo ← (b ↦ b32) ⇒ shift
-        return ((hi ∨ lo) ↦ u32) ∧ 65535 ∷ u32
+        let b32 hi ← a ↦ b32 ⇐ ls
+        let b32 lo ← b ↦ b32 ⇒ shift
+        return (hi ∨ lo) ↦ u32 ∧ 65535 ∷ u32
     }
 
     let i32 rs ← shift - 32
-    return (((a ↦ b32) ⇒ rs) ↦ u32) ∧ 65535 ∷ u32
+    return (a ↦ b32 ⇒ rs) ↦ u32 ∧ 65535 ∷ u32
 }
 
 @ public
-kernel exl3_reconstruct_bits<size In, size Out, size TK, size TN, size W>(tensor<u32, [TK, TN, W]> trellis, mut tensor<u32, [In, Out]> out_bits, i32 bits, i32 cb) → void {
+kernel exl3_reconstruct_bits<size In, size Out, size TK, size TN, size W>(tensor<u32, [TK, TN, W]> trellis, mut tensor<u16, [In, Out]> out_bits, i32 bits, i32 cb) → void {
     assert In ∈ 16 … 65536 and Out ∈ 16 … 65536 and bits ∈ 2 … 4 and cb ∈ 0 … 2 panic "exl3_reconstruct_bits: invalid args"
 
     for from out_bits at [k, n] thread lane {
@@ -202,7 +215,7 @@ kernel exl3_reconstruct_bits<size In, size Out, size TK, size TN, size W>(tensor
             val ← decode_mul1_f16(idx)
         }
 
-        out_bits[[k, n]] ← ((val ↦ b16) ↦ u16) ↦ u32
+        out_bits[[k, n]] ← (val ↦ b16) ↦ u16
     }
 }
 
@@ -216,12 +229,10 @@ kernel had_sign(u32 m, f32 v) → f32 {
 }
 
 @ public
-kernel fwht128_pass1_pre<size N>(tensor<f32, [N]> x, tensor<f32, [N]> suh, mut tensor<f32, [N]> tmp) → void {
-    assert N ∈ 128 … 65536 panic "fwht128_pass1_pre: invalid size"
-
+kernel fwht128_pass1_pre<size N>(tensor<f32, [N]> x, tensor<f32, [N]> suh, mut tensor<f32, [N]> tmp) unsafe → void {
     for from tmp at [i] thread lane {
         let i32 ii ← i ↦ i32
-        let i32 r ← ii % 16
+        let i32 r ← ii ∧ 15
         let u32 ru ← r ↦ u32 ⊥ 0 ∷ u32
         let i32 base ← ii - r
         mut f32 acc ← 0.0 ∷ f32
@@ -238,12 +249,10 @@ kernel fwht128_pass1_pre<size N>(tensor<f32, [N]> x, tensor<f32, [N]> suh, mut t
 }
 
 @ public
-kernel fwht128_pass1_raw<size N>(tensor<f32, [N]> x, mut tensor<f32, [N]> tmp) → void {
-    assert N ∈ 128 … 65536 panic "fwht128_pass1_raw: invalid size"
-
+kernel fwht128_pass1_raw<size N>(tensor<f32, [N]> x, mut tensor<f32, [N]> tmp) unsafe → void {
     for from tmp at [i] thread lane {
         let i32 ii ← i ↦ i32
-        let i32 r ← ii % 16
+        let i32 r ← ii ∧ 15
         let u32 ru ← r ↦ u32 ⊥ 0 ∷ u32
         let i32 base ← ii - r
         mut f32 acc ← 0.0 ∷ f32
@@ -259,16 +268,14 @@ kernel fwht128_pass1_raw<size N>(tensor<f32, [N]> x, mut tensor<f32, [N]> tmp) �
 }
 
 @ public
-kernel fwht128_pass2_norm<size N>(tensor<f32, [N]> tmp, mut tensor<f32, [N]> out) → void {
-    assert N ∈ 128 … 65536 panic "fwht128_pass2_norm: invalid size"
-
+kernel fwht128_pass2_norm<size N>(tensor<f32, [N]> tmp, mut tensor<f32, [N]> out) unsafe → void {
     for from out at [i] thread lane {
         let i32 ii ← i ↦ i32
-        let i32 blk ← ii / 128
-        let i32 rem ← ii % 128
-        let i32 k ← rem / 16
+        let i32 blk ← ii ⇒ 7
+        let i32 rem ← ii ∧ 127
+        let i32 k ← rem ⇒ 4
         let u32 ku ← k ↦ u32 ⊥ 0 ∷ u32
-        let i32 lane16 ← rem % 16
+        let i32 lane16 ← rem ∧ 15
         let i32 base ← blk * 128 + lane16
         mut f32 acc ← 0.0 ∷ f32
 
@@ -283,16 +290,14 @@ kernel fwht128_pass2_norm<size N>(tensor<f32, [N]> tmp, mut tensor<f32, [N]> out
 }
 
 @ public
-kernel fwht128_pass2_post<size N>(tensor<f32, [N]> tmp, tensor<f32, [N]> svh, mut tensor<f32, [N]> out) → void {
-    assert N ∈ 128 … 65536 panic "fwht128_pass2_post: invalid size"
-
+kernel fwht128_pass2_post<size N>(tensor<f32, [N]> tmp, tensor<f32, [N]> svh, mut tensor<f32, [N]> out) unsafe → void {
     for from out at [i] thread lane {
         let i32 ii ← i ↦ i32
-        let i32 blk ← ii / 128
-        let i32 rem ← ii % 128
-        let i32 k ← rem / 16
+        let i32 blk ← ii ⇒ 7
+        let i32 rem ← ii ∧ 127
+        let i32 k ← rem ⇒ 4
         let u32 ku ← k ↦ u32 ⊥ 0 ∷ u32
-        let i32 lane16 ← rem % 16
+        let i32 lane16 ← rem ∧ 15
         let i32 base ← blk * 128 + lane16
         mut f32 acc ← 0.0 ∷ f32
 
@@ -310,46 +315,48 @@ kernel fwht128_pass2_post<size N>(tensor<f32, [N]> tmp, tensor<f32, [N]> svh, mu
 # 5. Fused EXL3 K=4 MUL1 4096x4096 GEMV Kernels (Forms 0..3)
 # -------------------------------------------------------------------------
 
-# Form 0 / 1: Specialized compile-time K=4 MUL1 Split-K (unsafe tier, KParts=16)
+# Form 0 / 1: Specialized compile-time K=4 MUL1 Split-K (unsafe, coalesced
+# [KParts=16, c_hi=2, tn*8+c_lo=2048] = 65,536 lanes: zero warp divergence,
+# contiguous tile reads, x_had warp broadcast, 5-word sliding-window loads)
 @ public
-kernel exl3_k4_mul1_fast_part(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x_had, mut tensor<f32, [4096, 16]> partials) unsafe → void {
-    for from partials at [n, kp] thread lane {
-        let i32 nn ← n ↦ i32
+kernel exl3_k4_mul1_fast_part(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x_had, mut tensor<f32, [16, 2, 2048]> partials) unsafe → void {
+    for from partials at [kp, chi, tc] thread lane {
         let i32 kk_part ← kp ↦ i32
-        let i32 tn ← nn / 16
-        let i32 c ← nn % 16
-        let i32 c_lo ← c % 8
-        let i32 c_hi ← c / 8
+        let i32 c_hi ← chi ↦ i32
+        let i32 tci ← tc ↦ i32
+        let i32 tn ← tci ⇒ 3
+        let i32 c_lo ← tci ∧ 7
         let i32 tk_start ← kk_part * 16
+        let i32 w_lo ← c_lo * 4
+        let i32 w_prev0 ← w_lo + 31 ∧ 31
         mut f32 acc ← 0.0 ∷ f32
 
         if c_hi ≡ 0 {
             for exclusive 16 let dt ↦ i32 {
                 let i32 tk ← tk_start + dt
                 let i32 k_base ← tk * 16
+                mut u32 prev ← trellis[[tk, tn, w_prev0]]
 
-                if tk ∈ 0 … 255 and tn ∈ 0 … 255 {
-                    for exclusive 4 let q ↦ i32 {
-                        let i32 w_base ← (c_lo * 4 + q + 31) % 32
-                        let i32 w_next ← (w_base + 1) % 32
-                        let u32 a ← trellis[[tk, tn, w_base]]
-                        let u32 b ← trellis[[tk, tn, w_next]]
-                        let b32 ab ← a ↦ b32
-                        let b32 bb ← b ↦ b32
-                        let u32 idx3 ← ((bb ⇒ 16) ↦ u32) ∧ 65535 ∷ u32
-                        let u32 idx2 ← ((ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32) ∧ 65535 ∷ u32
-                        let u32 idx1 ← ((ab ⇐ 8 ∨ bb ⇒ 24) ↦ u32) ∧ 65535 ∷ u32
-                        let u32 idx0 ← ((ab ⇐ 4 ∨ bb ⇒ 28) ↦ u32) ∧ 65535 ∷ u32
-                        let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
-                        let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
-                        let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
-                        let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
-                        let i32 k0 ← k_base + q * 2
-                        let i32 k1 ← k0 + 1
-                        let i32 k2 ← k0 + 8
-                        let i32 k3 ← k0 + 9
-                        acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
-                    }
+                for exclusive 4 let q ↦ i32 {
+                    let i32 w_cur ← w_lo + q
+                    let u32 cur ← trellis[[tk, tn, w_cur]]
+                    let b32 ab ← prev ↦ b32
+                    let b32 bb ← cur ↦ b32
+                    prev ← cur
+                    let u32 idx3 ← (bb ⇒ 16) ↦ u32
+                    let u32 w12 ← (ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32
+                    let u32 idx2 ← w12 ∧ 65535 ∷ u32
+                    let u32 idx1 ← w12 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
+                    let u32 idx0 ← w12 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
+                    let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
+                    let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
+                    let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
+                    let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
+                    let i32 k0 ← k_base + q * 2
+                    let i32 k1 ← k0 + 1
+                    let i32 k2 ← k0 + 8
+                    let i32 k3 ← k0 + 9
+                    acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
                 }
             }
         }
@@ -358,99 +365,141 @@ kernel exl3_k4_mul1_fast_part(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [
                 let i32 tk ← tk_start + dt
                 let i32 k_base ← tk * 16
 
-                if tk ∈ 0 … 255 and tn ∈ 0 … 255 {
-                    for exclusive 4 let q ↦ i32 {
-                        let i32 w_idx ← (c_lo * 4 + q) % 32
-                        let u32 a ← trellis[[tk, tn, w_idx]]
-                        let u32 idx3 ← a ∧ 65535 ∷ u32
-                        let u32 idx2 ← a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
-                        let u32 idx1 ← a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
-                        let u32 idx0 ← a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32
-                        let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
-                        let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
-                        let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
-                        let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
-                        let i32 k0 ← k_base + q * 2
-                        let i32 k1 ← k0 + 1
-                        let i32 k2 ← k0 + 8
-                        let i32 k3 ← k0 + 9
-                        acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
-                    }
+                for exclusive 4 let q ↦ i32 {
+                    let i32 w_cur ← w_lo + q
+                    let u32 a ← trellis[[tk, tn, w_cur]]
+                    let u32 idx3 ← a ∧ 65535 ∷ u32
+                    let u32 idx2 ← a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
+                    let u32 idx1 ← a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
+                    let u32 idx0 ← a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32
+                    let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
+                    let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
+                    let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
+                    let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
+                    let i32 k0 ← k_base + q * 2
+                    let i32 k1 ← k0 + 1
+                    let i32 k2 ← k0 + 8
+                    let i32 k3 ← k0 + 9
+                    acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
                 }
             }
         }
 
-        partials[[n, kp]] ← acc
+        partials[[kp, chi, tc]] ← acc
     }
 }
 
-# Form 2: Output-tile-sharded [TN, TK*32] 1D-lane K=4 MUL1 GEMV (owned-slab ready)
 @ public
-kernel exl3_k4_mul1_slab(tensor<u32, [256, 8192]> trellis_slab, tensor<f32, [4096]> x_had, mut tensor<f32, [4096]> y) unsafe → void {
+kernel splitk_combine_fast(tensor<f32, [16, 2, 2048]> partials, mut tensor<f32, [4096]> y) unsafe → void {
     for from y at [n] thread lane {
         let i32 nn ← n ↦ i32
-        let i32 tn ← nn / 16
-        let i32 c ← nn % 16
-        let i32 c_lo ← c % 8
-        let i32 c_hi ← c / 8
+        let i32 tn ← nn ⇒ 4
+        let i32 c ← nn ∧ 15
+        let i32 c_hi ← c ⇒ 3
+        let i32 c_lo ← c ∧ 7
+        let i32 tc ← tn * 8 + c_lo
+        mut f32 sum ← 0.0 ∷ f32
+
+        for exclusive 16 let kp ↦ i32 {
+            sum ← sum + partials[[kp, c_hi, tc]]
+        }
+
+        y[[n]] ← sum
+    }
+}
+
+# Form 2: Output-tile-sharded [TN, TK*32] Split-K K=4 MUL1 GEMV (axis 0 = tn
+# across weights, partials, and output: 256 x 256 = 65,536 lanes = c_hi outer,
+# kp middle, c_lo inner for zero warp divergence + owned-slab multi-GPU placement)
+@ public
+kernel exl3_k4_mul1_slab_part(tensor<u32, [256, 8192]> trellis_slab, tensor<f32, [4096]> x_had, mut tensor<f32, [256, 256]> partials_slab) unsafe → void {
+    for from partials_slab at [tn, ck] thread lane {
+        let i32 cki ← ck ↦ i32
+        let i32 c_hi ← cki ⇒ 7
+        let i32 rem ← cki ∧ 127
+        let i32 kk_part ← rem ⇒ 3
+        let i32 c_lo ← rem ∧ 7
+        let i32 tk_start ← kk_part * 16
+        let i32 w_lo ← c_lo * 4
+        let i32 w_prev0 ← w_lo + 31 ∧ 31
         mut f32 acc ← 0.0 ∷ f32
 
-        if tn ∈ 0 … 255 {
-            if c_hi ≡ 0 {
-                for exclusive 256 let tk ↦ i32 {
-                    let i32 k_base ← tk * 16
-                    let i32 t_base ← tk * 32
+        if c_hi ≡ 0 {
+            for exclusive 16 let dt ↦ i32 {
+                let i32 tk ← tk_start + dt
+                let i32 k_base ← tk * 16
+                let i32 t_base ← tk * 32
+                let i32 wp ← t_base + w_prev0
+                mut u32 prev ← trellis_slab[[tn, wp]]
 
-                    for exclusive 4 let q ↦ i32 {
-                        let i32 w_base ← t_base + (c_lo * 4 + q + 31) % 32
-                        let i32 w_next ← t_base + (c_lo * 4 + q) % 32
-                        let u32 a ← trellis_slab[[tn, w_base]]
-                        let u32 b ← trellis_slab[[tn, w_next]]
-                        let b32 ab ← a ↦ b32
-                        let b32 bb ← b ↦ b32
-                        let u32 idx3 ← ((bb ⇒ 16) ↦ u32) ∧ 65535 ∷ u32
-                        let u32 idx2 ← ((ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32) ∧ 65535 ∷ u32
-                        let u32 idx1 ← ((ab ⇐ 8 ∨ bb ⇒ 24) ↦ u32) ∧ 65535 ∷ u32
-                        let u32 idx0 ← ((ab ⇐ 4 ∨ bb ⇒ 28) ↦ u32) ∧ 65535 ∷ u32
-                        let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
-                        let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
-                        let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
-                        let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
-                        let i32 k0 ← k_base + q * 2
-                        let i32 k1 ← k0 + 1
-                        let i32 k2 ← k0 + 8
-                        let i32 k3 ← k0 + 9
-                        acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
-                    }
+                for exclusive 4 let q ↦ i32 {
+                    let i32 w_cur ← t_base + w_lo + q
+                    let u32 cur ← trellis_slab[[tn, w_cur]]
+                    let b32 ab ← prev ↦ b32
+                    let b32 bb ← cur ↦ b32
+                    prev ← cur
+                    let u32 idx3 ← (bb ⇒ 16) ↦ u32
+                    let u32 w12 ← (ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32
+                    let u32 idx2 ← w12 ∧ 65535 ∷ u32
+                    let u32 idx1 ← w12 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
+                    let u32 idx0 ← w12 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
+                    let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
+                    let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
+                    let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
+                    let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
+                    let i32 k0 ← k_base + q * 2
+                    let i32 k1 ← k0 + 1
+                    let i32 k2 ← k0 + 8
+                    let i32 k3 ← k0 + 9
+                    acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
                 }
             }
-            else {
-                for exclusive 256 let tk ↦ i32 {
-                    let i32 k_base ← tk * 16
-                    let i32 t_base ← tk * 32
+        }
+        else {
+            for exclusive 16 let dt ↦ i32 {
+                let i32 tk ← tk_start + dt
+                let i32 k_base ← tk * 16
+                let i32 t_base ← tk * 32
 
-                    for exclusive 4 let q ↦ i32 {
-                        let i32 w_idx ← t_base + (c_lo * 4 + q) % 32
-                        let u32 a ← trellis_slab[[tn, w_idx]]
-                        let u32 idx3 ← a ∧ 65535 ∷ u32
-                        let u32 idx2 ← a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
-                        let u32 idx1 ← a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
-                        let u32 idx0 ← a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32
-                        let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
-                        let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
-                        let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
-                        let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
-                        let i32 k0 ← k_base + q * 2
-                        let i32 k1 ← k0 + 1
-                        let i32 k2 ← k0 + 8
-                        let i32 k3 ← k0 + 9
-                        acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
-                    }
+                for exclusive 4 let q ↦ i32 {
+                    let i32 w_cur ← t_base + w_lo + q
+                    let u32 a ← trellis_slab[[tn, w_cur]]
+                    let u32 idx3 ← a ∧ 65535 ∷ u32
+                    let u32 idx2 ← a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
+                    let u32 idx1 ← a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
+                    let u32 idx0 ← a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32
+                    let f32 w0 ← decode_mul1_f16(idx0) ↦ f32
+                    let f32 w1 ← decode_mul1_f16(idx1) ↦ f32
+                    let f32 w2 ← decode_mul1_f16(idx2) ↦ f32
+                    let f32 w3 ← decode_mul1_f16(idx3) ↦ f32
+                    let i32 k0 ← k_base + q * 2
+                    let i32 k1 ← k0 + 1
+                    let i32 k2 ← k0 + 8
+                    let i32 k3 ← k0 + 9
+                    acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
                 }
             }
         }
 
-        y[[n]] ← acc
+        partials_slab[[tn, ck]] ← acc
+    }
+}
+
+@ public
+kernel splitk_slab_combine(tensor<f32, [256, 256]> partials_slab, mut tensor<f32, [256, 16]> y_slab) unsafe → void {
+    for from y_slab at [tn, c] thread lane {
+        let i32 ci ← c ↦ i32
+        let i32 c_hi ← ci ⇒ 3
+        let i32 c_lo ← ci ∧ 7
+        let i32 base ← c_hi * 128 + c_lo
+        mut f32 sum ← 0.0 ∷ f32
+
+        for exclusive 16 let kp ↦ i32 {
+            let i32 idx ← base + kp * 8
+            sum ← sum + partials_slab[[tn, idx]]
+        }
+
+        y_slab[[tn, c]] ← sum
     }
 }
 
@@ -524,25 +573,25 @@ kernel splitk_combine<size Out, size KParts>(tensor<f32, [Out, KParts]> partials
 # 6. Host Checksum & Closed-Form f64 Verification Helpers
 # -------------------------------------------------------------------------
 
-fn fnv1a_u32_1d<size N>(tensor<u32, [N]> xs) → u64 {
+fn fnv1a_u16_1d<size N>(tensor<u16, [N]> xs) → u64 {
     mut wrapping<u64> h ← 14695981039346656037
 
     for exclusive N let i {
         let u64 v ← xs[[i]] ↦ u64
-        h ← ((h ↦ u64) ⊻ v) ↦ wrapping<u64>
+        h ← (h ↦ u64 ⊻ v) ↦ wrapping<u64>
         h ← h * 1099511628211
     }
 
     return h ↦ u64
 }
 
-fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> xs) → u64 {
+fn fnv1a_u16_2d<size R, size C>(tensor<u16, [R, C]> xs) → u64 {
     mut wrapping<u64> h ← 14695981039346656037
 
     for exclusive R let r {
         for exclusive C let c {
             let u64 v ← xs[[r, c]] ↦ u64
-            h ← ((h ↦ u64) ⊻ v) ↦ wrapping<u64>
+            h ← (h ↦ u64 ⊻ v) ↦ wrapping<u64>
             h ← h * 1099511628211
         }
     }
@@ -557,11 +606,9 @@ fn host_mul1_f64(u32 idx) → f64 {
     let u32 b1 ← p ⇒ 8 ∷ u32 ∧ 255 ∷ u32
     let u32 b2 ← p ⇒ 16 ∷ u32 ∧ 255 ∷ u32
     let u32 b3 ← p ⇒ 24 ∷ u32 ∧ 255 ∷ u32
-    let u32 sum ← 25600 ∷ u32 + b0 + b1 + b2 + b3
-    let f16 h ← ((sum ↦ u16 ⊥ 0 ∷ u16) ↦ b16) ↦ f16
-    let f16 k_inv ← (7918 ∷ u16 ↦ b16) ↦ f16
-    let f16 k_bias ← (51505 ∷ u16 ↦ b16) ↦ f16
-    return ((h ↦ f32).fma(k_inv ↦ f32, k_bias ↦ f32) ↦ f16) ↦ f64
+    let u32 fbits ← 1258291200 ∷ u32 + b0 + b1 + b2 + b3
+    let f32 h ← (fbits ↦ b32) ↦ f32
+    return (h.fma(MUL1_K_INV, MUL1_K_BIAS_32) ↦ f16) ↦ f64
 }
 
 fn host_fwht_128_block(list<f64> block) → list<f64> {
@@ -598,8 +645,6 @@ fn host_fwht_128_block(list<f64> block) → list<f64> {
 
 fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k, tensor<f32, [4096]> suh4k, tensor<f32, [4096]> svh4k, tensor<f32, [4096]> xhad4k, tensor<f32, [4096]> yraw4k, tensor<f32, [4096]> y4k, bool check_post_fwht) → int {
     mut int mismatches ← 0
-
-    # 1. Verify first 128-element FWHT block of xhad4k against exact host f64 FWHT_128
     mut list<f64> x_blk ← empty
 
     for exclusive 128 let i {
@@ -618,7 +663,6 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
         }
     }
 
-    # 2. Verify all 16 output columns of tile tn=0 in yraw4k against exact host f64 K=4 MUL1 dot
     for exclusive 16 let c {
         let int c_lo ← c % 8
         let int c_hi ← c / 8
@@ -640,10 +684,10 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
                     let u32 b ← trellis[[tk, 0, w_next]]
                     let b32 ab ← a ↦ b32
                     let b32 bb ← b ↦ b32
-                    idx3 ← ((bb ⇒ 16) ↦ u32) ∧ 65535 ∷ u32
-                    idx2 ← ((ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32) ∧ 65535 ∷ u32
-                    idx1 ← ((ab ⇐ 8 ∨ bb ⇒ 24) ↦ u32) ∧ 65535 ∷ u32
-                    idx0 ← ((ab ⇐ 4 ∨ bb ⇒ 28) ↦ u32) ∧ 65535 ∷ u32
+                    idx3 ← (bb ⇒ 16) ↦ u32 ∧ 65535 ∷ u32
+                    idx2 ← (ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32 ∧ 65535 ∷ u32
+                    idx1 ← (ab ⇐ 8 ∨ bb ⇒ 24) ↦ u32 ∧ 65535 ∷ u32
+                    idx0 ← (ab ⇐ 4 ∨ bb ⇒ 28) ↦ u32 ∧ 65535 ∷ u32
                 }
                 else {
                     let int w_idx ← (c_lo * 4 + q) % 32
@@ -667,7 +711,6 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
         }
     }
 
-    # 3. For full-linear forms (0, 3), verify first 128-element block of post-FWHT output y4k
     if check_post_fwht {
         mut list<f64> y_blk ← empty
 
@@ -702,32 +745,32 @@ main args args {
     let int n ← args.n
     let int form ← args.form
 
-    # Setup 1: Exhaustive 65,536-state codebook bit-exactness check
+    # Setup 1: Exhaustive 65,536-state codebook bit-exactness check (native u16 buffers)
     let tensor<u32, [65536]> dom64k ← tu32[65536] {}
-    mut tensor<u32, [65536]> cb_3inst ← tu32[65536] {}
-    mut tensor<u32, [65536]> cb_mcg ← tu32[65536] {}
-    mut tensor<u32, [65536]> cb_mul1 ← tu32[65536] {}
+    mut tensor<u16, [65536]> cb_3inst ← tu16[65536] {}
+    mut tensor<u16, [65536]> cb_mcg ← tu16[65536] {}
+    mut tensor<u16, [65536]> cb_mul1 ← tu16[65536] {}
     probe_codebooks(dom64k, mut cb_3inst, mut cb_mcg, mut cb_mul1)
-    let u64 h_3inst ← fnv1a_u32_1d(cb_3inst)
-    let u64 h_mcg ← fnv1a_u32_1d(cb_mcg)
-    let u64 h_mul1 ← fnv1a_u32_1d(cb_mul1)
+    let u64 h_3inst ← fnv1a_u16_1d(cb_3inst)
+    let u64 h_mcg ← fnv1a_u16_1d(cb_mcg)
+    let u64 h_mul1 ← fnv1a_u16_1d(cb_mul1)
 
-    # Setup 2: Exact 256x256 (16x16-tile) trellis reconstruction bit-exactness check
+    # Setup 2: Exact 256x256 (16x16-tile) trellis reconstruction into native u16 buffers
     let tensor<u32, [16, 16, 24]> dom_t3_256 ← tu32[16, 16, 24] {}
     mut tensor<u32, [16, 16, 24]> trellis_k3_256 ← tu32[16, 16, 24] {}
     synth_trellis(dom_t3_256, mut trellis_k3_256, 7 ∷ i32)
     let tensor<u32, [16, 16, 32]> dom_t4_256 ← tu32[16, 16, 32] {}
     mut tensor<u32, [16, 16, 32]> trellis_k4_256 ← tu32[16, 16, 32] {}
     synth_trellis(dom_t4_256, mut trellis_k4_256, 11 ∷ i32)
-    mut tensor<u32, [256, 256]> rec_k3_mcg ← tu32[256, 256] {}
-    mut tensor<u32, [256, 256]> rec_k3_mul1 ← tu32[256, 256] {}
-    mut tensor<u32, [256, 256]> rec_k4_mul1 ← tu32[256, 256] {}
+    mut tensor<u16, [256, 256]> rec_k3_mcg ← tu16[256, 256] {}
+    mut tensor<u16, [256, 256]> rec_k3_mul1 ← tu16[256, 256] {}
+    mut tensor<u16, [256, 256]> rec_k4_mul1 ← tu16[256, 256] {}
     exl3_reconstruct_bits(trellis_k3_256, mut rec_k3_mcg, 3 ∷ i32, 1 ∷ i32)
     exl3_reconstruct_bits(trellis_k3_256, mut rec_k3_mul1, 3 ∷ i32, 2 ∷ i32)
     exl3_reconstruct_bits(trellis_k4_256, mut rec_k4_mul1, 4 ∷ i32, 2 ∷ i32)
-    let u64 h_rec_k3_mcg ← fnv1a_u32_2d(rec_k3_mcg)
-    let u64 h_rec_k3_mul1 ← fnv1a_u32_2d(rec_k3_mul1)
-    let u64 h_rec_k4_mul1 ← fnv1a_u32_2d(rec_k4_mul1)
+    let u64 h_rec_k3_mcg ← fnv1a_u16_2d(rec_k3_mcg)
+    let u64 h_rec_k3_mul1 ← fnv1a_u16_2d(rec_k3_mul1)
+    let u64 h_rec_k4_mul1 ← fnv1a_u16_2d(rec_k4_mul1)
 
     # Setup 3: 4096x4096 K=4 MUL1 weights and activations
     let tensor<u32, [256, 256, 32]> d_k4 ← tu32[256, 256, 32] {}
@@ -746,14 +789,16 @@ main args args {
     mut tensor<f32, [4096]> svh4k ← tf32[4096] {}
     mut tensor<f32, [4096]> tmp4k ← tf32[4096] {}
     mut tensor<f32, [4096]> xhad4k ← tf32[4096] {}
-    mut tensor<f32, [4096, 16]> part4k ← tf32[4096, 16] {}
+    mut tensor<f32, [16, 2, 2048]> part_fast ← tf32[16, 2, 2048] {}
+    mut tensor<f32, [4096, 16]> part16 ← tf32[4096, 16] {}
+    mut tensor<f32, [256, 256]> part_slab ← tf32[256, 256] {}
+    mut tensor<f32, [256, 16]> y_slab ← tf32[256, 16] {}
     mut tensor<f32, [4096]> yraw4k ← tf32[4096] {}
     mut tensor<f32, [4096]> y4k ← tf32[4096] {}
     synth_f32_vec(d4096, mut x4k, 31 ∷ i32, 0.25 ∷ f32)
     synth_sign_scale(d4096, mut suh4k, 37 ∷ i32)
     synth_sign_scale(d4096, mut svh4k, 41 ∷ i32)
 
-    # Pre-transform input once when running GEMV-only forms (1, 2)
     if form ≡ 1 or form ≡ 2 {
         fwht128_pass1_pre(x4k, suh4k, mut tmp4k)
         fwht128_pass2_norm(tmp4k, mut xhad4k)
@@ -765,29 +810,30 @@ main args args {
             for exclusive n {
                 fwht128_pass1_pre(x4k, suh4k, mut tmp4k)
                 fwht128_pass2_norm(tmp4k, mut xhad4k)
-                exl3_k4_mul1_fast_part(w_k4, xhad4k, mut part4k)
-                splitk_combine(part4k, mut yraw4k)
+                exl3_k4_mul1_fast_part(w_k4, xhad4k, mut part_fast)
+                splitk_combine_fast(part_fast, mut yraw4k)
                 fwht128_pass1_raw(yraw4k, mut tmp4k)
                 fwht128_pass2_post(tmp4k, svh4k, mut y4k)
             }
         }
         elif form ≡ 1 {
             for exclusive n {
-                exl3_k4_mul1_fast_part(w_k4, xhad4k, mut part4k)
-                splitk_combine(part4k, mut yraw4k)
+                exl3_k4_mul1_fast_part(w_k4, xhad4k, mut part_fast)
+                splitk_combine_fast(part_fast, mut yraw4k)
             }
         }
         elif form ≡ 2 {
             for exclusive n {
-                exl3_k4_mul1_slab(w_slab, xhad4k, mut yraw4k)
+                exl3_k4_mul1_slab_part(w_slab, xhad4k, mut part_slab)
+                splitk_slab_combine(part_slab, mut y_slab)
             }
         }
         else {
             for exclusive n {
                 fwht128_pass1_pre(x4k, suh4k, mut tmp4k)
                 fwht128_pass2_norm(tmp4k, mut xhad4k)
-                exl3_gemv_mul1_generic_part(w_k4, xhad4k, mut part4k, 4 ∷ i32, 16 ∷ i32)
-                splitk_combine(part4k, mut yraw4k)
+                exl3_gemv_mul1_generic_part(w_k4, xhad4k, mut part16, 4 ∷ i32, 16 ∷ i32)
+                splitk_combine(part16, mut yraw4k)
                 fwht128_pass1_raw(yraw4k, mut tmp4k)
                 fwht128_pass2_post(tmp4k, svh4k, mut y4k)
             }
@@ -795,6 +841,14 @@ main args args {
     }
     catch err {
         panic err
+    }
+
+    if form ≡ 2 {
+        for exclusive 256 let tn {
+            for exclusive 16 let c {
+                yraw4k[[tn * 16 + c]] ← y_slab[[tn, c]]
+            }
+        }
     }
 
     let bool check_post ← form ≡ 0 or form ≡ 3

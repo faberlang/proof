@@ -541,19 +541,32 @@ Smoke summary (`clif-jit` CPU and Metal): `17 case(s): 17 passed, 0 refused, fai
 - **Short-prompt `prefill-layer 64` regressed:** `prefill-layer 64 0` (`0.651 → 0.845 ms`) and `prefill-layer 64 1` (`0.566 → 0.859 ms`) slowed while `prefill-layer 512 1` improved 1.76× (`5.416 → 3.073 ms`), consistent with the small-M GEMM shift observed on `gemm-layer-expr` in `training/`.
 - **Grouped shared-input GEMV in `decode-token` (optional comparison rung, not a target):** grouping q/k/v and gate/up the way `qkv-glyph` groups them — three `⇇ ·` statements over one input in one kernel — takes a layer from 19 to 16 launches, 96 fewer per token, with exact argmax and sampled-head parity against the ungrouped token. Full-token time moves by under 1% at context 64 (`4.828 → 4.797 ms/token` buffered, `5.266 → 5.224 ms/token` streaming), so the token is weight-bandwidth bound at these shapes, not launch bound; the grouping is recorded here as a comparison rung, not pursued as a primary optimization.
 
-## EXL3 Trellis Quantization (`exl3-trellis`, 2026-12-06, `faber 1.32.0`, M5 Max, Metal, AC)
+## EXL3 Trellis Quantization (`exl3-trellis`, 2026-12-06, `faber 1.32.0`, M5 Max Metal AC & RTX 5070 CUDA)
 
-`exl3-trellis` implements the ExLlamaV3 / QTIP trellis quantization codec (`3INST`, `MCG`, and `MUL1` procedural codebooks, 16×16 tail-biting tiles with `tensor_core_perm`, two-pass Kronecker block-128 Walsh-Hadamard transform, and fused on-the-fly 4-bpw `4096×4096` GEMV) from one portable Faber source targeting CPU, Metal, and CUDA. Every run verifies all 65,536 states of all three codebooks and three 256×256 tile reconstructions bit-for-bit against [`exl3-trellis/reference.py`](exl3-trellis/reference.py), plus host `f64` parity on the timed `4096×4096` output (`mismatches 0`).
+`exl3-trellis` implements the ExLlamaV3 / QTIP trellis quantization codec (`3INST`, `MCG`, and `MUL1` procedural codebooks, 16×16 tail-biting tiles with `tensor_core_perm`, two-pass Kronecker block-128 Walsh-Hadamard transform, and fused on-the-fly 4-bpw `4096×4096` GEMV) from one portable Faber source targeting CPU, Metal, and CUDA. Every run verifies all 65,536 states of all three codebooks and three 256×256 tile reconstructions into native `tensor<u16, [...]>` buffers bit-for-bit against [`exl3-trellis/reference.py`](exl3-trellis/reference.py), plus host `f64` parity on the timed `4096×4096` output (`mismatches 0`).
 
-Measured with `./scripta/corpus-ramp --suite inference --case exl3-trellis --device metal` (`AC Power, powermode 2`, `faber 1.32.0`):
+Measured with `./scripta/corpus-ramp --suite inference --case exl3-trellis --device metal --extra <form>` (`AC Power, powermode 2`, `faber 1.32.0`, `8,421,376 B/unit`, `33,554,432 MACs/unit`):
 
 | Form | Description | Last `n` | Unit | Last doubling | Real BW | FP16-equiv BW |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `0` | Specialized `K=4` `MUL1` Split-K (`unsafe`) + pre/post FWHT-128 (6 launches) | `131,072` | `62.0 µs` | `63.0 µs` | `135.9 GB/s` | `541.6 GB/s` |
-| `1` | Specialized `K=4` `MUL1` Split-K GEMV only (`unsafe`, 2 launches) | `131,072` | `52.1 µs` | `53.9 µs` | `161.5 GB/s` | `643.5 GB/s` |
-| `2` | Output-tile-sharded `[TN, TK*32]` 1D-lane `K=4` `MUL1` GEMV (1 launch) | `16,384` | `314.3 µs` | `317.4 µs` | `26.8 GB/s` | `106.8 GB/s` |
+| `0` | Specialized `K=4` `MUL1` Split-K (`unsafe`, coalesced `[16, 2, 2048]`) + pre/post FWHT-128 (6 launches) | `131,072` | `53.9 µs` | `56.9 µs` | `156.3 GB/s` | `622.7 GB/s` |
+| `1` | Specialized `K=4` `MUL1` Split-K GEMV only (`unsafe`, coalesced `[16, 2, 2048]`, 2 launches) | `131,072` | `45.9 µs` | `47.8 µs` | `183.3 GB/s` | `730.3 GB/s` |
+| `2` | Output-tile-sharded `[TN, TK*32]` Split-K slab GEMV (`unsafe`, `[256, 256]` partials, 2 launches) | `131,072` | `62.1 µs` | `60.8 µs` | `135.5 GB/s` | `540.0 GB/s` |
+| `3` | Generic runtime-`K` checked Split-K + pre/post FWHT-128 (6 launches) | `16,384` | `498.3 µs` | `523.8 µs` | `16.9 GB/s` | `67.3 GB/s` |
 
-All four forms (`0..3`) also verify bit-exact codec parity (`FNV-1a` match across CPU, Metal, and NVIDIA CUDA) and `0` host-`f64` mismatches. Form `0` vs. form `1` isolates total pre+post block-128 FWHT overhead at `9.9 µs` (`~2.5 µs` per pass).
+Measured from the exact same `.fab` source on NVIDIA GeForce RTX 5070 (`--device cuda`, `SM 12.0`):
+
+| Form | Description | Last `n` | Unit | Last doubling | Real BW | FP16-equiv BW |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `0` | Specialized `K=4` `MUL1` Split-K (`unsafe`, coalesced `[16, 2, 2048]`) + pre/post FWHT-128 (6 launches) | `32,768` | `91.1 µs` | `108.0 µs` | `92.4 GB/s` | `368.2 GB/s` |
+| `1` | Specialized `K=4` `MUL1` Split-K GEMV only (`unsafe`, coalesced `[16, 2, 2048]`, 2 launches) | `32,768` | `97.5 µs` | `101.6 µs` | `86.4 GB/s` | `344.1 GB/s` |
+| `2` | Output-tile-sharded `[TN, TK*32]` Split-K slab GEMV (`unsafe`, `[256, 256]` partials, 2 launches) | `32,768` | `75.8 µs` | `80.7 µs` | `111.1 GB/s` | `442.6 GB/s` |
+| `3` | Generic runtime-`K` checked Split-K + pre/post FWHT-128 (6 launches) | `8,192` | `424.5 µs` | `441.2 µs` | `19.8 GB/s` | `79.1 GB/s` |
+
+Key optimization takeaways (compared against the initial baseline of `62.0 / 52.1 / 314.3 µs` on Metal AC and `122.5 / 128.6 / 920.4 µs` on RTX 5070 CUDA):
+- **Coalesced zero-divergence Split-K + output-sharded slab:** Ordering partials as `[KParts=16, c_hi=2, tn*8+c_lo=2048]` (and `[TN=256, 256]` with `c_hi` outer, `kp` middle, `c_lo` inner in Form `2`) eliminates warp divergence between the two tile halves, gives contiguous tile reads and warp-wide `x_had` broadcasts, and speeds up Form `2` by **5.1×** on Metal (`314.3 → 62.1 µs`, `~46 µs` before sustained thermal ramp) and **12.1×** on CUDA (`920.4 → 75.8 µs`). On CUDA, Form `2`'s `[TN, TK*32]` layout beats Form `1` by `1.29×` because each lane scans 16 contiguous 128-byte `tk` tiles (`2 KB` linear stride) instead of striding `32 KB` across `[TK, TN, 32]`.
+- **SWAR 4-byte sum + exact `0x4B000000` FP32 bit-cast in `decode_mul1_f16`:** Summing the four unsigned bytes of `idx * 2212286765` via `((lo + hi) * 65537) >> 16` and decoding `f32_from_bits(0x4B000000 + bsum) * 0.00676727294921875 - 56771.453125` avoids both 64-bit `i64 -> f32` conversions and `u16` range clamps while staying 100% bit-identical across all 65,536 states (`FNV-1a` match across CPU, Metal, and CUDA). Combined with 5-word sliding-window loads and `w12 = (ab << 12) | (bb >> 20)` shift factoring in the `c_hi == 0` half, Form `1` reaches **`730.3 GB/s` FP16-equivalent** on M5 Max Metal and Form `2` reaches **`442.6 GB/s` FP16-equivalent** on RTX 5070 CUDA.
+- **Metal codegen audit (`./scripta/audit-codegen inference/exl3-trellis/main.fab`):** `kir_k3` (`probe_codebooks`) uses native `ushort*` buffers (`184` MSL lines, `0` fault sites); Form `0`/`1` `kir_k16` (`836` MSL lines, `388` `long`, `0` fault sites) and Form `2` `kir_k18` (`834` MSL lines, `383` `long`, `0` fault sites) have zero runtime bounds traps, while checked Form `3` `kir_k44` (`1,077` lines, `49` fault sites, `4` floor-div helpers) tracks remaining compiler codegen headroom (constant-count 32-bit shifts, `assert`-bounded `Div`/`Rem` elision, `i64 -> f32` narrowing on 32-bit-bounded values, and `u32` `W4` load vectorization).
 
 ## NVFP4 Dual-Scaled Quantization (`nvfp4-linear`, 2026-12-06, `faber 1.32.0`, M5 Max, Metal, AC)
 
