@@ -568,6 +568,28 @@ Key optimization takeaways (compared against the initial baseline of `62.0 / 52.
 - **SWAR 4-byte sum + exact `0x4B000000` FP32 bit-cast in `decode_mul1_f16`:** Summing the four unsigned bytes of `idx * 2212286765` via `((lo + hi) * 65537) >> 16` and decoding `f32_from_bits(0x4B000000 + bsum) * 0.00676727294921875 - 56771.453125` avoids both 64-bit `i64 -> f32` conversions and `u16` range clamps while staying 100% bit-identical across all 65,536 states (`FNV-1a` match across CPU, Metal, and CUDA). Combined with 5-word sliding-window loads and `w12 = (ab << 12) | (bb >> 20)` shift factoring in the `c_hi == 0` half, Form `1` reaches **`730.3 GB/s` FP16-equivalent** on M5 Max Metal and Form `2` reaches **`442.6 GB/s` FP16-equivalent** on RTX 5070 CUDA.
 - **Metal codegen audit (`./scripta/audit-codegen inference/exl3-trellis/main.fab`):** `kir_k3` (`probe_codebooks`) uses native `ushort*` buffers (`184` MSL lines, `0` fault sites); Form `0`/`1` `kir_k16` (`836` MSL lines, `388` `long`, `0` fault sites) and Form `2` `kir_k18` (`834` MSL lines, `383` `long`, `0` fault sites) have zero runtime bounds traps, while checked Form `3` `kir_k44` (`1,077` lines, `49` fault sites, `4` floor-div helpers) tracks remaining compiler codegen headroom (constant-count 32-bit shifts, `assert`-bounded `Div`/`Rem` elision, `i64 -> f32` narrowing on 32-bit-bounded values, and `u32` `W4` load vectorization).
 
+## EXL3 Multi-GPU Owned-Slab Scaling (`exl3-trellis-slab`, 2026-12-06, `faber 1.32.0`, M5 Max Metal AC & RTX 5070 CUDA)
+
+`exl3-trellis-slab` scales the EXL3 `K=4` `MUL1` trellis linear projection (`K = 16,384`, exact 4.000 bpw 16-weight tail-biting row trellis with 2 `u32` loads per 16 weights, zero warp divergence, and block-128 pre-FWHT) to frontier model sizes and multi-GPU owned-slab execution (`--partitions 1|2|4|8`) from one portable Faber source. Every weight bank (`w_slab`), initialization domain (`dom_w`), Split-K buffer (`partials`), and output (`y`) uses a 1D-flattened `stride * lane + bounded` layout so `faber check --device cuda --partitions 8` proves all four buffers `owned-slab`-eligible with zero avoidable syncs and zero weight replication across GPUs.
+
+Every run verifies all 65,536 states of `3INST`, `MCG`, and `MUL1` into native `tensor<u16, [65536]>` buffers against [`exl3-trellis-slab/reference.py`](exl3-trellis-slab/reference.py), verifies all 16,384 FWHT-128 activation elements independently on the host (NaN-safe), retains bank `0`'s output (`y_first`) and the final bank's output (`y`) directly from the timed loop to verify 23 seam rows per retained bank (`r = 0`, `r = rows - 1`, and `k * rows / 8 ± 1` for `k = 1..7`; `seam_checks 46` at the default 2-layer corpus case) without copying weight slabs back to the host, and exits non-zero on any digest or numerical mismatch.
+
+Default `corpus-ramp` rung (`rows=4096, layers=1`, `33.64 MB/unit`, `AC Power, powermode 2`, Apple M5 Max Metal):
+- `exl3-trellis-slab 4096 1`: `n=65,536`, **`114.3 µs/unit`** (`last=120.9 µs`), **`294.3 GB/s` real** (`54%` of `546 GB/s`), **`1,174.2 GB/s` FP16-equivalent**.
+
+Multi-GB and multi-layer scale sweep (`rows × 16,384 × layers`, paired runs subtracting startup/init, `mismatches 0`):
+
+| Device | Config (`rows`, `layers`) | Params | 4-bit Weights | FP16-Equiv | `ms/pass` | Real BW | FP16-Equiv BW |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Apple M5 Max (Metal, AC) | `262,144 × 1` | `4.3B` | `2.15 GB` | `8.59 GB` | `4.61 ms` | **`466.6 GB/s`** (85%) | **`1,865.4 GB/s`** |
+| Apple M5 Max (Metal, AC) | `1,048,320 × 1` | `17.2B` | `8.59 GB` | `34.35 GB` | `23.95 ms` | `358.8 GB/s` (66%) | `1,434.6 GB/s` |
+| Apple M5 Max (Metal, AC) | `1,048,320 × 4` | `68.7B` | `34.37 GB` | `137.4 GB` | `87.75 ms` | `391.7 GB/s` (72%) | `1,565.9 GB/s` |
+| Apple M5 Max (Metal, AC) | `1,048,320 × 8` | **`137.4B`** | **`68.74 GB`** | **`274.8 GB`** | `194.41 ms` | `353.6 GB/s` (65%) | `1,413.5 GB/s` |
+| NVIDIA RTX 5070 (CUDA) | `524,288 × 1` | `8.6B` | `4.30 GB` | `17.18 GB` | `33.61 ms` | `127.9 GB/s` | `511.2 GB/s` |
+| NVIDIA RTX 5070 (CUDA) | `262,144 × 3` | **`12.9B`** | **`6.45 GB`** | **`25.77 GB`** | `29.31 ms` | **`219.9 GB/s`** | **`879.1 GB/s`** |
+
+Scaling up to multi-GPU clusters uses the exact same binary and `.fab` file via `--partitions 1|2|4|8` and CLI operands `<n> <rows> <layers>` (e.g., `1048320 8` = `68.7 GB` / `137.4B` params for strong scaling; `1048320 40` = `343.5 GB` / `687B` params = `1.37 TB` FP16-eq to force automatic owned-slab sharding across GPUs).
+
 ## NVFP4 Dual-Scaled Quantization (`nvfp4-linear`, 2026-12-06, `faber 1.32.0`, M5 Max, Metal, AC)
 
 `nvfp4-linear` implements the NVIDIA NVFP4 dual-scaled 4-bit codec (FP4 E2M1 weights packed 8/word in `u32` or 2/byte in `u8` ModelOpt layout, FP8 E4M3FN group-16 scales decoded via IEEE-754 exponent rebiasing, and a scalar `f32` global scale) from one portable Faber source targeting CPU, Metal, and NVIDIA PTX. Every run verifies all 16 E2M1 states (preserving `-0.0`), all 256 FP8 E4M3FN states (subnormals, `-0.0`, canonical NaN), and `256×256` `u32`/`u8` dequantization bit-for-bit against [`nvfp4-linear/reference.py`](nvfp4-linear/reference.py), plus host `f64` parity on 32 strided rows of the timed `4096×4096` output (`mismatches 0`).
