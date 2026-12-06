@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""Audit emitted Metal (MSL) and NVIDIA PTX codegen for any Faber kernel file.
+
+Usage:
+    ./scripta/audit-codegen inference/nvfp4-linear/main.fab
+    ./scripta/audit-codegen inference/nvfp4-linear/main.fab --dump-dir /tmp/nvfp4-codegen
+    ./scripta/audit-codegen inference/nvfp4-linear/main.fab --json /tmp/nvfp4-audit.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def find_faber(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    env = os.environ.get("FABER_BIN")
+    if env:
+        return env
+    found = shutil.which("faber")
+    if found:
+        return found
+    sys.exit("error: faber binary not found (set --faber or FABER_BIN)")
+
+
+def find_cuda_emitter(explicit: str | None) -> str | None:
+    if explicit:
+        return explicit
+    env = os.environ.get("FABER_EMIT_CUDA")
+    if env:
+        return env
+    found = shutil.which("faber-emit-cuda")
+    if found:
+        return found
+    for rel in (
+        "../faber-emit-cuda/target/release/faber-emit-cuda",
+        "../faber-emit-cuda/target/debug/faber-emit-cuda",
+        "../../faber-emit-cuda/target/release/faber-emit-cuda",
+        "../../faber-emit-cuda/target/debug/faber-emit-cuda",
+    ):
+        cand = (ROOT / rel).resolve()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def strip_cli_surface(source_text: str) -> str:
+    """Rewrite @ cli / @ operand / main args into a plain main {} for KIR emit.
+
+    Used only as a fallback when `faber emit -t kir` rejects the CLI surface
+    with E1742 on corpus-ramp programs.
+    """
+    out_lines: list[str] = []
+    args_ident: str | None = None
+    for line in source_text.splitlines():
+        if re.match(r"^\s*@\s*(cli|operand|option|flag)\b", line):
+            continue
+        m_main = re.match(r"^(\s*)main\s+args\s+(\w+)\s*\{(.*)$", line)
+        if m_main:
+            args_ident = m_main.group(2)
+            out_lines.append(f"{m_main.group(1)}main {{{m_main.group(3)}")
+            continue
+        if args_ident:
+            line = re.sub(rf"\b{re.escape(args_ident)}\.\w+\b", "1", line)
+        out_lines.append(line)
+    return "\n".join(out_lines) + "\n"
+
+
+def emit_metal(faber: str, path: Path, extra_flags: list[str]) -> tuple[str | None, str]:
+    cmd = [faber, "emit", "-t", "metal-text", *extra_flags, str(path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout, ""
+    return None, (proc.stderr or proc.stdout).strip()
+
+
+def emit_kir_and_ptx(
+    faber: str,
+    cuda_emitter: str | None,
+    path: Path,
+    extra_flags: list[str],
+) -> tuple[str | None, str | None, bool, str]:
+    """Emit NVPTX KIR and PTX; returns (kir_text, ptx_text, used_cli_fallback, err)."""
+    used_fallback = False
+    cmd = [faber, "emit", "-t", "kir", "--kir-target", "nvptx", *extra_flags, str(path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 and "E1742" in (proc.stderr + proc.stdout):
+        used_fallback = True
+        stripped = strip_cli_surface(path.read_text(encoding="utf-8"))
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".fab", encoding="utf-8", delete=False
+        ) as tf:
+            tf.write(stripped)
+            tmp_path = Path(tf.name)
+        try:
+            cmd = [
+                faber,
+                "emit",
+                "-t",
+                "kir",
+                "--kir-target",
+                "nvptx",
+                *extra_flags,
+                str(tmp_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    if proc.returncode != 0:
+        return None, None, used_fallback, (proc.stderr or proc.stdout).strip()
+
+    kir_text = proc.stdout
+    if not cuda_emitter:
+        return kir_text, None, used_fallback, "faber-emit-cuda not found"
+
+    p2 = subprocess.run(
+        [cuda_emitter, "emit", "-"],
+        input=kir_text,
+        capture_output=True,
+        text=True,
+    )
+    if p2.returncode != 0:
+        return kir_text, None, used_fallback, (p2.stderr or p2.stdout).strip()
+    return kir_text, p2.stdout, used_fallback, ""
+
+
+def split_msl_kernels(msl: str) -> list[tuple[str, str]]:
+    """Extract (kernel_name, body_text) pairs from emitted Metal source."""
+    matches = list(re.finditer(r"^kernel\s+void\s+(\w+)\s*\(", msl, re.MULTILINE))
+    kernels: list[tuple[str, str]] = []
+    for i, m in enumerate(matches):
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(msl)
+        kernels.append((m.group(1), msl[start:end]))
+    return kernels
+
+
+def analyze_msl_kernel(name: str, body: str) -> dict[str, Any]:
+    lines = body.splitlines()
+    # Extract buffer parameter types for quick identification of which Faber kernel this is
+    sig_end = body.find("{")
+    sig = body[:sig_end] if sig_end != -1 else ""
+    buf_types = re.findall(r"device\s+(?:const\s+)?([\w\s]+?\*)\s+\w+\s+\[\[buffer\(\d+\)\]\]", sig)
+    buf_types = [" ".join(t.split()) for t in buf_types if "atomic_uint" not in t]
+
+    long_decls = len(re.findall(r"\b(?:const\s+)?(?:u?long)\s+v\d+\b", body))
+    int32_decls = len(re.findall(r"\b(?:const\s+)?(?:u?int)\s+v\d+\b", body))
+    f32_decls = len(re.findall(r"\b(?:const\s+)?float\s+v\d+\b", body))
+    f16_decls = len(re.findall(r"\b(?:const\s+)?half\s+v\d+\b", body))
+    fault_calls = len(re.findall(r"\bkir_fault_write\b", body))
+    floor_helpers = len(re.findall(r"\bkir_floor_(?:div|rem)\b", body))
+    for_loops = len(re.findall(r"\bfor\s*\(", body))
+    while_loops = len(re.findall(r"\bwhile\s*\(", body))
+    unrolls = len(re.findall(r"#pragma\s+clang\s+loop\s+unroll", body))
+    simd_ops = len(re.findall(r"\bsimd_(?:sum|max|min|shuffle|broadcast)\b", body))
+    barriers = len(re.findall(r"\bthreadgroup_barrier\b", body))
+    vec_loads = len(re.findall(r"\b(?:packed_)?(?:float|uint|int|uchar|half)[24]\b", body))
+    fma_ops = len(re.findall(r"\bfma\s*\(", body))
+
+    return {
+        "name": name,
+        "lines": len(lines),
+        "buffers": buf_types,
+        "long_locals": long_decls,
+        "i32_locals": int32_decls,
+        "f32_locals": f32_decls,
+        "f16_locals": f16_decls,
+        "fault_sites": fault_calls,
+        "floor_helpers": floor_helpers,
+        "for_loops": for_loops,
+        "while_loops": while_loops,
+        "unrolls": unrolls,
+        "simd_ops": simd_ops,
+        "barriers": barriers,
+        "vec_loads": vec_loads,
+        "fma_ops": fma_ops,
+    }
+
+
+def split_ptx_kernels(ptx: str) -> list[tuple[str, str]]:
+    matches = list(re.finditer(r"^\.visible\s+\.entry\s+(\w+)\s*\(", ptx, re.MULTILINE))
+    kernels: list[tuple[str, str]] = []
+    for i, m in enumerate(matches):
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(ptx)
+        kernels.append((m.group(1), ptx[start:end]))
+    return kernels
+
+
+def analyze_ptx_kernel(name: str, body: str) -> dict[str, Any]:
+    lines = body.splitlines()
+    m_ntid = re.search(r"\.maxntid\s+([^\n]+)", body)
+    maxntid = m_ntid.group(1).strip() if m_ntid else ""
+
+    regs: dict[str, int] = {}
+    for ty, count in re.findall(r"\.reg\s+(\.\w+)\s+%\w+<(\d+)>;", body):
+        regs[ty] = regs.get(ty, 0) + int(count)
+
+    ld_global = Counter(re.findall(r"\bld\.global(?:\.\w+)+", body))
+    st_global = Counter(re.findall(r"\bst\.global(?:\.\w+)+", body))
+    fma_ops = len(re.findall(r"\bfma\.rn\.", body))
+    cvt_ops = len(re.findall(r"\bcvt\.", body))
+    div_rem = len(re.findall(r"\b(?:div|rem)\.(?:s|u|f)", body))
+    shfl_ops = len(re.findall(r"\bshfl\.sync\.", body))
+    bar_ops = len(re.findall(r"\bbar\.sync\b", body))
+    branches = len(re.findall(r"\bbra(?:\.uni)?\b", body))
+    atom_global = len(re.findall(r"\batom\.global\.", body))
+    mad_mul_64 = len(re.findall(r"\b(?:mul|mad)\.(?:lo|hi|wide)\.[su]64\b", body))
+    shift_64 = len(re.findall(r"\b(?:shl|shr)\.[bsu]64\b", body))
+
+    return {
+        "name": name,
+        "lines": len(lines),
+        "maxntid": maxntid,
+        "regs_b64": regs.get(".b64", 0),
+        "regs_b32": regs.get(".b32", 0),
+        "regs_f32": regs.get(".f32", 0),
+        "regs_b16": regs.get(".b16", 0),
+        "regs_pred": regs.get(".pred", 0),
+        "ld_global": dict(sorted(ld_global.items())),
+        "st_global": dict(sorted(st_global.items())),
+        "fma_ops": fma_ops,
+        "cvt_ops": cvt_ops,
+        "div_rem": div_rem,
+        "shfl_ops": shfl_ops,
+        "bar_ops": bar_ops,
+        "branches": branches,
+        "atom_global": atom_global,
+        "mul64": mad_mul_64,
+        "shift64": shift_64,
+    }
+
+
+def print_table(title: str, headers: list[str], rows: list[list[str]]) -> None:
+    print(f"\n=== {title} ===")
+    if not rows:
+        print("  (none)")
+        return
+    widths = [len(h) for h in headers]
+    for r in rows:
+        for i, cell in enumerate(r):
+            widths[i] = max(widths[i], len(cell))
+    fmt = "  " + "  ".join(f"{{:<{w}}}" if i == 0 else f"{{:>{w}}}" for i, w in enumerate(widths))
+    print(fmt.format(*headers))
+    print("  " + "  ".join("-" * w for w in widths))
+    for r in rows:
+        print(fmt.format(*r))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Audit emitted MSL and PTX codegen for a Faber file.")
+    ap.add_argument("source", type=Path, help="Path to .fab file")
+    ap.add_argument("--faber", default=None, help="Path to faber binary")
+    ap.add_argument("--cuda-emitter", default=None, help="Path to faber-emit-cuda binary")
+    ap.add_argument("--safe", action="store_true", help="Pass --safe to faber emit")
+    ap.add_argument("--deterministic", action="store_true", help="Pass --deterministic to faber emit")
+    ap.add_argument("--kernel", default=None, help="Filter to kernel names containing substring")
+    ap.add_argument("--dump-dir", type=Path, default=None, help="Save emitted .metal/.kir/.ptx files")
+    ap.add_argument("--json", type=Path, default=None, help="Write structured audit JSON")
+    args = ap.parse_args()
+
+    faber = find_faber(args.faber)
+    cuda_emitter = find_cuda_emitter(args.cuda_emitter)
+    extra_flags: list[str] = []
+    if args.safe:
+        extra_flags.append("--safe")
+    if args.deterministic:
+        extra_flags.append("--deterministic")
+
+    ver = subprocess.run([faber, "--version"], capture_output=True, text=True).stdout.strip()
+    print(f"source: {args.source}")
+    print(f"faber:  {ver}")
+
+    msl_text, msl_err = emit_metal(faber, args.source, extra_flags)
+    kir_text, ptx_text, used_cli_fallback, ptx_err = emit_kir_and_ptx(
+        faber, cuda_emitter, args.source, extra_flags
+    )
+
+    if args.dump_dir:
+        args.dump_dir.mkdir(parents=True, exist_ok=True)
+        stem = args.source.stem
+        if msl_text:
+            (args.dump_dir / f"{stem}.metal").write_text(msl_text, encoding="utf-8")
+        if kir_text:
+            (args.dump_dir / f"{stem}.kir.sexp").write_text(kir_text, encoding="utf-8")
+        if ptx_text:
+            (args.dump_dir / f"{stem}.ptx").write_text(ptx_text, encoding="utf-8")
+        print(f"dumped artifacts -> {args.dump_dir}")
+
+    report: dict[str, Any] = {
+        "source": str(args.source),
+        "faber_version": ver,
+        "flags": extra_flags,
+        "cli_fallback_for_kir": used_cli_fallback,
+        "msl_error": msl_err or None,
+        "ptx_error": ptx_err or None,
+        "msl_kernels": [],
+        "ptx_kernels": [],
+    }
+
+    if msl_text:
+        msl_rows: list[list[str]] = []
+        for kname, kbody in split_msl_kernels(msl_text):
+            if args.kernel and args.kernel not in kname:
+                continue
+            info = analyze_msl_kernel(kname, kbody)
+            report["msl_kernels"].append(info)
+            msl_rows.append(
+                [
+                    info["name"],
+                    str(info["lines"]),
+                    str(info["long_locals"]),
+                    str(info["i32_locals"]),
+                    str(info["f32_locals"]),
+                    str(info["f16_locals"]),
+                    str(info["fault_sites"]),
+                    str(info["floor_helpers"]),
+                    f"{info['for_loops']}/{info['while_loops']}",
+                    str(info["vec_loads"]),
+                    str(info["simd_ops"]),
+                    ", ".join(info["buffers"]),
+                ]
+            )
+        print_table(
+            f"Metal (MSL) — {len(msl_text.splitlines())} lines",
+            [
+                "kernel",
+                "lines",
+                "long",
+                "i32",
+                "f32",
+                "f16",
+                "faults",
+                "flr",
+                "for/wh",
+                "vec",
+                "simd",
+                "buffers",
+            ],
+            msl_rows,
+        )
+    else:
+        print(f"\n[MSL emit failed]\n{msl_err}")
+
+    if ptx_text:
+        if used_cli_fallback:
+            print("\nnote: KIR emit hit E1742 on @cli surface; used stripped main{} fallback for PTX audit.")
+        ptx_rows: list[list[str]] = []
+        for kname, kbody in split_ptx_kernels(ptx_text):
+            if args.kernel and args.kernel not in kname:
+                continue
+            info = analyze_ptx_kernel(kname, kbody)
+            report["ptx_kernels"].append(info)
+            lds = " ".join(f"{k.replace('ld.global.', '')}:{v}" for k, v in info["ld_global"].items())
+            ptx_rows.append(
+                [
+                    info["name"],
+                    str(info["lines"]),
+                    str(info["regs_b64"]),
+                    str(info["regs_b32"]),
+                    str(info["regs_f32"]),
+                    str(info["regs_pred"]),
+                    str(info["mul64"] + info["shift64"]),
+                    str(info["fma_ops"]),
+                    str(info["cvt_ops"]),
+                    str(info["div_rem"]),
+                    str(info["branches"]),
+                    str(info["shfl_ops"]),
+                    lds or "-",
+                ]
+            )
+        print_table(
+            f"NVIDIA PTX (sm_80) — {len(ptx_text.splitlines())} lines",
+            [
+                "kernel",
+                "lines",
+                ".b64",
+                ".b32",
+                ".f32",
+                ".pred",
+                "ops64",
+                "fma",
+                "cvt",
+                "div",
+                "bra",
+                "shfl",
+                "ld.global",
+            ],
+            ptx_rows,
+        )
+    else:
+        print(f"\n[PTX emit unavailable]\n{ptx_err}")
+
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"\nwrote JSON audit -> {args.json}")
+
+    return 0 if (msl_text or ptx_text) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
