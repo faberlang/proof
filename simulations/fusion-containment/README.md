@@ -1,5 +1,17 @@
 # Fusion containment: one source, CPU or GPU
 
+## Scalable Multi-Tier Engine (`scale/`)
+
+For single-source scaling from an Apple Silicon M1 Mac Mini through M5 Max Laptop/Studio to 1× and 8× NVIDIA B300 SXM6 clusters (`--device cuda --partitions 8`), see [`scale/`](scale/README.md):
+
+- **One-line `type Real = f32` / `f64` toggle** at the top of [`scale/src/main.fab`](scale/src/main.fab) (`f32` default runs natively on Apple Metal, CPU, and CUDA; toggling to `f64` switches the full pipeline to IEEE binary64 on CPU and CUDA clusters).
+- **3D tokamak alpha physics:** 65×65 C¹ bicubic Hermite Solov'ev Grad–Shafranov equilibrium built on-device (`0 B` H2D), 18-coil 3D toroidal field ripple (Chebyshev angle multiplication, zero loop trig), relativistic 3.5 MeV Boris push with optional counter-PRNG pitch-angle scattering / slowing-down, and D-shaped diverted first-wall bisection.
+- **100% owned-slab multi-GPU placement:** All particle banks, ping-pong SoA state arrays, and 256-particle hierarchical block reductions verify as `Verdict::Slab` under `faber check --device cuda --partitions 8`, scaling from `~10 MB` smoke runs to `>2.0 TB` aggregate VRAM across 8× B300 with an independent host `f64` seam oracle verifying 32 boundary particles across all 8-way partition seams.
+
+The original Latin solver modules (`src/`) have also been updated for Faber 1.32: `norma:crypto` digest calls (`<via sha256>`), `clif-jit`-compatible `u64` word assembly, `norma:console` output in `magna.fab`, `smoke/src/main.fab`, and `campus_sparc.fab`, fused bilinear field lookup in `orbita.fab`, and `i32` O(1) floor indexing in `fluxus.fab` and `campus_sparc.fab` so all device kernels lower cleanly to both Metal and CUDA PTX.
+
+---
+
 This package uses a prescribed toroidal magnetic field and Boris integration to
 compare the same particle workload across the multicore CPU device, Metal, and
 CUDA (`sm_80+`). It is an illustrative numerical simulation, not a
