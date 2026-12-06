@@ -50,7 +50,7 @@ def decode_mul1_bits(idx: np.ndarray) -> np.ndarray:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=4096)
-    ap.add_argument("--layers", type=int, default=1)
+    ap.add_argument("--layers", type=int, default=2)
     args = ap.parse_args()
     rows = args.rows
     layers = args.layers
@@ -60,6 +60,7 @@ def main() -> None:
     h_mul1 = fnv1a_u16(decode_mul1_bits(idx))
     bytes_per_unit = layers * (rows * 8192 + rows * 4) + 65536
     flops_per_unit = layers * rows * 16384 * 2
+    seam_checks = 46 if layers >= 2 else 23
     print("unit exl3_slab_linear")
     print(f"rows {rows}")
     print(f"layers {layers}")
@@ -68,7 +69,7 @@ def main() -> None:
     print(f"cb_3inst {h_3inst}")
     print(f"cb_mcg {h_mcg}")
     print(f"cb_mul1 {h_mul1}")
-    print("seam_checks 23")
+    print(f"seam_checks {seam_checks}")
     print("mismatches 0")
 
 

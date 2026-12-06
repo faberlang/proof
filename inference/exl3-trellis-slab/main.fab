@@ -2,10 +2,10 @@
 locale = "en"
 category = "quant"
 summary = "Multi-GPU owned-slab EXL3 K=4 MUL1 16384-wide trellis-quantized linear projection (1D flattened owned-slab weights, Split-K KParts=16, block-128 FWHT, 23-seam 8-GPU verification), scalable from 33.6 MB to 16.1 GB per slab."
-work = "N EXL3 K=4 MUL1 (rows x 16384) linear projections; default rows=4096 reads 33.64 MB (33.55 MB packed trellis + 64 KB activations)"
+work = "N passes across EXL3 K=4 MUL1 (layers x rows x 16384) owned-slab weight banks; default (rows=4096, layers=2) reads 67.21 MB (67.11 MB packed trellis + 64 KB activations + 32 KB outputs)"
 
 [case]
-args = ["2", "4096", "1"]
+args = ["2", "4096", "2"]
 
 +++ faber
 # EXL3 Multi-GPU Owned-Slab Trellis Linear Projection (ExLlamaV3 / QTIP Codec)
@@ -359,7 +359,7 @@ fn host_fwht_128_block(list<f64> block) → list<f64> {
     return seg
 }
 
-fn host_row_dot_f64(int row, tensor<f32, [16384]> x_had, u32 seed) → f64 {
+fn host_row_dot_f64(int row, list<f64> x_had, u32 seed) → f64 {
     mut f64 acc ← 0.0
     let u32 row_base ← row * 2048 ↦ u32 ⊥ 0 ∷ u32
 
@@ -372,34 +372,50 @@ fn host_row_dot_f64(int row, tensor<f32, [16384]> x_had, u32 seed) → f64 {
         let u32 m01 ← (cb ⇐ 12 ∨ ab ⇒ 20) ↦ u32
         let u32 m10 ← (ab ⇐ 12 ∨ cb ⇒ 20) ↦ u32
         let int kb ← blk * 16
-        acc ← acc + host_mul1_f64(a ∧ 65535 ∷ u32) * (x_had[[kb]] ↦ f64)
-        acc ← acc + host_mul1_f64(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 1]] ↦ f64)
-        acc ← acc + host_mul1_f64(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 2]] ↦ f64)
-        acc ← acc + host_mul1_f64(a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 3]] ↦ f64)
-        acc ← acc + host_mul1_f64(a ⇒ 16 ∷ u32) * (x_had[[kb + 4]] ↦ f64)
-        acc ← acc + host_mul1_f64(m01 ∧ 65535 ∷ u32) * (x_had[[kb + 5]] ↦ f64)
-        acc ← acc + host_mul1_f64(m01 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 6]] ↦ f64)
-        acc ← acc + host_mul1_f64(m01 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 7]] ↦ f64)
-        acc ← acc + host_mul1_f64(c ∧ 65535 ∷ u32) * (x_had[[kb + 8]] ↦ f64)
-        acc ← acc + host_mul1_f64(c ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 9]] ↦ f64)
-        acc ← acc + host_mul1_f64(c ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 10]] ↦ f64)
-        acc ← acc + host_mul1_f64(c ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 11]] ↦ f64)
-        acc ← acc + host_mul1_f64(c ⇒ 16 ∷ u32) * (x_had[[kb + 12]] ↦ f64)
-        acc ← acc + host_mul1_f64(m10 ∧ 65535 ∷ u32) * (x_had[[kb + 13]] ↦ f64)
-        acc ← acc + host_mul1_f64(m10 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 14]] ↦ f64)
-        acc ← acc + host_mul1_f64(m10 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * (x_had[[kb + 15]] ↦ f64)
+        acc ← acc + host_mul1_f64(a ∧ 65535 ∷ u32) * x_had[kb]
+        acc ← acc + host_mul1_f64(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 1]
+        acc ← acc + host_mul1_f64(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 2]
+        acc ← acc + host_mul1_f64(a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 3]
+        acc ← acc + host_mul1_f64(a ⇒ 16 ∷ u32) * x_had[kb + 4]
+        acc ← acc + host_mul1_f64(m01 ∧ 65535 ∷ u32) * x_had[kb + 5]
+        acc ← acc + host_mul1_f64(m01 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 6]
+        acc ← acc + host_mul1_f64(m01 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 7]
+        acc ← acc + host_mul1_f64(c ∧ 65535 ∷ u32) * x_had[kb + 8]
+        acc ← acc + host_mul1_f64(c ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 9]
+        acc ← acc + host_mul1_f64(c ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 10]
+        acc ← acc + host_mul1_f64(c ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 11]
+        acc ← acc + host_mul1_f64(c ⇒ 16 ∷ u32) * x_had[kb + 12]
+        acc ← acc + host_mul1_f64(m10 ∧ 65535 ∷ u32) * x_had[kb + 13]
+        acc ← acc + host_mul1_f64(m10 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 14]
+        acc ← acc + host_mul1_f64(m10 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 15]
     }
 
     return acc
 }
 
-fn verify_row_f64(int row, f64 got, tensor<f32, [16384]> x_had, u32 seed) → int {
+# NaN-safe tolerance check: unordered NaN fails `<= tol` and counts as a mismatch.
+fn verify_row_f64(int row, f64 got, list<f64> x_had, u32 seed) → int {
     let f64 want ← host_row_dot_f64(row, x_had, seed)
     let f64 tol ← 0.002 + 0.0005 * want.abs()
 
-    if (got - want).abs() ≻ tol then return 1
+    if not ((got - want).abs() ≼ tol) then return 1
 
     return 0
+}
+
+fn verify_seams_f64<size Out>(int rows, tensor<f32, [Out]> y, list<f64> x_had, u32 seed) → int {
+    mut int bad ← 0
+    bad ← bad + verify_row_f64(0, y[[0]] ↦ f64, x_had, seed)
+    bad ← bad + verify_row_f64(rows - 1, y[[rows - 1]] ↦ f64, x_had, seed)
+
+    for range 1 ‥ 8 let k {
+        for range -1 ‥ 2 let dr {
+            let int r ← k * rows / 8 + dr
+            bad ← bad + verify_row_f64(r, y[[r]] ↦ f64, x_had, seed)
+        }
+    }
+
+    return bad
 }
 
 # -------------------------------------------------------------------------
@@ -479,39 +495,45 @@ main args args {
         panic err
     }
 
-    # Verify FWHT-128 block 0 + 23 output rows of final bank across all 8 GPU seams
-    let u32 last_seed ← (107 + (layers - 1) * 13) ↦ u32 ⊥ 0 ∷ u32
+    # Independently build full 16,384-element host FWHT-128 activation and
+    # verify every element of GPU xhad16k (NaN-safe).
     mut int mismatches ← 0
-    mut list<f64> x_blk ← empty
+    mut list<f64> xhad_host ← empty
 
-    for exclusive 128 let i {
-        x_blk.append((x16k[[i]] ↦ f64) * (suh16k[[i]] ↦ f64))
-    }
+    for exclusive 128 let blk {
+        mut list<f64> x_blk ← empty
+        let int base ← blk * 128
 
-    let list<f64> xhad_ref ← host_fwht_128_block(x_blk)
+        for exclusive 128 let i {
+            x_blk.append((x16k[[base + i]] ↦ f64) * (suh16k[[base + i]] ↦ f64))
+        }
 
-    for exclusive 128 let i {
-        let f64 got ← xhad16k[[i]] ↦ f64
-        let f64 ref_v ← xhad_ref[i]
-        let f64 tol ← 0.0001 + 0.0001 * ref_v.abs()
+        let list<f64> blk_ref ← host_fwht_128_block(x_blk)
 
-        if (got - ref_v).abs() ≻ tol {
-            mismatches ↑
+        for exclusive 128 let i {
+            let f64 ref_v ← blk_ref[i]
+            xhad_host.append(ref_v)
+            let f64 got ← xhad16k[[base + i]] ↦ f64
+            let f64 tol ← 0.0001 + 0.0001 * ref_v.abs()
+
+            if not ((got - ref_v).abs() ≼ tol) {
+                mismatches ↑
+            }
         }
     }
 
-    mut int checked ← 0
-    mismatches ← mismatches + verify_row_f64(0, y[[0]] ↦ f64, xhad16k, last_seed)
-    checked ↑
-    mismatches ← mismatches + verify_row_f64(rows - 1, y[[rows - 1]] ↦ f64, xhad16k, last_seed)
-    checked ↑
+    # Verify 23 seam rows of the final bank against the host-computed activation
+    let u32 last_seed ← (107 + (layers - 1) * 13) ↦ u32 ⊥ 0 ∷ u32
+    mismatches ← mismatches + verify_seams_f64(rows, y, xhad_host, last_seed)
+    mut int checked ← 23
 
-    for range 1 ‥ 8 let k {
-        for range -1 ‥ 2 let dr {
-            let int r ← k * rows / 8 + dr
-            mismatches ← mismatches + verify_row_f64(r, y[[r]] ↦ f64, xhad16k, last_seed)
-            checked ↑
-        }
+    # For multi-layer stacks, also verify bank 0 outside the timed region so
+    # earlier banks cannot be skipped or misindexed silently.
+    if layers ≽ 2 {
+        exl3_owned_slab_part(banks[0], xhad16k, mut partials)
+        exl3_owned_slab_combine(partials, mut y)
+        mismatches ← mismatches + verify_seams_f64(rows, y, xhad_host, 107 ∷ u32)
+        checked ← checked + 23
     }
 
     let int bytes_per_unit ← layers * (rows * 8192 + rows * 4) + 65536
@@ -526,16 +548,26 @@ main args args {
     console.print("cb_mul1 §"(h_mul1))
     console.print("seam_checks §"(checked))
     console.print("mismatches §"(mismatches))
+
+    # Enforce codebook digests and numerical parity for standalone runs.
+    let u64 exp_3inst ← 8751423431010010378
+    let u64 exp_mcg ← 13720621451915391540
+    let u64 exp_mul1 ← 7288102870390399389
+    let bool cb_ok ← h_3inst ≡ exp_3inst and h_mcg ≡ exp_mcg and h_mul1 ≡ exp_mul1
+
+    if not cb_ok or mismatches ≻ 0 {
+        process.exit_process(1)
+    }
 }
 
 +++ text stdout
 unit exl3_slab_linear
 rows 4096
-layers 1
-bytes_per_unit 33636352
-flops_per_unit 134217728
+layers 2
+bytes_per_unit 67207168
+flops_per_unit 268435456
 cb_3inst 8751423431010010378
 cb_mcg 13720621451915391540
 cb_mul1 7288102870390399389
-seam_checks 23
+seam_checks 46
 mismatches 0
