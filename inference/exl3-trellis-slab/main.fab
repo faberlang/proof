@@ -473,11 +473,13 @@ main args args {
     mut tensor<f32, [16384]> tmp16k ← tf32[16384] {}
     mut tensor<f32, [16384]> xhad16k ← tf32[16384] {}
     mut tensor<f32, [size B]> partials ← tensor<f32, [size B]> {}
+    mut tensor<f32, [size Out]> y_first ← tensor<f32, [size Out]> {}
     mut tensor<f32, [size Out]> y ← tensor<f32, [size Out]> {}
     synth_f32_vec(d16k, mut x16k, 31 ∷ i32, 0.25 ∷ f32)
     synth_sign_scale(d16k, mut suh16k, 37 ∷ i32)
 
-    # Timed region: run N passes across all owned-slab weight banks
+    # Timed region: run N passes across all owned-slab weight banks, retaining
+    # bank 0's output in y_first and the final bank's output in y.
     do device {
         for exclusive n {
             fwht128_pass1_pre(x16k, suh16k, mut tmp16k)
@@ -486,7 +488,13 @@ main args args {
             for exclusive layers let k {
                 if k ∈ 0 … 255 {
                     exl3_owned_slab_part(banks[k], xhad16k, mut partials)
-                    exl3_owned_slab_combine(partials, mut y)
+
+                    if k ≡ 0 {
+                        exl3_owned_slab_combine(partials, mut y_first)
+                    }
+                    else {
+                        exl3_owned_slab_combine(partials, mut y)
+                    }
                 }
             }
         }
@@ -522,17 +530,14 @@ main args args {
         }
     }
 
-    # Verify 23 seam rows of the final bank against the host-computed activation
-    let u32 last_seed ← (107 + (layers - 1) * 13) ↦ u32 ⊥ 0 ∷ u32
-    mismatches ← mismatches + verify_seams_f64(rows, y, xhad_host, last_seed)
+    # Verify 23 seam rows retained from the benchmark loop for bank 0 (y_first),
+    # plus 23 seam rows for the final bank (y) when layers >= 2.
+    mismatches ← mismatches + verify_seams_f64(rows, y_first, xhad_host, 107 ∷ u32)
     mut int checked ← 23
 
-    # For multi-layer stacks, also verify bank 0 outside the timed region so
-    # earlier banks cannot be skipped or misindexed silently.
     if layers ≽ 2 {
-        exl3_owned_slab_part(banks[0], xhad16k, mut partials)
-        exl3_owned_slab_combine(partials, mut y)
-        mismatches ← mismatches + verify_seams_f64(rows, y, xhad_host, 107 ∷ u32)
+        let u32 last_seed ← (107 + (layers - 1) * 13) ↦ u32 ⊥ 0 ∷ u32
+        mismatches ← mismatches + verify_seams_f64(rows, y, xhad_host, last_seed)
         checked ← checked + 23
     }
 
