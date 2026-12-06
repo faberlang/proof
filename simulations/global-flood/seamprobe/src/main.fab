@@ -1,0 +1,58 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:process"
+import from "norma:console" let console
+import from "§gf/params"
+import from "§gf/sphere"
+
+# Nonzero sentinels ensure off-seam entries are actually overwritten.
+@ public
+kernel seed<size R, size C>(mut tensor<i32, [R, C]> a, mut tensor<i32, [R, C]> b, mut tensor<i32, [R, C]> c, mut tensor<i32, [R, C]> d, mut tensor<i32, [R, C]> e, mut tensor<i32, [R, C]> f) → void {
+    for from a at [i, j] thread lane let old {
+        a[[i, j]] ← -1
+        b[[i, j]] ← -1
+        c[[i, j]] ← -1
+        d[[i, j]] ← -1
+        e[[i, j]] ← -1
+        f[[i, j]] ← -1
+    }
+}
+
+main {
+    for exclusive 2 let pass {
+        let int n ← pass ≡ 0 ✓ 8 ✗ 16
+        let int p ← n + 2 * params.GHOST
+        let int rows ← 6 * p
+        let size R ← rows
+        let size C ← p
+        let tensor<f64, [32]> prm ← params.parameter_block(n, params.flip_profile(params.FLIP_DURATION_HOURS)) ↦ tensor<f64, [32]>
+        mut tensor<i32, [size R, size C]> xr ← tensor<i32, [size R, size C]> {}
+        mut tensor<i32, [size R, size C]> xc ← tensor<i32, [size R, size C]> {}
+        mut tensor<i32, [size R, size C]> xk ← tensor<i32, [size R, size C]> {}
+        mut tensor<i32, [size R, size C]> yr ← tensor<i32, [size R, size C]> {}
+        mut tensor<i32, [size R, size C]> yc ← tensor<i32, [size R, size C]> {}
+        mut tensor<i32, [size R, size C]> yk ← tensor<i32, [size R, size C]> {}
+        do device {
+            seed(mut xr, mut xc, mut xk, mut yr, mut yc, mut yk)
+            sphere.seam_mirrors(prm, mut xr, mut xc, mut xk, mut yr, mut yc, mut yk)
+        }
+        catch err {
+            console.print("seamprobe,fail")
+            process.exit_process(1)
+        }
+        let list<i32> ar ← xr.flatten()
+        let list<i32> ac ← xc.flatten()
+        let list<i32> ak ← xk.flatten()
+        let list<i32> br ← yr.flatten()
+        let list<i32> bc ← yc.flatten()
+        let list<i32> bk ← yk.flatten()
+        for exclusive 6 * p let r {
+            for exclusive p let c {
+                let int k ← r * p + c
+                console.print("s,§,§,§,§,§,§,§,§,§"(n, r, c, ar[k], ac[k], ak[k], br[k], bc[k], bk[k]))
+            }
+        }
+    }
+}
