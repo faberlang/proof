@@ -374,7 +374,7 @@ kernel mxfp8_2d_128_part(tensor<u32, [4096, 1024]> weight, tensor<u8, [32, 32]> 
 # 7-multiply UE8M0 squaring tree + branchy FP8 E4M3FN decode).
 @ public
 kernel mxfp8_gradus_u32_part(tensor<u32, [4096, 1024]> weight, tensor<u8, [4096, 128]> scales, tensor<f32, [4096]> x, mut tensor<f32, [4096, 16]> partials, i32 block_rows, i32 block_cols) → void {
-    assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 panic "mxfp8_gradus_u32_part: invalid geometry"
+    assert block_rows ∈ 1 … 4096 and block_cols ∈ 1 … 4096 and block_rows * 4096 ≡ 4096 and block_cols * 128 ≡ 4096 panic "mxfp8_gradus_u32_part: invalid geometry"
     for from partials at [row, part] thread lane {
         let i32 n_scale_cols ← 128
         let i32 k_parts ← 16
@@ -545,6 +545,7 @@ fn host_fp8_e4m3fn_f64(int byte) → f64 {
     return sgn * p2 * (1.0 + (mant ↦ f64) * 0.125)
 }
 
+@ public
 fn verify_mxfp4_output(tensor<u32, [4096, 512]> w_u32, tensor<u8, [4096, 128]> scales, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
     mut int mismatches ← 0
 
@@ -574,7 +575,7 @@ fn verify_mxfp4_output(tensor<u32, [4096, 512]> w_u32, tensor<u8, [4096, 128]> s
         let f64 got ← y[[row]] ↦ f64
         let f64 tol ← 0.0005 + 0.0005 * acc.abs()
 
-        if (got - acc).abs() ≻ tol {
+        if not got.finite() or not acc.finite() or (got - acc).abs() ≻ tol {
             mismatches ↑
         }
     }
@@ -582,6 +583,7 @@ fn verify_mxfp4_output(tensor<u32, [4096, 512]> w_u32, tensor<u8, [4096, 128]> s
     return mismatches
 }
 
+@ public
 fn verify_mxfp8_g32_output(tensor<u32, [4096, 1024]> w_u32, tensor<u8, [4096, 128]> scales, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
     mut int mismatches ← 0
 
@@ -611,7 +613,7 @@ fn verify_mxfp8_g32_output(tensor<u32, [4096, 1024]> w_u32, tensor<u8, [4096, 12
         let f64 got ← y[[row]] ↦ f64
         let f64 tol ← 0.0005 + 0.0005 * acc.abs()
 
-        if (got - acc).abs() ≻ tol {
+        if not got.finite() or not acc.finite() or (got - acc).abs() ≻ tol {
             mismatches ↑
         }
     }
@@ -619,6 +621,7 @@ fn verify_mxfp8_g32_output(tensor<u32, [4096, 1024]> w_u32, tensor<u8, [4096, 12
     return mismatches
 }
 
+@ public
 fn verify_mxfp8_2d_output(tensor<u32, [4096, 1024]> w_u32, tensor<u8, [32, 32]> scales, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
     mut int mismatches ← 0
 
@@ -649,7 +652,7 @@ fn verify_mxfp8_2d_output(tensor<u32, [4096, 1024]> w_u32, tensor<u8, [32, 32]> 
         let f64 got ← y[[row]] ↦ f64
         let f64 tol ← 0.0005 + 0.0005 * acc.abs()
 
-        if (got - acc).abs() ≻ tol {
+        if not got.finite() or not acc.finite() or (got - acc).abs() ≻ tol {
             mismatches ↑
         }
     }
@@ -784,6 +787,11 @@ main args args {
         mismatches ← verify_mxfp8_g32_output(w4k_fp8, s4k_g32, x4k, y4k)
     }
 
+    # Fixed oracle prints form 0 (MXFP4 G=32) bytes_per_unit (8,945,664 B) so all
+    # forms satisfy the single corpus-ramp stdout oracle. For forms 1/3 (MXFP8 G=32,
+    # 17,334,272 B) and form 2 (2D 128x128 MXFP8, 16,811,008 B), compute real GB/s
+    # as actual_bytes / (unit_s * 1e9), or actual_bytes / (unit_ms * 1e6) from the
+    # rounded `unit ms` column (see inference/README.md).
     console.print("unit mxfp8_mxfp4_linear")
     console.print("bytes_per_unit 8945664")
     console.print("flops_per_unit 33554432")
@@ -807,3 +815,64 @@ rec_mxfp4_256x256 1401608882907128613
 rec_mxfp8_256x256 594005317497791269
 rec_mxfp8_2d_256x256 17221085918617019173
 mismatches 0
+
++++ faber test
+test "mxfp8_gradus_u32_part accepts width 32" {
+    let tensor<u32, [4096, 1024]> w ← tu32[4096, 1024] {}
+    let tensor<u8, [4096, 128]> s ← tu8[4096, 128] {}
+    let tensor<f32, [4096]> x ← tf32[4096] {}
+    mut tensor<f32, [4096, 16]> partials ← tf32[4096, 16] {}
+
+    do device {
+        mxfp8_gradus_u32_part(w, s, x, mut partials, 1 ∷ i32, 32 ∷ i32)
+    }
+    catch err {
+        panic err
+    }
+
+    assert partials[[0, 0]] ≡ (0.0 ∷ f32)
+}
+
+test "mxfp8_gradus_u32_part rejects width 16" expect_failure {
+    let tensor<u32, [4096, 1024]> w ← tu32[4096, 1024] {}
+    let tensor<u8, [4096, 128]> s ← tu8[4096, 128] {}
+    let tensor<f32, [4096]> x ← tf32[4096] {}
+    mut tensor<f32, [4096, 16]> partials ← tf32[4096, 16] {}
+
+    mxfp8_gradus_u32_part(w, s, x, mut partials, 1 ∷ i32, 16 ∷ i32)
+}
+
+test "mxfp8_gradus_u32_part rejects width 64" expect_failure {
+    let tensor<u32, [4096, 1024]> w ← tu32[4096, 1024] {}
+    let tensor<u8, [4096, 128]> s ← tu8[4096, 128] {}
+    let tensor<f32, [4096]> x ← tf32[4096] {}
+    mut tensor<f32, [4096, 16]> partials ← tf32[4096, 16] {}
+
+    mxfp8_gradus_u32_part(w, s, x, mut partials, 1 ∷ i32, 64 ∷ i32)
+}
+
+test "parity verifiers reject NaN and Infinity outputs" {
+    let tensor<u32, [4096, 512]> w4 ← tu32[4096, 512] {}
+    let tensor<u32, [4096, 1024]> w8 ← tu32[4096, 1024] {}
+    let tensor<u8, [4096, 128]> s_g32 ← tu8[4096, 128] {}
+    let tensor<u8, [32, 32]> s_2d ← tu8[32, 32] {}
+    let tensor<f32, [4096]> x ← tf32[4096] {}
+    mut tensor<f32, [4096]> y ← tf32[4096] {}
+
+    # Exact zero output matches zero weights and activations.
+    assert verify_mxfp4_output(w4, s_g32, x, y) ≡ 0
+    assert verify_mxfp8_g32_output(w8, s_g32, x, y) ≡ 0
+    assert verify_mxfp8_2d_output(w8, s_2d, x, y) ≡ 0
+
+    # NaN in a verified row counts as a mismatch in all three verifiers.
+    y[[0]] ← NaN ↦ f32
+    assert verify_mxfp4_output(w4, s_g32, x, y) ≡ 1
+    assert verify_mxfp8_g32_output(w8, s_g32, x, y) ≡ 1
+    assert verify_mxfp8_2d_output(w8, s_2d, x, y) ≡ 1
+
+    # +Infinity in a verified row counts as a mismatch in all three verifiers.
+    y[[0]] ← ((2139095040 ∷ u32) ↦ b32) ↦ f32
+    assert verify_mxfp4_output(w4, s_g32, x, y) ≡ 1
+    assert verify_mxfp8_g32_output(w8, s_g32, x, y) ≡ 1
+    assert verify_mxfp8_2d_output(w8, s_2d, x, y) ≡ 1
+}
