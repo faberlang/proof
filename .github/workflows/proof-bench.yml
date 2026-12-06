@@ -1,16 +1,15 @@
-# Event-driven Proof Benchmarks (`proof:bench`).
+# Manual-only full-suite Proof Benchmarks (`proof-bench.yml`).
 #
-# Triggered when `proof:bench` is applied to an open tracking issue on `faberlang/proof`
-# (opened 2x/day by hub's `hub-proof-bench.timer` or manually) or via `workflow_dispatch`.
-# Runs `bench/` on `mini-m1` (`faber-perf`), posts the full timing + delta report directly
-# onto the tracking issue (`<!-- proof-bench-report -->`), removes `proof:bench`, closes the
-# issue, and files a single deduped `regression` issue if any benchmark failed or regressed.
+# Scheduled nightly benchmark runs are split into per-group cadence workflows
+# (`bench-{numerics,collections,runtime,workloads}.yml`) configured in
+# `.github/shipyard/config.toml` and dispatched by Hub's `workflow-scheduler`.
+# This workflow remains available for manual `workflow_dispatch` against a tracking
+# issue and shares the `proof-bench-perf` concurrency group so `mini-m1` never runs
+# two benchmark jobs concurrently.
 name: Proof Benchmarks
-run-name: "Proof Bench #${{ github.event_name == 'workflow_dispatch' && inputs.issue || github.event.issue.number }}"
+run-name: "Proof Bench #${{ inputs.issue }}"
 
 on:
-  issues:
-    types: [labeled]
   workflow_dispatch:
     inputs:
       issue:
@@ -19,7 +18,7 @@ on:
         type: number
 
 concurrency:
-  group: proof-bench
+  group: proof-bench-perf
   cancel-in-progress: false
 
 permissions:
@@ -28,11 +27,6 @@ permissions:
 
 jobs:
   bench:
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.label.name == 'proof:bench' &&
-       github.event.issue.state == 'open' &&
-       !github.event.issue.pull_request)
     runs-on: [self-hosted, faber-perf]
     timeout-minutes: 15
     steps:
@@ -40,7 +34,7 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          ISSUE_NUM: ${{ github.event_name == 'workflow_dispatch' && inputs.issue || github.event.issue.number }}
+          ISSUE_NUM: ${{ inputs.issue }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail

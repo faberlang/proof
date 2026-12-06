@@ -130,6 +130,29 @@ class ProofReportsTest(unittest.TestCase):
             self.assertTrue(meta3["timed_out"])
             self.assertIn("TIMEOUT (>14m)", md3)
 
+    def test_bench_report_isolates_per_group_receipts(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "perf-numerics-aaaaaaaaaa-20261203T070000Z.json").write_text(json.dumps({
+                "results": {"float-nbody/main.fab": {"clif-jit": {"status": "pass", "median_ms": 100.0, "samples_ms": [99.0, 100.0, 101.0]}}}
+            }), encoding="utf-8")
+            (d / "perf-workloads-bbbbbbbbbb-20261203T080000Z.json").write_text(json.dumps({
+                "results": {"float-nbody/main.fab": {"clif-jit": {"status": "pass", "median_ms": 10.0, "samples_ms": [10.0]}}}
+            }), encoding="utf-8")
+            cur = d / "perf-numerics-cccccccccc-20261204T070000Z.json"
+            cur.write_text(json.dumps({
+                "results": {"float-nbody/main.fab": {"clif-jit": {"status": "pass", "median_ms": 115.0, "samples_ms": [114.0, 115.0, 116.0]}}}
+            }), encoding="utf-8")
+            md, meta = bench_report.build_report(
+                cur, d, radix_sha="c" * 40, proof_sha="d" * 40,
+                faber_version="faber 1.31.0", wall_s=15, run_url="", cmd_rc=0,
+                group="numerics", timeout_min=10,
+            )
+            self.assertTrue(meta["has_regression"])
+            self.assertIn("+15.0%", md)
+            self.assertIn("`numerics`", md)
+            self.assertIn("perf-numerics-aaaaaaaaaa-20261203T070000Z.json", md)
+
     def test_sim_report_isolates_per_scenario_receipts(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
