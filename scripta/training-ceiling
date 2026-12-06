@@ -803,6 +803,8 @@ def train_step():
 def lora_train_step():
     # End-to-end 2-layer frozen-base LoRA SFT step across 2 prompt-masked microbatches:
     # T=16 per microbatch (6 + 4 = 10 active response tokens), D=64, F=160, R=8, V=128.
+    # Deterministic weights, nonzero initial moments, lr=0.005, wd=0.01, step=1, clip=0.25
+    # match training/lora-train-step-{hand,ad} exactly.
     seq, vocab, dim, ffn, rank = 16, 128, 64, 160, 8
     inps = [
         mx.array([(t * 17 + mb * 29 + 5) % vocab for t in range(seq)], dtype=mx.uint32)
@@ -817,25 +819,54 @@ def lora_train_step():
         for mb in range(2)
     ]
 
-    # Frozen base weights (not differentiated)
-    emb = normal(vocab, dim) * 0.05
-    w_lm = normal(dim, vocab) * 0.05
-    gf = 1.0 + 0.1 * normal(dim)
-    frozen_layers = [
-        (1.0 + 0.1 * normal(dim), normal(dim, ffn) * 0.05, normal(dim, ffn) * 0.05, normal(ffn, dim) * 0.05)
-        for _ in range(2)
-    ]
+    def det_gamma(n, seed):
+        c = mx.arange(n, dtype=mx.int32)
+        return 1.0 + (((c * 5 + seed * 7 + 1) % 9).astype(mx.float32) - 4.0) * 0.03125
 
-    # 12 trainable LoRA adapters
+    def det_base(rows, cols, seed):
+        r = mx.arange(rows, dtype=mx.int32)[:, None]
+        c = mx.arange(cols, dtype=mx.int32)[None, :]
+        return (((r * 7 + c * 11 + seed * 13 + 3) % 19).astype(mx.float32) - 9.0) * 0.03125
+
+    def det_adapter(rows, cols, seed):
+        r = mx.arange(rows, dtype=mx.int32)[:, None]
+        c = mx.arange(cols, dtype=mx.int32)[None, :]
+        return (((r * 5 + c * 9 + seed * 17 + 1) % 15).astype(mx.float32) - 7.0) * 0.0625
+
+    def det_m(rows, cols, seed):
+        r = mx.arange(rows, dtype=mx.int32)[:, None]
+        c = mx.arange(cols, dtype=mx.int32)[None, :]
+        return (((r * 3 + c * 5 + seed * 7 + 1) % 11).astype(mx.float32) - 5.0) * 0.00390625
+
+    def det_v(rows, cols, seed):
+        r = mx.arange(rows, dtype=mx.int32)[:, None]
+        c = mx.arange(cols, dtype=mx.int32)[None, :]
+        return (((r * 5 + c * 3 + seed * 11 + 2) % 9).astype(mx.float32) + 1.0) * 0.0009765625
+
+    # Frozen base weights (not differentiated)
+    emb = det_base(vocab, dim, 1)
+    w_lm = det_base(dim, vocab, 2)
+    gf = det_gamma(dim, 30)
+    frozen_layers = []
     adapters = []
-    for _ in range(2):
-        adapters.extend([
-            normal(dim, rank) * 0.05, normal(rank, ffn) * 0.05,
-            normal(dim, rank) * 0.05, normal(rank, ffn) * 0.05,
-            normal(ffn, rank) * 0.05, normal(rank, dim) * 0.05,
-        ])
-    ms = [mx.zeros_like(p) for p in adapters]
-    vs = [mx.zeros_like(p) for p in adapters]
+    ms = []
+    vs = []
+    for base in (10, 20):
+        frozen_layers.append((
+            det_gamma(dim, base + 1),
+            det_base(dim, ffn, base + 2),
+            det_base(dim, ffn, base + 3),
+            det_base(ffn, dim, base + 4),
+        ))
+        specs = [
+            (dim, rank, base + 5), (rank, ffn, base + 6),
+            (dim, rank, base + 7), (rank, ffn, base + 8),
+            (ffn, rank, base + 9), (rank, dim, base + 10),
+        ]
+        for rows, cols, seed in specs:
+            adapters.append(det_adapter(rows, cols, seed))
+            ms.append(det_m(rows, cols, seed))
+            vs.append(det_v(rows, cols, seed))
     mx.eval(inps, tgts, masks, emb, w_lm, gf, frozen_layers, adapters, ms, vs)
 
     def lora_lin(x, w, a, b):
@@ -870,9 +901,9 @@ def lora_train_step():
         total_sq = sum(mx.sum(g * g) for g in gs)
         scale = mx.minimum(1.0, 0.25 / mx.sqrt(total_sq))
         clipped = [g * scale for g in gs]
-        return [val, *_adamw_list(ps, clipped, ms_, vs_)]
+        return [val, *_adamw_list(ps, clipped, ms_, vs_, lr=0.005, wd=0.01, b1=0.9, b2=0.999, eps=1e-8, step=1)]
 
-    return (lambda: step_fn(adapters, ms, vs)), {"flops_per_unit": 9_437_184, "batch": 4}
+    return (lambda: step_fn(adapters, ms, vs)), {"flops_per_unit": 9_601_024, "batch": 4}
 
 
 def device_gemm():

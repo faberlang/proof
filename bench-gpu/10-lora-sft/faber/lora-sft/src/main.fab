@@ -85,6 +85,13 @@ kernel zero_2d<size R, size C>(mut tensor<f32, [R, C]> out) → void {
 }
 
 @ public
+kernel copy_2d<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
+    for from src at [r, c] thread lane let v {
+        dst[[r, c]] ← v
+    }
+}
+
+@ public
 kernel matmul_2d<size M, size K, size N>(tensor<f32, [M, K]> lhs, tensor<f32, [K, N]> rhs, mut tensor<f32, [M, N]> out) → void {
     out ⇇ lhs ⋅ rhs
 }
@@ -238,6 +245,11 @@ main args args {
     fill_w(mut w)
     fill_targets(mut tgt, mut msk, n_i32, start_i32)
 
+    mut tensor<f32, [size D, size R]> a0 ← tf32[size D, size R] {}
+    mut tensor<f32, [size R, size N]> b0 ← tf32[size R, size N] {}
+    fill_a(mut a0)
+    fill_b(mut b0)
+
     mut tensor<f32, [size D, size R]> a ← tf32[size D, size R] {}
     mut tensor<f32, [size R, size N]> b ← tf32[size R, size N] {}
     mut tensor<f32, [size D, size R]> ma ← tf32[size D, size R] {}
@@ -264,8 +276,8 @@ main args args {
     let int first_start ← time.monotonic()
 
     do device {
-        fill_a(mut a)
-        fill_b(mut b)
+        copy_2d(a0, mut a)
+        copy_2d(b0, mut b)
         zero_2d(mut ma)
         zero_2d(mut va)
         zero_2d(mut mb)
@@ -298,7 +310,7 @@ main args args {
         probe(losses, mut rprobe)
     }
     catch err {
-        console.print("gpu-perf: kernel failure during first rep")
+        panic "gpu-perf: kernel failure during first rep"
     }
 
     mut f32 sentinel ← rprobe[0]
@@ -307,8 +319,8 @@ main args args {
     # Warmup reps
     do device {
         for exclusive args.warmup {
-            fill_a(mut a)
-            fill_b(mut b)
+            copy_2d(a0, mut a)
+            copy_2d(b0, mut b)
             zero_2d(mut ma)
             zero_2d(mut va)
             zero_2d(mut mb)
@@ -342,7 +354,7 @@ main args args {
         probe(losses, mut rprobe)
     }
     catch err {
-        console.print("gpu-perf: kernel failure during warmup")
+        panic "gpu-perf: kernel failure during warmup"
     }
 
     sentinel ← sentinel + rprobe[0]
@@ -353,8 +365,8 @@ main args args {
 
         do device {
             for exclusive args.reps {
-                fill_a(mut a)
-                fill_b(mut b)
+                copy_2d(a0, mut a)
+                copy_2d(b0, mut b)
                 zero_2d(mut ma)
                 zero_2d(mut va)
                 zero_2d(mut mb)
@@ -388,7 +400,7 @@ main args args {
             probe(losses, mut rprobe)
         }
         catch err {
-            console.print("gpu-perf: kernel failure during a window")
+            panic "gpu-perf: kernel failure during a window"
         }
 
         sentinel ← sentinel + rprobe[0]
