@@ -17,14 +17,74 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
+import tempfile
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+
+GENERATED_BUNDLE_FILES = (
+    "README.md",
+    "data/quant_kernels.jsonl",
+    "data/lora_sft.jsonl",
+    "data/codegen_audits.jsonl",
+)
+
+QUANT_REQUIRED_KEYS = {"case", "device", "backend", "unit_us", "real_gbps"}
+CODEGEN_REQUIRED_KEYS = {"case", "msl_kernel"}
+
+
+def _exl3_slab_row(
+    *,
+    rows: int,
+    layers: int,
+    variant: str,
+    device: str,
+    backend: str,
+    hardware_peak_gbps: float,
+    last_n: int | None,
+    unit_us: float,
+    last_doubling_us: float | None,
+    real_gbps: float,
+    pct_peak: float,
+    fp16_equiv_gbps: float,
+) -> dict[str, Any]:
+    """Construct an EXL3 owned-slab row with exact params and bytes_per_unit.
+
+    Matches `inference/exl3-trellis-slab/main.fab`:
+        params         = rows * 16384 * layers
+        bytes_per_unit = layers * (rows * 8192 + rows * 4) + 65536
+                       = layers * rows * 8196 + 65536
+    """
+    return {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis-slab",
+        "form": 0,
+        "variant": variant,
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": f"{rows}x16384x{layers}",
+        "params": rows * 16_384 * layers,
+        "bytes_per_unit": layers * rows * 8_196 + 65_536,
+        "device": device,
+        "backend": backend,
+        "partitions": 1,
+        "hardware_peak_gbps": hardware_peak_gbps,
+        "last_n": last_n,
+        "unit_us": unit_us,
+        "last_doubling_us": last_doubling_us,
+        "real_gbps": real_gbps,
+        "pct_peak": pct_peak,
+        "fp16_equiv_gbps": fp16_equiv_gbps,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states + full 16,384 FWHT host oracle + 23 seam rows/bank f64",
+        "source_path": "inference/exl3-trellis-slab/main.fab",
+    }
 
 # Canonical committed quantized-kernel receipts pinned in inference/README.md.
 # Kept structured here so every exported row has explicit hardware, precision,
@@ -183,131 +243,76 @@ QUANT_KERNEL_ROWS: list[dict[str, Any]] = [
         "source_path": "inference/exl3-trellis/main.fab",
     },
     # --- EXL3 Multi-GPU Owned-Slab Scale Sweep ---
-    {
-        "date": "2026-12-06",
-        "faber_version": "1.32.0",
-        "case": "exl3-trellis-slab",
-        "form": 0,
-        "variant": "Owned-slab K=4 MUL1 (rows=4096, layers=1, K=16384)",
-        "codec": "EXL3-MUL1",
-        "bits_per_weight": 4.0,
-        "shape": "4096x16384x1",
-        "params": 67_108_864,
-        "bytes_per_unit": 33_636_352,
-        "device": "Apple M5 Max",
-        "backend": "metal",
-        "partitions": 1,
-        "hardware_peak_gbps": 546.0,
-        "last_n": 65_536,
-        "unit_us": 114.3,
-        "last_doubling_us": 120.9,
-        "real_gbps": 294.3,
-        "pct_peak": 53.9,
-        "fp16_equiv_gbps": 1174.2,
-        "mismatches": 0,
-        "oracle_method": "65,536 codebook states + full 16,384 FWHT host oracle + 23 seam rows/bank f64",
-        "source_path": "inference/exl3-trellis-slab/main.fab",
-    },
-    {
-        "date": "2026-12-06",
-        "faber_version": "1.32.0",
-        "case": "exl3-trellis-slab",
-        "form": 0,
-        "variant": "Owned-slab K=4 MUL1 (4.3B params, 2.15 GB 4-bit)",
-        "codec": "EXL3-MUL1",
-        "bits_per_weight": 4.0,
-        "shape": "262144x16384x1",
-        "params": 4_294_967_296,
-        "bytes_per_unit": 2_148_597_760,
-        "device": "Apple M5 Max",
-        "backend": "metal",
-        "partitions": 1,
-        "hardware_peak_gbps": 546.0,
-        "last_n": None,
-        "unit_us": 4_610.0,
-        "last_doubling_us": None,
-        "real_gbps": 466.6,
-        "pct_peak": 85.5,
-        "fp16_equiv_gbps": 1865.4,
-        "mismatches": 0,
-        "oracle_method": "65,536 codebook states + full 16,384 FWHT host oracle + 23 seam rows/bank f64",
-        "source_path": "inference/exl3-trellis-slab/main.fab",
-    },
-    {
-        "date": "2026-12-06",
-        "faber_version": "1.32.0",
-        "case": "exl3-trellis-slab",
-        "form": 0,
-        "variant": "Owned-slab K=4 MUL1 (68.7B params, 34.37 GB 4-bit)",
-        "codec": "EXL3-MUL1",
-        "bits_per_weight": 4.0,
-        "shape": "1048320x16384x4",
-        "params": 68_702_371_840,
-        "bytes_per_unit": 34_368_225_280,
-        "device": "Apple M5 Max",
-        "backend": "metal",
-        "partitions": 1,
-        "hardware_peak_gbps": 546.0,
-        "last_n": None,
-        "unit_us": 87_750.0,
-        "last_doubling_us": None,
-        "real_gbps": 391.7,
-        "pct_peak": 71.7,
-        "fp16_equiv_gbps": 1565.9,
-        "mismatches": 0,
-        "oracle_method": "65,536 codebook states + full 16,384 FWHT host oracle + 23 seam rows/bank f64",
-        "source_path": "inference/exl3-trellis-slab/main.fab",
-    },
-    {
-        "date": "2026-12-06",
-        "faber_version": "1.32.0",
-        "case": "exl3-trellis-slab",
-        "form": 0,
-        "variant": "Owned-slab K=4 MUL1 (137.4B params, 68.74 GB 4-bit)",
-        "codec": "EXL3-MUL1",
-        "bits_per_weight": 4.0,
-        "shape": "1048320x16384x8",
-        "params": 137_404_743_680,
-        "bytes_per_unit": 68_736_450_560,
-        "device": "Apple M5 Max",
-        "backend": "metal",
-        "partitions": 1,
-        "hardware_peak_gbps": 546.0,
-        "last_n": None,
-        "unit_us": 194_410.0,
-        "last_doubling_us": None,
-        "real_gbps": 353.6,
-        "pct_peak": 64.8,
-        "fp16_equiv_gbps": 1413.5,
-        "mismatches": 0,
-        "oracle_method": "65,536 codebook states + full 16,384 FWHT host oracle + 23 seam rows/bank f64",
-        "source_path": "inference/exl3-trellis-slab/main.fab",
-    },
-    {
-        "date": "2026-12-06",
-        "faber_version": "1.32.0",
-        "case": "exl3-trellis-slab",
-        "form": 0,
-        "variant": "Owned-slab K=4 MUL1 (12.9B params, 6.45 GB 4-bit)",
-        "codec": "EXL3-MUL1",
-        "bits_per_weight": 4.0,
-        "shape": "262144x16384x3",
-        "params": 12_884_901_888,
-        "bytes_per_unit": 6_445_793_280,
-        "device": "NVIDIA GeForce RTX 5070",
-        "backend": "cuda",
-        "partitions": 1,
-        "hardware_peak_gbps": 672.0,
-        "last_n": None,
-        "unit_us": 29_310.0,
-        "last_doubling_us": None,
-        "real_gbps": 219.9,
-        "pct_peak": 32.7,
-        "fp16_equiv_gbps": 879.1,
-        "mismatches": 0,
-        "oracle_method": "65,536 codebook states + full 16,384 FWHT host oracle + 23 seam rows/bank f64",
-        "source_path": "inference/exl3-trellis-slab/main.fab",
-    },
+    _exl3_slab_row(
+        rows=4_096,
+        layers=1,
+        variant="Owned-slab K=4 MUL1 (rows=4096, layers=1, K=16384)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=65_536,
+        unit_us=114.3,
+        last_doubling_us=120.9,
+        real_gbps=294.3,
+        pct_peak=53.9,
+        fp16_equiv_gbps=1174.2,
+    ),
+    _exl3_slab_row(
+        rows=262_144,
+        layers=1,
+        variant="Owned-slab K=4 MUL1 (4.3B params, 2.15 GB 4-bit)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=None,
+        unit_us=4_610.0,
+        last_doubling_us=None,
+        real_gbps=466.6,
+        pct_peak=85.5,
+        fp16_equiv_gbps=1865.4,
+    ),
+    _exl3_slab_row(
+        rows=1_048_320,
+        layers=4,
+        variant="Owned-slab K=4 MUL1 (68.7B params, 34.37 GB 4-bit)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=None,
+        unit_us=87_750.0,
+        last_doubling_us=None,
+        real_gbps=391.7,
+        pct_peak=71.7,
+        fp16_equiv_gbps=1565.9,
+    ),
+    _exl3_slab_row(
+        rows=1_048_320,
+        layers=8,
+        variant="Owned-slab K=4 MUL1 (137.4B params, 68.74 GB 4-bit)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=None,
+        unit_us=194_410.0,
+        last_doubling_us=None,
+        real_gbps=353.6,
+        pct_peak=64.8,
+        fp16_equiv_gbps=1413.5,
+    ),
+    _exl3_slab_row(
+        rows=262_144,
+        layers=3,
+        variant="Owned-slab K=4 MUL1 (12.9B params, 6.45 GB 4-bit)",
+        device="NVIDIA GeForce RTX 5070",
+        backend="cuda",
+        hardware_peak_gbps=672.0,
+        last_n=None,
+        unit_us=29_310.0,
+        last_doubling_us=None,
+        real_gbps=219.9,
+        pct_peak=32.7,
+        fp16_equiv_gbps=879.1,
+    ),
     # --- NVFP4 ---
     {
         "date": "2026-12-06",
@@ -871,19 +876,162 @@ def load_lora_sft_rows() -> list[dict[str, Any]]:
     return rows
 
 
-def load_extra_jsonl(paths: list[Path]) -> list[dict[str, Any]]:
+def _parse_json_or_jsonl(path: Path) -> Any:
+    """Parse a whole JSON document (object or array) first, falling back to JSONL."""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        rows: list[Any] = []
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rows.append(json.loads(stripped))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path}:{lineno}: invalid JSONL row: {exc}") from exc
+        return rows
+
+
+def _validate_row(row: Any, required: set[str], source: Path, kind: str) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        raise ValueError(f"{source}: expected JSON object for {kind} row, got {type(row).__name__}")
+    missing = sorted(k for k in required if k not in row or row[k] is None)
+    if missing:
+        raise ValueError(f"{source}: {kind} row missing required key(s): {', '.join(missing)}")
+    return row
+
+
+def _normalize_corpus_ramp(doc: dict[str, Any], source: Path, commit: str) -> list[dict[str, Any]]:
+    """Normalize a `scripta/corpus-ramp --json` document into quant_kernels rows."""
+    cases = doc.get("cases")
+    if not isinstance(cases, dict):
+        raise ValueError(f"{source}: corpus-ramp JSON has non-dict 'cases'")
+    backend = str(doc.get("device") or "unknown")
+    suite = str(doc.get("suite") or "inference")
+    today = date.today().isoformat()
+    out: list[dict[str, Any]] = []
+    for case_name, entry in cases.items():
+        if not isinstance(entry, dict) or entry.get("status") != "pass":
+            continue
+        unit_ms = entry.get("unit_ms")
+        marginal_ms = entry.get("marginal_unit_ms")
+        if unit_ms is None:
+            continue
+        row = {
+            "date": doc.get("date") or today,
+            "faber_version": doc.get("faber_version") or doc.get("faber") or "unknown",
+            "case": case_name,
+            "form": entry.get("form"),
+            "variant": entry.get("unit") or f"{suite}/{case_name}",
+            "codec": entry.get("codec") or case_name,
+            "bits_per_weight": entry.get("bits_per_weight"),
+            "shape": entry.get("shape"),
+            "params": entry.get("params"),
+            "bytes_per_unit": entry.get("bytes_per_unit"),
+            "device": doc.get("hardware") or backend,
+            "backend": backend,
+            "partitions": entry.get("partitions", 1),
+            "hardware_peak_gbps": doc.get("peak_gbps"),
+            "last_n": entry.get("last_n"),
+            "unit_us": round(float(unit_ms) * 1000.0, 2),
+            "last_doubling_us": round(float(marginal_ms) * 1000.0, 2) if marginal_ms is not None else None,
+            "real_gbps": float(entry["gb_per_s"]) if entry.get("gb_per_s") is not None else 0.0,
+            "pct_peak": entry.get("pct_peak"),
+            "fp16_equiv_gbps": entry.get("fp16_equiv_gbps"),
+            "mismatches": 0,
+            "oracle_method": "corpus-ramp verified stdout oracle",
+            "source_path": f"{suite}/{case_name}/main.fab",
+            "proof_commit": commit,
+        }
+        out.append(_validate_row(row, QUANT_REQUIRED_KEYS, source, "quant_kernels"))
+    return out
+
+
+def _normalize_audit_codegen(doc: dict[str, Any], source: Path, commit: str) -> list[dict[str, Any]]:
+    """Normalize a `scripta/audit-codegen --json` document into codegen_audits rows."""
+    msl_list = doc.get("msl_kernels") or []
+    ptx_list = doc.get("ptx_kernels") or []
+    if not isinstance(msl_list, list) or not isinstance(ptx_list, list):
+        raise ValueError(f"{source}: audit-codegen JSON kernels must be lists")
+
+    src_raw = str(doc.get("source") or "")
+    src_path = Path(src_raw)
+    try:
+        rel_src = str(src_path.resolve().relative_to(ROOT))
+    except Exception:
+        rel_src = src_raw
+    case_name = src_path.parent.name if src_path.parent.name else src_path.stem or "unknown"
+    faber_version = str(doc.get("faber_version") or "unknown")
+    today = date.today().isoformat()
+
+    msl_by_name = {k["name"]: k for k in msl_list if isinstance(k, dict) and "name" in k}
+    ptx_by_name = {k["name"]: k for k in ptx_list if isinstance(k, dict) and "name" in k}
+    names = list(dict.fromkeys([*msl_by_name.keys(), *ptx_by_name.keys()]))
+
+    out: list[dict[str, Any]] = []
+    for kname in names:
+        m = msl_by_name.get(kname, {})
+        p = ptx_by_name.get(kname, {})
+        row = {
+            "date": doc.get("date") or today,
+            "faber_version": faber_version,
+            "case": case_name,
+            "form": doc.get("form"),
+            "role": f"audit-codegen ({kname})",
+            "msl_kernel": kname,
+            "msl_lines": m.get("lines"),
+            "msl_longs": m.get("long_locals"),
+            "msl_fault_sites": m.get("fault_sites"),
+            "ptx_lines": p.get("lines"),
+            "ptx_b64_regs": p.get("regs_b64"),
+            "ptx_fma": p.get("fma_ops"),
+            "ptx_div_rem": p.get("div_rem"),
+            "ptx_branches": p.get("branches"),
+            "notes": "",
+            "source_path": rel_src,
+            "proof_commit": commit,
+        }
+        out.append(_validate_row(row, CODEGEN_REQUIRED_KEYS, source, "codegen_audits"))
+    return out
+
+
+def load_extra_quant(paths: list[Path], commit: str) -> list[dict[str, Any]]:
     extra: list[dict[str, Any]] = []
     for p in paths:
-        text = p.read_text(encoding="utf-8").strip()
-        if not text:
-            continue
-        if text.startswith("["):
-            extra.extend(json.loads(text))
+        parsed = _parse_json_or_jsonl(p)
+        if isinstance(parsed, dict) and "cases" in parsed:
+            extra.extend(_normalize_corpus_ramp(parsed, p, commit))
+        elif isinstance(parsed, dict):
+            row = {"proof_commit": commit, **parsed}
+            extra.append(_validate_row(row, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
+        elif isinstance(parsed, list):
+            for item in parsed:
+                row = {"proof_commit": commit, **item} if isinstance(item, dict) else item
+                extra.append(_validate_row(row, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
         else:
-            for line in text.splitlines():
-                line = line.strip()
-                if line:
-                    extra.append(json.loads(line))
+            raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
+    return extra
+
+
+def load_extra_codegen(paths: list[Path], commit: str) -> list[dict[str, Any]]:
+    extra: list[dict[str, Any]] = []
+    for p in paths:
+        parsed = _parse_json_or_jsonl(p)
+        if isinstance(parsed, dict) and ("msl_kernels" in parsed or "ptx_kernels" in parsed):
+            extra.extend(_normalize_audit_codegen(parsed, p, commit))
+        elif isinstance(parsed, dict):
+            row = {"proof_commit": commit, **parsed}
+            extra.append(_validate_row(row, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
+        elif isinstance(parsed, list):
+            for item in parsed:
+                row = {"proof_commit": commit, **item} if isinstance(item, dict) else item
+                extra.append(_validate_row(row, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
+        else:
+            raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
     return extra
 
 
@@ -959,6 +1107,54 @@ Dual-licensed under MIT or Apache-2.0, matching [`faberlang/proof`](https://gith
 """
 
 
+def _stage_generated_bundle(out_dir: Path, stage_dir: Path) -> None:
+    """Copy strictly the four generated bundle files into a clean staging directory."""
+    for rel in GENERATED_BUNDLE_FILES:
+        src = out_dir / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"expected generated bundle file missing: {src}")
+        dst = stage_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def _check_dataset_is_private(repo_id: str, hf_bin: str, env: dict[str, str]) -> None:
+    """Verify the destination dataset repo is private; abort if public or unreadable."""
+    try:
+        from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+        info = HfApi(token=env.get("HF_TOKEN") or None).repo_info(
+            repo_id=repo_id, repo_type="dataset"
+        )
+        if not getattr(info, "private", False):
+            sys.exit(
+                f"error: refusing to upload with --private because existing dataset "
+                f"'{repo_id}' is public"
+            )
+        return
+    except ImportError:
+        pass
+
+    proc = subprocess.run(
+        [hf_bin, "datasets", "info", repo_id, "--format", "json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        sys.exit(
+            f"error: could not verify visibility of dataset '{repo_id}' before --private upload: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    meta = json.loads(proc.stdout)
+    if not meta.get("private", False):
+        sys.exit(
+            f"error: refusing to upload with --private because existing dataset "
+            f"'{repo_id}' is public"
+        )
+
+
 def push_to_hf(out_dir: Path, repo_id: str, private: bool, message: str) -> None:
     hf_bin = shutil.which("hf")
     if not hf_bin:
@@ -969,18 +1165,24 @@ def push_to_hf(out_dir: Path, repo_id: str, private: bool, message: str) -> None
     if private:
         create_cmd.append("--private")
     subprocess.run(create_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
-    upload_cmd = [
-        hf_bin,
-        "upload",
-        repo_id,
-        str(out_dir),
-        ".",
-        "--repo-type",
-        "dataset",
-        "--commit-message",
-        message,
-    ]
-    subprocess.run(upload_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
+    if private:
+        _check_dataset_is_private(repo_id, hf_bin, env)
+
+    with tempfile.TemporaryDirectory(prefix="hf-proof-upload-") as tmp:
+        stage_dir = Path(tmp)
+        _stage_generated_bundle(out_dir, stage_dir)
+        upload_cmd = [
+            hf_bin,
+            "upload",
+            repo_id,
+            str(stage_dir),
+            ".",
+            "--repo-type",
+            "dataset",
+            "--commit-message",
+            message,
+        ]
+        subprocess.run(upload_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
 
 
 def main() -> int:
@@ -1012,12 +1214,12 @@ def main() -> int:
 
     commit = git_head()
     quant_rows = [{**row, "proof_commit": commit} for row in QUANT_KERNEL_ROWS]
-    quant_rows.extend(load_extra_jsonl(args.extra_quant))
+    quant_rows.extend(load_extra_quant(args.extra_quant, commit))
 
     lora_rows = load_lora_sft_rows()
 
     codegen_rows = [{**row, "proof_commit": commit} for row in CODEGEN_AUDIT_ROWS]
-    codegen_rows.extend(load_extra_jsonl(args.extra_codegen))
+    codegen_rows.extend(load_extra_codegen(args.extra_codegen, commit))
 
     out_dir: Path = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
