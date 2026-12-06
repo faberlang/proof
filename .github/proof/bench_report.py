@@ -52,18 +52,39 @@ def spread_pct(samples: list, med: float | None) -> float:
     return (max(samples) - min(samples)) / med * 100.0
 
 
-def find_previous_receipt(results_dir: Path, current_path: Path) -> tuple[Path, dict[str, dict]] | None:
+_UNGROUPED_RECEIPT_RE = re.compile(r"^perf-[0-9a-f]{7,40}-[0-9TZ]+\.json$")
+
+
+def find_previous_receipt(
+    results_dir: Path,
+    current_path: Path,
+    *,
+    group: str = "",
+    match_keys: set[str] | None = None,
+) -> tuple[Path, dict[str, dict]] | None:
     cur_name = current_path.name
     cur_stamp = cur_name.rsplit("-", 1)[-1]
-    files = sorted(
-        (Path(p) for p in glob.glob(str(results_dir / "perf-*.json"))),
-        key=lambda p: p.name.rsplit("-", 1)[-1],
-    )
+    grp = group.strip()
+    if grp:
+        pattern = str(results_dir / f"perf-{grp}-*.json")
+        candidates = [Path(p) for p in glob.glob(pattern)]
+    else:
+        candidates = [
+            Path(p) for p in glob.glob(str(results_dir / "perf-*.json"))
+            if _UNGROUPED_RECEIPT_RE.match(Path(p).name)
+        ]
+    files = sorted(candidates, key=lambda p: p.name.rsplit("-", 1)[-1])
+    want_targets = {k.rsplit(" ", 1)[-1] for k in (match_keys or ()) if " " in k}
     earlier = [p for p in files if p.name != cur_name and p.name.rsplit("-", 1)[-1] < cur_stamp]
     for p in reversed(earlier):
         rows = load_rows(p)
-        if rows:
-            return p, rows
+        if not rows:
+            continue
+        if match_keys:
+            row_targets = {k.rsplit(" ", 1)[-1] for k in rows if " " in k}
+            if not (want_targets <= row_targets and (match_keys & set(rows))):
+                continue
+        return p, rows
     return None
 
 
@@ -83,6 +104,8 @@ def build_report(
     run_url: str,
     cmd_rc: int,
     stderr_file: Path | None = None,
+    group: str = "",
+    timeout_min: int = 14,
 ) -> tuple[str, dict]:
     stderr_text = ""
     if stderr_file and stderr_file.is_file():
@@ -96,7 +119,8 @@ def build_report(
         except OSError:
             pass
     current = loaded or {}
-    prev_found = find_previous_receipt(results_dir, receipt_path) if current else None
+    grp = group.strip()
+    prev_found = find_previous_receipt(results_dir, receipt_path, group=grp, match_keys=set(current)) if current else None
     prev_path, previous = prev_found if prev_found else (None, {})
 
     passed = sum(1 for r in current.values() if r.get("status") == "pass")
@@ -143,16 +167,21 @@ def build_report(
     if host_busy:
         verdict = "HOST BUSY (SKIPPED)"
     elif timed_out:
-        verdict = "TIMEOUT (>14m)"
+        verdict = f"TIMEOUT (>{timeout_min}m)"
     elif cmd_rc == 0 and not failed_rows and not stopped and not slower and current:
         verdict = "PASS"
     else:
         verdict = "REGRESSION / FAIL"
     base_note = f"`{prev_path.name}`" if prev_path else "*(first receipt — no baseline)*"
+    heading = (
+        f"### Proof Benchmark Report: `{grp}` — **{verdict}**"
+        if grp
+        else f"### Proof Benchmark Report — **{verdict}**"
+    )
 
     lines = [
         f"<!-- proof-bench-report sha:{radix_sha[:10]} proof:{proof_sha[:10]} -->",
-        f"### Proof Benchmark Report — **{verdict}**",
+        heading,
         "",
         f"- **Faber:** `{faber_version}` (`radix@{radix_sha[:10]}`)",
         f"- **Proof:** `proof@{proof_sha[:10]}`",
@@ -168,7 +197,7 @@ def build_report(
         if stderr_text:
             lines.extend(["```", stderr_text[-1200:], "```", ""])
     elif timed_out:
-        lines.append("> **Timeout:** `faber perf bench` exceeded the 14m cap (15m job hard stop) and was terminated.")
+        lines.append(f"> **Timeout:** `faber perf bench` exceeded the {timeout_min}m cap and was terminated.")
         lines.append("")
         if stderr_text:
             lines.extend(["```", stderr_text[-1200:], "```", ""])
@@ -262,6 +291,8 @@ def main() -> int:
     ap.add_argument("--wall-s", type=int, default=0)
     ap.add_argument("--run-url", default="")
     ap.add_argument("--cmd-rc", type=int, default=0)
+    ap.add_argument("--group", default="")
+    ap.add_argument("--timeout-min", type=int, default=14)
     ap.add_argument("--out-md", required=True)
     ap.add_argument("--out-meta", required=True)
     args = ap.parse_args()
@@ -276,6 +307,8 @@ def main() -> int:
         run_url=args.run_url,
         cmd_rc=args.cmd_rc,
         stderr_file=Path(args.stderr_file) if args.stderr_file else None,
+        group=args.group,
+        timeout_min=args.timeout_min,
     )
     Path(args.out_md).write_text(md, encoding="utf-8")
     Path(args.out_meta).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")

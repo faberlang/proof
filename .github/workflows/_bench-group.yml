@@ -1,0 +1,217 @@
+# Reusable zero-build benchmark cadence runner for one `bench/` domain group.
+#
+# Called by thin per-group wrapper workflows (`bench-numerics.yml`, `bench-collections.yml`,
+# `bench-runtime.yml`, `bench-workloads.yml`) whose cadences are declared in
+# `.github/shipyard/config.toml` and dispatched by Hub's stateless `workflow-scheduler`.
+#
+# Serializes on `proof-bench-perf` (shared with manual `proof-bench.yml`) so `mini-m1`
+# never runs two benchmark jobs concurrently, enforces a 10m command timeout inside the 15m
+# job so reports and deduped regression issues always emit, records isolated per-group
+# timing receipts via `.github/proof/bench_report.py --group <name>`, and posts the delta
+# table to `$GITHUB_STEP_SUMMARY`.
+name: Bench Group Cadence Runner
+
+on:
+  workflow_call:
+    inputs:
+      group:
+        description: "Benchmark group name (numerics, collections, runtime, workloads)"
+        required: true
+        type: string
+      domains:
+        description: "Comma-separated bench/corpus.toml domains to run"
+        required: true
+        type: string
+      targets:
+        description: "Comma-separated targets for faber perf bench"
+        required: false
+        type: string
+        default: "clif-jit"
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  bench:
+    name: Bench ${{ inputs.group }} (${{ inputs.targets || 'clif-jit' }})
+    runs-on: [self-hosted, faber-perf]
+    timeout-minutes: 15
+    concurrency:
+      # Per-group concurrency prevents duplicate runs of the same group without GitHub Actions
+      # evicting other pending nightly groups; the single `faber-perf` runner + local flock
+      # serialize all bench runs cleanly on mini-m1.
+      group: bench-cadence-${{ inputs.group }}
+      cancel-in-progress: false
+    env:
+      BENCH_GROUP: ${{ inputs.group }}
+      BENCH_DOMAINS: ${{ inputs.domains }}
+      BENCH_TARGETS: ${{ inputs.targets || 'clif-jit' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            bench
+            .github/proof
+
+      - name: Run bench group and render timing report
+        id: run
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -d "$HOME/vivi/cache/faber-builds/full/current" ]; then
+            builds="$HOME/vivi/cache/faber-builds/full"
+          else
+            builds="/Volumes/Lanes/vivi/cache/faber-builds/full"
+          fi
+          dir=$(cd "$builds/current" && pwd -P)
+          [ -f "$dir/ok" ] || { echo "::error::$dir is not a complete build"; exit 1; }
+          faber="$dir/faber"
+          radix_sha=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha"])' "$dir/meta.json")
+          faber_ver=$("$faber" --version 2>&1 | head -n 1 || echo "unknown")
+          proof_sha=$(git rev-parse HEAD)
+
+          results="$HOME/vivi/ci/proof-bench/results"
+          mkdir -p "$results"
+          lock_path="$HOME/vivi/ci/proof-bench/perf.lock"
+          target_slug=$(printf '%s' "$BENCH_TARGETS" | tr -cs 'A-Za-z0-9_-' '-' | sed 's/^-//; s/-$//')
+          stamp=$(date -u +%Y%m%dT%H%M%SZ)
+          receipt="$results/perf-${BENCH_GROUP}-${target_slug}-${radix_sha:0:10}-${stamp}.json"
+          err="$RUNNER_TEMP/bench.err"
+
+          start=$(date +%s)
+          cmd_rc=0
+          python3 - "$faber" "$BENCH_DOMAINS" "$BENCH_TARGETS" "$receipt" "$err" "$lock_path" 600 <<'PY' || cmd_rc=$?
+          import fcntl, os, signal, subprocess, sys, time
+          faber, domains, targets, receipt, err_path, lock_path, timeout_s = sys.argv[1:8]
+          cmd = [
+              faber, "perf", "bench",
+              "--domain", domains,
+              "--targets", targets,
+              "--max-load", "4",
+              "--json", receipt,
+          ]
+          with open(lock_path, "a") as lock_f:
+              fcntl.flock(lock_f, fcntl.LOCK_EX)
+              with open(err_path, "wb") as err_f:
+                  proc = subprocess.Popen(cmd, stderr=err_f, start_new_session=True)
+                  pgid = proc.pid
+                  try:
+                      rc = proc.wait(timeout=float(timeout_s))
+                  except subprocess.TimeoutExpired:
+                      try:
+                          os.killpg(pgid, signal.SIGTERM)
+                      except ProcessLookupError:
+                          pass
+                      deadline = time.monotonic() + 10.0
+                      try:
+                          proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          pass
+                      while time.monotonic() < deadline:
+                          try:
+                              os.killpg(pgid, 0)
+                          except ProcessLookupError:
+                              break
+                          time.sleep(0.2)
+                      try:
+                          os.killpg(pgid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      proc.wait()
+                      err_f.write(f"\nbench-cadence: exceeded {int(float(timeout_s))}s hard timeout (killed process group)\n".encode())
+                      sys.exit(124)
+          sys.exit(rc)
+          PY
+          wall_s=$(( $(date +%s) - start ))
+          cat "$err" >&2 || true
+
+          python3 .github/proof/bench_report.py \
+            --receipt "$receipt" \
+            --results-dir "$results" \
+            --stderr-file "$err" \
+            --radix-sha "$radix_sha" \
+            --proof-sha "$proof_sha" \
+            --faber-version "$faber_ver" \
+            --wall-s "$wall_s" \
+            --run-url "$RUN_URL" \
+            --cmd-rc "$cmd_rc" \
+            --group "$BENCH_GROUP" \
+            --timeout-min 10 \
+            --out-md "$RUNNER_TEMP/report.md" \
+            --out-meta "$RUNNER_TEMP/meta.json"
+
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+          has_reg=$(python3 -c 'import json,sys; print("true" if json.load(open(sys.argv[1]))["has_regression"] else "false")' "$RUNNER_TEMP/meta.json")
+          echo "has_regression=${has_reg}" >> "$GITHUB_OUTPUT"
+          echo "radix_sha=${radix_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Mint App token for regression filing
+        id: app_token
+        if: steps.run.outputs.has_regression == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID || secrets.FABER_APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY || secrets.FABER_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-issues: write
+          permission-metadata: read
+
+      - name: File deduped regression issue on failure
+        if: steps.run.outputs.has_regression == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token || github.token }}
+          RADIX_SHA: ${{ steps.run.outputs.radix_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          group = os.environ["BENCH_GROUP"]
+          targets = os.environ.get("BENCH_TARGETS", "clif-jit")
+          radix_sha = os.environ.get("RADIX_SHA", "")[:10]
+          run_url = os.environ["RUN_URL"]
+          title = f"Proof bench regression: {group} ({targets})"
+          list_proc = subprocess.run(
+              ["gh", "issue", "list", "-R", repo, "--state", "open", "--label", "regression",
+               "--limit", "100", "--json", "number,title,url"],
+              capture_output=True, text=True, check=False,
+          )
+          if list_proc.returncode != 0:
+              print(f"skip: failed to query open regressions (rc={list_proc.returncode}); avoiding duplicate")
+              raise SystemExit(0)
+          open_regs = json.loads(list_proc.stdout or "[]")
+          if any(i.get("title") == title for i in open_regs):
+              print(f"skip: open regression issue {title!r} already exists")
+              raise SystemExit(0)
+          report = Path(os.environ["RUNNER_TEMP"]) / "report.md"
+          excerpt = report.read_text(encoding="utf-8")[:12000] if report.is_file() else ""
+          body = (
+              f"Detected nightly benchmark failure or regression in group `{group}` "
+              f"(`radix@{radix_sha}`, [run]({run_url})).\n\n{excerpt}"
+          )
+          subprocess.run(
+              ["gh", "issue", "create", "-R", repo,
+               "--title", title,
+               "--label", "regression",
+               "--label", "priority:p1",
+               "--label", "status:triage",
+               "--label", "status:auto",
+               "--body", body],
+              check=True,
+          )
+          PY
+
+      - name: Fail job when benchmark group regressed
+        if: steps.run.outputs.has_regression == 'true'
+        run: |
+          echo "::error::Benchmark group ${BENCH_GROUP} (${BENCH_TARGETS}) failed or regressed — see job summary"
+          exit 1
