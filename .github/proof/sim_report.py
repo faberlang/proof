@@ -44,7 +44,13 @@ def parse_jsonl_cases(path: Path) -> list[dict]:
     return rows
 
 
-def load_receipt_cases(path: Path, *, target: str, device: str) -> dict[str, dict] | None:
+def load_receipt_cases(
+    path: Path,
+    *,
+    target: str,
+    device: str,
+    scenario: str = "",
+) -> dict[str, dict] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -52,6 +58,8 @@ def load_receipt_cases(path: Path, *, target: str, device: str) -> dict[str, dic
     if not isinstance(data, dict):
         return None
     if data.get("target") != target or data.get("device") != device:
+        return None
+    if (data.get("scenario") or "") != (scenario or ""):
         return None
     cases = data.get("cases")
     return cases if isinstance(cases, dict) and cases else None
@@ -63,6 +71,7 @@ def find_previous_receipt(
     *,
     target: str,
     device: str,
+    scenario: str = "",
 ) -> tuple[Path, dict[str, dict]] | None:
     cur_stamp = current_name.rsplit("-", 1)[-1]
     files = sorted(
@@ -71,7 +80,7 @@ def find_previous_receipt(
     )
     earlier = [p for p in files if p.name != current_name and p.name.rsplit("-", 1)[-1] < cur_stamp]
     for p in reversed(earlier):
-        cases = load_receipt_cases(p, target=target, device=device)
+        cases = load_receipt_cases(p, target=target, device=device, scenario=scenario)
         if cases:
             return p, cases
     return None
@@ -90,10 +99,15 @@ def build_report(
     wall_s: int,
     run_url: str,
     cmd_rc: int,
+    scenario: str = "",
 ) -> tuple[str, dict]:
     rows = parse_jsonl_cases(jsonl_path)
     results_dir.mkdir(parents=True, exist_ok=True)
-    receipt_name = f"sim-{target}-{device}-{radix_sha[:10]}-{stamp}.json"
+    scen = scenario.strip()
+    if scen:
+        receipt_name = f"sim-{scen}-{target}-{device}-{radix_sha[:10]}-{stamp}.json"
+    else:
+        receipt_name = f"sim-{target}-{device}-{radix_sha[:10]}-{stamp}.json"
     receipt_path = results_dir / receipt_name
 
     cases_map: dict[str, dict] = {}
@@ -117,12 +131,14 @@ def build_report(
         "wall_s": wall_s,
         "cases": cases_map,
     }
+    if scen:
+        receipt["scenario"] = scen
     if cases_map:
         tmp = receipt_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, receipt_path)
 
-    prev_found = find_previous_receipt(results_dir, receipt_name, target=target, device=device)
+    prev_found = find_previous_receipt(results_dir, receipt_name, target=target, device=device, scenario=scen)
     prev_path, prev_cases = prev_found if prev_found else (None, {})
 
     passed = sum(1 for c in cases_map.values() if c["status"] == "pass")
@@ -130,10 +146,15 @@ def build_report(
 
     verdict = "PASS" if (cmd_rc == 0 and cases_map and not failed) else "FAIL"
     base_note = f"`{prev_path.name}`" if prev_path else "*(first receipt — no baseline)*"
+    heading = (
+        f"### Proof Simulation Report: `{scen}` — **{verdict}** (`{target}` / `{device}`)"
+        if scen
+        else f"### Proof Simulation Report — **{verdict}** (`{target}` / `{device}`)"
+    )
 
     lines = [
         f"<!-- proof-sim-report sha:{radix_sha[:10]} proof:{proof_sha[:10]} -->",
-        f"### Proof Simulation Report — **{verdict}** (`{target}` / `{device}`)",
+        heading,
         "",
         f"- **Faber:** `{faber_version}` (`radix@{radix_sha[:10]}`)",
         f"- **Proof:** `proof@{proof_sha[:10]}`",
@@ -185,6 +206,7 @@ def main() -> int:
     ap.add_argument("--faber-version", default="unknown")
     ap.add_argument("--target", default="clif-jit")
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--scenario", default="")
     ap.add_argument("--wall-s", type=int, default=0)
     ap.add_argument("--run-url", default="")
     ap.add_argument("--cmd-rc", type=int, default=0)
@@ -204,6 +226,7 @@ def main() -> int:
         wall_s=args.wall_s,
         run_url=args.run_url,
         cmd_rc=args.cmd_rc,
+        scenario=args.scenario,
     )
     Path(args.out_md).write_text(md, encoding="utf-8")
     Path(args.out_meta).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
