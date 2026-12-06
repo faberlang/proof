@@ -30,6 +30,7 @@ product, and this case is the fast version to compare against.
 | [softmax-decode](softmax-decode/main.fab) | attention's softmax over 15 heads alone, in four forms picked by the third operand: decode-layer's former split kernels, `.softmax()` at a literal shape, `.softmax()` at the run-time context returning a fresh output, and the same copied into a reused buffer (`out ⇇ x.softmax()`) | one softmax, 1-3 launches | launch latency, then row width |
 | [prefill-layer](prefill-layer/main.fab) | one decoder layer over a T-token prompt in one pass: row `rms_norm`, `⇇ ·` matrix products, RoPE and K/V cache rows for every position, causally masked scores, row softmax, context; the third operand picks the product form (0: weights stored [out, in] multiplied through a transposed view, the decode/Gradus layout; 1: weights stored [in, out], a plain product) | one prompt of T tokens through one layer, 18 launches | compute (matrix products), then attention |
 | [exl3-trellis](exl3-trellis/main.fab) | EXL3 trellis-coded quantization (`3INST`/`MCG`/`MUL1` procedural codebooks, 16×16 tail-biting tiles, block-128 Kronecker FWHT, and on-the-fly 4-bpw `MUL1` `4096×4096` GEMV); the second operand picks the form (`0`: specialized Split-K + FWHT-128; `1`: specialized Split-K GEMV only; `2`: output-tile-sharded 1D-lane slab GEMV; `3`: generic runtime-`K` checked Split-K + FWHT-128) | one `4096×4096` 4-bpw projection, 8.42 MB read, 1–6 launches | compressed-weight bandwidth + bit-unpack ALU |
+| [nvfp4-linear](nvfp4-linear/main.fab) | NVFP4 dual-scaled 4-bit quantization (FP4 E2M1 nibbles + FP8 E4M3FN group-16 scales + global `f32` scale, `4096×4096` GEMV); the second operand picks the form (`0`: specialized `u32` Split-K `unsafe` + bit-rebiasing FP8; `1`: specialized `u8` ModelOpt Split-K `unsafe`; `2`: output-sharded 1D-lane `u32` slab GEMV; `3`: checked runtime-`group_size` `u8` Split-K baseline) | one `4096×4096` NVFP4 projection, 9.47 MB read, 1–2 launches | compressed-weight bandwidth + FP8/E2M1 unpack ALU |
 
 The `-lane` and `-split` GEMV cases copy Gradus's GEMV kernel bodies as
 written, so the gap between a glyph rung and its twin is the cost of the GEMV
@@ -550,3 +551,21 @@ Measured with `./scripta/corpus-ramp --suite inference --case exl3-trellis --dev
 | `2` | Output-tile-sharded `[TN, TK*32]` 1D-lane `K=4` `MUL1` GEMV (1 launch) | `16,384` | `314.3 µs` | `317.4 µs` | `26.8 GB/s` | `106.8 GB/s` |
 
 All four forms (`0..3`) also verify bit-exact codec parity (`FNV-1a` match across CPU, Metal, and NVIDIA CUDA) and `0` host-`f64` mismatches. Form `0` vs. form `1` isolates total pre+post block-128 FWHT overhead at `9.9 µs` (`~2.5 µs` per pass).
+
+## NVFP4 Dual-Scaled Quantization (`nvfp4-linear`, 2026-12-06, `faber 1.32.0`, M5 Max, Metal, AC)
+
+`nvfp4-linear` implements the NVIDIA NVFP4 dual-scaled 4-bit codec (FP4 E2M1 weights packed 8/word in `u32` or 2/byte in `u8` ModelOpt layout, FP8 E4M3FN group-16 scales decoded via IEEE-754 exponent rebiasing, and a scalar `f32` global scale) from one portable Faber source targeting CPU, Metal, and NVIDIA PTX. Every run verifies all 16 E2M1 states (preserving `-0.0`), all 256 FP8 E4M3FN states (subnormals, `-0.0`, canonical NaN), and `256×256` `u32`/`u8` dequantization bit-for-bit against [`nvfp4-linear/reference.py`](nvfp4-linear/reference.py), plus host `f64` parity on 32 strided rows of the timed `4096×4096` output (`mismatches 0`).
+
+Measured with `./scripta/corpus-ramp --suite inference --case nvfp4-linear --device metal --peak-gbps 546 --extra <form>` (`AC Power, powermode 2`, `faber 1.32.0`):
+
+| Form | Description | Last `n` | Unit | Last doubling | Real BW | FP16-equiv BW |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `0` | Specialized `u32` G=16 Split-K (`unsafe`, single LUT, explicit `.fma()`, 2 launches) | `262,144` | `26.0 µs` | `27.7 µs` | `364.7 GB/s` (67%) | `1,292 GB/s` |
+| `1` | Specialized `u8` ModelOpt G=16 Split-K (`unsafe`, 2 launches) | `131,072` | `67.9 µs` | `69.1 µs` | `139.5 GB/s` (26%) | `495 GB/s` |
+| `2` | Output-sharded 1D-lane `u32` G=16 GEMV (`unsafe`, 1 launch) | `65,536` | `84.6 µs` | `86.3 µs` | `111.9 GB/s` (20%) | `397 GB/s` |
+| `3` | Checked runtime-`group_size` `u8` Split-K baseline (branchy FP8, 2 launches) | `65,536` | `95.8 µs` | `96.3 µs` | `98.9 GB/s` (18%) | `351 GB/s` |
+
+Dual-target codegen audit (`./scripta/audit-codegen inference/nvfp4-linear/main.fab`):
+- Form `0` (`kir_k10`): **422 MSL lines** (`193` `long`, `0` fault sites, `1` constant LUT array) and **952 PTX lines** (`367` `.b64` regs, `15` `fma.rn.ftz.f32`, `4` `div.u32`, `70` `bra`, scalar `ld.global` `f32:17 u32:2 u8:1`).
+- Inlining the `E2M1_LUT` lookup directly in Form `0` collapsed 16 duplicate constant arrays (`kir_k10_c_p0..p15`) down to 1 array and saved 79 `.b64` virtual registers in PTX (`446 → 367`).
+- Remaining compiler headroom is isolated in `u32`/`u8` `W4` load vectorization (`form 0` vs. `form 1` is `2.6×` on identical weight bytes), 64-bit arithmetic overflow/fallback checks in NVPTX KIR, loop-invariant lane-coordinate `div.u32` hoisting, and parameterized `float[S, E, M]` kernel lowering.
