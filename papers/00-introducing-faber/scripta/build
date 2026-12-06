@@ -98,7 +98,9 @@ fi
 # 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
 cd "$PAPER_DIR"
 BUILD_TMP="$(mktemp -d -t faber-paper00-build.XXXXXX)"
-trap 'rm -rf "$BUILD_TMP"' EXIT
+PUBLISHED_PDF="$PAPER_DIR/00-introducing-faber.pdf"
+STAGED_PDF="$PAPER_DIR/.00-introducing-faber.pdf.tmp"
+trap 'rm -rf "$BUILD_TMP"; rm -f "$STAGED_PDF"' EXIT
 
 if command -v tectonic >/dev/null 2>&1; then
   echo "[build] Compiling main.tex with tectonic..."
@@ -127,24 +129,29 @@ if [ -f "$LOG_FILE" ]; then
   fi
 fi
 
-cp "$BUILD_TMP/main.pdf" "$PAPER_DIR/00-introducing-faber.pdf"
-echo "[build] Wrote $PAPER_DIR/00-introducing-faber.pdf"
+# 5. Verify the candidate PDF text extraction matches every listing verbatim
+# (and passes faber check) before it can replace the published artifact.
+if ! command -v pdftotext >/dev/null 2>&1; then
+  echo "error: pdftotext is required to verify PDF listings before publication" >&2
+  exit 69
+fi
 
-# 5. Verify PDF text extraction matches every listing verbatim (and passes faber check)
-if command -v pdftotext >/dev/null 2>&1; then
-  if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
-    python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
-      "$PAPER_DIR/examples" \
-      --faber "$FABER"
-  else
-    python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
-      "$PAPER_DIR/00-introducing-faber.pdf" \
-      "$PAPER_DIR/examples"
-  fi
+if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$BUILD_TMP/main.pdf" \
+    "$PAPER_DIR/examples" \
+    --faber "$FABER"
 else
-  echo "[build] Warning: pdftotext not found; skipping PDF listing round-trip verification" >&2
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$BUILD_TMP/main.pdf" \
+    "$PAPER_DIR/examples"
 fi
 
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
+
+# 7. Publish only after every gate passed, via an atomic replace, so a rejected
+# or partial candidate never lands on the publication path.
+cp "$BUILD_TMP/main.pdf" "$STAGED_PDF"
+mv -f "$STAGED_PDF" "$PUBLISHED_PDF"
+echo "[build] Wrote $PUBLISHED_PDF"
