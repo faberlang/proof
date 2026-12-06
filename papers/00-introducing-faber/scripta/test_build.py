@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -170,6 +171,54 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertIn("pdftotext", result.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
         self.assertFalse(self.verifier_log.is_file(), "listing verifier cannot run without pdftotext")
+
+    def test_overlapping_publications_use_independent_staging(self) -> None:
+        real_cp = shutil.which("cp")
+        (self.bindir / "cp").unlink()
+        self.write_script(
+            self.bindir / "cp",
+            f'''#!/bin/sh
+case "$2" in
+  *00-introducing-faber*)
+    if [ "${{PAUSE_COPY:-}}" = 1 ]; then
+      exec 3>"$2"
+      printf 'partial-' >&3
+      : > "{self.tmp}/copy-started"
+      while [ ! -e "{self.tmp}/release-copy" ]; do sleep 0.05; done
+      printf 'finished' >&3
+      exit 0
+    fi ;;
+esac
+exec "{real_cp}" "$@"
+''',
+        )
+        os.symlink(shutil.which("sleep"), self.bindir / "sleep")
+        env = {k: v for k, v in os.environ.items() if k not in {"BASH_ENV", "ENV", "FABER_BIN"}}
+        env.update(PATH=str(self.bindir), TECTONIC_PDF=NEW_PDF, PAUSE_COPY="1")
+        first = subprocess.Popen(
+            [shutil.which("bash") or "/bin/bash", str(self.paper / "scripta" / "build"), "--skip-faber"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not (self.tmp / "copy-started").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.tmp / "copy-started").exists(), "first copy did not start")
+            failed = self.run_build(VERIFIER_RC="1")
+            self.assertNotEqual(failed.returncode, 0)
+            second = self.run_build()
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(self.published.read_text(), NEW_PDF)
+            (self.tmp / "release-copy").touch()
+            stdout, stderr = first.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0, stdout + stderr)
+            self.assertEqual(self.published.read_text(), "partial-finished")
+            self.assertEqual(list(self.paper.glob(".00-introducing-faber.*")), [])
+        finally:
+            (self.tmp / "release-copy").touch()
+            if first.poll() is None:
+                first.kill()
+                first.communicate()
 
     def test_first_run_still_publishes_when_no_artefact_exists(self) -> None:
         self.published.unlink()

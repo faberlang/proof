@@ -99,8 +99,8 @@ fi
 cd "$PAPER_DIR"
 BUILD_TMP="$(mktemp -d -t faber-paper00-build.XXXXXX)"
 PUBLISHED_PDF="$PAPER_DIR/00-introducing-faber.pdf"
-STAGED_PDF="$PAPER_DIR/.00-introducing-faber.pdf.tmp"
-trap 'rm -rf "$BUILD_TMP"; rm -f "$STAGED_PDF"' EXIT
+STAGE_DIR=""
+trap 'rm -rf "$BUILD_TMP"; if [ -n "$STAGE_DIR" ]; then rm -rf "$STAGE_DIR"; fi' EXIT
 
 if command -v tectonic >/dev/null 2>&1; then
   echo "[build] Compiling main.tex with tectonic..."
@@ -152,6 +152,7 @@ fi
 
 # 7. Publish only after every gate passed, via an atomic replace, so a rejected
 # or partial candidate never lands on the publication path.
-cp "$BUILD_TMP/main.pdf" "$STAGED_PDF"
-mv -f "$STAGED_PDF" "$PUBLISHED_PDF"
+STAGE_DIR="$(mktemp -d "$PAPER_DIR/.00-introducing-faber.XXXXXX")"
+cp "$BUILD_TMP/main.pdf" "$STAGE_DIR/main.pdf"
+mv -f "$STAGE_DIR/main.pdf" "$PUBLISHED_PDF"
 echo "[build] Wrote $PUBLISHED_PDF"
