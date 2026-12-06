@@ -60,6 +60,7 @@ def find_previous_receipt(
     current_path: Path,
     *,
     group: str = "",
+    match_keys: set[str] | None = None,
 ) -> tuple[Path, dict[str, dict]] | None:
     cur_name = current_path.name
     cur_stamp = cur_name.rsplit("-", 1)[-1]
@@ -76,7 +77,7 @@ def find_previous_receipt(
     earlier = [p for p in files if p.name != cur_name and p.name.rsplit("-", 1)[-1] < cur_stamp]
     for p in reversed(earlier):
         rows = load_rows(p)
-        if rows:
+        if rows and (not match_keys or (match_keys & set(rows))):
             return p, rows
     return None
 
@@ -113,7 +114,7 @@ def build_report(
             pass
     current = loaded or {}
     grp = group.strip()
-    prev_found = find_previous_receipt(results_dir, receipt_path, group=grp) if current else None
+    prev_found = find_previous_receipt(results_dir, receipt_path, group=grp, match_keys=set(current)) if current else None
     prev_path, previous = prev_found if prev_found else (None, {})
 
     passed = sum(1 for r in current.values() if r.get("status") == "pass")

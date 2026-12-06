@@ -38,8 +38,10 @@ jobs:
     runs-on: [self-hosted, faber-perf]
     timeout-minutes: 15
     concurrency:
-      # Shared across all bench groups and manual proof-bench.yml so mini-m1 timings stay clean.
-      group: proof-bench-perf
+      # Per-group concurrency prevents duplicate runs of the same group without GitHub Actions
+      # evicting other pending nightly groups; the single `faber-perf` runner + local flock
+      # serialize all bench runs cleanly on mini-m1.
+      group: bench-cadence-${{ inputs.group }}
       cancel-in-progress: false
     env:
       BENCH_GROUP: ${{ inputs.group }}
@@ -75,15 +77,17 @@ jobs:
 
           results="$HOME/vivi/ci/proof-bench/results"
           mkdir -p "$results"
+          lock_path="$HOME/vivi/ci/proof-bench/perf.lock"
+          target_slug=$(printf '%s' "$BENCH_TARGETS" | tr -cs 'A-Za-z0-9_-' '-' | sed 's/^-//; s/-$//')
           stamp=$(date -u +%Y%m%dT%H%M%SZ)
-          receipt="$results/perf-${BENCH_GROUP}-${radix_sha:0:10}-${stamp}.json"
+          receipt="$results/perf-${BENCH_GROUP}-${target_slug}-${radix_sha:0:10}-${stamp}.json"
           err="$RUNNER_TEMP/bench.err"
 
           start=$(date +%s)
           cmd_rc=0
-          python3 - "$faber" "$BENCH_DOMAINS" "$BENCH_TARGETS" "$receipt" "$err" 600 <<'PY' || cmd_rc=$?
-          import os, signal, subprocess, sys
-          faber, domains, targets, receipt, err_path, timeout_s = sys.argv[1:7]
+          python3 - "$faber" "$BENCH_DOMAINS" "$BENCH_TARGETS" "$receipt" "$err" "$lock_path" 600 <<'PY' || cmd_rc=$?
+          import fcntl, os, signal, subprocess, sys, time
+          faber, domains, targets, receipt, err_path, lock_path, timeout_s = sys.argv[1:8]
           cmd = [
               faber, "perf", "bench",
               "--domain", domains,
@@ -91,25 +95,36 @@ jobs:
               "--max-load", "4",
               "--json", receipt,
           ]
-          with open(err_path, "wb") as err_f:
-              proc = subprocess.Popen(cmd, stderr=err_f, start_new_session=True)
-              try:
-                  rc = proc.wait(timeout=float(timeout_s))
-              except subprocess.TimeoutExpired:
+          with open(lock_path, "a") as lock_f:
+              fcntl.flock(lock_f, fcntl.LOCK_EX)
+              with open(err_path, "wb") as err_f:
+                  proc = subprocess.Popen(cmd, stderr=err_f, start_new_session=True)
+                  pgid = proc.pid
                   try:
-                      os.killpg(proc.pid, signal.SIGTERM)
-                  except ProcessLookupError:
-                      pass
-                  try:
-                      proc.wait(timeout=10)
+                      rc = proc.wait(timeout=float(timeout_s))
                   except subprocess.TimeoutExpired:
                       try:
-                          os.killpg(proc.pid, signal.SIGKILL)
+                          os.killpg(pgid, signal.SIGTERM)
+                      except ProcessLookupError:
+                          pass
+                      deadline = time.monotonic() + 10.0
+                      try:
+                          proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          pass
+                      while time.monotonic() < deadline:
+                          try:
+                              os.killpg(pgid, 0)
+                          except ProcessLookupError:
+                              break
+                          time.sleep(0.2)
+                      try:
+                          os.killpg(pgid, signal.SIGKILL)
                       except ProcessLookupError:
                           pass
                       proc.wait()
-                  err_f.write(f"\nbench-cadence: exceeded {int(float(timeout_s))}s hard timeout (killed process group)\n".encode())
-                  sys.exit(124)
+                      err_f.write(f"\nbench-cadence: exceeded {int(float(timeout_s))}s hard timeout (killed process group)\n".encode())
+                      sys.exit(124)
           sys.exit(rc)
           PY
           wall_s=$(( $(date +%s) - start ))

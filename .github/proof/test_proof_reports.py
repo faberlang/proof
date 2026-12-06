@@ -153,6 +153,30 @@ class ProofReportsTest(unittest.TestCase):
             self.assertIn("`numerics`", md)
             self.assertIn("perf-numerics-aaaaaaaaaa-20261203T070000Z.json", md)
 
+    def test_bench_report_skips_alternate_target_receipt_for_baseline(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "perf-numerics-clif-jit-aaaaaaaaaa-20261203T070000Z.json").write_text(json.dumps({
+                "results": {"float-nbody/main.fab": {"clif-jit": {"status": "pass", "median_ms": 100.0, "samples_ms": [99.0, 100.0, 101.0]}}}
+            }), encoding="utf-8")
+            # Intervening manual rust run must not shadow the clif-jit baseline.
+            (d / "perf-numerics-rust-bbbbbbbbbb-20261203T120000Z.json").write_text(json.dumps({
+                "results": {"float-nbody/main.fab": {"rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [20.0]}}}
+            }), encoding="utf-8")
+            cur = d / "perf-numerics-clif-jit-cccccccccc-20261204T070000Z.json"
+            cur.write_text(json.dumps({
+                "results": {"float-nbody/main.fab": {"clif-jit": {"status": "pass", "median_ms": 120.0, "samples_ms": [119.0, 120.0, 121.0]}}}
+            }), encoding="utf-8")
+            md, meta = bench_report.build_report(
+                cur, d, radix_sha="c" * 40, proof_sha="d" * 40,
+                faber_version="faber 1.31.0", wall_s=15, run_url="", cmd_rc=0,
+                group="numerics", timeout_min=10,
+            )
+            self.assertTrue(meta["has_regression"])
+            self.assertEqual(meta["slower"], 1)
+            self.assertIn("+20.0%", md)
+            self.assertIn("perf-numerics-clif-jit-aaaaaaaaaa-20261203T070000Z.json", md)
+
     def test_sim_report_isolates_per_scenario_receipts(self):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

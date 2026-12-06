@@ -4,8 +4,8 @@
 # (`bench-{numerics,collections,runtime,workloads}.yml`) configured in
 # `.github/shipyard/config.toml` and dispatched by Hub's `workflow-scheduler`.
 # This workflow remains available for manual `workflow_dispatch` against a tracking
-# issue and shares the `proof-bench-perf` concurrency group so `mini-m1` never runs
-# two benchmark jobs concurrently.
+# issue and serializes on the single `faber-perf` runner + local `perf.lock` so `mini-m1`
+# never runs two benchmark jobs concurrently without evicting queued nightly groups.
 name: Proof Benchmarks
 run-name: "Proof Bench #${{ inputs.issue }}"
 
@@ -18,7 +18,7 @@ on:
         type: number
 
 concurrency:
-  group: proof-bench-perf
+  group: proof-bench
   cancel-in-progress: false
 
 permissions:
@@ -105,29 +105,41 @@ jobs:
 
           start=$(date +%s)
           cmd_rc=0
-          python3 - "$faber" "$receipt" "$err" <<'PY' || cmd_rc=$?
-          import os, signal, subprocess, sys
-          faber, receipt, err_path = sys.argv[1], sys.argv[2], sys.argv[3]
+          lock_path="$HOME/vivi/ci/proof-bench/perf.lock"
+          python3 - "$faber" "$receipt" "$err" "$lock_path" <<'PY' || cmd_rc=$?
+          import fcntl, os, signal, subprocess, sys, time
+          faber, receipt, err_path, lock_path = sys.argv[1:5]
           cmd = [faber, "perf", "bench", "--targets", "clif-jit", "--max-load", "4", "--json", receipt]
-          with open(err_path, "wb") as err_f:
-              proc = subprocess.Popen(cmd, stderr=err_f, start_new_session=True)
-              try:
-                  rc = proc.wait(timeout=840)
-              except subprocess.TimeoutExpired:
+          with open(lock_path, "a") as lock_f:
+              fcntl.flock(lock_f, fcntl.LOCK_EX)
+              with open(err_path, "wb") as err_f:
+                  proc = subprocess.Popen(cmd, stderr=err_f, start_new_session=True)
+                  pgid = proc.pid
                   try:
-                      os.killpg(proc.pid, signal.SIGTERM)
-                  except ProcessLookupError:
-                      pass
-                  try:
-                      proc.wait(timeout=10)
+                      rc = proc.wait(timeout=840)
                   except subprocess.TimeoutExpired:
                       try:
-                          os.killpg(proc.pid, signal.SIGKILL)
+                          os.killpg(pgid, signal.SIGTERM)
+                      except ProcessLookupError:
+                          pass
+                      deadline = time.monotonic() + 10.0
+                      try:
+                          proc.wait(timeout=10)
+                      except subprocess.TimeoutExpired:
+                          pass
+                      while time.monotonic() < deadline:
+                          try:
+                              os.killpg(pgid, 0)
+                          except ProcessLookupError:
+                              break
+                          time.sleep(0.2)
+                      try:
+                          os.killpg(pgid, signal.SIGKILL)
                       except ProcessLookupError:
                           pass
                       proc.wait()
-                  err_f.write(b"\nproof-bench: exceeded 14m hard timeout (killed process group)\n")
-                  sys.exit(124)
+                      err_f.write(b"\nproof-bench: exceeded 14m hard timeout (killed process group)\n")
+                      sys.exit(124)
           sys.exit(rc)
           PY
           wall_s=$(( $(date +%s) - start ))
