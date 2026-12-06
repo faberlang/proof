@@ -2,7 +2,7 @@
 locale = "en"
 category = "lora"
 summary = "End-to-end 2-layer frozen-base LoRA SFT training step across 2 asymmetric prompt-masked microbatches (6 + 4 = 10 valid response tokens), written by hand with zero dW_base/dE/dW_lm/dgamma compute, global L2 clipping, and adapter-only out-of-place AdamW, verified by host f64 loss, central FD directional gradient check, norm check, and AdamW oracle."
-work = "N complete 2-layer frozen-base LoRA SFT steps (2 microbatches x T = 16, D = 64, F = 160, R = 8, V = 128; 9.44 MFLOP useful work per unit, zero frozen-base gradient work)"
+work = "N complete 2-layer frozen-base LoRA SFT steps (2 microbatches x T = 16, D = 64, F = 160, R = 8, V = 128; 9.60 MFLOP useful work per unit, zero frozen-base gradient work)"
 
 [case]
 args = ["1"]
@@ -23,11 +23,12 @@ args = ["1"]
 # Frozen base weights (never differentiated, zero dW_base/dE/dW_lm/dgamma work):
 #   - E [128, 64], W_lm [64, 128], gf [64]
 #   - Layer 0..1: gamma [64], W_gate [64, 160], W_up [64, 160], W_down [160, 64]
-# Trainable LoRA adapters (12 matrices = 21,504 params):
+# Trainable LoRA adapters (12 matrices = 10,752 params):
 #   - Layer 0..1: A_g [64, 8], B_g [8, 160], A_u [64, 8], B_u [8, 160],
 #                 A_d [160, 8], B_d [8, 64]
 #
-# Floor: compute (9,437,184 useful matmul FLOPs per unit across 2 microbatches).
+# Floor: compute (9,601,024 useful matmul FLOPs per unit across 2 microbatches:
+#   2 * (2,572,288 forward + 2,228,224 useful backward)).
 
 const f32 LORA_SCALE = 0.25
 
@@ -561,7 +562,7 @@ fn sq_list(list<f32> flat) → f64 {
     return acc
 }
 
-fn check_adamw_adapter(list<f32> g_flat, list<f32> p_flat, f64 scale, int rows, int cols, int seed) → int {
+fn check_adamw_adapter(list<f32> g_flat, list<f32> p_flat, list<f32> m_flat, list<f32> v_flat, f64 scale, int rows, int cols, int seed) → int {
     mut int bad ← 0
 
     for exclusive rows let r {
@@ -575,6 +576,8 @@ fn check_adamw_adapter(list<f32> g_flat, list<f32> p_flat, f64 scale, int rows, 
             let f64 vh ← v1 / 0.001
             let f64 want ← pv - 0.005 * (mh / (vh.sqrt() + 0.00000001) + 0.01 * pv)
             bad ← bad + outside(p_flat[idx] ↦ f64, want, 0.00001, 0.0001)
+            bad ← bad + outside(m_flat[idx] ↦ f64, m1, 0.000001, 0.0001)
+            bad ← bad + outside(v_flat[idx] ↦ f64, v1, 0.0000001, 0.0001)
         }
     }
 
@@ -1158,10 +1161,10 @@ main args args {
         clipped ← 1
     }
 
-    let int bad_adamw ← check_adamw_adapter(f_l0_ag, pn_l0_ag.flatten(), want_scale, 64, 8, 15) + check_adamw_adapter(f_l0_bg, pn_l0_bg.flatten(), want_scale, 8, 160, 16) + check_adamw_adapter(f_l0_au, pn_l0_au.flatten(), want_scale, 64, 8, 17) + check_adamw_adapter(f_l0_bu, pn_l0_bu.flatten(), want_scale, 8, 160, 18) + check_adamw_adapter(f_l0_ad, pn_l0_ad.flatten(), want_scale, 160, 8, 19) + check_adamw_adapter(f_l0_bd, pn_l0_bd.flatten(), want_scale, 8, 64, 20) + check_adamw_adapter(f_l1_ag, pn_l1_ag.flatten(), want_scale, 64, 8, 25) + check_adamw_adapter(f_l1_bg, pn_l1_bg.flatten(), want_scale, 8, 160, 26) + check_adamw_adapter(f_l1_au, pn_l1_au.flatten(), want_scale, 64, 8, 27) + check_adamw_adapter(f_l1_bu, pn_l1_bu.flatten(), want_scale, 8, 160, 28) + check_adamw_adapter(f_l1_ad, pn_l1_ad.flatten(), want_scale, 160, 8, 29) + check_adamw_adapter(f_l1_bd, pn_l1_bd.flatten(), want_scale, 8, 64, 30)
+    let int bad_adamw ← check_adamw_adapter(f_l0_ag, pn_l0_ag.flatten(), mn_l0_ag.flatten(), vn_l0_ag.flatten(), want_scale, 64, 8, 15) + check_adamw_adapter(f_l0_bg, pn_l0_bg.flatten(), mn_l0_bg.flatten(), vn_l0_bg.flatten(), want_scale, 8, 160, 16) + check_adamw_adapter(f_l0_au, pn_l0_au.flatten(), mn_l0_au.flatten(), vn_l0_au.flatten(), want_scale, 64, 8, 17) + check_adamw_adapter(f_l0_bu, pn_l0_bu.flatten(), mn_l0_bu.flatten(), vn_l0_bu.flatten(), want_scale, 8, 160, 18) + check_adamw_adapter(f_l0_ad, pn_l0_ad.flatten(), mn_l0_ad.flatten(), vn_l0_ad.flatten(), want_scale, 160, 8, 19) + check_adamw_adapter(f_l0_bd, pn_l0_bd.flatten(), mn_l0_bd.flatten(), vn_l0_bd.flatten(), want_scale, 8, 64, 20) + check_adamw_adapter(f_l1_ag, pn_l1_ag.flatten(), mn_l1_ag.flatten(), vn_l1_ag.flatten(), want_scale, 64, 8, 25) + check_adamw_adapter(f_l1_bg, pn_l1_bg.flatten(), mn_l1_bg.flatten(), vn_l1_bg.flatten(), want_scale, 8, 160, 26) + check_adamw_adapter(f_l1_au, pn_l1_au.flatten(), mn_l1_au.flatten(), vn_l1_au.flatten(), want_scale, 64, 8, 27) + check_adamw_adapter(f_l1_bu, pn_l1_bu.flatten(), mn_l1_bu.flatten(), vn_l1_bu.flatten(), want_scale, 8, 160, 28) + check_adamw_adapter(f_l1_ad, pn_l1_ad.flatten(), mn_l1_ad.flatten(), vn_l1_ad.flatten(), want_scale, 160, 8, 29) + check_adamw_adapter(f_l1_bd, pn_l1_bd.flatten(), mn_l1_bd.flatten(), vn_l1_bd.flatten(), want_scale, 8, 64, 30)
 
     console.print("unit lora-train-step")
-    console.print("flops_per_unit 9437184")
+    console.print("flops_per_unit 9601024")
     console.print("loss_e4 §"(dev_loss * 10000.0 ↦ int via half_even ⊥ 0))
     console.print("dir_grad_e4 §"(dev_dir * 10000.0 ↦ int via half_even ⊥ 0))
     console.print("clipped §"(clipped))
@@ -1187,7 +1190,7 @@ test "non-finite values fall outside tolerance" {
 
 +++ text stdout
 unit lora-train-step
-flops_per_unit 9437184
+flops_per_unit 9601024
 loss_e4 71984
 dir_grad_e4 -2086
 clipped 1

@@ -36,7 +36,7 @@ def setup(request: dict) -> dict:
     a0 = (((i_d[:, None] * 3 + i_r[None, :] * 11 + 1) % 9) - 4).astype(mx.float32) * 0.0625
     b0 = (((i_r[:, None] * 7 + i_n[None, :] * 5 + 3) % 9) - 4).astype(mx.float32) * 0.0625
     if request["perturb"]:
-        b0 = b0 + 0.05
+        b0 = b0 + 0.25
 
     tgt = ((i_t * 17 + 5) % n).astype(mx.uint32)
     start = t // 2
