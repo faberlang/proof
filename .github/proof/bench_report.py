@@ -74,11 +74,17 @@ def find_previous_receipt(
             if _UNGROUPED_RECEIPT_RE.match(Path(p).name)
         ]
     files = sorted(candidates, key=lambda p: p.name.rsplit("-", 1)[-1])
+    want_targets = {k.rsplit(" ", 1)[-1] for k in (match_keys or ()) if " " in k}
     earlier = [p for p in files if p.name != cur_name and p.name.rsplit("-", 1)[-1] < cur_stamp]
     for p in reversed(earlier):
         rows = load_rows(p)
-        if rows and (not match_keys or (match_keys & set(rows))):
-            return p, rows
+        if not rows:
+            continue
+        if match_keys:
+            row_targets = {k.rsplit(" ", 1)[-1] for k in rows if " " in k}
+            if not (want_targets <= row_targets and (match_keys & set(rows))):
+                continue
+        return p, rows
     return None
 
 
