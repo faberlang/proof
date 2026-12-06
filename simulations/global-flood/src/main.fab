@@ -107,7 +107,6 @@ main args args {
     }
 
     let tensor<f64, [8]> recipe ← recipe_list ↦ tensor<f64, [8]>
-    mut tensor<f64, [size R, size C]> bed_raw ← tensor<f64, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> bed_static ← tensor<f64, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> sill_static_x ← tensor<f64, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> bed ← tensor<f64, [size R, size C]> {}
@@ -152,7 +151,6 @@ main args args {
     mut tensor<i32, [size R, size C]> dr_c1 ← tensor<i32, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> wtx ← tensor<f64, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> wty ← tensor<f64, [size R, size C]> {}
-    mut tensor<f64, [size R, size C]> h_ref ← tensor<f64, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> scratch ← tensor<f64, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> ghost_ok ← tensor<f64, [size R, size C]> {}
     mut tensor<f64, [size R, size C]> mirror_ok ← tensor<f64, [size R, size C]> {}
@@ -190,18 +188,24 @@ main args args {
         sphere.ghost_interp_tables(prm, mut dr_r0, mut dr_r1, mut dr_c0, mut dr_c1, mut wtx, mut wty)
         sphere.seam_mirrors(prm, mut mx_row, mut mx_col, mut mx_code, mut my_row, mut my_col, mut my_code)
         sphere.neighbour_tables(prm, src_row, src_col, mut fe_col, mut fn_row, mut nW_col, mut nE_col, mut nS_row, mut nN_row)
-        terrain.aquaplanet(prm, recipe, mut bed_raw, mut sill_static_x, mut open_x, mut sill_static_y, mut open_y)
-        terrain.fill_ghosts(src_row, src_col, bed_raw, mut bed_static)
+        # The aquaplanet writes the same bed value to every lane, ghosts and
+        # corners included, so it can write `bed_static` directly and a ghost
+        # gather would reproduce the same plane. Likewise `init_state` writes
+        # a uniform depth and zero momentum everywhere, so `ha` is already the
+        # gathered initial state. These shortcuts hold only for this uniform
+        # entry point: prepared terrain (per-cell values) and the sibling
+        # probes still need `fill_ghosts` to fill their edge ghosts, and the
+        # ghost source tables and the checks below stay in place.
+        terrain.aquaplanet(prm, recipe, mut bed_static, mut sill_static_x, mut open_x, mut sill_static_y, mut open_y)
         kernels.check_tables(prm, src_row, src_col, kind, mx_row, mx_col, mx_code, my_row, my_col, my_code, nx, ny, nz, area, x_len, y_len, mut ghost_ok, mut mirror_ok)
         kernels.init_state(prm, bed_static, mut ha, mut hax, mut hay, mut haz)
-        terrain.fill_ghosts(src_row, src_col, ha, mut h_ref)
-        kernels.cell_rate(prm, h_ref, hax, hay, haz, inv_ds, mut scratch)
+        kernels.cell_rate(prm, ha, hax, hay, haz, inv_ds, mut scratch)
         kernels.wave_speed(scratch, mut clock)
         kernels.advance(prm, mut clock)
         kernels.kinematics(prm, mut clock)
         kernels.potential(prm, clock, src_row, src_col, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, ha, bed_static, sill_static_x, sill_static_y, nx, ny, nz, mut bed, mut sill_x, mut sill_y)
         kernels.plane_sum_area(area, mut stats)
-        kernels.product(h_ref, area, mut scratch)
+        kernels.product(ha, area, mut scratch)
         kernels.plane_sum_mass(scratch, mut stats)
         kernels.plane_sum_ghosts(ghost_ok, mut stats)
         kernels.plane_sum_mirrors(mirror_ok, mut stats)
