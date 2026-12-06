@@ -230,6 +230,8 @@ kernel had_sign(u32 m, f32 v) → f32 {
 
 @ public
 kernel fwht128_pass1_pre<size N>(tensor<f32, [N]> x, tensor<f32, [N]> suh, mut tensor<f32, [N]> tmp) unsafe → void {
+    assert N ≽ 128 and N % 128 ≡ 0 panic "fwht128_pass1_pre: N must be a positive multiple of 128"
+
     for from tmp at [i] thread lane {
         let i32 ii ← i ↦ i32
         let i32 r ← ii ∧ 15
@@ -250,6 +252,8 @@ kernel fwht128_pass1_pre<size N>(tensor<f32, [N]> x, tensor<f32, [N]> suh, mut t
 
 @ public
 kernel fwht128_pass1_raw<size N>(tensor<f32, [N]> x, mut tensor<f32, [N]> tmp) unsafe → void {
+    assert N ≽ 128 and N % 128 ≡ 0 panic "fwht128_pass1_raw: N must be a positive multiple of 128"
+
     for from tmp at [i] thread lane {
         let i32 ii ← i ↦ i32
         let i32 r ← ii ∧ 15
@@ -269,6 +273,8 @@ kernel fwht128_pass1_raw<size N>(tensor<f32, [N]> x, mut tensor<f32, [N]> tmp) u
 
 @ public
 kernel fwht128_pass2_norm<size N>(tensor<f32, [N]> tmp, mut tensor<f32, [N]> out) unsafe → void {
+    assert N ≽ 128 and N % 128 ≡ 0 panic "fwht128_pass2_norm: N must be a positive multiple of 128"
+
     for from out at [i] thread lane {
         let i32 ii ← i ↦ i32
         let i32 blk ← ii ⇒ 7
@@ -291,6 +297,8 @@ kernel fwht128_pass2_norm<size N>(tensor<f32, [N]> tmp, mut tensor<f32, [N]> out
 
 @ public
 kernel fwht128_pass2_post<size N>(tensor<f32, [N]> tmp, tensor<f32, [N]> svh, mut tensor<f32, [N]> out) unsafe → void {
+    assert N ≽ 128 and N % 128 ≡ 0 panic "fwht128_pass2_post: N must be a positive multiple of 128"
+
     for from out at [i] thread lane {
         let i32 ii ← i ↦ i32
         let i32 blk ← ii ⇒ 7
@@ -606,9 +614,11 @@ fn host_mul1_f64(u32 idx) → f64 {
     let u32 b1 ← p ⇒ 8 ∷ u32 ∧ 255 ∷ u32
     let u32 b2 ← p ⇒ 16 ∷ u32 ∧ 255 ∷ u32
     let u32 b3 ← p ⇒ 24 ∷ u32 ∧ 255 ∷ u32
-    let u32 fbits ← 1258291200 ∷ u32 + b0 + b1 + b2 + b3
-    let f32 h ← (fbits ↦ b32) ↦ f32
-    return (h.fma(MUL1_K_INV, MUL1_K_BIAS_32) ↦ f16) ↦ f64
+    let u32 sum ← 25600 ∷ u32 + b0 + b1 + b2 + b3
+    let f16 h ← ((sum ↦ u16 ⊥ 0 ∷ u16) ↦ b16) ↦ f16
+    let f16 k_inv ← (7918 ∷ u16 ↦ b16) ↦ f16
+    let f16 k_bias ← (51505 ∷ u16 ↦ b16) ↦ f16
+    return ((h ↦ f32).fma(k_inv ↦ f32, k_bias ↦ f32) ↦ f16) ↦ f64
 }
 
 fn host_fwht_128_block(list<f64> block) → list<f64> {
