@@ -2,6 +2,8 @@
 locale = "la"
 
 +++ faber
+importa ex "norma:console"
+
 importa ex "./aeqdsk" sit aeqdsk
 
 importa ex "./paratio_sparc" sit paratio_sparc
@@ -18,15 +20,9 @@ nucleum derivata_hermitiana(f32 p0, f32 p1, f32 m0, f32 m1, f32 t) → f32 {
     redde (3.0 * a * t + 2.0 * b) * t + m0
 }
 
-# Bounded integer search avoids f32-to-i64 conversion in Metal lowering.
-nucleum cellula(f32 coordinata, i64 ultima) → i64 {
-    varia i64 index ← 0
-
-    dum index ≺ ultima et ((index + 1) ↦ f32) ≼ coordinata {
-        index ← index + 1
-    }
-
-    redde index.maximus(0).minimus(ultima)
+# O(1) cell index via direct f32-to-i32 floor conversion (replaces old O(N) linear scan).
+nucleum cellula(f32 coordinata, i32 ultima) → i32 {
+    redde (coordinata ↦ i32 via floor ⊥ 0).maximus(0).minimus(ultima)
 }
 
 # Each node vector stores value, R derivative, Z derivative, mixed derivative.
@@ -58,25 +54,32 @@ nucleum campum(vf32[4] psi00, vf32[4] psi10, vf32[4] psi01, vf32[4] psi11, vf32[
 
 @ publica
 nucleum interpola<magnitudo NR, magnitudo NZ, magnitudo N>(tensor<f32, [NR, NZ, 8]> coefficientes, tensor<f32, [N]> radii, tensor<f32, [N]> altitudines, varia tensor<f32, [N]> psi_exitu, varia tensor<f32, [N]> br_exitu, varia tensor<f32, [N]> bphi_exitu, varia tensor<f32, [N]> bz_exitu, f32 r_min, f32 z_min, f32 dr, f32 dz) → vacuum {
+    sit i32 nr_i ← (NR ↦ i32 ⊥ 2).minimus(513)
+    sit i32 nz_i ← (NZ ↦ i32 ⊥ 2).minimus(513)
+    sit i32 r_ultima ← nr_i - 2
+    sit i32 z_ultima ← nz_i - 2
+    sit f32 nr_max ← (nr_i - 1) ↦ f32
+    sit f32 nz_max ← (nz_i - 1) ↦ f32
+    sit f32 inv_dr ← 1.0 / dr
+    sit f32 inv_dz ← 1.0 / dz
+
     itera ex radii apud [q] filum lane sit radius {
         sit f32 altitudo ← altitudines[[q]]
-        varia f32 qr ← (radius - r_min) / dr
-        varia f32 qz ← (altitudo - z_min) / dz
+        varia f32 qr ← (radius - r_min) * inv_dr
+        varia f32 qz ← (altitudo - z_min) * inv_dz
 
-        si qr ≽ ((NR - 1) ↦ f32) {
-            qr ← (NR - 1) ↦ f32
+        si qr ≽ nr_max {
+            qr ← nr_max
         }
 
-        si qz ≽ ((NZ - 1) ↦ f32) {
-            qz ← (NZ - 1) ↦ f32
+        si qz ≽ nz_max {
+            qz ← nz_max
         }
 
-        sit i64 r_ultima ← NR - 2
-        sit i64 z_ultima ← NZ - 2
-        sit i64 i ← cellula(qr, r_ultima).maximus(0).minimus(r_ultima)
-        sit i64 j ← cellula(qz, z_ultima).maximus(0).minimus(z_ultima)
-        sit i64 ip ← (i + 1).maximus(0).minimus(NR - 1)
-        sit i64 jp ← (j + 1).maximus(0).minimus(NZ - 1)
+        sit i32 i ← cellula(qr, r_ultima)
+        sit i32 j ← cellula(qz, z_ultima)
+        sit i32 ip ← i + 1
+        sit i32 jp ← j + 1
         sit f32 u ← qr - (i ↦ f32)
         sit f32 v ← qz - (j ↦ f32)
 
@@ -207,7 +210,7 @@ functio pacca<magnitudo NR, magnitudo NZ>(paratio_sparc.Praeparatio p, varia ten
 }
 
 functio emite<magnitudo NR, magnitudo NZ, magnitudo N>(paratio_sparc.Praeparatio p, Quaestiones q, tensor<f32, [NR, NZ, 8]> coefficientes, tensor<f32, [N]> radii, tensor<f32, [N]> altitudines, tensor<f32, [N]> psi_exitus, tensor<f32, [N]> br_exitus, tensor<f32, [N]> bphi_exitus, tensor<f32, [N]> bz_exitus) → vacuum {
-    nota "meta,§,§,§,§,§,§,§,§,§,§,§"(1, p.nr, p.nz, p.r_min, p.z_min, p.dr, p.dz, p.simag, p.sibry, p.r_max, p.z_max)
+    console.out ⇇ "meta,§,§,§,§,§,§,§,§,§,§,§\n"(1, p.nr, p.nz, p.r_min, p.z_min, p.dr, p.dz, p.simag, p.sibry, p.r_max, p.z_max)
 
     itera ante q.radii.longitudo() sit i {
         sit f32 r ← radii[[i]]
@@ -217,13 +220,13 @@ functio emite<magnitudo NR, magnitudo NZ, magnitudo N>(paratio_sparc.Praeparatio
         sit f32 bphi ← bphi_exitus[[i]]
         sit f32 bz ← bz_exitus[[i]]
         adfirma finitus(psi ↦ f64) et finitus(br ↦ f64) et finitus(bphi ↦ f64) et finitus(bz ↦ f64)
-        nota "query,§,§,§,§,§,§,§,§,§,§"(i, q.tituli[i], r ↦ f64, z ↦ f64, hex_f32(r), hex_f32(z), psi ↦ f64, br ↦ f64, bphi ↦ f64, bz ↦ f64)
+        console.out ⇇ "query,§,§,§,§,§,§,§,§,§,§\n"(i, q.tituli[i], r ↦ f64, z ↦ f64, hex_f32(r), hex_f32(z), psi ↦ f64, br ↦ f64, bphi ↦ f64, bz ↦ f64)
     }
 
     si q.nodi_petiti {
         itera ante p.nr sit ir {
             itera ante p.nz sit iz {
-                nota "node,§,§,§,§"(ir, iz, hex_f32(coefficientes[[ir, iz, 0]]), hex_f32(coefficientes[[ir, iz, 4]]))
+                console.out ⇇ "node,§,§,§,§\n"(ir, iz, hex_f32(coefficientes[[ir, iz, 0]]), hex_f32(coefficientes[[ir, iz, 4]]))
             }
         }
     }
@@ -279,31 +282,32 @@ nucleum finitus_f32(f32 valor) → bivalens {
 
 # The five-value return has a validity word before any tensor access.  The
 # kernel also checks the midpoint independently before selecting a field mode.
-nucleum campum_ad_punctum<magnitudo NR, magnitudo NZ>(tensor<f32, [NR, NZ, 8]> coefficientes, f32 radius, f32 z, f32 r_min, f32 z_min, f32 dr, f32 dz) → vf32[4] {
-    sit f32 r_max ← r_min + ((NR - 1) ↦ f32) * dr
-    sit f32 z_max ← z_min + ((NZ - 1) ↦ f32) * dz
-
+nucleum campum_ad_punctum<magnitudo NR, magnitudo NZ>(tensor<f32, [NR, NZ, 8]> coefficientes, f32 radius, f32 z, f32 r_min, f32 z_min, f32 dr, f32 dz, f32 inv_dr, f32 inv_dz, f32 r_max, f32 z_max) → vf32[4] {
     si non finitus_f32(radius) aut non finitus_f32(z) aut radius ≼ 0.0 ergo redde [∞, 0.0, 0.0, 0.0] ↦ vector<f32, magnitudo 4>
 
     si radius ≺ r_min aut radius ≻ r_max aut z ≺ z_min aut z ≻ z_max ergo redde [∞, 0.0, 0.0, 0.0] ↦ vector<f32, magnitudo 4>
 
-    varia f32 qr ← (radius - r_min) / dr
-    varia f32 qz ← (z - z_min) / dz
+    sit i32 nr_i ← (NR ↦ i32 ⊥ 2).minimus(513)
+    sit i32 nz_i ← (NZ ↦ i32 ⊥ 2).minimus(513)
+    sit f32 nr_max ← (nr_i - 1) ↦ f32
+    sit f32 nz_max ← (nz_i - 1) ↦ f32
+    varia f32 qr ← (radius - r_min) * inv_dr
+    varia f32 qz ← (z - z_min) * inv_dz
 
-    si qr ≽ ((NR - 1) ↦ f32) {
-        qr ← (NR - 1) ↦ f32
+    si qr ≽ nr_max {
+        qr ← nr_max
     }
 
-    si qz ≽ ((NZ - 1) ↦ f32) {
-        qz ← (NZ - 1) ↦ f32
+    si qz ≽ nz_max {
+        qz ← nz_max
     }
 
-    sit i64 r_ultima ← NR - 2
-    sit i64 z_ultima ← NZ - 2
-    sit i64 i ← cellula(qr, r_ultima).maximus(0).minimus(r_ultima)
-    sit i64 j ← cellula(qz, z_ultima).maximus(0).minimus(z_ultima)
-    sit i64 ip ← (i + 1).maximus(0).minimus(NR - 1)
-    sit i64 jp ← (j + 1).maximus(0).minimus(NZ - 1)
+    sit i32 r_ultima ← nr_i - 2
+    sit i32 z_ultima ← nz_i - 2
+    sit i32 i ← cellula(qr, r_ultima)
+    sit i32 j ← cellula(qz, z_ultima)
+    sit i32 ip ← i + 1
+    sit i32 jp ← j + 1
     sit f32 u ← qr - (i ↦ f32)
     sit f32 v ← qz - (j ↦ f32)
 
@@ -323,8 +327,14 @@ nucleum campum_ad_punctum<magnitudo NR, magnitudo NZ>(tensor<f32, [NR, NZ, 8]> c
 
 # Return [hit, fraction, one-based segment, R, Z]. Internal duplicate points
 # keep their slot; only a zero-length edge is skipped during the search.
-nucleum intersectio_rz<magnitudo M>(f32 r0, f32 z0, f32 r1, f32 z1, tensor<f32, [M]> vertices, i64 count) → vf32[4] {
-    si count ≺ 3 aut count ≻ M / 2 aut r0 ≡ r1 et z0 ≡ z1 ergo redde [-1.0, -1.0, -1.0, -1.0] ↦ vector<f32, magnitudo 4>
+nucleum intersectio_rz<magnitudo M>(f32 r0, f32 z0, f32 r1, f32 z1, tensor<f32, [M]> vertices, i32 count) → vf32[4] {
+    sit i32 m_i ← M ↦ i32 ⊥ 2
+    sit i32 half_m ← m_i / 2
+    sit i32 half_last ← half_m - 1
+    sit i32 m_last2 ← m_i - 2
+    sit i32 m_last1 ← m_i - 1
+
+    si count ≺ 3 aut count ≻ half_m aut r0 ≡ r1 et z0 ≡ z1 ergo redde [-1.0, -1.0, -1.0, -1.0] ↦ vector<f32, magnitudo 4>
 
     sit f32 dr ← r1 - r0
     sit f32 dz ← z1 - z0
@@ -338,21 +348,31 @@ nucleum intersectio_rz<magnitudo M>(f32 r0, f32 z0, f32 r1, f32 z1, tensor<f32, 
     varia f32 closest_segment ← -1.0
     varia f32 closest_r ← -1.0
     varia f32 closest_z ← -1.0
-    varia i64 index ← 0
+    varia i32 index ← 0
 
     dum index ≺ count {
-        sit i64 slot ← index.maximus(0).minimus(M / 2 - 1)
-        varia i64 next_index ← index + 1
+        sit i32 slot ← index.maximus(0 ∷ i32).minimus(half_last)
+        varia i32 next_index ← index + 1
 
         si next_index ≽ count {
             next_index ← 0
         }
 
-        sit i64 next_slot ← next_index.maximus(0).minimus(M / 2 - 1)
-        sit i64 base ← (2 * slot).maximus(0).minimus(M - 2)
-        sit i64 next_base ← (2 * next_slot).maximus(0).minimus(M - 2)
-        sit i64 base_z ← (base + 1).maximus(0).minimus(M - 1)
-        sit i64 next_base_z ← (next_base + 1).maximus(0).minimus(M - 1)
+        sit i32 next_slot ← next_index.maximus(0 ∷ i32).minimus(half_last)
+        sit i32 two_slot ← 2 * slot
+        sit i32 two_next ← 2 * next_slot
+        sit i32 base ← two_slot.maximus(0 ∷ i32).minimus(m_last2)
+        sit i32 next_base ← two_next.maximus(0 ∷ i32).minimus(m_last2)
+        sit i32 base_p1 ← base + 1
+        sit i32 next_base_p1 ← next_base + 1
+        sit i32 base_z ← base_p1.maximus(0 ∷ i32).minimus(m_last1)
+        sit i32 next_base_z ← next_base_p1.maximus(0 ∷ i32).minimus(m_last1)
+
+        si base ≺ 0 aut base ≽ M aut base_z ≺ 0 aut base_z ≽ M aut next_base ≺ 0 aut next_base ≽ M aut next_base_z ≺ 0 aut next_base_z ≽ M {
+            index ← index + 1
+            perge
+        }
+
         sit f32 r3 ← vertices[[base]]
         sit f32 z3 ← vertices[[base_z]]
         sit f32 r4 ← vertices[[next_base]]
@@ -408,11 +428,15 @@ nucleum intersectio_rz<magnitudo M>(f32 r0, f32 z0, f32 r1, f32 z1, tensor<f32, 
 
 @ publica
 nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, magnitudo W>(tensor<f32, [NR, NZ, 8]> coefficientes, tensor<f32, [N, 6]> launches, tensor<f32, [L]> lcfs, tensor<f32, [W]> wall, tensor<i64, [N]> ordines, tensor<f32, [8]> orbit_f32_settings, tensor<i64, [4]> orbit_i64_settings, varia tensor<vector<f32, magnitudo 4>, [N]> position_momentum_exitu, varia tensor<vector<f32, magnitudo 4>, [N]> axial_momentum_exitu, varia tensor<vector<f32, magnitudo 4>, [N]> energy_lcfs_exitu, varia tensor<vector<f32, magnitudo 4>, [N]> lcfs_wall_hit_exitu, varia tensor<vector<f32, magnitudo 4>, [N]> wall_event_exitu, varia tensor<vector<f32, magnitudo 4>, [N]> wall_segment_exitu) → vacuum {
+    sit i32 n_i ← (N ↦ i32 ⊥ 1).minimus(357913940)
+    sit i32 nr_i ← (NR ↦ i32 ⊥ 2).minimus(513)
+    sit i32 nz_i ← (NZ ↦ i32 ⊥ 2).minimus(513)
+
     itera ex ordines apud [particle] filum lane sit ordo {
-        sit i64 lcfs_count ← orbit_i64_settings[[0]]
-        sit i64 wall_count ← orbit_i64_settings[[1]]
-        sit i64 steps ← orbit_i64_settings[[2]]
-        sit i64 field_mode ← orbit_i64_settings[[3]]
+        sit i32 lcfs_count ← orbit_i64_settings[[0]] ↦ i32 ⊥ 0
+        sit i32 wall_count ← orbit_i64_settings[[1]] ↦ i32 ⊥ 0
+        sit i32 steps ← orbit_i64_settings[[2]] ↦ i32 ⊥ 0
+        sit i32 field_mode ← orbit_i64_settings[[3]] ↦ i32 ⊥ 0
         sit f32 r_min ← orbit_f32_settings[[0]]
         sit f32 z_min ← orbit_f32_settings[[1]]
         sit f32 dr ← orbit_f32_settings[[2]]
@@ -421,13 +445,28 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
         sit f32 uniform_bx ← orbit_f32_settings[[5]]
         sit f32 uniform_by ← orbit_f32_settings[[6]]
         sit f32 uniform_bz ← orbit_f32_settings[[7]]
-        sit i64 index ← ordo.maximus(0).minimus(N - 1)
-        varia f32 x ← launches[[index, 0]]
-        varia f32 y ← launches[[index, 1]]
-        varia f32 z ← launches[[index, 2]]
-        varia f32 ux ← launches[[index, 3]]
-        varia f32 uy ← launches[[index, 4]]
-        varia f32 uz ← launches[[index, 5]]
+        sit f32 inv_dr ← 1.0 / dr
+        sit f32 inv_dz ← 1.0 / dz
+        sit f32 r_max ← r_min + ((nr_i - 1) ↦ f32) * dr
+        sit f32 z_max ← z_min + ((nz_i - 1) ↦ f32) * dz
+        sit i32 ordo_i ← ordo ↦ i32 ⊥ 0
+        sit i32 n_last ← n_i - 1
+        sit i32 index_raw ← ordo_i.maximus(0 ∷ i32).minimus(n_last)
+        varia f32 x ← 0.0
+        varia f32 y ← 0.0
+        varia f32 z ← 0.0
+        varia f32 ux ← 0.0
+        varia f32 uy ← 0.0
+        varia f32 uz ← 0.0
+
+        si index_raw ≽ 0 et index_raw ≺ N et index_raw ≺ 357913940 {
+            x ← launches[[index_raw, 0]]
+            y ← launches[[index_raw, 1]]
+            z ← launches[[index_raw, 2]]
+            ux ← launches[[index_raw, 3]]
+            uy ← launches[[index_raw, 4]]
+            uz ← launches[[index_raw, 5]]
+        }
         varia f32 position_correction_x ← 0.0
         varia f32 position_correction_y ← 0.0
         varia f32 position_correction_z ← 0.0
@@ -435,7 +474,7 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
         sit f32 initial_gamma ← (1.0 + initial_u2).sqrt()
         sit f32 initial_energy_factor ← initial_u2 / (initial_gamma + 1.0)
         varia f32 maximum_drift ← 0.0
-        varia i64 completed ← 0
+        varia i32 completed ← 0
         varia f32 terminal ← 2.0
         varia bivalens active ← verum
         varia bivalens lcfs_crossed ← falsum
@@ -450,13 +489,15 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
         varia f32 wall_r ← -1.0
         varia f32 wall_z ← -1.0
         varia f32 wall_segment ← -1.0
-        varia i64 step ← 0
+        varia i32 step ← 0
         sit f32 half ← 0.5
         sit f32 normalized_c ← 0.5180499754085646
+        sit f32 half_c_dtau ← half * normalized_c * dtau
+        sit f32 rot_dtau ← dtau / 24.0
 
         dum step ≺ steps et active {
             sit f32 gamma ← (1.0 + ux * ux + uy * uy + uz * uz).sqrt()
-            sit f32 half_drift ← half * normalized_c * dtau / gamma
+            sit f32 half_drift ← half_c_dtau / gamma
             sit f32 first_drift_x ← half_drift * ux
             sit f32 first_drift_y ← half_drift * uy
             sit f32 first_drift_z ← half_drift * uz
@@ -470,8 +511,6 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
             sit f32 midpoint_correction_y ← midpoint_y - y - corrected_first_y
             sit f32 midpoint_correction_z ← midpoint_z - z - corrected_first_z
             sit f32 midpoint_r ← (midpoint_x * midpoint_x + midpoint_y * midpoint_y).sqrt()
-            sit f32 r_max ← r_min + ((NR - 1) ↦ f32) * dr
-            sit f32 z_max ← z_min + ((NZ - 1) ↦ f32) * dz
 
             si non finitus_f32(midpoint_r) aut non finitus_f32(midpoint_z) aut midpoint_r ≼ 0.0 aut field_mode ≡ 0 et (midpoint_r ≺ r_min aut midpoint_r ≻ r_max aut midpoint_z ≺ z_min aut midpoint_z ≻ z_max) {
                 terminal ← 3.0
@@ -483,15 +522,16 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
                 varia f32 bz ← uniform_bz
 
                 si field_mode ≡ 0 {
-                    sit vf32[4] field ← campum_ad_punctum(coefficientes, midpoint_r, midpoint_z, r_min, z_min, dr, dz)
+                    sit vf32[4] field ← campum_ad_punctum(coefficientes, midpoint_r, midpoint_z, r_min, z_min, dr, dz, inv_dr, inv_dz, r_max, z_max)
 
                     si non finitus_f32(field[0]) {
                         terminal ← 3.0
                         active ← falsum
                     }
                     secus {
-                        sit f32 cosine ← midpoint_x / midpoint_r
-                        sit f32 sine ← midpoint_y / midpoint_r
+                        sit f32 inv_mr ← 1.0 / midpoint_r
+                        sit f32 cosine ← midpoint_x * inv_mr
+                        sit f32 sine ← midpoint_y * inv_mr
                         bx ← field[1] * cosine - field[2] * sine
                         by ← field[1] * sine + field[2] * cosine
                         bz ← field[3]
@@ -499,7 +539,7 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
                 }
 
                 si active {
-                    sit f32 rotation_scale ← dtau / (24.0 * gamma)
+                    sit f32 rotation_scale ← rot_dtau / gamma
                     sit f32 tx ← rotation_scale * bx
                     sit f32 ty ← rotation_scale * by
                     sit f32 tz ← rotation_scale * bz
@@ -514,8 +554,9 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
                     sit f32 next_ux ← ux + upy * sz - upz * sy
                     sit f32 next_uy ← uy + upz * sx - upx * sz
                     sit f32 next_uz ← uz + upx * sy - upy * sx
-                    sit f32 next_gamma ← (1.0 + next_ux * next_ux + next_uy * next_uy + next_uz * next_uz).sqrt()
-                    sit f32 second_half ← half * normalized_c * dtau / next_gamma
+                    sit f32 next_u2 ← next_ux * next_ux + next_uy * next_uy + next_uz * next_uz
+                    sit f32 next_gamma ← (1.0 + next_u2).sqrt()
+                    sit f32 second_half ← half_c_dtau / next_gamma
                     sit f32 second_drift_x ← second_half * next_ux
                     sit f32 second_drift_y ← second_half * next_uy
                     sit f32 second_drift_z ← second_half * next_uz
@@ -532,7 +573,6 @@ nucleum integra_orbitae<magnitudo NR, magnitudo NZ, magnitudo N, magnitudo L, ma
                     sit f32 end_r ← (next_x * next_x + next_y * next_y).sqrt()
                     sit vf32[4] lcfs_event ← intersectio_rz(start_r, z, end_r, next_z, lcfs, lcfs_count)
                     sit vf32[4] wall_event ← intersectio_rz(start_r, z, end_r, next_z, wall, wall_count)
-                    sit f32 next_u2 ← next_ux * next_ux + next_uy * next_uy + next_uz * next_uz
                     sit f32 next_energy_factor ← next_u2 / (next_gamma + 1.0)
                     varia f32 drift ← 0.0
 
@@ -644,8 +684,6 @@ functio valida_contornum(lista<f64> vertices, textus nomen) → numerus ⇥ text
     varia numerus count ← original_count
 
     si count ≻ 1 {
-        sit f32 first_r ← vertices[0] ↦ f32
-        sit f32 first_z ← vertices[1] ↦ f32
         sit f64 last_r ← vertices[2 * (count - 1)]
         sit f64 last_z ← vertices[2 * (count - 1) + 1]
 
