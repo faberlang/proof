@@ -1,0 +1,1431 @@
+#!/usr/bin/env python3
+"""Export verified Proof benchmark & codegen receipts into a Hugging Face Dataset bundle.
+
+Reads committed measurements from this repository (`inference/README.md` and
+`bench-gpu/10-lora-sft/measurement.json`), optionally merges additional
+`corpus-ramp --json` or `audit-codegen --json` files, writes a Hugging Face
+Dataset directory (`README.md` + `data/*.jsonl`), and optionally pushes it to
+the Hugging Face Hub via the `hf` CLI.
+
+Examples:
+    ./scripta/hf-export --out /tmp/hf-proof-receipts
+    ./scripta/hf-export --out /tmp/hf-proof-receipts --push faberlang/proof-receipts --private
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+
+GENERATED_BUNDLE_FILES = (
+    "README.md",
+    "data/quant_kernels.jsonl",
+    "data/lora_sft.jsonl",
+    "data/codegen_audits.jsonl",
+)
+
+# Cases whose first extra CLI operand selects the kernel form integer.
+FORM_ARG_CASES = {
+    "exl3-trellis",
+    "nvfp4-linear",
+    "mxfp8-mxfp4-linear",
+    "iq4-nl-linear",
+    "ternary-tq-linear",
+}
+
+# Strict per-column schema types (tuple of allowed Python types; bool is always
+# rejected for int/float fields). Required keys must be present and non-null.
+QUANT_SCHEMA: dict[str, tuple[type, ...]] = {
+    "date": (str,),
+    "faber_version": (str,),
+    "receipt_commit": (str,),
+    "export_commit": (str,),
+    "provenance": (str,),
+    "case": (str,),
+    "form": (int,),
+    "fixed_args": (str,),
+    "variant": (str,),
+    "codec": (str,),
+    "bits_per_weight": (int, float),
+    "shape": (str,),
+    "params": (int,),
+    "bytes_per_unit": (int,),
+    "device": (str,),
+    "backend": (str,),
+    "partitions": (int,),
+    "hardware_peak_gbps": (int, float),
+    "last_n": (int,),
+    "unit_us": (int, float),
+    "last_doubling_us": (int, float),
+    "real_gbps": (int, float),
+    "pct_peak": (int, float),
+    "fp16_equiv_gbps": (int, float),
+    "mismatches": (int,),
+    "oracle_method": (str,),
+    "source_path": (str,),
+}
+QUANT_REQUIRED_KEYS = {"case", "device", "backend", "unit_us"}
+
+CODEGEN_SCHEMA: dict[str, tuple[type, ...]] = {
+    "date": (str,),
+    "faber_version": (str,),
+    "receipt_commit": (str,),
+    "export_commit": (str,),
+    "provenance": (str,),
+    "case": (str,),
+    "form": (str,),
+    "role": (str,),
+    "msl_kernel": (str,),
+    "msl_lines": (int,),
+    "msl_longs": (int,),
+    "msl_fault_sites": (int,),
+    "ptx_lines": (int,),
+    "ptx_b64_regs": (int,),
+    "ptx_fma": (int,),
+    "ptx_div_rem": (int,),
+    "ptx_branches": (int,),
+    "notes": (str,),
+    "source_path": (str,),
+}
+CODEGEN_REQUIRED_KEYS = {"case", "msl_kernel"}
+
+
+def _exl3_slab_row(
+    *,
+    rows: int,
+    layers: int,
+    variant: str,
+    device: str,
+    backend: str,
+    hardware_peak_gbps: float,
+    last_n: int | None,
+    unit_us: float,
+    last_doubling_us: float | None,
+    real_gbps: float,
+    pct_peak: float,
+    fp16_equiv_gbps: float,
+) -> dict[str, Any]:
+    """Construct an EXL3 owned-slab row with exact params and bytes_per_unit.
+
+    Matches `inference/exl3-trellis-slab/main.fab`:
+        params         = rows * 16384 * layers
+        bytes_per_unit = layers * (rows * 8192 + rows * 4) + 65536
+                       = layers * rows * 8196 + 65536
+    """
+    return {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis-slab",
+        "form": 0,
+        "variant": variant,
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": f"{rows}x16384x{layers}",
+        "params": rows * 16_384 * layers,
+        "bytes_per_unit": layers * rows * 8_196 + 65_536,
+        "device": device,
+        "backend": backend,
+        "partitions": 1,
+        "hardware_peak_gbps": hardware_peak_gbps,
+        "last_n": last_n,
+        "unit_us": unit_us,
+        "last_doubling_us": last_doubling_us,
+        "real_gbps": real_gbps,
+        "pct_peak": pct_peak,
+        "fp16_equiv_gbps": fp16_equiv_gbps,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states + full 16,384 FWHT host oracle + 23 seam rows/bank f64",
+        "source_path": "inference/exl3-trellis-slab/main.fab",
+    }
+
+# Canonical committed quantized-kernel receipts pinned in inference/README.md.
+# Kept structured here so every exported row has explicit hardware, precision,
+# oracle provenance, and source links for the Hugging Face Dataset Viewer.
+QUANT_KERNEL_ROWS: list[dict[str, Any]] = [
+    # --- EXL3 Trellis (4096x4096, Metal M5 Max) ---
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": 0,
+        "variant": "Specialized K=4 MUL1 Split-K (unsafe, coalesced [16,2,2048]) + pre/post FWHT-128",
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 8_421_376,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 131_072,
+        "unit_us": 53.9,
+        "last_doubling_us": 56.9,
+        "real_gbps": 156.3,
+        "pct_peak": 28.6,
+        "fp16_equiv_gbps": 622.7,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states (3INST/MCG/MUL1) + 3x 256x256 tiles bit-exact + host f64",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": 1,
+        "variant": "Specialized K=4 MUL1 Split-K GEMV only (unsafe, coalesced [16,2,2048])",
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 8_421_376,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 131_072,
+        "unit_us": 45.9,
+        "last_doubling_us": 47.8,
+        "real_gbps": 183.3,
+        "pct_peak": 33.6,
+        "fp16_equiv_gbps": 730.3,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states (3INST/MCG/MUL1) + 3x 256x256 tiles bit-exact + host f64",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": 2,
+        "variant": "Output-tile-sharded [TN, TK*32] Split-K slab GEMV (unsafe)",
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 8_421_376,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 131_072,
+        "unit_us": 62.1,
+        "last_doubling_us": 60.8,
+        "real_gbps": 135.5,
+        "pct_peak": 24.8,
+        "fp16_equiv_gbps": 540.0,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states (3INST/MCG/MUL1) + 3x 256x256 tiles bit-exact + host f64",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": 3,
+        "variant": "Generic runtime-K checked Split-K + pre/post FWHT-128",
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 8_421_376,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 16_384,
+        "unit_us": 498.3,
+        "last_doubling_us": 523.8,
+        "real_gbps": 16.9,
+        "pct_peak": 3.1,
+        "fp16_equiv_gbps": 67.3,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states (3INST/MCG/MUL1) + 3x 256x256 tiles bit-exact + host f64",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    # --- EXL3 Trellis (4096x4096, CUDA RTX 5070) ---
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": 0,
+        "variant": "Specialized K=4 MUL1 Split-K (unsafe, coalesced [16,2,2048]) + pre/post FWHT-128",
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 8_421_376,
+        "device": "NVIDIA GeForce RTX 5070",
+        "backend": "cuda",
+        "partitions": 1,
+        "hardware_peak_gbps": 672.0,
+        "last_n": 32_768,
+        "unit_us": 91.1,
+        "last_doubling_us": 108.0,
+        "real_gbps": 92.4,
+        "pct_peak": 13.8,
+        "fp16_equiv_gbps": 368.2,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states (3INST/MCG/MUL1) + 3x 256x256 tiles bit-exact + host f64",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": 2,
+        "variant": "Output-tile-sharded [TN, TK*32] Split-K slab GEMV (unsafe)",
+        "codec": "EXL3-MUL1",
+        "bits_per_weight": 4.0,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 8_421_376,
+        "device": "NVIDIA GeForce RTX 5070",
+        "backend": "cuda",
+        "partitions": 1,
+        "hardware_peak_gbps": 672.0,
+        "last_n": 32_768,
+        "unit_us": 75.8,
+        "last_doubling_us": 80.7,
+        "real_gbps": 111.1,
+        "pct_peak": 16.5,
+        "fp16_equiv_gbps": 442.6,
+        "mismatches": 0,
+        "oracle_method": "65,536 codebook states (3INST/MCG/MUL1) + 3x 256x256 tiles bit-exact + host f64",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    # --- EXL3 Multi-GPU Owned-Slab Scale Sweep ---
+    _exl3_slab_row(
+        rows=4_096,
+        layers=1,
+        variant="Owned-slab K=4 MUL1 (rows=4096, layers=1, K=16384)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=65_536,
+        unit_us=114.3,
+        last_doubling_us=120.9,
+        real_gbps=294.3,
+        pct_peak=53.9,
+        fp16_equiv_gbps=1174.2,
+    ),
+    _exl3_slab_row(
+        rows=262_144,
+        layers=1,
+        variant="Owned-slab K=4 MUL1 (4.3B params, 2.15 GB 4-bit)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=None,
+        unit_us=4_610.0,
+        last_doubling_us=None,
+        real_gbps=466.6,
+        pct_peak=85.5,
+        fp16_equiv_gbps=1865.4,
+    ),
+    _exl3_slab_row(
+        rows=1_048_320,
+        layers=4,
+        variant="Owned-slab K=4 MUL1 (68.7B params, 34.37 GB 4-bit)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=None,
+        unit_us=87_750.0,
+        last_doubling_us=None,
+        real_gbps=391.7,
+        pct_peak=71.7,
+        fp16_equiv_gbps=1565.9,
+    ),
+    _exl3_slab_row(
+        rows=1_048_320,
+        layers=8,
+        variant="Owned-slab K=4 MUL1 (137.4B params, 68.74 GB 4-bit)",
+        device="Apple M5 Max",
+        backend="metal",
+        hardware_peak_gbps=546.0,
+        last_n=None,
+        unit_us=194_410.0,
+        last_doubling_us=None,
+        real_gbps=353.6,
+        pct_peak=64.8,
+        fp16_equiv_gbps=1413.5,
+    ),
+    _exl3_slab_row(
+        rows=262_144,
+        layers=3,
+        variant="Owned-slab K=4 MUL1 (12.9B params, 6.45 GB 4-bit)",
+        device="NVIDIA GeForce RTX 5070",
+        backend="cuda",
+        hardware_peak_gbps=672.0,
+        last_n=None,
+        unit_us=29_310.0,
+        last_doubling_us=None,
+        real_gbps=219.9,
+        pct_peak=32.7,
+        fp16_equiv_gbps=879.1,
+    ),
+    # --- NVFP4 ---
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "nvfp4-linear",
+        "form": 0,
+        "variant": "Specialized u32 G=16 Split-K (unsafe, single LUT, explicit .fma())",
+        "codec": "NVFP4",
+        "bits_per_weight": 4.5,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 9_469_952,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 262_144,
+        "unit_us": 26.0,
+        "last_doubling_us": 27.7,
+        "real_gbps": 364.7,
+        "pct_peak": 66.8,
+        "fp16_equiv_gbps": 1292.0,
+        "mismatches": 0,
+        "oracle_method": "All 16 E2M1 + all 256 FP8 E4M3FN states + 256x256 dequant + 32 strided rows f64",
+        "source_path": "inference/nvfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "nvfp4-linear",
+        "form": 1,
+        "variant": "Specialized u8 ModelOpt G=16 Split-K (unsafe)",
+        "codec": "NVFP4",
+        "bits_per_weight": 4.5,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 9_469_952,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 131_072,
+        "unit_us": 67.9,
+        "last_doubling_us": 69.1,
+        "real_gbps": 139.5,
+        "pct_peak": 25.5,
+        "fp16_equiv_gbps": 495.0,
+        "mismatches": 0,
+        "oracle_method": "All 16 E2M1 + all 256 FP8 E4M3FN states + 256x256 dequant + 32 strided rows f64",
+        "source_path": "inference/nvfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "nvfp4-linear",
+        "form": 3,
+        "variant": "Checked runtime-group_size u8 Split-K baseline (branchy FP8)",
+        "codec": "NVFP4",
+        "bits_per_weight": 4.5,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 9_469_952,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 65_536,
+        "unit_us": 95.8,
+        "last_doubling_us": 96.3,
+        "real_gbps": 98.9,
+        "pct_peak": 18.1,
+        "fp16_equiv_gbps": 351.0,
+        "mismatches": 0,
+        "oracle_method": "All 16 E2M1 + all 256 FP8 E4M3FN states + 256x256 dequant + 32 strided rows f64",
+        "source_path": "inference/nvfp4-linear/main.fab",
+    },
+    # --- OCP MXFP4 & MXFP8 ---
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "mxfp8-mxfp4-linear",
+        "form": 0,
+        "variant": "Specialized MXFP4 u32 G=32 Split-K (unsafe, bit-shift UE8M0, single LUT)",
+        "codec": "MXFP4",
+        "bits_per_weight": 4.25,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 8_945_664,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 262_144,
+        "unit_us": 24.0,
+        "last_doubling_us": 24.2,
+        "real_gbps": 372.2,
+        "pct_peak": 68.2,
+        "fp16_equiv_gbps": 1397.0,
+        "mismatches": 0,
+        "oracle_method": "All 256 UE8M0 + 256 FP8 E4M3FN + 16 E2M1 + 256x256 dequant + 32 strided rows f64",
+        "source_path": "inference/mxfp8-mxfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "mxfp8-mxfp4-linear",
+        "form": 1,
+        "variant": "Specialized MXFP8 u32 G=32 Split-K (unsafe, bit-rebiasing FP8 + bit-shift UE8M0)",
+        "codec": "MXFP8-G32",
+        "bits_per_weight": 8.25,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 17_334_272,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 131_072,
+        "unit_us": 52.3,
+        "last_doubling_us": 52.8,
+        "real_gbps": 331.2,
+        "pct_peak": 60.7,
+        "fp16_equiv_gbps": 642.0,
+        "mismatches": 0,
+        "oracle_method": "All 256 UE8M0 + 256 FP8 E4M3FN + 16 E2M1 + 256x256 dequant + 32 strided rows f64",
+        "source_path": "inference/mxfp8-mxfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "mxfp8-mxfp4-linear",
+        "form": 2,
+        "variant": "DeepSeek 2D 128x128 block-scaled MXFP8 u32 Split-K (unsafe, 1 KB scales)",
+        "codec": "MXFP8-2D-128",
+        "bits_per_weight": 8.0,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 16_811_008,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 131_072,
+        "unit_us": 49.1,
+        "last_doubling_us": 50.9,
+        "real_gbps": 342.6,
+        "pct_peak": 62.7,
+        "fp16_equiv_gbps": 684.0,
+        "mismatches": 0,
+        "oracle_method": "All 256 UE8M0 + 256 FP8 E4M3FN + 16 E2M1 + 256x256 dequant + 32 strided rows f64",
+        "source_path": "inference/mxfp8-mxfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "mxfp8-mxfp4-linear",
+        "form": 3,
+        "variant": "Gradus-verbatim block_fp8.fab u32 G=32 checked Split-K baseline",
+        "codec": "MXFP8-G32",
+        "bits_per_weight": 8.25,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 17_334_272,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 32_768,
+        "unit_us": 159.9,
+        "last_doubling_us": 161.2,
+        "real_gbps": 108.4,
+        "pct_peak": 19.9,
+        "fp16_equiv_gbps": 210.0,
+        "mismatches": 0,
+        "oracle_method": "All 256 UE8M0 + 256 FP8 E4M3FN + 16 E2M1 + 256x256 dequant + 32 strided rows f64",
+        "source_path": "inference/mxfp8-mxfp4-linear/main.fab",
+    },
+    # --- GGML IQ4_NL ---
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "iq4-nl-linear",
+        "form": 0,
+        "variant": "Specialized u32 Split-K (unsafe, hoisted f16 scale, single LUT, .fma())",
+        "codec": "IQ4_NL",
+        "bits_per_weight": 4.5,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 9_469_952,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 262_144,
+        "unit_us": 22.5,
+        "last_doubling_us": 23.1,
+        "real_gbps": 421.3,
+        "pct_peak": 77.2,
+        "fp16_equiv_gbps": 1494.0,
+        "mismatches": 0,
+        "oracle_method": "All 16 kvalues_iq4nl + 256x256 dequant (3 layouts) + 32 strided rows f64",
+        "source_path": "inference/iq4-nl-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "iq4-nl-linear",
+        "form": 1,
+        "variant": "Raw 18-byte u8-packed GGML block Split-K (unsafe, zero re-layout)",
+        "codec": "IQ4_NL",
+        "bits_per_weight": 4.5,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 9_469_952,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 131_072,
+        "unit_us": 59.2,
+        "last_doubling_us": 61.5,
+        "real_gbps": 160.0,
+        "pct_peak": 29.3,
+        "fp16_equiv_gbps": 568.0,
+        "mismatches": 0,
+        "oracle_method": "All 16 kvalues_iq4nl + 256x256 dequant (3 layouts) + 32 strided rows f64",
+        "source_path": "inference/iq4-nl-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "iq4-nl-linear",
+        "form": 3,
+        "variant": "Gradus-verbatim iq4_nl.fab 1-lane-per-row checked baseline",
+        "codec": "IQ4_NL",
+        "bits_per_weight": 4.5,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 9_469_952,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 8_192,
+        "unit_us": 619.4,
+        "last_doubling_us": 619.7,
+        "real_gbps": 15.3,
+        "pct_peak": 2.8,
+        "fp16_equiv_gbps": 54.0,
+        "mismatches": 0,
+        "oracle_method": "All 16 kvalues_iq4nl + 256x256 dequant (3 layouts) + 32 strided rows f64",
+        "source_path": "inference/iq4-nl-linear/main.fab",
+    },
+    # --- GGML Ternary TQ2_0 & TQ1_0 ---
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "ternary-tq-linear",
+        "form": 0,
+        "variant": "Specialized TQ2_0 u32-packed Split-K (unsafe, KParts=16, zero-mul add/sub)",
+        "codec": "TQ2_0",
+        "bits_per_weight": 2.0625,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 4_358_144,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 262_144,
+        "unit_us": 16.8,
+        "last_doubling_us": 18.2,
+        "real_gbps": 260.2,
+        "pct_peak": 47.7,
+        "fp16_equiv_gbps": 2005.0,
+        "mismatches": 0,
+        "oracle_method": "All 81x4 TQ2_0 + 256x5 TQ1_0 SWAR states + 256x256 blocks + 32 strided rows f64",
+        "source_path": "inference/ternary-tq-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "ternary-tq-linear",
+        "form": 1,
+        "variant": "Specialized TQ1_0 base-3 SWAR u32 Split-K (unsafe, KParts=16, zero-mul)",
+        "codec": "TQ1_0",
+        "bits_per_weight": 1.6875,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 3_571_712,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 262_144,
+        "unit_us": 19.1,
+        "last_doubling_us": 20.3,
+        "real_gbps": 187.5,
+        "pct_peak": 34.3,
+        "fp16_equiv_gbps": 1763.0,
+        "mismatches": 0,
+        "oracle_method": "All 81x4 TQ2_0 + 256x5 TQ1_0 SWAR states + 256x256 blocks + 32 strided rows f64",
+        "source_path": "inference/ternary-tq-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "ternary-tq-linear",
+        "form": 3,
+        "variant": "Gradus-verbatim tq2_0.fab 1-lane-per-row checked baseline",
+        "codec": "TQ2_0",
+        "bits_per_weight": 2.0625,
+        "shape": "4096x4096",
+        "params": 16_777_216,
+        "bytes_per_unit": 4_358_144,
+        "device": "Apple M5 Max",
+        "backend": "metal",
+        "partitions": 1,
+        "hardware_peak_gbps": 546.0,
+        "last_n": 8_192,
+        "unit_us": 626.0,
+        "last_doubling_us": 644.7,
+        "real_gbps": 7.0,
+        "pct_peak": 1.3,
+        "fp16_equiv_gbps": 53.7,
+        "mismatches": 0,
+        "oracle_method": "All 81x4 TQ2_0 + 256x5 TQ1_0 SWAR states + 256x256 blocks + 32 strided rows f64",
+        "source_path": "inference/ternary-tq-linear/main.fab",
+    },
+]
+
+CODEGEN_AUDIT_ROWS: list[dict[str, Any]] = [
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": "0/1",
+        "role": "Specialized K=4 MUL1 Split-K GEMV (unsafe)",
+        "msl_kernel": "kir_k16",
+        "msl_lines": 836,
+        "msl_longs": 388,
+        "msl_fault_sites": 0,
+        "ptx_lines": None,
+        "ptx_b64_regs": None,
+        "ptx_fma": None,
+        "ptx_div_rem": None,
+        "ptx_branches": None,
+        "notes": "Zero runtime bounds traps; native ushort* codebook probes; SWAR MUL1 + exact 0x4B000000 FP32 bit-cast",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "exl3-trellis",
+        "form": "3",
+        "role": "Checked runtime-K Split-K baseline",
+        "msl_kernel": "kir_k44",
+        "msl_lines": 1077,
+        "msl_longs": None,
+        "msl_fault_sites": 49,
+        "ptx_lines": None,
+        "ptx_b64_regs": None,
+        "ptx_fma": None,
+        "ptx_div_rem": None,
+        "ptx_branches": None,
+        "notes": "49 fault sites, 4 floor-div helpers; tracks assert-bounded Div/Rem elision headroom",
+        "source_path": "inference/exl3-trellis/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "nvfp4-linear",
+        "form": "0",
+        "role": "Specialized u32 G=16 Split-K (unsafe, single LUT, .fma())",
+        "msl_kernel": "kir_k10",
+        "msl_lines": 422,
+        "msl_longs": 193,
+        "msl_fault_sites": 0,
+        "ptx_lines": 952,
+        "ptx_b64_regs": 367,
+        "ptx_fma": 15,
+        "ptx_div_rem": 4,
+        "ptx_branches": 70,
+        "notes": "Inlining E2M1_LUT collapsed 16 duplicate constant arrays to 1 and saved 79 .b64 PTX regs",
+        "source_path": "inference/nvfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "mxfp8-mxfp4-linear",
+        "form": "0",
+        "role": "Specialized MXFP4 u32 G=32 Split-K (unsafe)",
+        "msl_kernel": "kir_k14",
+        "msl_lines": 394,
+        "msl_longs": 173,
+        "msl_fault_sites": 0,
+        "ptx_lines": 977,
+        "ptx_b64_regs": 346,
+        "ptx_fma": 17,
+        "ptx_div_rem": 4,
+        "ptx_branches": 83,
+        "notes": "Zero fault sites; single LUT; bit-shift UE8M0 scale decode",
+        "source_path": "inference/mxfp8-mxfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "mxfp8-mxfp4-linear",
+        "form": "2",
+        "role": "DeepSeek 2D 128x128 block-scaled MXFP8 Split-K (unsafe)",
+        "msl_kernel": "kir_k16",
+        "msl_lines": 585,
+        "msl_longs": 222,
+        "msl_fault_sites": 0,
+        "ptx_lines": 826,
+        "ptx_b64_regs": 336,
+        "ptx_fma": 5,
+        "ptx_div_rem": 4,
+        "ptx_branches": 75,
+        "notes": "Zero fault sites; bit-rebiasing FP8 E4M3FN + 1 KB 2D block scales",
+        "source_path": "inference/mxfp8-mxfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "mxfp8-mxfp4-linear",
+        "form": "3",
+        "role": "Gradus-verbatim block_fp8.fab checked Split-K baseline",
+        "msl_kernel": "kir_k17",
+        "msl_lines": 1205,
+        "msl_longs": None,
+        "msl_fault_sites": 20,
+        "ptx_lines": 1454,
+        "ptx_b64_regs": 378,
+        "ptx_fma": 0,
+        "ptx_div_rem": 8,
+        "ptx_branches": 186,
+        "notes": "3.06x slower than Form 1 on identical bytes; isolates scalar if-conversion & shift-folding headroom",
+        "source_path": "inference/mxfp8-mxfp4-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "iq4-nl-linear",
+        "form": "0",
+        "role": "Specialized u32 IQ4_NL Split-K (unsafe, hoisted f16 scale)",
+        "msl_kernel": "kir_k8",
+        "msl_lines": 571,
+        "msl_longs": 287,
+        "msl_fault_sites": 0,
+        "ptx_lines": 1527,
+        "ptx_b64_regs": 565,
+        "ptx_fma": 31,
+        "ptx_div_rem": 6,
+        "ptx_branches": 108,
+        "notes": "27.5x faster than Form 3 Gradus-verbatim baseline; 0 fault sites",
+        "source_path": "inference/iq4-nl-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "ternary-tq-linear",
+        "form": "0",
+        "role": "Specialized TQ2_0 u32 Split-K (unsafe, zero-mul add/sub)",
+        "msl_kernel": "kir_k14",
+        "msl_lines": 591,
+        "msl_longs": 144,
+        "msl_fault_sites": 0,
+        "ptx_lines": 998,
+        "ptx_b64_regs": 272,
+        "ptx_fma": 0,
+        "ptx_div_rem": 3,
+        "ptx_branches": 135,
+        "notes": "37.4x faster than Form 3; crosses 2.0 TB/s FP16-equiv with zero inner-loop float multiplies",
+        "source_path": "inference/ternary-tq-linear/main.fab",
+    },
+    {
+        "date": "2026-12-06",
+        "faber_version": "1.32.0",
+        "case": "ternary-tq-linear",
+        "form": "1",
+        "role": "Specialized TQ1_0 base-3 SWAR u32 Split-K (unsafe)",
+        "msl_kernel": "kir_k15",
+        "msl_lines": 1927,
+        "msl_longs": 530,
+        "msl_fault_sites": 0,
+        "ptx_lines": 3502,
+        "ptx_b64_regs": 1077,
+        "ptx_fma": 0,
+        "ptx_div_rem": 24,
+        "ptx_branches": 453,
+        "notes": "5 trits/byte SWAR base-3 unpack; 1,763 GB/s FP16-equiv",
+        "source_path": "inference/ternary-tq-linear/main.fab",
+    },
+]
+
+
+def git_head() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def load_lora_sft_rows() -> list[dict[str, Any]]:
+    path = ROOT / "bench-gpu" / "10-lora-sft" / "measurement.json"
+    if not path.is_file():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    env = data.get("environment", {})
+    tol = data.get("tolerance_verification", {})
+    sizes_tol = tol.get("sizes", {})
+    measurements = data.get("measurements", {})
+    rows: list[dict[str, Any]] = []
+
+    for size_name in ("smoke", "medium", "large"):
+        m = measurements.get(size_name)
+        if not m:
+            continue
+        t_info = sizes_tol.get(size_name, {})
+        params = t_info.get("params", {})
+        unp = t_info.get("unperturbed", {})
+        twins_by_name = {t["name"]: t for t in m.get("twins", [])}
+
+        entries = [
+            ("faber_metal", m["median_seconds"], m["samples_seconds"], unp.get("faber_metal", {})),
+            ("mlx_idiomatic", m["baseline_median_seconds"], m["baseline_samples_seconds"], unp.get("mlx_idiomatic", {})),
+            ("mlx_compiled", twins_by_name["mlx_compiled"]["median_seconds"], twins_by_name["mlx_compiled"]["samples_seconds"], unp.get("mlx_compiled", {})),
+            ("torch_mps", twins_by_name["torch_mps"]["median_seconds"], twins_by_name["torch_mps"]["samples_seconds"], unp.get("torch_mps", {})),
+        ]
+        mlx_base = m["baseline_median_seconds"]
+        for impl, med_s, samples, err in entries:
+            rows.append(
+                {
+                    "date": data.get("date"),
+                    "measured_commit": data.get("measured_commit"),
+                    "faber_version": env.get("faber"),
+                    "hardware": env.get("hardware"),
+                    "os": env.get("os"),
+                    "mlx_version": env.get("mlx"),
+                    "torch_version": env.get("torch"),
+                    "numpy_version": env.get("numpy"),
+                    "size": size_name,
+                    "t": params.get("t"),
+                    "d": params.get("d"),
+                    "n": params.get("n"),
+                    "rank": params.get("r"),
+                    "steps": params.get("steps"),
+                    "implementation": impl,
+                    "median_ms": round(med_s * 1000.0, 4),
+                    "ratio_vs_mlx_idiomatic": round(med_s / mlx_base, 4),
+                    "samples_ms": [round(s * 1000.0, 4) for s in samples],
+                    "oracle_max_abs": err.get("max_abs"),
+                    "oracle_max_bound_ratio": err.get("max_bound_ratio"),
+                    "check": m.get("check", "pass"),
+                    "source_path": "bench-gpu/10-lora-sft/measurement.json",
+                }
+            )
+    return rows
+
+
+def _parse_json_or_jsonl(path: Path) -> Any:
+    """Parse a whole JSON document (object or array) first, falling back to JSONL."""
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        rows: list[Any] = []
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                rows.append(json.loads(stripped))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"{path}:{lineno}: invalid JSONL row: {exc}") from exc
+        return rows
+
+
+def _validate_row(
+    row: Any,
+    schema: dict[str, tuple[type, ...]],
+    required: set[str],
+    source: Path | str,
+    kind: str,
+) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        raise ValueError(f"{source}: expected JSON object for {kind} row, got {type(row).__name__}")
+    unknown = sorted(k for k in row if k not in schema)
+    if unknown:
+        raise ValueError(f"{source}: {kind} row has unexpected key(s): {', '.join(unknown)}")
+    missing = sorted(k for k in required if k not in row or row[k] is None)
+    if missing:
+        raise ValueError(f"{source}: {kind} row missing required key(s): {', '.join(missing)}")
+
+    normalized: dict[str, Any] = {}
+    for key, allowed in schema.items():
+        val = row.get(key)
+        if val is None:
+            normalized[key] = None
+            continue
+        if isinstance(val, bool) or not isinstance(val, allowed):
+            expected = "/".join(t.__name__ for t in allowed)
+            raise ValueError(
+                f"{source}: {kind} field '{key}' expected {expected}, got {type(val).__name__}"
+            )
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError(f"{source}: {kind} field '{key}' must be finite, got {val!r}")
+        normalized[key] = val
+    return normalized
+
+
+def _normalize_corpus_ramp(doc: dict[str, Any], source: Path, export_commit: str) -> list[dict[str, Any]]:
+    """Normalize a `scripta/corpus-ramp --json` document into quant_kernels rows."""
+    cases = doc.get("cases")
+    if not isinstance(cases, dict):
+        raise ValueError(f"{source}: corpus-ramp JSON has non-dict 'cases'")
+    backend = str(doc.get("device") or "unknown")
+    suite = str(doc.get("suite") or "inference")
+    out: list[dict[str, Any]] = []
+
+    for case_key, entry in cases.items():
+        if not isinstance(entry, dict) or entry.get("status") != "pass":
+            continue
+        unit_ms = entry.get("unit_ms")
+        if unit_ms is None:
+            continue
+
+        key_tokens = str(case_key).split()
+        base_case = key_tokens[0] if key_tokens else str(case_key)
+        raw_fixed = entry.get("fixed_args")
+        if isinstance(raw_fixed, list):
+            fixed_tokens = [str(tok) for tok in raw_fixed]
+        else:
+            fixed_tokens = key_tokens[1:]
+        fixed_args_str = " ".join(fixed_tokens) if fixed_tokens else None
+
+        form_val = entry.get("form")
+        if form_val is None and base_case in FORM_ARG_CASES and fixed_tokens:
+            if fixed_tokens[0].isdigit():
+                form_val = int(fixed_tokens[0])
+
+        marginal_ms = entry.get("marginal_unit_ms")
+        gb_per_s = entry.get("gb_per_s")
+        real_gbps = float(gb_per_s) if gb_per_s is not None else None
+        peak_gbps = doc.get("peak_gbps")
+        pct_peak = entry.get("pct_peak")
+        if pct_peak is None and real_gbps is not None and isinstance(peak_gbps, (int, float)) and peak_gbps > 0:
+            pct_peak = round((real_gbps / float(peak_gbps)) * 100.0, 1)
+
+        row = {
+            "date": doc.get("date"),
+            "faber_version": doc.get("faber_version"),
+            "receipt_commit": doc.get("commit"),
+            "export_commit": export_commit,
+            "provenance": f"corpus-ramp:{source.name}",
+            "case": base_case,
+            "form": form_val,
+            "fixed_args": fixed_args_str,
+            "variant": entry.get("unit") or f"{suite}/{case_key}",
+            "codec": entry.get("codec"),
+            "bits_per_weight": entry.get("bits_per_weight"),
+            "shape": entry.get("shape"),
+            "params": entry.get("params"),
+            "bytes_per_unit": entry.get("bytes_per_unit"),
+            "device": doc.get("hardware") or backend,
+            "backend": backend,
+            "partitions": entry.get("partitions"),
+            "hardware_peak_gbps": peak_gbps,
+            "last_n": entry.get("last_n"),
+            "unit_us": round(float(unit_ms) * 1000.0, 2),
+            "last_doubling_us": round(float(marginal_ms) * 1000.0, 2) if marginal_ms is not None else None,
+            "real_gbps": real_gbps,
+            "pct_peak": pct_peak,
+            "fp16_equiv_gbps": entry.get("fp16_equiv_gbps"),
+            "mismatches": 0,
+            "oracle_method": "corpus-ramp verified stdout oracle",
+            "source_path": f"{suite}/{base_case}/main.fab",
+        }
+        out.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, source, "quant_kernels"))
+    return out
+
+
+def _normalize_audit_codegen(doc: dict[str, Any], source: Path, export_commit: str) -> list[dict[str, Any]]:
+    """Normalize a `scripta/audit-codegen --json` document into codegen_audits rows."""
+    msl_list = doc.get("msl_kernels") or []
+    ptx_list = doc.get("ptx_kernels") or []
+    if not isinstance(msl_list, list) or not isinstance(ptx_list, list):
+        raise ValueError(f"{source}: audit-codegen JSON kernels must be lists")
+
+    src_raw = str(doc.get("source") or "")
+    src_path = Path(src_raw)
+    try:
+        rel_src = str(src_path.resolve().relative_to(ROOT))
+    except Exception:
+        rel_src = src_raw or None
+    case_name = src_path.parent.name if src_path.parent.name else src_path.stem or "unknown"
+
+    msl_by_name = {k["name"]: k for k in msl_list if isinstance(k, dict) and "name" in k}
+    ptx_by_name = {k["name"]: k for k in ptx_list if isinstance(k, dict) and "name" in k}
+    names = list(dict.fromkeys([*msl_by_name.keys(), *ptx_by_name.keys()]))
+
+    out: list[dict[str, Any]] = []
+    for kname in names:
+        m = msl_by_name.get(kname, {})
+        p = ptx_by_name.get(kname, {})
+        row = {
+            "date": doc.get("date"),
+            "faber_version": doc.get("faber_version"),
+            "receipt_commit": doc.get("commit"),
+            "export_commit": export_commit,
+            "provenance": f"audit-codegen:{source.name}",
+            "case": case_name,
+            "form": doc.get("form"),
+            "role": f"audit-codegen ({kname})",
+            "msl_kernel": kname,
+            "msl_lines": m.get("lines"),
+            "msl_longs": m.get("long_locals"),
+            "msl_fault_sites": m.get("fault_sites"),
+            "ptx_lines": p.get("lines"),
+            "ptx_b64_regs": p.get("regs_b64"),
+            "ptx_fma": p.get("fma_ops"),
+            "ptx_div_rem": p.get("div_rem"),
+            "ptx_branches": p.get("branches"),
+            "notes": None,
+            "source_path": rel_src,
+        }
+        out.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, source, "codegen_audits"))
+    return out
+
+
+def load_extra_quant(paths: list[Path], export_commit: str) -> list[dict[str, Any]]:
+    extra: list[dict[str, Any]] = []
+    for p in paths:
+        parsed = _parse_json_or_jsonl(p)
+        if isinstance(parsed, dict) and "cases" in parsed:
+            extra.extend(_normalize_corpus_ramp(parsed, p, export_commit))
+        elif isinstance(parsed, dict):
+            row = {
+                "provenance": f"extra:{p.name}",
+                **parsed,
+                "export_commit": export_commit,
+            }
+            extra.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
+        elif isinstance(parsed, list):
+            for item in parsed:
+                if not isinstance(item, dict):
+                    raise ValueError(f"{p}: expected JSON object row, got {type(item).__name__}")
+                row = {
+                    "provenance": f"extra:{p.name}",
+                    **item,
+                    "export_commit": export_commit,
+                }
+                extra.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
+        else:
+            raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
+    return extra
+
+
+def load_extra_codegen(paths: list[Path], export_commit: str) -> list[dict[str, Any]]:
+    extra: list[dict[str, Any]] = []
+    for p in paths:
+        parsed = _parse_json_or_jsonl(p)
+        if isinstance(parsed, dict) and ("msl_kernels" in parsed or "ptx_kernels" in parsed):
+            extra.extend(_normalize_audit_codegen(parsed, p, export_commit))
+        elif isinstance(parsed, dict):
+            row = {
+                "provenance": f"extra:{p.name}",
+                **parsed,
+                "export_commit": export_commit,
+            }
+            extra.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
+        elif isinstance(parsed, list):
+            for item in parsed:
+                if not isinstance(item, dict):
+                    raise ValueError(f"{p}: expected JSON object row, got {type(item).__name__}")
+                row = {
+                    "provenance": f"extra:{p.name}",
+                    **item,
+                    "export_commit": export_commit,
+                }
+                extra.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
+        else:
+            raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
+    return extra
+
+
+def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def render_dataset_card(
+    export_commit: str,
+    lora_measured_commit: str | None,
+    n_quant: int,
+    n_lora: int,
+    n_codegen: int,
+) -> str:
+    if lora_measured_commit:
+        lora_rev = lora_measured_commit[:12]
+        exp_rev = export_commit[:12]
+        lora_links = (
+            f"measured sources at commit [`{lora_rev}`](https://github.com/faberlang/proof/tree/{lora_measured_commit}/bench-gpu/10-lora-sft) "
+            f"([`main.fab`](https://github.com/faberlang/proof/blob/{lora_measured_commit}/bench-gpu/10-lora-sft/faber/lora-sft/src/main.fab)); "
+            f"receipt read from export commit [`{exp_rev}`](https://github.com/faberlang/proof/blob/{export_commit}/bench-gpu/10-lora-sft/measurement.json) "
+            f"([`measurement.json`](https://github.com/faberlang/proof/blob/{export_commit}/bench-gpu/10-lora-sft/measurement.json))"
+        )
+    else:
+        lora_links = f"receipt read from export commit `{export_commit[:12]}` (`bench-gpu/10-lora-sft/measurement.json`)"
+
+    return f"""---
+license: mit
+task_categories:
+  - other
+tags:
+  - gpu-kernels
+  - quantization
+  - benchmarks
+  - metal
+  - cuda
+  - ptx
+  - faber
+  - exl3
+  - nvfp4
+  - mxfp8
+  - ternary
+pretty_name: Faber Proof Benchmark & Codegen Receipts
+configs:
+  - config_name: quant_kernels
+    data_files:
+      - split: test
+        path: data/quant_kernels.jsonl
+  - config_name: lora_sft
+    data_files:
+      - split: test
+        path: data/lora_sft.jsonl
+  - config_name: codegen_audits
+    data_files:
+      - split: test
+        path: data/codegen_audits.jsonl
+---
+
+# Faber Proof — Benchmark & Codegen Receipts
+
+Structured benchmark, verification, and static codegen records exported from [`faberlang/proof`](https://github.com/faberlang/proof) (export checkout `{export_commit[:12]}`).
+
+Each subset carries distinct measurement or static-analysis provenance:
+
+- **`quant_kernels`** pairs quantized GEMV / slab throughput measurements with oracle-verification metadata and links each row to its `.fab` source path (`source_path`).
+- **`lora_sft`** extracts committed JSON timing and NumPy `f64` oracle-error receipts for stateful frozen-base LoRA SFT ({lora_links}).
+- **`codegen_audits`** records static emitted Metal MSL and NVIDIA PTX codegen counters (not runtime throughput or oracle checks) alongside each kernel's `.fab` source path.
+
+## Subsets & Provenance
+
+| Config | Rows | Provenance & Contents |
+| --- | ---: | --- |
+| `quant_kernels` | {n_quant} | Curated rows pinned from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `corpus-ramp --json` or explicit JSONL receipts (`receipt_commit` is kept `null` when unknown; `export_commit` always records the exporting checkout). |
+| `lora_sft` | {n_lora} | Extracted directly from `bench-gpu/10-lora-sft/measurement.json` ({lora_links}), comparing Faber Metal against MLX (idiomatic & compiled) and PyTorch MPS with NumPy `f64` oracle errors. |
+| `codegen_audits` | {n_codegen} | Static dual-target Metal MSL & NVIDIA PTX codegen counters curated from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `audit-codegen --json` outputs (`receipt_commit` kept `null` when unknown; `export_commit` always records the exporting checkout). |
+
+## Regenerating
+
+```bash
+git clone https://github.com/faberlang/proof && cd proof
+./scripta/hf-export --out /tmp/hf-proof-receipts
+```
+
+## License
+
+Dual-licensed under MIT or Apache-2.0, matching [`faberlang/proof`](https://github.com/faberlang/proof).
+"""
+
+
+def _stage_generated_bundle(out_dir: Path, stage_dir: Path) -> None:
+    """Copy strictly the four generated bundle files into a clean staging directory."""
+    for rel in GENERATED_BUNDLE_FILES:
+        src = out_dir / rel
+        if not src.is_file():
+            raise FileNotFoundError(f"expected generated bundle file missing: {src}")
+        dst = stage_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+
+def _check_dataset_is_private(repo_id: str, hf_bin: str, env: dict[str, str]) -> None:
+    """Verify the destination dataset repo is private; abort if public or unreadable."""
+    try:
+        from huggingface_hub import HfApi  # type: ignore[import-not-found]
+
+        info = HfApi(token=env.get("HF_TOKEN") or None).repo_info(
+            repo_id=repo_id, repo_type="dataset"
+        )
+        if not getattr(info, "private", False):
+            sys.exit(
+                f"error: refusing to upload with --private because existing dataset "
+                f"'{repo_id}' is public"
+            )
+        return
+    except ImportError:
+        pass
+
+    proc = subprocess.run(
+        [hf_bin, "datasets", "info", repo_id, "--format", "json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    if proc.returncode != 0:
+        sys.exit(
+            f"error: could not verify visibility of dataset '{repo_id}' before --private upload: "
+            f"{(proc.stderr or proc.stdout).strip()}"
+        )
+    meta = json.loads(proc.stdout)
+    if not meta.get("private", False):
+        sys.exit(
+            f"error: refusing to upload with --private because existing dataset "
+            f"'{repo_id}' is public"
+        )
+
+
+def push_to_hf(out_dir: Path, repo_id: str, private: bool, message: str) -> None:
+    hf_bin = shutil.which("hf")
+    if not hf_bin:
+        sys.exit("error: `hf` CLI not found on PATH; install huggingface_hub CLI first")
+    env = dict(os.environ)
+    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    create_cmd = [hf_bin, "repos", "create", repo_id, "--type", "dataset", "--exist-ok"]
+    if private:
+        create_cmd.append("--private")
+    subprocess.run(create_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
+    if private:
+        _check_dataset_is_private(repo_id, hf_bin, env)
+
+    with tempfile.TemporaryDirectory(prefix="hf-proof-upload-") as tmp:
+        stage_dir = Path(tmp)
+        _stage_generated_bundle(out_dir, stage_dir)
+        upload_cmd = [
+            hf_bin,
+            "upload",
+            repo_id,
+            str(stage_dir),
+            ".",
+            "--repo-type",
+            "dataset",
+            "--commit-message",
+            message,
+        ]
+        subprocess.run(upload_cmd, check=True, env=env, stdin=subprocess.DEVNULL)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="Output directory for the HF dataset bundle")
+    parser.add_argument(
+        "--extra-quant",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional additional JSON/JSONL file(s) of quant_kernels rows to append",
+    )
+    parser.add_argument(
+        "--extra-codegen",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional additional JSON/JSONL file(s) of codegen_audits rows to append",
+    )
+    parser.add_argument("--push", type=str, default=None, help="Optional HF dataset repo id (e.g. faberlang/proof-receipts)")
+    parser.add_argument("--private", action="store_true", help="Create the HF dataset repo as private when using --push")
+    parser.add_argument(
+        "--commit-message",
+        type=str,
+        default="Sync Proof benchmark and codegen receipts",
+        help="Commit message when pushing to Hugging Face",
+    )
+    args = parser.parse_args()
+
+    export_commit = git_head()
+    quant_rows = [
+        _validate_row(
+            {
+                **row,
+                "receipt_commit": None,
+                "export_commit": export_commit,
+                "provenance": "inference/README.md",
+            },
+            QUANT_SCHEMA,
+            QUANT_REQUIRED_KEYS,
+            "QUANT_KERNEL_ROWS",
+            "quant_kernels",
+        )
+        for row in QUANT_KERNEL_ROWS
+    ]
+    quant_rows.extend(load_extra_quant(args.extra_quant, export_commit))
+
+    lora_rows = load_lora_sft_rows()
+
+    codegen_rows = [
+        _validate_row(
+            {
+                **row,
+                "receipt_commit": None,
+                "export_commit": export_commit,
+                "provenance": "inference/README.md",
+            },
+            CODEGEN_SCHEMA,
+            CODEGEN_REQUIRED_KEYS,
+            "CODEGEN_AUDIT_ROWS",
+            "codegen_audits",
+        )
+        for row in CODEGEN_AUDIT_ROWS
+    ]
+    codegen_rows.extend(load_extra_codegen(args.extra_codegen, export_commit))
+
+    lora_measured_commit = next(
+        (r.get("measured_commit") for r in lora_rows if r.get("measured_commit")),
+        None,
+    )
+    out_dir: Path = args.out.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_jsonl(out_dir / "data" / "quant_kernels.jsonl", quant_rows)
+    write_jsonl(out_dir / "data" / "lora_sft.jsonl", lora_rows)
+    write_jsonl(out_dir / "data" / "codegen_audits.jsonl", codegen_rows)
+    (out_dir / "README.md").write_text(
+        render_dataset_card(
+            export_commit,
+            lora_measured_commit,
+            len(quant_rows),
+            len(lora_rows),
+            len(codegen_rows),
+        ),
+        encoding="utf-8",
+    )
+
+    print(
+        f"exported HF dataset bundle -> {out_dir} "
+        f"(quant_kernels={len(quant_rows)}, lora_sft={len(lora_rows)}, codegen_audits={len(codegen_rows)})"
+    )
+    if args.push:
+        push_to_hf(out_dir, args.push, args.private, args.commit_message)
+        print(f"pushed -> https://huggingface.co/datasets/{args.push}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
