@@ -132,13 +132,34 @@ def case_skip_reason(path: Path) -> str | None:
     return None
 
 
-def case_oracle(path: Path) -> str:
-    """The case's `+++ text stdout` section, exactly as the corpus runner reads it."""
+def case_oracle(path: Path, fixed: list[str] | None = None) -> str:
+    """The case's expected stdout oracle.
+
+    For the default `[case].args`, returns the file's `+++ text stdout` section.
+    When `--extra` overrides the fixed operands (e.g. selecting a form with a
+    different `bytes_per_unit`), queries `<case_dir>/reference.py --form <arg0>`
+    when present and supported, falling back to `+++ text stdout` otherwise.
+    """
     text = case_header(path).read_text()
     match = re.search(r"^\+\+\+ text stdout\n(.*?)(?=^\+\+\+ |\Z)", text, re.S | re.M)
     if not match:
         raise RuntimeError(f"{path}: no `+++ text stdout` oracle")
-    return match.group(1)
+    default_oracle = match.group(1)
+    if fixed and fixed != case_fixed_args(path):
+        case_dir = path if path.is_dir() else path.parent
+        ref = case_dir / "reference.py"
+        if ref.exists():
+            probe = subprocess.run(
+                [sys.executable, str(ref), "--form", fixed[0]],
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                return probe.stdout
+    return default_oracle
 
 
 def case_fixed_args(path: Path) -> list[str]:
@@ -201,7 +222,7 @@ def per_unit_facts(oracle: str) -> dict:
 
 
 def ramp(faber: Path, device: str, case: Path, fixed: list[str], limit: float, start: int, repeat: int) -> dict:
-    oracle = case_oracle(case)
+    oracle = case_oracle(case, fixed)
     points = []
     n = start
     for _ in range(MAX_DOUBLINGS):
