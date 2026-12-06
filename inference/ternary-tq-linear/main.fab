@@ -1,0 +1,938 @@
++++ toml
+locale = "en"
+category = "quant"
+summary = "GGML ternary TQ2_0 (2-bit {-1,0,+1}) and TQ1_0 (base-3 5-trits/byte) 4096x4096 linear projection (bit-exact codec/block decode verification and 4 selectable GEMV forms), repeated N times."
+work = "N ternary 4096x4096 linear projections; TQ2_0 reads 4.36 MB/unit (4.19 MB qs + 131 KB f16 scales + 32 KB activations), TQ1_0 reads 3.57 MB/unit (3.41 MB qs+qh + 131 KB f16 scales + 32 KB activations)"
+
+[case]
+args = ["2", "0"]
+
++++ faber
+# Inference rung: GGML ternary quantization (TQ2_0 2-bit and TQ1_0 base-3).
+#
+#   faber run --device metal inference/ternary-tq-linear/main.fab -- <n> <form>
+#   faber run --device cuda  inference/ternary-tq-linear/main.fab -- <n> <form>
+#
+# Single-source portable Faber implementation compiling to CPU, Metal, and PTX:
+#   - Exhaustive 81x4 valid TQ2_0 2-bit ternary byte decode (324 values)
+#   - Exhaustive 256x5 TQ1_0 base-3 fixed-point decode (1,280 values)
+#   - 256x256 TQ2_0 block dequantization parity across u32-packed and 66-byte GGML struct layouts
+#   - 256x256 TQ1_0 block dequantization parity across u32 SWAR base-3 and 54-byte GGML struct layouts
+#   - 4096x4096 ternary linear projection in four forms:
+#       0  specialized TQ2_0 u32-packed Split-K (unsafe, KParts=16, zero-multiply add/sub)
+#       1  specialized TQ1_0 base-3 SWAR u32 Split-K (unsafe, KParts=16, unrolled *3 + zero-multiply add/sub)
+#       2  output-sharded 1D-lane TQ2_0 u32 slab GEMV (unsafe, 1 launch, --partitions N ready)
+#       3  Gradus-verbatim tq2_0.fab 1-lane-per-row checked baseline (tensor<TQ2_0, [4096, 16]>)
+#
+# Before the timed ramp loop, all codec probes and 256x256 block decodes are hashed as
+# raw IEEE-754 f32 bit patterns (FNV-1a) and checked against reference.py. After the
+# timed loop, the host verifies 32 strided rows of the timed 4096x4096 output in f64
+# and prints mismatches (0).
+
+import from "norma:console"
+
+const list<u32, size 5> POW3 = [1 ∷ u32, 3 ∷ u32, 9 ∷ u32, 27 ∷ u32, 81 ∷ u32]
+
+class TQ2_0 {
+    let list<u8, size 64> qs
+    let f16 d
+}
+
+class TQ1_0 {
+    let list<u8, size 48> qs
+    let list<u8, size 4> qh
+    let f16 d
+}
+
+# -------------------------------------------------------------------------
+# 1. Device Codec Helpers & Exhaustive Probes (bit-exact IEEE-754 f32)
+# -------------------------------------------------------------------------
+
+# Zero-multiply ternary add/sub accumulation: q in {0, 1, 2} -> {acc - xv, acc, acc + xv}.
+kernel acc_trit(f32 acc, u32 q, f32 xv) → f32 {
+    if q ≡ 2 ∷ u32 {
+        return acc + xv
+    }
+    elif q ≡ 0 ∷ u32 {
+        return acc - xv
+    }
+    return acc
+}
+
+# SWAR base-3 step: advances two byte lanes packed in bits [0..7] and [16..23] by *3 (max 255*3 = 765 < 65536).
+kernel swar_step3(u32 v) → u32 {
+    return (v ∧ 16711935 ∷ u32) * (3 ∷ u32)
+}
+
+# Shared SWAR packed-lane trit extraction: uses the exact swar_step3 pair stepping
+# (even lanes in w, odd lanes in w >> 8) and packed-lane digit extraction
+# ((pair >> 8) & 3 for bytes 0/1, pair >> 24 for bytes 2/3) used by Form 1.
+kernel swar_extract_trit(u32 word, i32 byte_in_word, i32 trit_m) → u32 {
+    mut u32 pair ← ((byte_in_word % 2) ≡ 1) ✓ (word ⇒ 8 ∷ u32) ✗ word
+    mut u32 xi ← 0 ∷ u32
+    for exclusive 5 let step ↦ i32 {
+        pair ← swar_step3(pair)
+        if step ≡ trit_m {
+            xi ← (byte_in_word ≽ 2) ✓ (pair ⇒ 24 ∷ u32) ✗ ((pair ⇒ 8 ∷ u32) ∧ 3 ∷ u32)
+        }
+    }
+    return xi
+}
+
+@ public
+kernel probe_tq2_81x4(tensor<u32, [81, 4]> dom, mut tensor<u32, [81, 4]> out_bits) → void {
+    for from dom at [idx, s] thread lane {
+        let u32 ii ← idx ↦ u32 ⊥ 0 ∷ u32
+        let u32 t0 ← ii % 3 ∷ u32
+        let u32 t1 ← (ii / 3 ∷ u32) % 3 ∷ u32
+        let u32 t2 ← (ii / 9 ∷ u32) % 3 ∷ u32
+        let u32 t3 ← (ii / 27 ∷ u32) % 3 ∷ u32
+        let b32 packed ← (t0 ↦ b32) ∨ ((t1 ↦ b32) ⇐ 2) ∨ ((t2 ↦ b32) ⇐ 4) ∨ ((t3 ↦ b32) ⇐ 6)
+        let u32 sh ← ((s ↦ u32 ⊥ 0 ∷ u32) * (2 ∷ u32))
+        let u32 q ← ((packed ⇒ sh) ↦ u32) ∧ 3 ∷ u32
+        let f32 v ← acc_trit(0.0 ∷ f32, q, 1.0 ∷ f32)
+        out_bits[[idx, s]] ← (v ↦ b32) ↦ u32
+    }
+}
+
+@ public
+kernel probe_tq1_256x5(tensor<u32, [256, 5]> dom, mut tensor<u32, [256, 5]> out_bits) → void {
+    for from dom at [b, m] thread lane {
+        let u32 bv ← b ↦ u32 ⊥ 0 ∷ u32
+        let u32 nb ← ((bv + 173 ∷ u32) ∧ 255 ∷ u32)
+        let i32 mi ← m ↦ i32
+        # Exercise swar_step3 across all 4 packed byte lanes with distinct neighbor bytes
+        # so any lane-mask bug or carry bleed breaks the exhaustive oracle hash.
+        let b32 b_bits ← bv ↦ b32
+        let b32 n_bits ← nb ↦ b32
+        let u32 w_even ← (b_bits ∨ (n_bits ⇐ 8) ∨ (b_bits ⇐ 16) ∨ (n_bits ⇐ 24)) ↦ u32
+        let u32 w_odd ← (n_bits ∨ (b_bits ⇐ 8) ∨ (n_bits ⇐ 16) ∨ (b_bits ⇐ 24)) ↦ u32
+        let u32 q0 ← swar_extract_trit(w_even, 0, mi)
+        let u32 q1 ← swar_extract_trit(w_odd, 1, mi)
+        let u32 q2 ← swar_extract_trit(w_even, 2, mi)
+        let u32 q3 ← swar_extract_trit(w_odd, 3, mi)
+        if q0 ≡ q1 and q0 ≡ q2 and q0 ≡ q3 {
+            let f32 v ← acc_trit(0.0 ∷ f32, q0, 1.0 ∷ f32)
+            out_bits[[b, m]] ← (v ↦ b32) ↦ u32
+        }
+        else {
+            out_bits[[b, m]] ← 4294967295 ∷ u32
+        }
+    }
+}
+
+# -------------------------------------------------------------------------
+# 2. Deterministic On-Device Data Generators & GGML Block Packers
+# -------------------------------------------------------------------------
+
+@ public
+kernel synth_tq2_u32<size R, size WCols>(tensor<u32, [R, WCols]> dom, mut tensor<u32, [R, WCols]> out, i32 seed) → void {
+    for from dom at [r, c] thread lane {
+        let u32 rr ← r ↦ u32 ⊥ 0 ∷ u32
+        let u32 cc ← c ↦ u32 ⊥ 0 ∷ u32
+        let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
+        let wrapping<u32> x0 ← (rr ↦ wrapping<u32>) * 2654435761 + (cc ↦ wrapping<u32>) * 2246822519 + (s ↦ wrapping<u32>) * 668265263
+        let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+        let b32 h ← (x1 ↦ u32) ↦ b32
+        let b32 both_ones ← h ∧ (h ⇒ 1) ∧ (1431655765 ∷ b32)
+        out[[r, c]] ← (h ⊻ (both_ones ⇐ 1)) ↦ u32
+    }
+}
+
+@ public
+kernel synth_raw_u32<size R, size WCols>(tensor<u32, [R, WCols]> dom, mut tensor<u32, [R, WCols]> out, i32 seed) → void {
+    for from dom at [r, c] thread lane {
+        let u32 rr ← r ↦ u32 ⊥ 0 ∷ u32
+        let u32 cc ← c ↦ u32 ⊥ 0 ∷ u32
+        let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
+        let wrapping<u32> x0 ← (rr ↦ wrapping<u32>) * 2654435761 + (cc ↦ wrapping<u32>) * 2246822519 + (s ↦ wrapping<u32>) * 668265263
+        let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+        out[[r, c]] ← x1 ↦ u32
+    }
+}
+
+@ public
+kernel synth_f16_scales<size R, size B>(tensor<f16, [R, B]> dom, mut tensor<f16, [R, B]> out, i32 seed) → void {
+    for from dom at [r, b] thread lane {
+        let u32 rr ← r ↦ u32 ⊥ 0 ∷ u32
+        let u32 bb ← b ↦ u32 ⊥ 0 ∷ u32
+        let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
+        let wrapping<u32> x0 ← (rr ↦ wrapping<u32>) * 2246822519 + (bb ↦ wrapping<u32>) * 3266489917 + (s ↦ wrapping<u32>) * 668265263
+        let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+        let u32 v ← x1 ↦ u32
+        let u32 sgn ← (v ⇒ 15 ∷ u32) ∧ 1 ∷ u32
+        let u32 ebits ← (10 ∷ u32) + ((v ⇒ 10 ∷ u32) % 7 ∷ u32)
+        let u32 mant ← v ∧ 1023 ∷ u32
+        let u32 h_u32 ← (((sgn ↦ b32) ⇐ 15) ∨ ((ebits ↦ b32) ⇐ 10) ∨ (mant ↦ b32)) ↦ u32
+        let u16 h_u16 ← (h_u32 ↦ wrapping<u16>) ↦ u16
+        out[[r, b]] ← (h_u16 ↦ b16) ↦ f16
+    }
+}
+
+@ public
+kernel synth_f32_vec<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, i32 seed) → void {
+    for from dom at [i] thread lane {
+        let i32 ii ← i ↦ i32
+        let i32 a ← (ii * 19 + seed) % 65521
+        out[[i]] ← (((a ↦ f32) + (0.5 ∷ f32)) * (0.7123 ∷ f32)).sin() * (0.25 ∷ f32)
+    }
+}
+
+@ public
+kernel pack_tq2_bytes<size R, size B, size WCols>(
+    tensor<u32, [R, WCols]> qs_u32,
+    tensor<f16, [R, B]> scales,
+    mut tensor<u8, [R, B, 66]> raw
+) unsafe → void {
+    for from raw at [r, b, off] thread lane {
+        let i32 oi ← off ↦ i32
+        if oi ≺ 64 {
+            let i32 wi ← (b ↦ i32) * 16 + oi / 4
+            let u32 sh ← ((oi % 4) * 8) ↦ u32 ⊥ 0 ∷ u32
+            let b32 word ← qs_u32[[r, wi]] ↦ b32
+            raw[[r, b, off]] ← (((word ⇒ sh) ↦ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+        elif oi ≡ 64 {
+            let u32 d_bits ← ((scales[[r, b]] ↦ b16) ↦ u16) ↦ u32
+            raw[[r, b, off]] ← (d_bits ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+        else {
+            let u32 d_bits ← ((scales[[r, b]] ↦ b16) ↦ u16) ↦ u32
+            raw[[r, b, off]] ← ((d_bits ⇒ 8 ∷ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+    }
+}
+
+@ public
+kernel pack_tq1_bytes<size R, size B, size WCols>(
+    tensor<u32, [R, WCols]> payload_u32,
+    tensor<f16, [R, B]> scales,
+    mut tensor<u8, [R, B, 54]> raw
+) unsafe → void {
+    for from raw at [r, b, off] thread lane {
+        let i32 oi ← off ↦ i32
+        if oi ≺ 52 {
+            let i32 wi ← (b ↦ i32) * 13 + oi / 4
+            let u32 sh ← ((oi % 4) * 8) ↦ u32 ⊥ 0 ∷ u32
+            let b32 word ← payload_u32[[r, wi]] ↦ b32
+            raw[[r, b, off]] ← (((word ⇒ sh) ↦ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+        elif oi ≡ 52 {
+            let u32 d_bits ← ((scales[[r, b]] ↦ b16) ↦ u16) ↦ u32
+            raw[[r, b, off]] ← (d_bits ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+        else {
+            let u32 d_bits ← ((scales[[r, b]] ↦ b16) ↦ u16) ↦ u32
+            raw[[r, b, off]] ← ((d_bits ⇒ 8 ∷ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
+        }
+    }
+}
+
+# -------------------------------------------------------------------------
+# 3. 256x256 Block Dequantization Verification Kernels (u32 & GGML struct)
+# -------------------------------------------------------------------------
+
+@ public
+kernel dequant_tq2_256_u32_bits(tensor<u32, [256, 16]> qs_u32, tensor<f16, [256, 1]> scales, mut tensor<u32, [256, 256]> out_bits) → void {
+    for from out_bits at [r, k] thread lane {
+        let i32 ki ← k ↦ i32
+        let i32 qs_idx ← (ki / 128) * 32 + (ki % 32)
+        let i32 wi ← qs_idx / 4
+        let u32 sh ← (((qs_idx % 4) * 8) + (((ki / 32) % 4) * 2)) ↦ u32 ⊥ 0 ∷ u32
+        let b32 word ← qs_u32[[r, wi]] ↦ b32
+        let i32 q ← (((word ⇒ sh) ↦ u32) ∧ 3 ∷ u32) ↦ wrapping<i32>
+        let f32 val ← ((q - 1) ↦ f32) * (scales[[r, 0]] ↦ f32)
+        out_bits[[r, k]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+@ public
+kernel dequant_tq2_256_blk_bits(tensor<TQ2_0, [256, 1]> blocks, mut tensor<u32, [256, 256]> out_bits) → void {
+    for from out_bits at [r, k] thread lane {
+        let TQ2_0 blk ← blocks[[r, 0]]
+        let i32 ki ← k ↦ i32
+        let i32 qs_idx ← (ki / 128) * 32 + (ki % 32)
+        let u32 sh ← (((ki / 32) % 4) * 2) ↦ wrapping<u32>
+        let i32 q ← ((((blk.qs[qs_idx] ↦ u32) ↦ b32) ⇒ sh) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+        let f32 val ← ((q - 1) ↦ f32) * (blk.d ↦ f32)
+        out_bits[[r, k]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+@ public
+kernel dequant_tq1_256_u32_bits(tensor<u32, [256, 13]> payload_u32, tensor<f16, [256, 1]> scales, mut tensor<u32, [256, 256]> out_bits) → void {
+    for from out_bits at [r, k] thread lane {
+        let i32 ki ← k ↦ i32
+        mut i32 byte_idx ← 0
+        mut i32 trit_m ← 0
+        if ki ≺ 160 {
+            byte_idx ← ki % 32
+            trit_m ← ki / 32
+        }
+        elif ki ≺ 240 {
+            byte_idx ← 32 + (ki % 16)
+            trit_m ← (ki - 160) / 16
+        }
+        else {
+            byte_idx ← 48 + (ki % 4)
+            trit_m ← (ki - 240) / 4
+        }
+        let i32 wi ← byte_idx / 4
+        let u32 word ← payload_u32[[r, wi]]
+        let u32 xi ← swar_extract_trit(word, byte_idx % 4, trit_m)
+        let i32 xi_i ← xi ↦ wrapping<i32>
+        let f32 val ← ((xi_i - 1) ↦ f32) * (scales[[r, 0]] ↦ f32)
+        out_bits[[r, k]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+@ public
+kernel dequant_tq1_256_blk_bits(tensor<TQ1_0, [256, 1]> blocks, mut tensor<u32, [256, 256]> out_bits) → void {
+    for from out_bits at [r, k] thread lane {
+        let TQ1_0 blk ← blocks[[r, 0]]
+        mut u32 byte_val ← 0 ∷ u32
+        mut u32 p ← 1 ∷ u32
+        if k ≺ 160 {
+            byte_val ← blk.qs[k % 32] ↦ u32
+            p ← POW3[(k / 32) % 5]
+        }
+        elif k ≺ 240 {
+            byte_val ← blk.qs[32 + k % 16] ↦ u32
+            p ← POW3[(k / 16) % 5]
+        }
+        else {
+            byte_val ← blk.qh[k % 4] ↦ u32
+            p ← POW3[(k / 4) % 4]
+        }
+        let wrapping<u32> prod_w ← (byte_val ↦ wrapping<u32>) * (p ↦ wrapping<u32>)
+        let u32 q_u8 ← (prod_w ↦ u32) ∧ 255 ∷ u32
+        let i32 xi ← ((((q_u8 * (3 ∷ u32)) ↦ b32) ⇒ (8 ∷ u32)) ↦ u32) ↦ wrapping<i32>
+        let f32 val ← ((xi - 1) ↦ f32) * (blk.d ↦ f32)
+        out_bits[[r, k]] ← (val ↦ b32) ↦ u32
+    }
+}
+
+# -------------------------------------------------------------------------
+# 4. Timed 4096x4096 Ternary Linear Forms (0, 1, 2, 3)
+# -------------------------------------------------------------------------
+
+# Form 0: Specialized TQ2_0 u32-packed Split-K (unsafe, KParts=16, 1 block/lane, zero-multiply add/sub).
+@ public
+kernel tq2_u32_fast_part(
+    tensor<u32, [4096, 256]> qs_u32,
+    tensor<f16, [4096, 16]> scales,
+    tensor<f32, [4096]> x,
+    mut tensor<f32, [4096, 16]> partials
+) unsafe → void {
+    for from partials at [row, blk] thread lane {
+        let i32 bi ← blk ↦ i32
+        let f32 d ← scales[[row, blk]] ↦ f32
+        mut f32 acc0 ← 0.0 ∷ f32
+        mut f32 acc1 ← 0.0 ∷ f32
+        if bi ∈ 0 … 15 {
+            let i32 w_blk ← bi * 16
+            let i32 x_blk ← bi * 256
+
+            for exclusive 2 let half ↦ i32 {
+                if half ∈ 0 … 1 {
+                    let i32 w_half ← w_blk + half * 8
+                    let i32 x_half ← x_blk + half * 128
+
+                    for exclusive 8 let wi ↦ i32 {
+                        if wi ∈ 0 … 7 {
+                            let u32 w ← qs_u32[[row, w_half + wi]]
+                            let i32 xb0 ← x_half + wi * 4
+                            let i32 xb1 ← xb0 + 32
+                            let i32 xb2 ← xb0 + 64
+                            let i32 xb3 ← xb0 + 96
+
+                            # Slice 0 (bits 0..1, 8..9, 16..17, 24..25) — contiguous x[xb0 + 0..3]
+                            acc0 ← acc_trit(acc0, w ∧ 3 ∷ u32, x[[xb0]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 1]])
+                            acc0 ← acc_trit(acc0, (w ⇒ 16 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 2]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 24 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 3]])
+
+                            # Slice 1 (bits 2..3, 10..11, 18..19, 26..27) — contiguous x[xb1 + 0..3]
+                            acc0 ← acc_trit(acc0, (w ⇒ 2 ∷ u32) ∧ 3 ∷ u32, x[[xb1]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 10 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 1]])
+                            acc0 ← acc_trit(acc0, (w ⇒ 18 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 2]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 26 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 3]])
+
+                            # Slice 2 (bits 4..5, 12..13, 20..21, 28..29) — contiguous x[xb2 + 0..3]
+                            acc0 ← acc_trit(acc0, (w ⇒ 4 ∷ u32) ∧ 3 ∷ u32, x[[xb2]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 12 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 1]])
+                            acc0 ← acc_trit(acc0, (w ⇒ 20 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 2]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 28 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 3]])
+
+                            # Slice 3 (bits 6..7, 14..15, 22..23, 30..31) — contiguous x[xb3 + 0..3]
+                            acc0 ← acc_trit(acc0, (w ⇒ 6 ∷ u32) ∧ 3 ∷ u32, x[[xb3]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 14 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 1]])
+                            acc0 ← acc_trit(acc0, (w ⇒ 22 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 2]])
+                            acc1 ← acc_trit(acc1, (w ⇒ 30 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 3]])
+                        }
+                    }
+                }
+            }
+        }
+
+        partials[[row, blk]] ← (acc0 + acc1) * d
+    }
+}
+
+# Form 1: Specialized TQ1_0 base-3 SWAR u32 Split-K (unsafe, KParts=16, 1 block/lane, unrolled base-3 *3).
+@ public
+kernel tq1_u32_fast_part(
+    tensor<u32, [4096, 208]> payload_u32,
+    tensor<f16, [4096, 16]> scales,
+    tensor<f32, [4096]> x,
+    mut tensor<f32, [4096, 16]> partials
+) unsafe → void {
+    for from partials at [row, blk] thread lane {
+        let i32 bi ← blk ↦ i32
+        let f32 d ← scales[[row, blk]] ↦ f32
+        mut f32 acc0 ← 0.0 ∷ f32
+        mut f32 acc1 ← 0.0 ∷ f32
+
+        if bi ∈ 0 … 15 {
+            let i32 w_blk ← bi * 13
+            let i32 x_blk ← bi * 256
+
+            # Segment 0: qs[0..32] -> 8 u32 words x 5 unrolled trits/byte = 160 weights (stride 32)
+            for exclusive 8 let wi ↦ i32 {
+                if wi ∈ 0 … 7 {
+                    let u32 w ← payload_u32[[row, w_blk + wi]]
+                    let i32 x0 ← x_blk + wi * 4
+
+                    let u32 lp0 ← swar_step3(w)
+                    let u32 hp0 ← swar_step3(w ⇒ 8 ∷ u32)
+                    acc0 ← acc_trit(acc0, (lp0 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0]])
+                    acc1 ← acc_trit(acc1, (hp0 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 1]])
+                    acc0 ← acc_trit(acc0, lp0 ⇒ 24 ∷ u32, x[[x0 + 2]])
+                    acc1 ← acc_trit(acc1, hp0 ⇒ 24 ∷ u32, x[[x0 + 3]])
+
+                    let u32 lp1 ← swar_step3(lp0)
+                    let u32 hp1 ← swar_step3(hp0)
+                    acc0 ← acc_trit(acc0, (lp1 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 32]])
+                    acc1 ← acc_trit(acc1, (hp1 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 33]])
+                    acc0 ← acc_trit(acc0, lp1 ⇒ 24 ∷ u32, x[[x0 + 34]])
+                    acc1 ← acc_trit(acc1, hp1 ⇒ 24 ∷ u32, x[[x0 + 35]])
+
+                    let u32 lp2 ← swar_step3(lp1)
+                    let u32 hp2 ← swar_step3(hp1)
+                    acc0 ← acc_trit(acc0, (lp2 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 64]])
+                    acc1 ← acc_trit(acc1, (hp2 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 65]])
+                    acc0 ← acc_trit(acc0, lp2 ⇒ 24 ∷ u32, x[[x0 + 66]])
+                    acc1 ← acc_trit(acc1, hp2 ⇒ 24 ∷ u32, x[[x0 + 67]])
+
+                    let u32 lp3 ← swar_step3(lp2)
+                    let u32 hp3 ← swar_step3(hp2)
+                    acc0 ← acc_trit(acc0, (lp3 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 96]])
+                    acc1 ← acc_trit(acc1, (hp3 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 97]])
+                    acc0 ← acc_trit(acc0, lp3 ⇒ 24 ∷ u32, x[[x0 + 98]])
+                    acc1 ← acc_trit(acc1, hp3 ⇒ 24 ∷ u32, x[[x0 + 99]])
+
+                    let u32 lp4 ← swar_step3(lp3)
+                    let u32 hp4 ← swar_step3(hp3)
+                    acc0 ← acc_trit(acc0, (lp4 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 128]])
+                    acc1 ← acc_trit(acc1, (hp4 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 129]])
+                    acc0 ← acc_trit(acc0, lp4 ⇒ 24 ∷ u32, x[[x0 + 130]])
+                    acc1 ← acc_trit(acc1, hp4 ⇒ 24 ∷ u32, x[[x0 + 131]])
+                }
+            }
+
+            # Segment 1: qs[32..48] -> 4 u32 words x 5 unrolled trits/byte = 80 weights (stride 16)
+            for exclusive 4 let wi ↦ i32 {
+                if wi ∈ 0 … 3 {
+                    let u32 w ← payload_u32[[row, w_blk + 8 + wi]]
+                    let i32 x0 ← x_blk + 160 + wi * 4
+
+                    let u32 lp0 ← swar_step3(w)
+                    let u32 hp0 ← swar_step3(w ⇒ 8 ∷ u32)
+                    acc0 ← acc_trit(acc0, (lp0 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0]])
+                    acc1 ← acc_trit(acc1, (hp0 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 1]])
+                    acc0 ← acc_trit(acc0, lp0 ⇒ 24 ∷ u32, x[[x0 + 2]])
+                    acc1 ← acc_trit(acc1, hp0 ⇒ 24 ∷ u32, x[[x0 + 3]])
+
+                    let u32 lp1 ← swar_step3(lp0)
+                    let u32 hp1 ← swar_step3(hp0)
+                    acc0 ← acc_trit(acc0, (lp1 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 16]])
+                    acc1 ← acc_trit(acc1, (hp1 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 17]])
+                    acc0 ← acc_trit(acc0, lp1 ⇒ 24 ∷ u32, x[[x0 + 18]])
+                    acc1 ← acc_trit(acc1, hp1 ⇒ 24 ∷ u32, x[[x0 + 19]])
+
+                    let u32 lp2 ← swar_step3(lp1)
+                    let u32 hp2 ← swar_step3(hp1)
+                    acc0 ← acc_trit(acc0, (lp2 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 32]])
+                    acc1 ← acc_trit(acc1, (hp2 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 33]])
+                    acc0 ← acc_trit(acc0, lp2 ⇒ 24 ∷ u32, x[[x0 + 34]])
+                    acc1 ← acc_trit(acc1, hp2 ⇒ 24 ∷ u32, x[[x0 + 35]])
+
+                    let u32 lp3 ← swar_step3(lp2)
+                    let u32 hp3 ← swar_step3(hp2)
+                    acc0 ← acc_trit(acc0, (lp3 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 48]])
+                    acc1 ← acc_trit(acc1, (hp3 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 49]])
+                    acc0 ← acc_trit(acc0, lp3 ⇒ 24 ∷ u32, x[[x0 + 50]])
+                    acc1 ← acc_trit(acc1, hp3 ⇒ 24 ∷ u32, x[[x0 + 51]])
+
+                    let u32 lp4 ← swar_step3(lp3)
+                    let u32 hp4 ← swar_step3(hp3)
+                    acc0 ← acc_trit(acc0, (lp4 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 64]])
+                    acc1 ← acc_trit(acc1, (hp4 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[x0 + 65]])
+                    acc0 ← acc_trit(acc0, lp4 ⇒ 24 ∷ u32, x[[x0 + 66]])
+                    acc1 ← acc_trit(acc1, hp4 ⇒ 24 ∷ u32, x[[x0 + 67]])
+                }
+            }
+
+            # Segment 2: qh[0..4] -> 1 u32 word x 4 unrolled trits/byte = 16 weights (stride 4)
+            let u32 wh ← payload_u32[[row, w_blk + 12]]
+            let i32 xh0 ← x_blk + 240
+
+            let u32 lh0 ← swar_step3(wh)
+            let u32 hh0 ← swar_step3(wh ⇒ 8 ∷ u32)
+            acc0 ← acc_trit(acc0, (lh0 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0]])
+            acc1 ← acc_trit(acc1, (hh0 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0 + 1]])
+            acc0 ← acc_trit(acc0, lh0 ⇒ 24 ∷ u32, x[[xh0 + 2]])
+            acc1 ← acc_trit(acc1, hh0 ⇒ 24 ∷ u32, x[[xh0 + 3]])
+
+            let u32 lh1 ← swar_step3(lh0)
+            let u32 hh1 ← swar_step3(hh0)
+            acc0 ← acc_trit(acc0, (lh1 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0 + 4]])
+            acc1 ← acc_trit(acc1, (hh1 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0 + 5]])
+            acc0 ← acc_trit(acc0, lh1 ⇒ 24 ∷ u32, x[[xh0 + 6]])
+            acc1 ← acc_trit(acc1, hh1 ⇒ 24 ∷ u32, x[[xh0 + 7]])
+
+            let u32 lh2 ← swar_step3(lh1)
+            let u32 hh2 ← swar_step3(hh1)
+            acc0 ← acc_trit(acc0, (lh2 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0 + 8]])
+            acc1 ← acc_trit(acc1, (hh2 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0 + 9]])
+            acc0 ← acc_trit(acc0, lh2 ⇒ 24 ∷ u32, x[[xh0 + 10]])
+            acc1 ← acc_trit(acc1, hh2 ⇒ 24 ∷ u32, x[[xh0 + 11]])
+
+            let u32 lh3 ← swar_step3(lh2)
+            let u32 hh3 ← swar_step3(hh2)
+            acc0 ← acc_trit(acc0, (lh3 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0 + 12]])
+            acc1 ← acc_trit(acc1, (hh3 ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xh0 + 13]])
+            acc0 ← acc_trit(acc0, lh3 ⇒ 24 ∷ u32, x[[xh0 + 14]])
+            acc1 ← acc_trit(acc1, hh3 ⇒ 24 ∷ u32, x[[xh0 + 15]])
+        }
+
+        partials[[row, blk]] ← (acc0 + acc1) * d
+    }
+}
+
+# Form 2: Output-sharded 1D-lane TQ2_0 u32 slab GEMV (unsafe, 1 launch, multi-GPU --partitions N ready).
+@ public
+kernel tq2_u32_slab(
+    tensor<u32, [4096, 256]> qs_u32,
+    tensor<f16, [4096, 16]> scales,
+    tensor<f32, [4096]> x,
+    mut tensor<f32, [4096]> y
+) unsafe → void {
+    for from y at [row] thread lane {
+        mut f32 y_acc ← 0.0 ∷ f32
+
+        for exclusive 16 let bi ↦ i32 {
+            if bi ∈ 0 … 15 {
+                let f32 d ← scales[[row, bi]] ↦ f32
+                let i32 w_blk ← bi * 16
+                let i32 x_blk ← bi * 256
+                mut f32 acc0 ← 0.0 ∷ f32
+                mut f32 acc1 ← 0.0 ∷ f32
+
+                for exclusive 2 let half ↦ i32 {
+                    if half ∈ 0 … 1 {
+                        let i32 w_half ← w_blk + half * 8
+                        let i32 x_half ← x_blk + half * 128
+
+                        for exclusive 8 let wi ↦ i32 {
+                            if wi ∈ 0 … 7 {
+                                let u32 w ← qs_u32[[row, w_half + wi]]
+                                let i32 xb0 ← x_half + wi * 4
+                                let i32 xb1 ← xb0 + 32
+                                let i32 xb2 ← xb0 + 64
+                                let i32 xb3 ← xb0 + 96
+
+                                acc0 ← acc_trit(acc0, w ∧ 3 ∷ u32, x[[xb0]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 8 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 1]])
+                                acc0 ← acc_trit(acc0, (w ⇒ 16 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 2]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 24 ∷ u32) ∧ 3 ∷ u32, x[[xb0 + 3]])
+
+                                acc0 ← acc_trit(acc0, (w ⇒ 2 ∷ u32) ∧ 3 ∷ u32, x[[xb1]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 10 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 1]])
+                                acc0 ← acc_trit(acc0, (w ⇒ 18 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 2]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 26 ∷ u32) ∧ 3 ∷ u32, x[[xb1 + 3]])
+
+                                acc0 ← acc_trit(acc0, (w ⇒ 4 ∷ u32) ∧ 3 ∷ u32, x[[xb2]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 12 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 1]])
+                                acc0 ← acc_trit(acc0, (w ⇒ 20 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 2]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 28 ∷ u32) ∧ 3 ∷ u32, x[[xb2 + 3]])
+
+                                acc0 ← acc_trit(acc0, (w ⇒ 6 ∷ u32) ∧ 3 ∷ u32, x[[xb3]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 14 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 1]])
+                                acc0 ← acc_trit(acc0, (w ⇒ 22 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 2]])
+                                acc1 ← acc_trit(acc1, (w ⇒ 30 ∷ u32) ∧ 3 ∷ u32, x[[xb3 + 3]])
+                            }
+                        }
+                    }
+                }
+
+                y_acc ← d.fma(acc0 + acc1, y_acc)
+            }
+        }
+
+        y[[row]] ← y_acc
+    }
+}
+
+# Form 3: Gradus-verbatim tq2_0.fab linear_matvec 1-lane-per-row checked baseline.
+@ public
+kernel tq2_gradus_linear_matvec(tensor<TQ2_0, [4096, 16]> blocks, tensor<f32, [4096]> x, mut tensor<f32, [4096]> y) → void {
+    for from y at [row] thread lane {
+        y[[row]] ← reduce via sum exclusive 4096 let j {
+            let i32 b ← j / 256
+            let i32 k ← j % 256
+            let TQ2_0 blk ← blocks[[row, b]]
+            let i32 qs_idx ← (k / 128) * 32 + (k % 32)
+            let u32 sh ← (((k / 32) % 4) * 2) ↦ wrapping<u32>
+            let i32 q ← ((((blk.qs[qs_idx] ↦ u32) ↦ b32) ⇒ sh) ∧ (3 ∷ b32)) ↦ u32 ↦ wrapping<i32>
+            let f32 w ← ((q - (1 ∷ i32)) ↦ f32) * (blk.d ↦ f32)
+            return w * x[[j]]
+        }
+    }
+}
+
+@ public
+kernel splitk_combine(tensor<f32, [4096, 16]> partials, mut tensor<f32, [4096]> y) unsafe → void {
+    for from y at [row] thread lane {
+        mut f32 s ← 0.0 ∷ f32
+
+        for exclusive 16 let kp ↦ i32 {
+            s ← s + partials[[row, kp]]
+        }
+
+        y[[row]] ← s
+    }
+}
+
+# -------------------------------------------------------------------------
+# 5. Host Verification Helpers (FNV-1a & f64 Reference Dot)
+# -------------------------------------------------------------------------
+
+fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
+    mut wrapping<u64> h ← 14695981039346656037
+
+    for exclusive R let r {
+        for exclusive C let c {
+            let wrapping<u64> v ← (t[[r, c]] ↦ u64) ↦ wrapping<u64>
+            h ← (h ⊻ v) * 1099511628211
+        }
+    }
+
+    return h ↦ u64
+}
+
+fn verify_tq2_output(
+    tensor<u32, [4096, 256]> qs_u32,
+    tensor<f16, [4096, 16]> scales,
+    tensor<f32, [4096]> x,
+    tensor<f32, [4096]> y
+) → int {
+    mut int mismatches ← 0
+
+    for exclusive 32 let ri {
+        let int row ← ri * 127
+        mut f64 acc ← 0.0
+
+        for exclusive 16 let b {
+            let f64 d ← (scales[[row, b]] ↦ f32) ↦ f64
+            mut f64 b_acc ← 0.0
+            let int w_blk ← b * 16
+            let int x_blk ← b * 256
+
+            for exclusive 2 let half {
+                let int w_half ← w_blk + half * 8
+                let int x_half ← x_blk + half * 128
+
+                for exclusive 8 let wi {
+                    let int word ← qs_u32[[row, w_half + wi]] ↦ int
+                    let int x_base ← x_half + wi * 4
+
+                    for exclusive 4 let bo {
+                        let int byte_v ← (word ⇒ (bo * 8)) ∧ 255
+                        for exclusive 4 let sl {
+                            let int q ← (byte_v ⇒ (sl * 2)) ∧ 3
+                            let f64 t ← (q - 1) ↦ f64
+                            b_acc ← b_acc + t * (x[[x_base + bo + sl * 32]] ↦ f64)
+                        }
+                    }
+                }
+            }
+
+            acc ← acc + d * b_acc
+        }
+
+        let f64 got ← y[[row]] ↦ f64
+        let f64 tol ← 0.0005 + 0.0005 * acc.abs()
+
+        if not (got.finite() and acc.finite() and (got - acc).abs() ≼ tol) {
+            mismatches ↑
+        }
+    }
+
+    return mismatches
+}
+
+fn verify_tq1_output(
+    tensor<u32, [4096, 208]> payload_u32,
+    tensor<f16, [4096, 16]> scales,
+    tensor<f32, [4096]> x,
+    tensor<f32, [4096]> y
+) → int {
+    mut int mismatches ← 0
+
+    for exclusive 32 let ri {
+        let int row ← ri * 127
+        mut f64 acc ← 0.0
+
+        for exclusive 16 let b {
+            let f64 d ← (scales[[row, b]] ↦ f32) ↦ f64
+            mut f64 b_acc ← 0.0
+            let int w_blk ← b * 13
+            let int x_blk ← b * 256
+
+            # Segment 0: 8 u32 words -> 32 bytes x 5 trits (stride 32)
+            for exclusive 8 let wi {
+                let int word ← payload_u32[[row, w_blk + wi]] ↦ int
+                for exclusive 4 let bo {
+                    let int byte_v ← (word ⇒ (bo * 8)) ∧ 255
+                    let int i0 ← wi * 4 + bo
+                    for exclusive 5 let m {
+                        let int q_u8 ← (byte_v * (POW3[m] ↦ int)) ∧ 255
+                        let int xi ← (q_u8 * 3) ⇒ 8
+                        let f64 t ← (xi - 1) ↦ f64
+                        b_acc ← b_acc + t * (x[[x_blk + m * 32 + i0]] ↦ f64)
+                    }
+                }
+            }
+
+            # Segment 1: 4 u32 words -> 16 bytes x 5 trits (stride 16)
+            for exclusive 4 let wi {
+                let int word ← payload_u32[[row, w_blk + 8 + wi]] ↦ int
+                for exclusive 4 let bo {
+                    let int byte_v ← (word ⇒ (bo * 8)) ∧ 255
+                    let int i0 ← wi * 4 + bo
+                    for exclusive 5 let m {
+                        let int q_u8 ← (byte_v * (POW3[m] ↦ int)) ∧ 255
+                        let int xi ← (q_u8 * 3) ⇒ 8
+                        let f64 t ← (xi - 1) ↦ f64
+                        b_acc ← b_acc + t * (x[[x_blk + 160 + m * 16 + i0]] ↦ f64)
+                    }
+                }
+            }
+
+            # Segment 2: 1 u32 word -> 4 bytes x 4 trits (stride 4)
+            let int wh ← payload_u32[[row, w_blk + 12]] ↦ int
+            for exclusive 4 let bo {
+                let int byte_v ← (wh ⇒ (bo * 8)) ∧ 255
+                for exclusive 4 let m {
+                    let int q_u8 ← (byte_v * (POW3[m] ↦ int)) ∧ 255
+                    let int xi ← (q_u8 * 3) ⇒ 8
+                    let f64 t ← (xi - 1) ↦ f64
+                    b_acc ← b_acc + t * (x[[x_blk + 240 + m * 4 + bo]] ↦ f64)
+                }
+            }
+
+            acc ← acc + d * b_acc
+        }
+
+        let f64 got ← y[[row]] ↦ f64
+        let f64 tol ← 0.0005 + 0.0005 * acc.abs()
+
+        if not (got.finite() and acc.finite() and (got - acc).abs() ≼ tol) {
+            mismatches ↑
+        }
+    }
+
+    return mismatches
+}
+
+# -------------------------------------------------------------------------
+# 6. Entry Point (corpus-ramp contract)
+# -------------------------------------------------------------------------
+
+@ cli { name = "ternary-tq-linear" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = form }
+main args args {
+    let int n ← args.n
+    let int form ← args.form
+
+    # Setup 1: Exhaustive 81x4 TQ2_0 and 256x5 TQ1_0 codec probes
+    let tensor<u32, [81, 4]> dom_tq2_81 ← tu32[81, 4] {}
+    mut tensor<u32, [81, 4]> out_tq2_81 ← tu32[81, 4] {}
+    probe_tq2_81x4(dom_tq2_81, mut out_tq2_81)
+    let u64 h_tq2_81 ← fnv1a_u32_2d(out_tq2_81)
+
+    let tensor<u32, [256, 5]> dom_tq1_256 ← tu32[256, 5] {}
+    mut tensor<u32, [256, 5]> out_tq1_256 ← tu32[256, 5] {}
+    probe_tq1_256x5(dom_tq1_256, mut out_tq1_256)
+    let u64 h_tq1_256 ← fnv1a_u32_2d(out_tq1_256)
+
+    # Setup 2: 256x256 TQ2_0 and TQ1_0 block decode parity (u32-packed vs GGML struct)
+    let tensor<u32, [256, 16]> dom_tq2_w256 ← tu32[256, 16] {}
+    mut tensor<u32, [256, 16]> w256_tq2_u32 ← tu32[256, 16] {}
+    synth_tq2_u32(dom_tq2_w256, mut w256_tq2_u32, 17 ∷ i32)
+
+    let tensor<f16, [256, 1]> dom_tq2_s256 ← tf16[256, 1] {}
+    mut tensor<f16, [256, 1]> s256_tq2 ← tf16[256, 1] {}
+    synth_f16_scales(dom_tq2_s256, mut s256_tq2, 29 ∷ i32)
+
+    mut tensor<u8, [256, 1, 66]> raw_tq2_256 ← tu8[256, 1, 66] {}
+    let tensor<u32, [256, 13]> dom_tq1_w256 ← tu32[256, 13] {}
+    mut tensor<u32, [256, 13]> w256_tq1_u32 ← tu32[256, 13] {}
+    synth_raw_u32(dom_tq1_w256, mut w256_tq1_u32, 41 ∷ i32)
+
+    let tensor<f16, [256, 1]> dom_tq1_s256 ← tf16[256, 1] {}
+    mut tensor<f16, [256, 1]> s256_tq1 ← tf16[256, 1] {}
+    synth_f16_scales(dom_tq1_s256, mut s256_tq1, 53 ∷ i32)
+
+    mut tensor<u8, [256, 1, 54]> raw_tq1_256 ← tu8[256, 1, 54] {}
+
+    do device {
+        pack_tq2_bytes(w256_tq2_u32, s256_tq2, mut raw_tq2_256)
+        pack_tq1_bytes(w256_tq1_u32, s256_tq1, mut raw_tq1_256)
+    }
+    catch err {
+        panic err
+    }
+
+    let list<b8> bytes_tq2_256 ↤ raw_tq2_256 via le
+    let list<b8> bytes_tq1_256 ↤ raw_tq1_256 via le
+
+    mut tensor<u32, [256, 256]> rec_tq2_u32 ← tu32[256, 256] {}
+    mut tensor<u32, [256, 256]> rec_tq2_blk ← tu32[256, 256] {}
+    mut tensor<u32, [256, 256]> rec_tq1_u32 ← tu32[256, 256] {}
+    mut tensor<u32, [256, 256]> rec_tq1_blk ← tu32[256, 256] {}
+
+    dequant_tq2_256_u32_bits(w256_tq2_u32, s256_tq2, mut rec_tq2_u32)
+    dequant_tq1_256_u32_bits(w256_tq1_u32, s256_tq1, mut rec_tq1_u32)
+
+    do {
+        let tensor<TQ2_0, [256, 1]> blk_tq2_256 ↤ bytes_tq2_256 via le
+        dequant_tq2_256_blk_bits(blk_tq2_256, mut rec_tq2_blk)
+        let tensor<TQ1_0, [256, 1]> blk_tq1_256 ↤ bytes_tq1_256 via le
+        dequant_tq1_256_blk_bits(blk_tq1_256, mut rec_tq1_blk)
+    }
+    catch err {
+        panic err
+    }
+
+    let u64 h_tq2_rec_u32 ← fnv1a_u32_2d(rec_tq2_u32)
+    let u64 h_tq2_rec_blk ← fnv1a_u32_2d(rec_tq2_blk)
+    let u64 h_tq1_rec_u32 ← fnv1a_u32_2d(rec_tq1_u32)
+    let u64 h_tq1_rec_blk ← fnv1a_u32_2d(rec_tq1_blk)
+
+    # Setup 3: 4096x4096 weights, f16 scales, and activations
+    let tensor<f32, [4096]> dom_x4k ← tf32[4096] {}
+    mut tensor<f32, [4096]> x4k ← tf32[4096] {}
+    synth_f32_vec(dom_x4k, mut x4k, 31 ∷ i32)
+
+    let tensor<f16, [4096, 16]> dom_s4k ← tf16[4096, 16] {}
+    mut tensor<f16, [4096, 16]> s4k ← tf16[4096, 16] {}
+    synth_f16_scales(dom_s4k, mut s4k, 131 ∷ i32)
+
+    mut tensor<f32, [4096, 16]> part4k ← tf32[4096, 16] {}
+    mut tensor<f32, [4096]> y4k ← tf32[4096] {}
+    mut int mismatches ← 0
+
+    if form ≡ 1 {
+        let tensor<u32, [4096, 208]> dom_w1 ← tu32[4096, 208] {}
+        mut tensor<u32, [4096, 208]> w4k_tq1 ← tu32[4096, 208] {}
+        synth_raw_u32(dom_w1, mut w4k_tq1, 109 ∷ i32)
+
+        do device {
+            for exclusive n {
+                tq1_u32_fast_part(w4k_tq1, s4k, x4k, mut part4k)
+                splitk_combine(part4k, mut y4k)
+            }
+        }
+        catch err {
+            panic err
+        }
+
+        mismatches ← verify_tq1_output(w4k_tq1, s4k, x4k, y4k)
+    }
+    else {
+        let tensor<u32, [4096, 256]> dom_w2 ← tu32[4096, 256] {}
+        mut tensor<u32, [4096, 256]> w4k_tq2 ← tu32[4096, 256] {}
+        synth_tq2_u32(dom_w2, mut w4k_tq2, 107 ∷ i32)
+
+        if form ≡ 0 {
+            do device {
+                for exclusive n {
+                    tq2_u32_fast_part(w4k_tq2, s4k, x4k, mut part4k)
+                    splitk_combine(part4k, mut y4k)
+                }
+            }
+            catch err {
+                panic err
+            }
+        }
+        elif form ≡ 2 {
+            do device {
+                for exclusive n {
+                    tq2_u32_slab(w4k_tq2, s4k, x4k, mut y4k)
+                }
+            }
+            catch err {
+                panic err
+            }
+        }
+        else {
+            mut tensor<u8, [4096, 16, 66]> raw_tq2_4k ← tu8[4096, 16, 66] {}
+            do device {
+                pack_tq2_bytes(w4k_tq2, s4k, mut raw_tq2_4k)
+            }
+            catch err {
+                panic err
+            }
+            let list<b8> bytes_tq2_4k ↤ raw_tq2_4k via le
+            do {
+                let tensor<TQ2_0, [4096, 16]> blk_tq2_4k ↤ bytes_tq2_4k via le
+                for exclusive n {
+                    tq2_gradus_linear_matvec(blk_tq2_4k, x4k, mut y4k)
+                }
+            }
+            catch err {
+                panic err
+            }
+        }
+
+        mismatches ← verify_tq2_output(w4k_tq2, s4k, x4k, y4k)
+    }
+
+    let int unit_bytes ← (form ≡ 1) ✓ 3571712 ✗ 4358144
+
+    console.print("unit ternary_tq_linear")
+    console.print("bytes_per_unit §"(unit_bytes))
+    console.print("flops_per_unit 33554432")
+    console.print("tq2_81x4 §"(h_tq2_81))
+    console.print("tq1_256x5 §"(h_tq1_256))
+    console.print("tq2_rec_256x256_u32 §"(h_tq2_rec_u32))
+    console.print("tq2_rec_256x256_blk §"(h_tq2_rec_blk))
+    console.print("tq1_rec_256x256_u32 §"(h_tq1_rec_u32))
+    console.print("tq1_rec_256x256_blk §"(h_tq1_rec_blk))
+    console.print("mismatches §"(mismatches))
+}
+
++++ text stdout
+unit ternary_tq_linear
+bytes_per_unit 4358144
+flops_per_unit 33554432
+tq2_81x4 5555962742267354357
+tq1_256x5 8976098268185495333
+tq2_rec_256x256_u32 15100379452117353253
+tq2_rec_256x256_blk 15100379452117353253
+tq1_rec_256x256_u32 5033308980979319589
+tq1_rec_256x256_blk 5033308980979319589
+mismatches 0
