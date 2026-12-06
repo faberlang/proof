@@ -1,0 +1,413 @@
++++ toml
+locale = "en"
+
++++ faber
+import from "norma:console"
+
+import from "norma:fs"
+
+import from "norma:time"
+
+const f32 LORA_SCALE = 0.25
+
+const f32 LR = 0.002
+
+const f32 DECAY = 0.01
+
+const f32 B1 = 0.9
+
+const f32 OMB1 = 0.1
+
+const f32 B2 = 0.999
+
+const f32 OMB2 = 0.001
+
+const f32 ADAM_EPS = 0.0001
+
+@ public
+kernel fill_x<size T, size D>(mut tensor<f32, [T, D]> x) → void {
+    for from x at [t, d] thread lane {
+        let i32 ti ← t
+        let i32 di ← d
+        x[[t, d]] ← (((ti * 7 + di * 3 + 1) % 11 ↦ f32) - 5.0) * 0.125
+    }
+}
+
+@ public
+kernel fill_w<size D, size N>(mut tensor<f32, [D, N]> w) → void {
+    for from w at [d, j] thread lane {
+        let i32 di ← d
+        let i32 ji ← j
+        w[[d, j]] ← (((di * 5 + ji * 7 + 2) % 13 ↦ f32) - 6.0) * 0.03125
+    }
+}
+
+@ public
+kernel fill_a<size D, size R>(mut tensor<f32, [D, R]> a) → void {
+    for from a at [d, r] thread lane {
+        let i32 di ← d
+        let i32 ri ← r
+        a[[d, r]] ← (((di * 3 + ri * 11 + 1) % 9 ↦ f32) - 4.0) * 0.0625
+    }
+}
+
+@ public
+kernel fill_b<size R, size N>(mut tensor<f32, [R, N]> b) → void {
+    for from b at [r, j] thread lane {
+        let i32 ri ← r
+        let i32 ji ← j
+        b[[r, j]] ← (((ri * 7 + ji * 5 + 3) % 9 ↦ f32) - 4.0) * 0.0625
+    }
+}
+
+@ public
+kernel fill_targets<size T>(mut tensor<i32, [T]> tgt, mut tensor<f32, [T]> msk, i32 n_cols, i32 start) → void {
+    assert n_cols ∈ 1 … 1048576 panic "fill_targets: invalid n_cols"
+
+    for from tgt at [t] thread lane {
+        let i32 ti ← t
+        tgt[[t]] ← (ti * 17 + 5) % n_cols
+
+        if ti ≽ start {
+            msk[[t]] ← 1.0
+        }
+        else {
+            msk[[t]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel zero_2d<size R, size C>(mut tensor<f32, [R, C]> out) → void {
+    for from out at [r, c] thread lane {
+        out[[r, c]] ← 0.0
+    }
+}
+
+@ public
+kernel matmul_2d<size M, size K, size N>(tensor<f32, [M, K]> lhs, tensor<f32, [K, N]> rhs, mut tensor<f32, [M, N]> out) → void {
+    out ⇇ lhs ⋅ rhs
+}
+
+@ public
+kernel grad_x<size M, size K, size N>(tensor<f32, [M, N]> dy, tensor<f32, [K, N]> w, mut tensor<f32, [M, K]> dx) → void {
+    let _ wt ← w.transpose()
+    dx ⇇ dy ⋅ wt
+}
+
+@ public
+kernel grad_w<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [M, N]> dy, mut tensor<f32, [K, N]> dw) → void {
+    let _ xt ← x.transpose()
+    dw ⇇ xt ⋅ dy
+}
+
+@ public
+kernel add_scaled_2d<size R, size C>(tensor<f32, [R, C]> base, tensor<f32, [R, C]> delta, f32 s, mut tensor<f32, [R, C]> out) → void {
+    for from out at [r, c] thread lane {
+        out[[r, c]] ← base[[r, c]] + delta[[r, c]] * s
+    }
+}
+
+@ public
+kernel scale_2d<size R, size C>(tensor<f32, [R, C]> src, f32 s, mut tensor<f32, [R, C]> dst) → void {
+    for from src at [r, c] thread lane let v {
+        dst[[r, c]] ← v * s
+    }
+}
+
+@ public
+kernel ce_row_stats<size T, size N>(tensor<f32, [T, N]> lg, tensor<i32, [T]> tgt, tensor<f32, [T]> msk, mut tensor<f32, [T]> lse, mut tensor<f32, [T]> row_loss) → void {
+    assert N ∈ 1 … 1048576 panic "ce_row_stats: invalid N"
+
+    for from lse at [t] thread lane {
+        mut f32 mx ← -1.0e30
+
+        for exclusive N let c {
+            let f32 v ← lg[[t, c]]
+
+            if v ≻ mx {
+                mx ← v
+            }
+        }
+
+        mut f32 se ← 0.0
+
+        for exclusive N let c {
+            se ← se + (lg[[t, c]] - mx).exp()
+        }
+
+        let f32 lv ← mx + se.ln()
+        lse[[t]] ← lv
+        let i32 y ← tgt[[t]]
+
+        if y ≽ 0 and y ≺ N {
+            row_loss[[t]] ← msk[[t]] * (lv - lg[[t, y]])
+        }
+        else {
+            row_loss[[t]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel record_loss<size T, size S>(tensor<f32, [T]> row_loss, f32 inv_valid, i32 step_idx, mut tensor<f32, [S]> losses) → void {
+    for from losses at [s] thread lane let cur {
+        let i32 si ← s
+
+        if si ≡ step_idx {
+            mut f32 acc ← 0.0
+
+            for exclusive T let t {
+                acc ← acc + row_loss[[t]]
+            }
+
+            losses[[s]] ← acc * inv_valid
+        }
+        else {
+            losses[[s]] ← cur
+        }
+    }
+}
+
+@ public
+kernel ce_logit_grad<size T, size N>(tensor<f32, [T, N]> lg, tensor<i32, [T]> tgt, tensor<f32, [T]> msk, tensor<f32, [T]> lse, f32 inv_valid, mut tensor<f32, [T, N]> dl) → void {
+    for from dl at [t, c] thread lane {
+        let f32 w ← msk[[t]] * inv_valid
+        let f32 p ← (lg[[t, c]] - lse[[t]]).exp()
+        let i32 ci ← c
+        mut f32 ind ← 0.0
+
+        if ci ≡ tgt[[t]] {
+            ind ← 1.0
+        }
+
+        dl[[t, c]] ← w * (p - ind)
+    }
+}
+
+@ public
+kernel adamw_inplace<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> p, mut tensor<f32, [R, C]> m, mut tensor<f32, [R, C]> v, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
+    for from p at [r, c] thread lane let pv {
+        let f32 gv ← g[[r, c]]
+        let f32 m1 ← b1 * m[[r, c]] + omb1 * gv
+        let f32 v1 ← b2 * v[[r, c]] + omb2 * gv * gv
+        let f32 mh ← m1 / bc1
+        let f32 vh ← v1 / bc2
+        p[[r, c]] ← pv - lr * (mh / (vh.sqrt() + eps) + decay * pv)
+        m[[r, c]] ← m1
+        v[[r, c]] ← v1
+    }
+}
+
+@ public
+kernel probe<size S>(tensor<f32, [S]> losses, mut tensor<f32, [1]> r) → void {
+    let i32 z0 ← 0
+
+    if z0 ≽ 0 and z0 ≺ S {
+        r[0] ← losses[[z0]]
+    }
+}
+
+@ cli { name = "gpu-perf-lora-sft" }
+@ operand { type = string, binding = out }
+@ operand { type = int, binding = reps }
+@ operand { type = int, binding = windows }
+@ operand { type = int, binding = warmup }
+@ operand { type = int, binding = t }
+@ operand { type = int, binding = d }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = r }
+@ operand { type = int, binding = steps }
+main args args {
+    let size T ← args.t
+    let size D ← args.d
+    let size N ← args.n
+    let size R ← args.r
+    let size S ← args.steps
+    let int steps ← args.steps
+    let int start_tok ← args.t / 2
+    let i32 start_i32 ← start_tok ↦ i32 ⊥ 0
+    let i32 n_i32 ← args.n ↦ i32 ⊥ 1
+    let f32 inv_valid ← 1.0 / ((args.t - start_tok) ↦ f32)
+
+    mut tensor<f32, [size T, size D]> x ← tf32[size T, size D] {}
+    mut tensor<f32, [size D, size N]> w ← tf32[size D, size N] {}
+    mut tensor<i32, [size T]> tgt ← tensor<i32, [size T]> {}
+    mut tensor<f32, [size T]> msk ← tf32[size T] {}
+    fill_x(mut x)
+    fill_w(mut w)
+    fill_targets(mut tgt, mut msk, n_i32, start_i32)
+
+    mut tensor<f32, [size D, size R]> a ← tf32[size D, size R] {}
+    mut tensor<f32, [size R, size N]> b ← tf32[size R, size N] {}
+    mut tensor<f32, [size D, size R]> ma ← tf32[size D, size R] {}
+    mut tensor<f32, [size D, size R]> va ← tf32[size D, size R] {}
+    mut tensor<f32, [size R, size N]> mb ← tf32[size R, size N] {}
+    mut tensor<f32, [size R, size N]> vb ← tf32[size R, size N] {}
+
+    mut tensor<f32, [size T, size N]> base_buf ← tf32[size T, size N] {}
+    mut tensor<f32, [size T, size R]> h_buf ← tf32[size T, size R] {}
+    mut tensor<f32, [size T, size N]> delta_buf ← tf32[size T, size N] {}
+    mut tensor<f32, [size T, size N]> logits ← tf32[size T, size N] {}
+    mut tensor<f32, [size T]> lse ← tf32[size T] {}
+    mut tensor<f32, [size T]> row_loss ← tf32[size T] {}
+    mut tensor<f32, [size S]> losses ← tf32[size S] {}
+    mut tensor<f32, [size T, size N]> dlogits ← tf32[size T, size N] {}
+    mut tensor<f32, [size T, size R]> hs_buf ← tf32[size T, size R] {}
+    mut tensor<f32, [size T, size R]> dh_raw ← tf32[size T, size R] {}
+    mut tensor<f32, [size T, size R]> dh_buf ← tf32[size T, size R] {}
+    mut tensor<f32, [size D, size R]> da ← tf32[size D, size R] {}
+    mut tensor<f32, [size R, size N]> db ← tf32[size R, size N] {}
+    mut tensor<f32, [1]> rprobe ← tf32[1] {}
+
+    # Cold first rep
+    let int first_start ← time.monotonic()
+
+    do device {
+        fill_a(mut a)
+        fill_b(mut b)
+        zero_2d(mut ma)
+        zero_2d(mut va)
+        zero_2d(mut mb)
+        zero_2d(mut vb)
+        mut f32 b1p ← 1.0
+        mut f32 b2p ← 1.0
+
+        for exclusive steps let s {
+            let i32 si ← s ↦ i32 ⊥ 0
+            b1p ← b1p * B1
+            b2p ← b2p * B2
+            let f32 bc1 ← 1.0 - b1p
+            let f32 bc2 ← 1.0 - b2p
+            matmul_2d(x, w, mut base_buf)
+            matmul_2d(x, a, mut h_buf)
+            matmul_2d(h_buf, b, mut delta_buf)
+            add_scaled_2d(base_buf, delta_buf, LORA_SCALE, mut logits)
+            ce_row_stats(logits, tgt, msk, mut lse, mut row_loss)
+            record_loss(row_loss, inv_valid, si, mut losses)
+            ce_logit_grad(logits, tgt, msk, lse, inv_valid, mut dlogits)
+            scale_2d(h_buf, LORA_SCALE, mut hs_buf)
+            grad_x(dlogits, b, mut dh_raw)
+            scale_2d(dh_raw, LORA_SCALE, mut dh_buf)
+            grad_w(hs_buf, dlogits, mut db)
+            grad_w(x, dh_buf, mut da)
+            adamw_inplace(da, mut a, mut ma, mut va, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, bc1, bc2)
+            adamw_inplace(db, mut b, mut mb, mut vb, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, bc1, bc2)
+        }
+
+        probe(losses, mut rprobe)
+    }
+    catch err {
+        console.print("gpu-perf: kernel failure during first rep")
+    }
+
+    mut f32 sentinel ← rprobe[0]
+    console.print("gpu-perf: first_rep_ns §"(time.monotonic() - first_start))
+
+    # Warmup reps
+    do device {
+        for exclusive args.warmup {
+            fill_a(mut a)
+            fill_b(mut b)
+            zero_2d(mut ma)
+            zero_2d(mut va)
+            zero_2d(mut mb)
+            zero_2d(mut vb)
+            mut f32 b1p ← 1.0
+            mut f32 b2p ← 1.0
+
+            for exclusive steps let s {
+                let i32 si ← s ↦ i32 ⊥ 0
+                b1p ← b1p * B1
+                b2p ← b2p * B2
+                let f32 bc1 ← 1.0 - b1p
+                let f32 bc2 ← 1.0 - b2p
+                matmul_2d(x, w, mut base_buf)
+                matmul_2d(x, a, mut h_buf)
+                matmul_2d(h_buf, b, mut delta_buf)
+                add_scaled_2d(base_buf, delta_buf, LORA_SCALE, mut logits)
+                ce_row_stats(logits, tgt, msk, mut lse, mut row_loss)
+                record_loss(row_loss, inv_valid, si, mut losses)
+                ce_logit_grad(logits, tgt, msk, lse, inv_valid, mut dlogits)
+                scale_2d(h_buf, LORA_SCALE, mut hs_buf)
+                grad_x(dlogits, b, mut dh_raw)
+                scale_2d(dh_raw, LORA_SCALE, mut dh_buf)
+                grad_w(hs_buf, dlogits, mut db)
+                grad_w(x, dh_buf, mut da)
+                adamw_inplace(da, mut a, mut ma, mut va, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, bc1, bc2)
+                adamw_inplace(db, mut b, mut mb, mut vb, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, bc1, bc2)
+            }
+        }
+
+        probe(losses, mut rprobe)
+    }
+    catch err {
+        console.print("gpu-perf: kernel failure during warmup")
+    }
+
+    sentinel ← sentinel + rprobe[0]
+
+    # Timed windows
+    for exclusive args.windows {
+        let int start ← time.monotonic()
+
+        do device {
+            for exclusive args.reps {
+                fill_a(mut a)
+                fill_b(mut b)
+                zero_2d(mut ma)
+                zero_2d(mut va)
+                zero_2d(mut mb)
+                zero_2d(mut vb)
+                mut f32 b1p ← 1.0
+                mut f32 b2p ← 1.0
+
+                for exclusive steps let s {
+                    let i32 si ← s ↦ i32 ⊥ 0
+                    b1p ← b1p * B1
+                    b2p ← b2p * B2
+                    let f32 bc1 ← 1.0 - b1p
+                    let f32 bc2 ← 1.0 - b2p
+                    matmul_2d(x, w, mut base_buf)
+                    matmul_2d(x, a, mut h_buf)
+                    matmul_2d(h_buf, b, mut delta_buf)
+                    add_scaled_2d(base_buf, delta_buf, LORA_SCALE, mut logits)
+                    ce_row_stats(logits, tgt, msk, mut lse, mut row_loss)
+                    record_loss(row_loss, inv_valid, si, mut losses)
+                    ce_logit_grad(logits, tgt, msk, lse, inv_valid, mut dlogits)
+                    scale_2d(h_buf, LORA_SCALE, mut hs_buf)
+                    grad_x(dlogits, b, mut dh_raw)
+                    scale_2d(dh_raw, LORA_SCALE, mut dh_buf)
+                    grad_w(hs_buf, dlogits, mut db)
+                    grad_w(x, dh_buf, mut da)
+                    adamw_inplace(da, mut a, mut ma, mut va, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, bc1, bc2)
+                    adamw_inplace(db, mut b, mut mb, mut vb, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, bc1, bc2)
+                }
+            }
+
+            probe(losses, mut rprobe)
+        }
+        catch err {
+            console.print("gpu-perf: kernel failure during a window")
+        }
+
+        sentinel ← sentinel + rprobe[0]
+        console.print("gpu-perf: window_ns §"(time.monotonic() - start))
+    }
+
+    console.print("lora-sft: sentinel §"(sentinel))
+
+    if args.out ≢ "-" {
+        mut list<f32> out_vec ← losses.flatten()
+
+        for from a.flatten() let v {
+            out_vec.append(v)
+        }
+
+        for from b.flatten() let v {
+            out_vec.append(v)
+        }
+
+        fs.write_bytes(args.out, out_vec ↦ list<b8> via le)
+    }
+}

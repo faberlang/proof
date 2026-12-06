@@ -800,6 +800,81 @@ def train_step():
     return (lambda: step_fn(params, ms, vs)), {"flops_per_unit": 5_491_200, "batch": 4}
 
 
+def lora_train_step():
+    # End-to-end 2-layer frozen-base LoRA SFT step across 2 prompt-masked microbatches:
+    # T=16 per microbatch (6 + 4 = 10 active response tokens), D=64, F=160, R=8, V=128.
+    seq, vocab, dim, ffn, rank = 16, 128, 64, 160, 8
+    inps = [
+        mx.array([(t * 17 + mb * 29 + 5) % vocab for t in range(seq)], dtype=mx.uint32)
+        for mb in range(2)
+    ]
+    tgts = [
+        mx.array([(t * 13 + mb * 23 + 11) % vocab for t in range(seq)], dtype=mx.uint32)
+        for mb in range(2)
+    ]
+    masks = [
+        mx.array([1.0 if t >= (10 + mb * 2) else 0.0 for t in range(seq)], dtype=mx.float32)
+        for mb in range(2)
+    ]
+
+    # Frozen base weights (not differentiated)
+    emb = normal(vocab, dim) * 0.05
+    w_lm = normal(dim, vocab) * 0.05
+    gf = 1.0 + 0.1 * normal(dim)
+    frozen_layers = [
+        (1.0 + 0.1 * normal(dim), normal(dim, ffn) * 0.05, normal(dim, ffn) * 0.05, normal(ffn, dim) * 0.05)
+        for _ in range(2)
+    ]
+
+    # 12 trainable LoRA adapters
+    adapters = []
+    for _ in range(2):
+        adapters.extend([
+            normal(dim, rank) * 0.05, normal(rank, ffn) * 0.05,
+            normal(dim, rank) * 0.05, normal(rank, ffn) * 0.05,
+            normal(ffn, rank) * 0.05, normal(rank, dim) * 0.05,
+        ])
+    ms = [mx.zeros_like(p) for p in adapters]
+    vs = [mx.zeros_like(p) for p in adapters]
+    mx.eval(inps, tgts, masks, emb, w_lm, gf, frozen_layers, adapters, ms, vs)
+
+    def lora_lin(x, w, a, b):
+        return x @ w + 0.25 * ((x @ a) @ b)
+
+    def silu(x):
+        return x * mx.sigmoid(x)
+
+    def loss(ps):
+        total = mx.array(0.0, dtype=mx.float32)
+        for mb in range(2):
+            h = emb[inps[mb]]
+            for l in range(2):
+                g, wg, wu, wd = frozen_layers[l]
+                ag, bg, au, bu, ad, bd = ps[l * 6:(l + 1) * 6]
+                xn = mx.fast.rms_norm(h, g, 1e-5)
+                gate = lora_lin(xn, wg, ag, bg)
+                up = lora_lin(xn, wu, au, bu)
+                act = silu(gate) * up
+                h = h + lora_lin(act, wd, ad, bd)
+            hn = mx.fast.rms_norm(h, gf, 1e-5)
+            logits = hn @ w_lm
+            picked = mx.take_along_axis(logits, tgts[mb][:, None], axis=-1)[:, 0]
+            total = total + mx.sum(masks[mb] * (mx.logsumexp(logits, axis=-1) - picked))
+        return total / 10.0
+
+    vg = mx.value_and_grad(loss)
+
+    @mx.compile
+    def step_fn(ps, ms_, vs_):
+        val, gs = vg(ps)
+        total_sq = sum(mx.sum(g * g) for g in gs)
+        scale = mx.minimum(1.0, 0.25 / mx.sqrt(total_sq))
+        clipped = [g * scale for g in gs]
+        return [val, *_adamw_list(ps, clipped, ms_, vs_)]
+
+    return (lambda: step_fn(adapters, ms, vs)), {"flops_per_unit": 9_437_184, "batch": 4}
+
+
 def device_gemm():
     size = 4096
     a = normal(size, size)
@@ -841,6 +916,7 @@ CASES = {
     "record-step-device": record_step_device,
     "train-layer": train_layer,
     "train-step": train_step,
+    "lora-train-step": lora_train_step,
     "device-gemm-4096": device_gemm,
     "device-stream-256mb": device_stream,
 }
