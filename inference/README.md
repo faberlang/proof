@@ -29,6 +29,7 @@ product, and this case is the fast version to compare against.
 | [attention-decode-split](attention-decode-split/main.fab) | the same attention spread across lanes: partial softmax statistics, one exp per score, split-K context | one step, 6 launches | KV-cache bandwidth |
 | [softmax-decode](softmax-decode/main.fab) | attention's softmax over 15 heads alone, in four forms picked by the third operand: decode-layer's former split kernels, `.softmax()` at a literal shape, `.softmax()` at the run-time context returning a fresh output, and the same copied into a reused buffer (`out ⇇ x.softmax()`) | one softmax, 1-3 launches | launch latency, then row width |
 | [prefill-layer](prefill-layer/main.fab) | one decoder layer over a T-token prompt in one pass: row `rms_norm`, `⇇ ·` matrix products, RoPE and K/V cache rows for every position, causally masked scores, row softmax, context; the third operand picks the product form (0: weights stored [out, in] multiplied through a transposed view, the decode/Gradus layout; 1: weights stored [in, out], a plain product) | one prompt of T tokens through one layer, 18 launches | compute (matrix products), then attention |
+| [exl3-trellis](exl3-trellis/main.fab) | EXL3 trellis-coded quantization (`3INST`/`MCG`/`MUL1` procedural codebooks, 16×16 tail-biting tiles, block-128 Kronecker FWHT, and on-the-fly 4-bpw `MUL1` `4096×4096` GEMV); the second operand picks the form (`0`: specialized Split-K + FWHT-128; `1`: specialized Split-K GEMV only; `2`: output-tile-sharded 1D-lane slab GEMV; `3`: generic runtime-`K` checked Split-K + FWHT-128) | one `4096×4096` 4-bpw projection, 8.42 MB read, 1–6 launches | compressed-weight bandwidth + bit-unpack ALU |
 
 The `-lane` and `-split` GEMV cases copy Gradus's GEMV kernel bodies as
 written, so the gap between a glyph rung and its twin is the cost of the GEMV
@@ -535,3 +536,17 @@ Smoke summary (`clif-jit` CPU and Metal): `17 case(s): 17 passed, 0 refused, fai
 - **Counted lane-loop improvements lift every hand-written decode and prefill rung:** `gemv-layer-lane` (3.81×), `qkv-split` (2.22×), `gemv-layer-split` (2.12×), `gemv-token-split` (1.83×), `prefill-layer 512 1` (1.76×), `attention-decode 512` (1.70×), and `attention-decode-split 512` (1.65×) all advance sharply, bringing end-to-end SmolLM2-360M `decode-token` from 195.6 to **230.6 tokens/s** (4.337 ms/token) and `gemv-token` to **480.9 GB/s** (88% of 546 GB/s).
 - **Short-prompt `prefill-layer 64` regressed:** `prefill-layer 64 0` (`0.651 → 0.845 ms`) and `prefill-layer 64 1` (`0.566 → 0.859 ms`) slowed while `prefill-layer 512 1` improved 1.76× (`5.416 → 3.073 ms`), consistent with the small-M GEMM shift observed on `gemm-layer-expr` in `training/`.
 - **Grouped shared-input GEMV in `decode-token` (optional comparison rung, not a target):** grouping q/k/v and gate/up the way `qkv-glyph` groups them — three `⇇ ·` statements over one input in one kernel — takes a layer from 19 to 16 launches, 96 fewer per token, with exact argmax and sampled-head parity against the ungrouped token. Full-token time moves by under 1% at context 64 (`4.828 → 4.797 ms/token` buffered, `5.266 → 5.224 ms/token` streaming), so the token is weight-bandwidth bound at these shapes, not launch bound; the grouping is recorded here as a comparison rung, not pursued as a primary optimization.
+
+## EXL3 Trellis Quantization (`exl3-trellis`, 2026-12-06, `faber 1.32.0`, M5 Max, Metal, AC)
+
+`exl3-trellis` implements the ExLlamaV3 / QTIP trellis quantization codec (`3INST`, `MCG`, and `MUL1` procedural codebooks, 16×16 tail-biting tiles with `tensor_core_perm`, two-pass Kronecker block-128 Walsh-Hadamard transform, and fused on-the-fly 4-bpw `4096×4096` GEMV) from one portable Faber source targeting CPU, Metal, and CUDA. Every run verifies all 65,536 states of all three codebooks and three 256×256 tile reconstructions bit-for-bit against [`exl3-trellis/reference.py`](exl3-trellis/reference.py), plus host `f64` parity on the timed `4096×4096` output (`mismatches 0`).
+
+Measured with `./scripta/corpus-ramp --suite inference --case exl3-trellis --device metal` (`AC Power, powermode 2`, `faber 1.32.0`):
+
+| Form | Description | Last `n` | Unit | Last doubling | Real BW | FP16-equiv BW |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `0` | Specialized `K=4` `MUL1` Split-K (`unsafe`) + pre/post FWHT-128 (6 launches) | `131,072` | `62.0 µs` | `63.0 µs` | `135.9 GB/s` | `541.6 GB/s` |
+| `1` | Specialized `K=4` `MUL1` Split-K GEMV only (`unsafe`, 2 launches) | `131,072` | `52.1 µs` | `53.9 µs` | `161.5 GB/s` | `643.5 GB/s` |
+| `2` | Output-tile-sharded `[TN, TK*32]` 1D-lane `K=4` `MUL1` GEMV (1 launch) | `16,384` | `314.3 µs` | `317.4 µs` | `26.8 GB/s` | `106.8 GB/s` |
+
+All four forms (`0..3`) also verify bit-exact codec parity (`FNV-1a` match across CPU, Metal, and NVIDIA CUDA) and `0` host-`f64` mismatches. Form `0` vs. form `1` isolates total pre+post block-128 FWHT overhead at `9.9 µs` (`~2.5 µs` per pass).
