@@ -616,47 +616,8 @@ kernel ghost_interp_tables<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32
     }
 }
 
-# One part of the mirror of a seam face whose midpoint is the unit point
-# (px, py, pz), on a face whose own side is high (east/north) when high = 1;
-# (ox, oy, oz) is a point just outside that face. part 0: the mirror's panel
-# row, 1: its column, 2: its code. Kernels cannot return a class without
-# leaving the native engine, so the three results are three calls.
-kernel mirror_part(tensor<f64, [32]> prm, f64 high, f64 ox, f64 oy, f64 oz, f64 px, f64 py, f64 pz, f64 part) → f64 {
-    let f64 n ← prm[PRM_N]
-    let f64 delta ← prm[PRM_DELTA]
-    # The neighbour is the face owning a point just outside `from` (o), since
-    # the edge midpoint itself is equidistant from both faces.
-    let f64 g ← owner(ox, oy, oz)
-    let f64 xa ← gnomonic_a(g, px, py, pz)
-    let f64 yb ← gnomonic_b(g, px, py, pz)
-    mut f64 axis ← 0.0
-    mut f64 row ← 0.0
-    mut f64 col ← 0.0
-    mut f64 other_high ← 0.0
-
-    if xa.abs() ≽ yb.abs() {
-        axis ← 0.0
-        other_high ← xa ≻ 0.0 ✓ 1.0 ✗ 0.0
-        row ← g * prm[PRM_P] + prm[PRM_G] + cell_index(yb, delta, n)
-        col ← prm[PRM_G] + other_high * n
-    }
-    else {
-        axis ← 1.0
-        other_high ← yb ≻ 0.0 ✓ 1.0 ✗ 0.0
-        row ← g * prm[PRM_P] + prm[PRM_G] + other_high * n
-        col ← prm[PRM_G] + cell_index(xa, delta, n)
-    }
-
-    let f64 opposite ← high ≢ other_high ✓ 0.0 ✗ 1.0
-
-    if part ≡ 0.0 then return row
-
-    if part ≡ 1.0 then return col
-
-    return axis + 1.0 + 2.0 * opposite
-}
-
 # Seam mirror tables for the x-face plane (mx_*) and the y-face plane (my_*).
+# Share scalar projection work: returning a class would leave the native engine.
 @ public
 kernel seam_mirrors<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, C]> mx_row, mut tensor<i32, [R, C]> mx_col, mut tensor<i32, [R, C]> mx_code, mut tensor<i32, [R, C]> my_row, mut tensor<i32, [R, C]> my_col, mut tensor<i32, [R, C]> my_code) → void {
     for from mx_code at [i, j] thread lane let old {
@@ -680,9 +641,19 @@ kernel seam_mirrors<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, C
             let f64 qx ← point(f, ox, gy, 0.0)
             let f64 qy ← point(f, ox, gy, 1.0)
             let f64 qz ← point(f, ox, gy, 2.0)
-            xr ← mirror_part(prm, high, qx, qy, qz, px, py, pz, 0.0)
-            xc ← mirror_part(prm, high, qx, qy, qz, px, py, pz, 1.0)
-            xk ← mirror_part(prm, high, qx, qy, qz, px, py, pz, 2.0)
+            # The outside point selects the neighbour; the midpoint projects onto it.
+            let f64 g ← owner(qx, qy, qz)
+            let f64 xa ← gnomonic_a(g, px, py, pz)
+            let f64 yb ← gnomonic_b(g, px, py, pz)
+            let f64 axis ← xa.abs() ≽ yb.abs() ✓ 0.0 ✗ 1.0
+            let f64 edge ← axis ≡ 0.0 ✓ xa ✗ yb
+            let f64 along ← axis ≡ 0.0 ✓ yb ✗ xa
+            let f64 other_high ← edge ≻ 0.0 ✓ 1.0 ✗ 0.0
+            let f64 cell ← cell_index(along, prm[PRM_DELTA], n)
+            let f64 opposite ← high ≢ other_high ✓ 0.0 ✗ 1.0
+            xr ← g * prm[PRM_P] + prm[PRM_G] + (axis ≡ 0.0 ✓ cell ✗ other_high * n)
+            xc ← prm[PRM_G] + (axis ≡ 0.0 ✓ other_high * n ✗ cell)
+            xk ← axis + 1.0 + 2.0 * opposite
         }
 
         mx_row[[i, j]] ← xr ↦ i32 via floor ⊥ 0
@@ -703,9 +674,19 @@ kernel seam_mirrors<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, C
             let f64 qx ← point(f, gx, oy, 0.0)
             let f64 qy ← point(f, gx, oy, 1.0)
             let f64 qz ← point(f, gx, oy, 2.0)
-            yr ← mirror_part(prm, high, qx, qy, qz, px, py, pz, 0.0)
-            yc ← mirror_part(prm, high, qx, qy, qz, px, py, pz, 1.0)
-            yk ← mirror_part(prm, high, qx, qy, qz, px, py, pz, 2.0)
+            # The outside point selects the neighbour; the midpoint projects onto it.
+            let f64 g ← owner(qx, qy, qz)
+            let f64 xa ← gnomonic_a(g, px, py, pz)
+            let f64 yb ← gnomonic_b(g, px, py, pz)
+            let f64 axis ← xa.abs() ≽ yb.abs() ✓ 0.0 ✗ 1.0
+            let f64 edge ← axis ≡ 0.0 ✓ xa ✗ yb
+            let f64 along ← axis ≡ 0.0 ✓ yb ✗ xa
+            let f64 other_high ← edge ≻ 0.0 ✓ 1.0 ✗ 0.0
+            let f64 cell ← cell_index(along, prm[PRM_DELTA], n)
+            let f64 opposite ← high ≢ other_high ✓ 0.0 ✗ 1.0
+            yr ← g * prm[PRM_P] + prm[PRM_G] + (axis ≡ 0.0 ✓ cell ✗ other_high * n)
+            yc ← prm[PRM_G] + (axis ≡ 0.0 ✓ other_high * n ✗ cell)
+            yk ← axis + 1.0 + 2.0 * opposite
         }
 
         my_row[[i, j]] ← yr ↦ i32 via floor ⊥ 0
