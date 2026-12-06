@@ -1117,13 +1117,21 @@ def load_extra_quant(paths: list[Path], export_commit: str) -> list[dict[str, An
         if isinstance(parsed, dict) and "cases" in parsed:
             extra.extend(_normalize_corpus_ramp(parsed, p, export_commit))
         elif isinstance(parsed, dict):
-            row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **parsed}
+            row = {
+                "provenance": f"extra:{p.name}",
+                **parsed,
+                "export_commit": export_commit,
+            }
             extra.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
         elif isinstance(parsed, list):
             for item in parsed:
                 if not isinstance(item, dict):
                     raise ValueError(f"{p}: expected JSON object row, got {type(item).__name__}")
-                row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **item}
+                row = {
+                    "provenance": f"extra:{p.name}",
+                    **item,
+                    "export_commit": export_commit,
+                }
                 extra.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
         else:
             raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
@@ -1137,13 +1145,21 @@ def load_extra_codegen(paths: list[Path], export_commit: str) -> list[dict[str, 
         if isinstance(parsed, dict) and ("msl_kernels" in parsed or "ptx_kernels" in parsed):
             extra.extend(_normalize_audit_codegen(parsed, p, export_commit))
         elif isinstance(parsed, dict):
-            row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **parsed}
+            row = {
+                "provenance": f"extra:{p.name}",
+                **parsed,
+                "export_commit": export_commit,
+            }
             extra.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
         elif isinstance(parsed, list):
             for item in parsed:
                 if not isinstance(item, dict):
                     raise ValueError(f"{p}: expected JSON object row, got {type(item).__name__}")
-                row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **item}
+                row = {
+                    "provenance": f"extra:{p.name}",
+                    **item,
+                    "export_commit": export_commit,
+                }
                 extra.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
         else:
             raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
@@ -1158,11 +1174,22 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def render_dataset_card(
-    proof_commit: str,
+    export_commit: str,
+    lora_measured_commit: str | None,
     n_quant: int,
     n_lora: int,
     n_codegen: int,
 ) -> str:
+    if lora_measured_commit:
+        lora_rev = lora_measured_commit[:12]
+        lora_links = (
+            f"measured at commit [`{lora_rev}`](https://github.com/faberlang/proof/tree/{lora_measured_commit}/bench-gpu/10-lora-sft) "
+            f"([`main.fab`](https://github.com/faberlang/proof/blob/{lora_measured_commit}/bench-gpu/10-lora-sft/faber/lora-sft/src/main.fab), "
+            f"[`measurement.json`](https://github.com/faberlang/proof/blob/{lora_measured_commit}/bench-gpu/10-lora-sft/measurement.json))"
+        )
+    else:
+        lora_links = "extracted from `bench-gpu/10-lora-sft/measurement.json`"
+
     return f"""---
 license: mit
 task_categories:
@@ -1197,17 +1224,21 @@ configs:
 
 # Faber Proof — Benchmark & Codegen Receipts
 
-Structured, reproducible verification and performance receipts exported from [`faberlang/proof`](https://github.com/faberlang/proof) (commit `{proof_commit[:12]}`).
+Structured benchmark, verification, and static codegen records exported from [`faberlang/proof`](https://github.com/faberlang/proof) (export checkout `{export_commit[:12]}`).
 
-Every row pairs measured hardware throughput with explicit oracle verification (`mismatches = 0` or bounded `f64` oracle error) and links back to the exact single-source `.fab` program that produced it.
+Each subset carries distinct measurement or static-analysis provenance:
+
+- **`quant_kernels`** pairs quantized GEMV / slab throughput measurements with oracle-verification metadata and links each row to its `.fab` source path (`source_path`).
+- **`lora_sft`** extracts committed JSON timing and NumPy `f64` oracle-error receipts for stateful frozen-base LoRA SFT ({lora_links}).
+- **`codegen_audits`** records static emitted Metal MSL and NVIDIA PTX codegen counters (not runtime throughput or oracle checks) alongside each kernel's `.fab` source path.
 
 ## Subsets & Provenance
 
 | Config | Rows | Provenance & Contents |
 | --- | ---: | --- |
-| `quant_kernels` | {n_quant} | Curated rows pinned from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `corpus-ramp --json` or explicit JSONL receipts (`receipt_commit` is kept `null` when unknown; `export_commit` records the exporting checkout). |
-| `lora_sft` | {n_lora} | Extracted directly from `bench-gpu/10-lora-sft/measurement.json` (`measured_commit` preserved verbatim from the committed receipt), comparing Faber Metal against MLX (idiomatic & compiled) and PyTorch MPS with NumPy `f64` oracle errors. |
-| `codegen_audits` | {n_codegen} | Curated dual-target Metal MSL & NVIDIA PTX audit rows from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `audit-codegen --json` outputs (`receipt_commit` kept `null` when unknown). |
+| `quant_kernels` | {n_quant} | Curated rows pinned from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `corpus-ramp --json` or explicit JSONL receipts (`receipt_commit` is kept `null` when unknown; `export_commit` always records the exporting checkout). |
+| `lora_sft` | {n_lora} | Extracted directly from `bench-gpu/10-lora-sft/measurement.json` ({lora_links}), comparing Faber Metal against MLX (idiomatic & compiled) and PyTorch MPS with NumPy `f64` oracle errors. |
+| `codegen_audits` | {n_codegen} | Static dual-target Metal MSL & NVIDIA PTX codegen counters curated from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `audit-codegen --json` outputs (`receipt_commit` kept `null` when unknown; `export_commit` always records the exporting checkout). |
 
 ## Regenerating
 
@@ -1364,13 +1395,23 @@ def main() -> int:
     ]
     codegen_rows.extend(load_extra_codegen(args.extra_codegen, export_commit))
 
+    lora_measured_commit = next(
+        (r.get("measured_commit") for r in lora_rows if r.get("measured_commit")),
+        None,
+    )
     out_dir: Path = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(out_dir / "data" / "quant_kernels.jsonl", quant_rows)
     write_jsonl(out_dir / "data" / "lora_sft.jsonl", lora_rows)
     write_jsonl(out_dir / "data" / "codegen_audits.jsonl", codegen_rows)
     (out_dir / "README.md").write_text(
-        render_dataset_card(export_commit, len(quant_rows), len(lora_rows), len(codegen_rows)),
+        render_dataset_card(
+            export_commit,
+            lora_measured_commit,
+            len(quant_rows),
+            len(lora_rows),
+            len(codegen_rows),
+        ),
         encoding="utf-8",
     )
 
