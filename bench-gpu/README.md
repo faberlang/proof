@@ -21,6 +21,11 @@ Changing admitted scope requires an explicit operator-approved amendment here.
 **Operator-approved scope amendment (2026-11-05):** add the permanent
 `numba-batched-bisection` scenario to measure the drone-mission mode-1 workload
 and kernel-launch latency; this raises the corpus from 20 to 21 scenarios.
+**Operator-approved scope amendment (2026-12-06):** add the permanent
+`10-lora-sft` scenario to benchmark and verify stateful multi-step frozen-base
+LoRA SFT fine-tuning (prompt-masked cross-entropy + chained AdamW adapter
+updates) against MLX (idiomatic and compiled) and PyTorch MPS with an
+independent NumPy `f64` oracle; this raises the manifest count to 23 scenarios.
 The suite remains incomplete until every scenario and shared deliverable is
 finished. Documents describe intended behavior; code and receipts establish it.
 

@@ -1,0 +1,48 @@
+version = 1
+id = "10-lora-sft"
+input = "faber/lora-sft"
+args = ["-", "1", "1", "0", "32", "64", "128", "8", "8"]
+
+[expect]
+check_only = true
+
+[perf]
+cases_dir = "."
+protocol = "window_ns"
+
+[perf.baseline]
+setup = "uv sync --frozen --project {root}/bench-gpu/env/metal"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/mlx_idiomatic.py {input} {output}"
+
+[[perf.variant]]
+name = "metal"
+directory = "faber/lora-sft"
+device = "metal"
+mode = "run-device"
+
+[[perf.twin]]
+name = "mlx_compiled"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/mlx_compiled.py {input} {output}"
+
+[[perf.twin]]
+name = "torch_mps"
+run = "python3 {root}/bench-gpu/env/perf_twin_adapter.py baseline twin/torch_mps.py {input} {output}"
+
+[perf.input]
+command = "printf '{out} %s\\n' {size} > {output}"
+
+[perf.sizes.smoke]
+parameters = "1 1 0 t=32 d=64 n=128 r=8 steps=8"
+
+[perf.sizes.medium]
+parameters = "10 5 2 t=128 d=256 n=512 r=16 steps=12"
+
+[perf.sizes.large]
+parameters = "5 5 2 t=256 d=960 n=2560 r=16 steps=8"
+
+[perf.check]
+command = "python3 {root}/bench-gpu/env/perf_twin_adapter.py check 10-lora-sft allclose twin/numpy_oracle.py {output} {input}"
+
+[perf.timing]
+warmups = 0
+repetitions = 3
