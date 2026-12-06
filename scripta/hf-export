@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +34,69 @@ GENERATED_BUNDLE_FILES = (
     "data/codegen_audits.jsonl",
 )
 
-QUANT_REQUIRED_KEYS = {"case", "device", "backend", "unit_us", "real_gbps"}
+# Cases whose first extra CLI operand selects the kernel form integer.
+FORM_ARG_CASES = {
+    "exl3-trellis",
+    "nvfp4-linear",
+    "mxfp8-mxfp4-linear",
+    "iq4-nl-linear",
+    "ternary-tq-linear",
+}
+
+# Strict per-column schema types (tuple of allowed Python types; bool is always
+# rejected for int/float fields). Required keys must be present and non-null.
+QUANT_SCHEMA: dict[str, tuple[type, ...]] = {
+    "date": (str,),
+    "faber_version": (str,),
+    "receipt_commit": (str,),
+    "export_commit": (str,),
+    "provenance": (str,),
+    "case": (str,),
+    "form": (int,),
+    "fixed_args": (str,),
+    "variant": (str,),
+    "codec": (str,),
+    "bits_per_weight": (int, float),
+    "shape": (str,),
+    "params": (int,),
+    "bytes_per_unit": (int,),
+    "device": (str,),
+    "backend": (str,),
+    "partitions": (int,),
+    "hardware_peak_gbps": (int, float),
+    "last_n": (int,),
+    "unit_us": (int, float),
+    "last_doubling_us": (int, float),
+    "real_gbps": (int, float),
+    "pct_peak": (int, float),
+    "fp16_equiv_gbps": (int, float),
+    "mismatches": (int,),
+    "oracle_method": (str,),
+    "source_path": (str,),
+}
+QUANT_REQUIRED_KEYS = {"case", "device", "backend", "unit_us"}
+
+CODEGEN_SCHEMA: dict[str, tuple[type, ...]] = {
+    "date": (str,),
+    "faber_version": (str,),
+    "receipt_commit": (str,),
+    "export_commit": (str,),
+    "provenance": (str,),
+    "case": (str,),
+    "form": (str,),
+    "role": (str,),
+    "msl_kernel": (str,),
+    "msl_lines": (int,),
+    "msl_longs": (int,),
+    "msl_fault_sites": (int,),
+    "ptx_lines": (int,),
+    "ptx_b64_regs": (int,),
+    "ptx_fma": (int,),
+    "ptx_div_rem": (int,),
+    "ptx_branches": (int,),
+    "notes": (str,),
+    "source_path": (str,),
+}
 CODEGEN_REQUIRED_KEYS = {"case", "msl_kernel"}
 
 
@@ -896,62 +958,111 @@ def _parse_json_or_jsonl(path: Path) -> Any:
         return rows
 
 
-def _validate_row(row: Any, required: set[str], source: Path, kind: str) -> dict[str, Any]:
+def _validate_row(
+    row: Any,
+    schema: dict[str, tuple[type, ...]],
+    required: set[str],
+    source: Path | str,
+    kind: str,
+) -> dict[str, Any]:
     if not isinstance(row, dict):
         raise ValueError(f"{source}: expected JSON object for {kind} row, got {type(row).__name__}")
+    unknown = sorted(k for k in row if k not in schema)
+    if unknown:
+        raise ValueError(f"{source}: {kind} row has unexpected key(s): {', '.join(unknown)}")
     missing = sorted(k for k in required if k not in row or row[k] is None)
     if missing:
         raise ValueError(f"{source}: {kind} row missing required key(s): {', '.join(missing)}")
-    return row
+
+    normalized: dict[str, Any] = {}
+    for key, allowed in schema.items():
+        val = row.get(key)
+        if val is None:
+            normalized[key] = None
+            continue
+        if isinstance(val, bool) or not isinstance(val, allowed):
+            expected = "/".join(t.__name__ for t in allowed)
+            raise ValueError(
+                f"{source}: {kind} field '{key}' expected {expected}, got {type(val).__name__}"
+            )
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValueError(f"{source}: {kind} field '{key}' must be finite, got {val!r}")
+        normalized[key] = val
+    return normalized
 
 
-def _normalize_corpus_ramp(doc: dict[str, Any], source: Path, commit: str) -> list[dict[str, Any]]:
+def _normalize_corpus_ramp(doc: dict[str, Any], source: Path, export_commit: str) -> list[dict[str, Any]]:
     """Normalize a `scripta/corpus-ramp --json` document into quant_kernels rows."""
     cases = doc.get("cases")
     if not isinstance(cases, dict):
         raise ValueError(f"{source}: corpus-ramp JSON has non-dict 'cases'")
     backend = str(doc.get("device") or "unknown")
     suite = str(doc.get("suite") or "inference")
-    today = date.today().isoformat()
     out: list[dict[str, Any]] = []
-    for case_name, entry in cases.items():
+
+    for case_key, entry in cases.items():
         if not isinstance(entry, dict) or entry.get("status") != "pass":
             continue
         unit_ms = entry.get("unit_ms")
-        marginal_ms = entry.get("marginal_unit_ms")
         if unit_ms is None:
             continue
+
+        key_tokens = str(case_key).split()
+        base_case = key_tokens[0] if key_tokens else str(case_key)
+        raw_fixed = entry.get("fixed_args")
+        if isinstance(raw_fixed, list):
+            fixed_tokens = [str(tok) for tok in raw_fixed]
+        else:
+            fixed_tokens = key_tokens[1:]
+        fixed_args_str = " ".join(fixed_tokens) if fixed_tokens else None
+
+        form_val = entry.get("form")
+        if form_val is None and base_case in FORM_ARG_CASES and fixed_tokens:
+            if fixed_tokens[0].isdigit():
+                form_val = int(fixed_tokens[0])
+
+        marginal_ms = entry.get("marginal_unit_ms")
+        gb_per_s = entry.get("gb_per_s")
+        real_gbps = float(gb_per_s) if gb_per_s is not None else None
+        peak_gbps = doc.get("peak_gbps")
+        pct_peak = entry.get("pct_peak")
+        if pct_peak is None and real_gbps is not None and isinstance(peak_gbps, (int, float)) and peak_gbps > 0:
+            pct_peak = round((real_gbps / float(peak_gbps)) * 100.0, 1)
+
         row = {
-            "date": doc.get("date") or today,
-            "faber_version": doc.get("faber_version") or doc.get("faber") or "unknown",
-            "case": case_name,
-            "form": entry.get("form"),
-            "variant": entry.get("unit") or f"{suite}/{case_name}",
-            "codec": entry.get("codec") or case_name,
+            "date": doc.get("date"),
+            "faber_version": doc.get("faber_version"),
+            "receipt_commit": doc.get("commit"),
+            "export_commit": export_commit,
+            "provenance": f"corpus-ramp:{source.name}",
+            "case": base_case,
+            "form": form_val,
+            "fixed_args": fixed_args_str,
+            "variant": entry.get("unit") or f"{suite}/{case_key}",
+            "codec": entry.get("codec"),
             "bits_per_weight": entry.get("bits_per_weight"),
             "shape": entry.get("shape"),
             "params": entry.get("params"),
             "bytes_per_unit": entry.get("bytes_per_unit"),
             "device": doc.get("hardware") or backend,
             "backend": backend,
-            "partitions": entry.get("partitions", 1),
-            "hardware_peak_gbps": doc.get("peak_gbps"),
+            "partitions": entry.get("partitions"),
+            "hardware_peak_gbps": peak_gbps,
             "last_n": entry.get("last_n"),
             "unit_us": round(float(unit_ms) * 1000.0, 2),
             "last_doubling_us": round(float(marginal_ms) * 1000.0, 2) if marginal_ms is not None else None,
-            "real_gbps": float(entry["gb_per_s"]) if entry.get("gb_per_s") is not None else 0.0,
-            "pct_peak": entry.get("pct_peak"),
+            "real_gbps": real_gbps,
+            "pct_peak": pct_peak,
             "fp16_equiv_gbps": entry.get("fp16_equiv_gbps"),
             "mismatches": 0,
             "oracle_method": "corpus-ramp verified stdout oracle",
-            "source_path": f"{suite}/{case_name}/main.fab",
-            "proof_commit": commit,
+            "source_path": f"{suite}/{base_case}/main.fab",
         }
-        out.append(_validate_row(row, QUANT_REQUIRED_KEYS, source, "quant_kernels"))
+        out.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, source, "quant_kernels"))
     return out
 
 
-def _normalize_audit_codegen(doc: dict[str, Any], source: Path, commit: str) -> list[dict[str, Any]]:
+def _normalize_audit_codegen(doc: dict[str, Any], source: Path, export_commit: str) -> list[dict[str, Any]]:
     """Normalize a `scripta/audit-codegen --json` document into codegen_audits rows."""
     msl_list = doc.get("msl_kernels") or []
     ptx_list = doc.get("ptx_kernels") or []
@@ -963,10 +1074,8 @@ def _normalize_audit_codegen(doc: dict[str, Any], source: Path, commit: str) -> 
     try:
         rel_src = str(src_path.resolve().relative_to(ROOT))
     except Exception:
-        rel_src = src_raw
+        rel_src = src_raw or None
     case_name = src_path.parent.name if src_path.parent.name else src_path.stem or "unknown"
-    faber_version = str(doc.get("faber_version") or "unknown")
-    today = date.today().isoformat()
 
     msl_by_name = {k["name"]: k for k in msl_list if isinstance(k, dict) and "name" in k}
     ptx_by_name = {k["name"]: k for k in ptx_list if isinstance(k, dict) and "name" in k}
@@ -977,8 +1086,11 @@ def _normalize_audit_codegen(doc: dict[str, Any], source: Path, commit: str) -> 
         m = msl_by_name.get(kname, {})
         p = ptx_by_name.get(kname, {})
         row = {
-            "date": doc.get("date") or today,
-            "faber_version": faber_version,
+            "date": doc.get("date"),
+            "faber_version": doc.get("faber_version"),
+            "receipt_commit": doc.get("commit"),
+            "export_commit": export_commit,
+            "provenance": f"audit-codegen:{source.name}",
             "case": case_name,
             "form": doc.get("form"),
             "role": f"audit-codegen ({kname})",
@@ -991,45 +1103,48 @@ def _normalize_audit_codegen(doc: dict[str, Any], source: Path, commit: str) -> 
             "ptx_fma": p.get("fma_ops"),
             "ptx_div_rem": p.get("div_rem"),
             "ptx_branches": p.get("branches"),
-            "notes": "",
+            "notes": None,
             "source_path": rel_src,
-            "proof_commit": commit,
         }
-        out.append(_validate_row(row, CODEGEN_REQUIRED_KEYS, source, "codegen_audits"))
+        out.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, source, "codegen_audits"))
     return out
 
 
-def load_extra_quant(paths: list[Path], commit: str) -> list[dict[str, Any]]:
+def load_extra_quant(paths: list[Path], export_commit: str) -> list[dict[str, Any]]:
     extra: list[dict[str, Any]] = []
     for p in paths:
         parsed = _parse_json_or_jsonl(p)
         if isinstance(parsed, dict) and "cases" in parsed:
-            extra.extend(_normalize_corpus_ramp(parsed, p, commit))
+            extra.extend(_normalize_corpus_ramp(parsed, p, export_commit))
         elif isinstance(parsed, dict):
-            row = {"proof_commit": commit, **parsed}
-            extra.append(_validate_row(row, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
+            row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **parsed}
+            extra.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
         elif isinstance(parsed, list):
             for item in parsed:
-                row = {"proof_commit": commit, **item} if isinstance(item, dict) else item
-                extra.append(_validate_row(row, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
+                if not isinstance(item, dict):
+                    raise ValueError(f"{p}: expected JSON object row, got {type(item).__name__}")
+                row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **item}
+                extra.append(_validate_row(row, QUANT_SCHEMA, QUANT_REQUIRED_KEYS, p, "quant_kernels"))
         else:
             raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
     return extra
 
 
-def load_extra_codegen(paths: list[Path], commit: str) -> list[dict[str, Any]]:
+def load_extra_codegen(paths: list[Path], export_commit: str) -> list[dict[str, Any]]:
     extra: list[dict[str, Any]] = []
     for p in paths:
         parsed = _parse_json_or_jsonl(p)
         if isinstance(parsed, dict) and ("msl_kernels" in parsed or "ptx_kernels" in parsed):
-            extra.extend(_normalize_audit_codegen(parsed, p, commit))
+            extra.extend(_normalize_audit_codegen(parsed, p, export_commit))
         elif isinstance(parsed, dict):
-            row = {"proof_commit": commit, **parsed}
-            extra.append(_validate_row(row, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
+            row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **parsed}
+            extra.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
         elif isinstance(parsed, list):
             for item in parsed:
-                row = {"proof_commit": commit, **item} if isinstance(item, dict) else item
-                extra.append(_validate_row(row, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
+                if not isinstance(item, dict):
+                    raise ValueError(f"{p}: expected JSON object row, got {type(item).__name__}")
+                row = {"export_commit": export_commit, "provenance": f"extra:{p.name}", **item}
+                extra.append(_validate_row(row, CODEGEN_SCHEMA, CODEGEN_REQUIRED_KEYS, p, "codegen_audits"))
         else:
             raise ValueError(f"{p}: unsupported JSON top-level type {type(parsed).__name__}")
     return extra
@@ -1086,13 +1201,13 @@ Structured, reproducible verification and performance receipts exported from [`f
 
 Every row pairs measured hardware throughput with explicit oracle verification (`mismatches = 0` or bounded `f64` oracle error) and links back to the exact single-source `.fab` program that produced it.
 
-## Subsets
+## Subsets & Provenance
 
-| Config | Rows | Contents |
+| Config | Rows | Provenance & Contents |
 | --- | ---: | --- |
-| `quant_kernels` | {n_quant} | Single-source portable quantized GEMV & scale-sweep measurements (`EXL3`, `NVFP4`, `MXFP4`, `MXFP8`, `IQ4_NL`, `TQ2_0`, `TQ1_0`) across Apple Silicon Metal and NVIDIA CUDA |
-| `lora_sft` | {n_lora} | Stateful multi-step frozen-base LoRA SFT fine-tuning (`bench-gpu/10-lora-sft`) comparing Faber Metal against MLX (idiomatic & compiled) and PyTorch MPS with independent NumPy `f64` oracle error metrics |
-| `codegen_audits` | {n_codegen} | Emitted Metal MSL and NVIDIA PTX codegen audit counters (line counts, fault sites, `.b64` register counts, `fma`, `div`/`rem`, branch counts) from `scripta/audit-codegen` |
+| `quant_kernels` | {n_quant} | Curated rows pinned from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `corpus-ramp --json` or explicit JSONL receipts (`receipt_commit` is kept `null` when unknown; `export_commit` records the exporting checkout). |
+| `lora_sft` | {n_lora} | Extracted directly from `bench-gpu/10-lora-sft/measurement.json` (`measured_commit` preserved verbatim from the committed receipt), comparing Faber Metal against MLX (idiomatic & compiled) and PyTorch MPS with NumPy `f64` oracle errors. |
+| `codegen_audits` | {n_codegen} | Curated dual-target Metal MSL & NVIDIA PTX audit rows from `inference/README.md` (`provenance = "inference/README.md"`) plus any appended `audit-codegen --json` outputs (`receipt_commit` kept `null` when unknown). |
 
 ## Regenerating
 
@@ -1212,14 +1327,42 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    commit = git_head()
-    quant_rows = [{**row, "proof_commit": commit} for row in QUANT_KERNEL_ROWS]
-    quant_rows.extend(load_extra_quant(args.extra_quant, commit))
+    export_commit = git_head()
+    quant_rows = [
+        _validate_row(
+            {
+                **row,
+                "receipt_commit": None,
+                "export_commit": export_commit,
+                "provenance": "inference/README.md",
+            },
+            QUANT_SCHEMA,
+            QUANT_REQUIRED_KEYS,
+            "QUANT_KERNEL_ROWS",
+            "quant_kernels",
+        )
+        for row in QUANT_KERNEL_ROWS
+    ]
+    quant_rows.extend(load_extra_quant(args.extra_quant, export_commit))
 
     lora_rows = load_lora_sft_rows()
 
-    codegen_rows = [{**row, "proof_commit": commit} for row in CODEGEN_AUDIT_ROWS]
-    codegen_rows.extend(load_extra_codegen(args.extra_codegen, commit))
+    codegen_rows = [
+        _validate_row(
+            {
+                **row,
+                "receipt_commit": None,
+                "export_commit": export_commit,
+                "provenance": "inference/README.md",
+            },
+            CODEGEN_SCHEMA,
+            CODEGEN_REQUIRED_KEYS,
+            "CODEGEN_AUDIT_ROWS",
+            "codegen_audits",
+        )
+        for row in CODEGEN_AUDIT_ROWS
+    ]
+    codegen_rows.extend(load_extra_codegen(args.extra_codegen, export_commit))
 
     out_dir: Path = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1227,7 +1370,7 @@ def main() -> int:
     write_jsonl(out_dir / "data" / "lora_sft.jsonl", lora_rows)
     write_jsonl(out_dir / "data" / "codegen_audits.jsonl", codegen_rows)
     (out_dir / "README.md").write_text(
-        render_dataset_card(commit, len(quant_rows), len(lora_rows), len(codegen_rows)),
+        render_dataset_card(export_commit, len(quant_rows), len(lora_rows), len(codegen_rows)),
         encoding="utf-8",
     )
 
