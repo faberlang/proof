@@ -8,9 +8,11 @@ work = "N prompts of T tokens through one layer; 39.3 MB of weights each"
 args = ["1", "64", "0"]
 
 +++ faber
-# Inference rung: prefill, one decoder layer over a whole prompt.
+# Inference rung: prefill, one decoder layer over a whole prompt, importing
+# `gradus:decode_step` and `gradus:decode_split` (requires `faberlang/gradus`
+# main at or after `73f7800e`).
 #
-#   faber run --device metal inference/prefill-layer/main.fab -- <n> <T> <form>
+#   faber run --device metal --library-home .. inference/prefill-layer/main.fab -- <n> <T> <form>
 #
 # decode-layer runs one token; a prompt of T tokens through it is T launch chains.
 # Here every step runs over all T rows at once, positions 0 .. T - 1 against an
@@ -52,6 +54,10 @@ args = ["1", "64", "0"]
 # ---------------------------------------------------------------------------
 # Fills.
 
+import from "norma:console"
+import from "gradus:decode_step" let ds
+import from "gradus:decode_split" let dsplit
+
 @ public
 kernel fill_weight<size N, size K>(mut tensor<f32, [N, K]> fw, i32 fwseed) → void {
     for from fw at [r, c] thread lane let old {
@@ -81,142 +87,7 @@ kernel fill_rows<size T>(mut tensor<f32, [T, 960]> fr) → void {
     }
 }
 
-# ---------------------------------------------------------------------------
-# The layer's kernels.
-
-@ public
-kernel norm_rows<size T, size D>(tensor<f32, [T, D]> nrx, tensor<f32, [D]> nrw, mut tensor<f32, [T, D]> nro, f32 nreps) → void {
-    nro ⇇ nrx.rms_norm(axis 1, nreps, nrw)
-}
-
-# Form 0: a weight stored [out, in], multiplied through a transposed view.
-@ public
-kernel product_t<size T, size K, size N>(tensor<f32, [T, K]> ptx, tensor<f32, [N, K]> ptw, mut tensor<f32, [T, N]> pty) → void {
-    let _ ptwt ← ptw.transpose()
-    pty ⇇ ptx ⋅ ptwt
-}
-
-# Form 1: a weight stored [in, out].
-@ public
-kernel product<size T, size K, size N>(tensor<f32, [T, K]> ppx, tensor<f32, [K, N]> ppw, mut tensor<f32, [T, N]> ppy) → void {
-    ppy ⇇ ppx ⋅ ppw
-}
-
-# Rotate-half RoPE of every row, row t at position t (span 32: head width 64).
-@ public
-kernel rope_rows<size T, size N>(tensor<f32, [T, N]> rrx, mut tensor<f32, [T, N]> rro, f32 rrlntheta) → void {
-    for from rrx at [t, j] thread lane let v {
-        let i32 jj ← j % 64
-        let i32 base ← j - jj
-        let i32 p ← jj % 32
-        let f32 freq ← (-(p ↦ f32) / 32.0 * rrlntheta).exp()
-        let f32 ang ← (t ↦ f32) * freq
-        let f32 c ← ang.cos()
-        let f32 s ← ang.sin()
-
-        if jj ≺ 32 {
-            let i32 partner ← base + jj + 32
-
-            if partner ≽ 0 and partner ≺ N {
-                rro[[t, j]] ← v * c - rrx[[t, partner]] * s
-            }
-        }
-        else {
-            let i32 partner ← base + jj - 32
-
-            if partner ≽ 0 and partner ≺ N {
-                rro[[t, j]] ← rrx[[t, partner]] * s + v * c
-            }
-        }
-    }
-}
-
-# Cache row t of the keys and values: the cache is the lane domain, since a lane
-# stores only at its own coordinate.
-@ public
-kernel kv_write_rows<size T>(tensor<f32, [T, 320]> kwk, tensor<f32, [T, 320]> kwv, mut tensor<f32, [T, 320]> kwkc, mut tensor<f32, [T, 320]> kwvc) → void {
-    for from kwkc at [t, j] thread lane let old {
-        kwkc[[t, j]] ← kwk[[t, j]]
-        kwvc[[t, j]] ← kwv[[t, j]]
-    }
-}
-
-# Scores of every (head, row): sc[h * T + t, c] = (q[t, h * 64 + :] . kc[c, (h / 3) * 64 + :]) / 8
-# for c <= t, and -3.0e38 past it, so the row softmax gives those columns 0. `rows` is
-# T as an i32: the lane index is split by it.
-@ public
-kernel scores_rows<size T, size HT, size C>(tensor<f32, [T, 960]> srq, tensor<f32, [C, 320]> srkc, mut tensor<f32, [HT, C]> srsc, i32 rows) → void {
-    for from srsc at [r, c] thread lane let old {
-        mut f32 score ← -3.0e38
-
-        if rows ≽ 1 and rows ≼ 1000000 {
-            let i32 h ← r / rows
-            let i32 t ← r % rows
-
-            if c ≼ t and t ≽ 0 and t ≺ T {
-                let i32 base ← h / 3 * 64
-                let i32 width ← 64
-                mut f32 acc ← 0.0
-
-                for exclusive width let d {
-                    let i32 qi ← h * 64 + d
-                    let i32 ki ← base + d
-
-                    if qi ≽ 0 and qi ≺ 960 and ki ≽ 0 and ki ≺ 320 {
-                        acc ← acc + srq[[t, qi]] * srkc[[c, ki]]
-                    }
-                }
-
-                score ← acc * 0.125
-            }
-        }
-
-        srsc[[r, c]] ← score
-    }
-}
-
-@ public
-kernel row_softmax<size HT, size C>(tensor<f32, [HT, C]> rss, mut tensor<f32, [HT, C]> rso) → void {
-    rso ⇇ rss.softmax()
-}
-
-# ctx[t, h * 64 + d] = sum over c <= t of p[h * T + t, c] * vc[c, (h / 3) * 64 + d].
-@ public
-kernel context_rows<size T, size HT>(tensor<f32, [HT, T]> crp, tensor<f32, [T, 320]> crvc, mut tensor<f32, [T, 960]> crctx, i32 rows) → void {
-    for from crctx at [t, j] thread lane let old {
-        if rows ≽ 1 and rows ≼ 1000000 {
-            let i32 h ← j / 64
-            let i32 d ← j % 64
-            let i32 vd ← h / 3 * 64 + d
-            let i32 r ← h * rows + t
-            mut f32 acc ← 0.0
-
-            if r ≽ 0 and r ≺ HT and vd ≽ 0 and vd ≺ 320 {
-                for exclusive T let c {
-                    if c ≼ t {
-                        acc ← acc + crp[[r, c]] * crvc[[c, vd]]
-                    }
-                }
-            }
-
-            crctx[[t, j]] ← acc
-        }
-    }
-}
-
-@ public
-kernel add_rows<size T, size D>(tensor<f32, [T, D]> ara, tensor<f32, [T, D]> arb, mut tensor<f32, [T, D]> aro) → void {
-    for from ara at [t, j] thread lane let a {
-        aro[[t, j]] ← a + arb[[t, j]]
-    }
-}
-
-@ public
-kernel swiglu_rows<size T, size F>(tensor<f32, [T, F]> swg, tensor<f32, [T, F]> swu, mut tensor<f32, [T, F]> swo) → void {
-    for from swg at [t, j] thread lane let g {
-        swo[[t, j]] ← g / (1.0 + (-g).exp()) * swu[[t, j]]
-    }
-}
+# Layer kernels are imported directly from `gradus:decode_step` and `gradus:decode_split`.
 
 # ---------------------------------------------------------------------------
 # Host reference, in f64, from the same closed forms.
@@ -466,8 +337,10 @@ main args args {
     mut tensor<f32, [size T, 320]> v ← tf32[size T, 320] {}
     mut tensor<f32, [size T, 960]> qr ← tf32[size T, 960] {}
     mut tensor<f32, [size T, 320]> kr ← tf32[size T, 320] {}
+    let tensor<f32, [size HT, size T]> scdom ← tf32[size HT, size T] {}
     mut tensor<f32, [size HT, size T]> sc ← tf32[size HT, size T] {}
     mut tensor<f32, [size HT, size T]> pr ← tf32[size HT, size T] {}
+    let tensor<f32, [size T, 960]> ctxdom ← tf32[size T, 960] {}
     mut tensor<f32, [size T, 960]> ctx ← tf32[size T, 960] {}
     mut tensor<f32, [size T, 960]> ao ← tf32[size T, 960] {}
     mut tensor<f32, [size T, 960]> h1 ← tf32[size T, 960] {}
@@ -479,55 +352,55 @@ main args args {
 
     do device {
         for exclusive n let step {
-            norm_rows(hin, anorm, mut xn, 0.00001)
+            ds.rmsnorm_batch(hin, anorm, mut xn, 0.00001)
 
             if form ≡ 0 {
-                product_t(xn, wq, mut q)
-                product_t(xn, wk, mut k)
-                product_t(xn, wv, mut v)
+                ds.matmul_nt_gemm(wq, xn, mut q)
+                ds.matmul_nt_gemm(wk, xn, mut k)
+                ds.matmul_nt_gemm(wv, xn, mut v)
             }
             else {
-                product(xn, tq, mut q)
-                product(xn, tk, mut k)
-                product(xn, tv, mut v)
+                dsplit.matmul_nn_gemm(xn, tq, mut q)
+                dsplit.matmul_nn_gemm(xn, tk, mut k)
+                dsplit.matmul_nn_gemm(xn, tv, mut v)
             }
 
-            rope_rows(q, mut qr, 11.512925)
-            rope_rows(k, mut kr, 11.512925)
-            kv_write_rows(kr, v, mut kc, mut vc)
-            scores_rows(qr, kc, mut sc, rows)
-            row_softmax(sc, mut pr)
-            context_rows(pr, vc, mut ctx, rows)
+            ds.rope_half_batch(q, mut qr, 0, 32, 11.512925, rows)
+            ds.rope_half_batch(k, mut kr, 0, 32, 11.512925, rows)
+            ds.kv_write_kv_batch(kr, v, mut kc, mut vc, 0, rows)
+            ds.attn_scores_batch(scdom, qr, kc, mut sc, 0, 15, 3, 64, 0.125, rows, 1)
+            ds.row_softmax(sc, mut pr)
+            ds.attn_context_batch(ctxdom, pr, vc, mut ctx, 0, 15, 3, 64, rows, 1)
 
             if form ≡ 0 {
-                product_t(ctx, wo, mut ao)
+                ds.matmul_nt_gemm(wo, ctx, mut ao)
             }
             else {
-                product(ctx, to, mut ao)
+                dsplit.matmul_nn_gemm(ctx, to, mut ao)
             }
 
-            add_rows(hin, ao, mut h1)
-            norm_rows(h1, fnorm, mut xn, 0.00001)
+            ds.residual_add_batch(hin, ao, mut h1, rows)
+            ds.rmsnorm_batch(h1, fnorm, mut xn, 0.00001)
 
             if form ≡ 0 {
-                product_t(xn, wg, mut gate)
-                product_t(xn, wu, mut up)
+                ds.matmul_nt_gemm(wg, xn, mut gate)
+                ds.matmul_nt_gemm(wu, xn, mut up)
             }
             else {
-                product(xn, tg, mut gate)
-                product(xn, tu, mut up)
+                dsplit.matmul_nn_gemm(xn, tg, mut gate)
+                dsplit.matmul_nn_gemm(xn, tu, mut up)
             }
 
-            swiglu_rows(gate, up, mut act)
+            ds.swiglu_batch(gate, up, mut act, rows)
 
             if form ≡ 0 {
-                product_t(act, wd, mut dn)
+                ds.matmul_nt_gemm(wd, act, mut dn)
             }
             else {
-                product(act, td, mut dn)
+                dsplit.matmul_nn_gemm(act, td, mut dn)
             }
 
-            add_rows(h1, dn, mut hout)
+            ds.residual_add_batch(h1, dn, mut hout, rows)
         }
     }
     catch err {
@@ -555,8 +428,9 @@ main args args {
     }
 
     mut int bad_rows ← 0
+    let list<int> check_rows ← [0, prompt / 2, prompt - 1]
 
-    for from [0, prompt / 2, prompt - 1] let t {
+    for from check_rows let t {
         let list<f64> want ← ref_row(t, cache)
         let f64 scale ← row_scale(want)
 
@@ -567,11 +441,11 @@ main args args {
         }
     }
 
-    print "unit prompt"
-    print "bytes_per_unit 39321600"
-    print "launches_per_unit 18"
-    print "cache_elements_outside_tolerance §"(bad_cache)
-    print "row_elements_outside_tolerance §"(bad_rows)
+    console.out ⇇ "unit prompt\n"
+    console.out ⇇ "bytes_per_unit 39321600\n"
+    console.out ⇇ "launches_per_unit 18\n"
+    console.out ⇇ "cache_elements_outside_tolerance §\n"(bad_cache)
+    console.out ⇇ "row_elements_outside_tolerance §\n"(bad_rows)
 }
 
 +++ text stdout
