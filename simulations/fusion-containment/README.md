@@ -3,8 +3,8 @@
 Single-source 3D tokamak alpha-particle containment simulation in Faber, scaling **unchanged** from an 8 GB Apple M1 Mac Mini (Metal) through M5 Max workstations and consumer NVIDIA GPUs to an **8× NVIDIA B300 SXM6** cluster (`2.30 TB` HBM3e, `--device cuda --partitions 8`).
 
 - **Zero source changes across hardware & partition counts:** One `.fab` file ([`scale/src/main.fab`](scale/src/main.fab)) compiles to CPU, Apple Metal, and NVIDIA CUDA (`1..8` GPUs) via one CLI flag (`--partitions P`), with a single-line `type Real = f32` / `f64` precision toggle.
-- **Near-`nvcc` kernel speed at terabyte scale:** Matches hand-written CUDA C++ (`nvcc 13.4 -O3 -arch=sm_120`) at **`100.2%`** (`f32`) and **`94.0%`** (`f64`) on RTX 5070, and sustains **`91.8%–95.1%`** of hand-written multi-GPU `nvcc 12.8 -O3` on **8× NVIDIA B300 SXM6** across **`1.70 TB`** (`f32`, `52.43B` particles, `96.9%` 8-GPU saturation) and **`1.12 TB`** (`f64`, `16.78B` particles, `97.9%` 8-GPU saturation, `3.60 × 10⁻¹⁵` energy drift).
-- **Verified on every run (`mismatches = 0`):** An independent host `f64` oracle checks 32 boundary/seam particles spanning all 8-way GPU partition seams plus population and physical conservation gates with zero multi-GB slab readback.
+- **Near-`nvcc` kernel speed at terabyte scale:** Matches hand-written CUDA C++ (`nvcc 13.4 -O3 -arch=sm_120`) at **`100.2%`** (`f32`) and **`94.0%`** (`f64`) on RTX 5070. On **8× NVIDIA B300 SXM6**, Faber sustains **`91.8%–95.1%`** of hand-written multi-GPU `nvcc 12.8 -O3` GPU compute in `f32` (up to **`1.70 TB`**, `52.43B` particles, `96.9%` 8-GPU saturation), and in `f64` reaches **`94.6%–94.7%`** on the `P = 2/4/8` ladder and **`87.2%`** total GPU (**`95.6%`** on the Boris pusher kernels) at **`1.12 TB`** (`16.78B` particles, `97.9%` 8-GPU saturation, `3.60 × 10⁻¹⁵` bank-0 energy drift).
+- **Verified on every run (`mismatches = 0`):** Every run checks bank-0 population conservation and applicable drift gates alongside an independent host `f64` seam oracle sampling 16 boundary/seam particles per checked bank (bank 0, plus the final bank when `banks >= 2` for 32 checks total) with zero multi-GB slab readback.
 
 Full tables, per-stage breakdowns, roofline notes, and the immutable 24-file `--stats-file` receipt archive live in [`scale/README.md`](scale/README.md).
 
@@ -31,13 +31,13 @@ All results below run the exact same [`scale/src/main.fab`](scale/src/main.fab) 
 
 ### Head-to-Head vs Hand-Written CUDA C++ (`nvcc`)
 
-Compared against the exact 5-kernel multi-GPU CUDA C++ port in [`scale/reference/fusion_scale.cu`](scale/reference/fusion_scale.cu) (which required ~120 lines of manual `cudaSetDevice`, per-GPU streams, global offsets, and pinned async gather to scale past 1 GPU, vs `0` lines changed in Faber). GPU kernel time (`gpu_busy`) is the 1:1 apples-to-apples comparison across identical kernels:
+Compared against the corresponding 5-kernel multi-GPU CUDA C++ port in [`scale/reference/fusion_scale.cu`](scale/reference/fusion_scale.cu) (which required ~120 lines of manual `cudaSetDevice`, per-GPU streams, global offsets, and pinned async gather to scale past 1 GPU, vs `0` lines changed in Faber; the CUDA reference builds the 65×65 field table on each GPU, whereas Faber builds and broadcasts it once over NVSwitch). Summed GPU kernel time (`gpu_busy`) is the direct comparison across the corresponding kernel stages:
 
 | Hardware & Compiler | Precision & Workload | Faber `gpu_busy` | `nvcc -O3` `gpu_busy` | Faber GPU speed vs `nvcc` | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
 | **RTX 5070** (`nvcc 13.4 -arch=sm_120`, 2-round avg) | `f32` `33.6M × 6` (`P=1`, `9.42 GB`) | `2,881.0 ms` | `2,885.6 ms` *(fast: `2,864.1 ms`)* | **`100.16%`** *(fast: `99.41%`)* | Boris kernels within `0.05%` |
 | **RTX 5070** (`nvcc 13.4 -arch=sm_120`, 2-round avg) | `f64` `4.19M × 2` (`P=1`, `1.25 GB`) | `4,567.2 ms` | `4,292.2 ms` | **`94.0%`** *(95.1% Boris)* | Exact bank-0 match (`1.82B` steps) |
-| **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f32` `262.1M × 40` (`P=2/4/8`, `358.8 GB`) | `72.46–72.52 s` | `68.87–68.95 s` *(fast: `68.49 s`)* | **`95.0%–95.1%`** *(fast: `94.4%`)* | Bit-exact across `P=2, 4, 8` |
+| **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f32` `262.1M × 40` (`P=2/4/8`, `358.8 GB`) | `72.46–72.52 s` | `68.87–68.95 s` *(fast: `68.49 s`)* | **`95.0%–95.1%`** *(fast: `94.4%`)* | Faber bank-0 census & drift bit-exact across `P=2, 4, 8` |
 | **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f32` `262.1M × 200`, `S=512` (`P=8`, **`1.70 TB`**) | `710.26 s` | `652.31 s` | **`91.8%`** | Faber faster on `init` (`111.6%`) & `reduce` (`109.8%`) |
 | **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f64` `33.6M × 8` (`P=2/4/8`, `22.86 GB`) | `68.02–68.17 s` | `64.37–64.54 s` | **`94.6%–94.7%`** | Exact bank-0 match (`14.58B` steps) |
 | **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f64` `262.1M × 64`, `S=32` (`P=8`, **`1.12 TB`**) | `642.48 s` | `560.31 s` | **`87.2%`** *(**`95.6%`** Boris)* | Exact bank-0 match (`16.35B` steps); gap is `f64` `init` trig |
@@ -75,7 +75,7 @@ nvcc -O3 -arch=sm_120 simulations/fusion-containment/scale/reference/fusion_scal
 
 - **Algorithm:** Relativistic 3.5 MeV D–T alpha-particle Boris orbit pusher (following [Zafar & Khan, *Energy behavior of Boris algorithm*, 2021](https://doi.org/10.1088/1674-1056/abd161)) with an on-device `65 × 65` C¹ bicubic Hermite Solov'ev Grad–Shafranov magnetic equilibrium (`∇·B_pol = 0`, `0 B` H2D table upload), 18-coil 3D toroidal field ripple via exact Chebyshev angle multiplication, optional counter-PRNG pitch-angle scattering / electron-drag slowing-down, and 12-iteration bisection against a D-shaped diverted first wall.
 - **Scope:** This is an **ASCOT-style test-particle containment tracer** in a prescribed equilibrium + 3D ripple field on a single-node multi-GPU host (`1–8 GPUs`, NVSwitch), not a self-consistent MHD equilibrium or gyrokinetic plasma solver. Because particles integrate independently after the one-time `473 KB` field-table broadcast, the 8× B300 runs validate **owned-slab memory virtualization (`1.70 TB` / `6×` single-GPU HBM3e), multi-GPU scheduling, and compiler PTX parity with `nvcc`**; communication-coupled collectives are benchmarked by separate workloads in this repository.
-- **Verification:** Every `scale/` run verifies exact population conservation, energy/momentum conservation bounds in axisymmetric mode, and 32 boundary particles straddling all 8-way GPU partition seams against an independent host `f64` oracle (`mismatches = 0`).
+- **Verification:** Every `scale/` run verifies bank-0 exact population conservation, bank-0 energy conservation when `coll_bps = 0`, bank-0 canonical momentum conservation when `ripple_bps = 0` and `coll_bps = 0`, and an independent host `f64` seam oracle checking 16 boundary particles straddling all 8-way GPU partition seams per checked bank (bank 0, plus the final bank when `banks >= 2` → 32 seam checks total; `mismatches = 0`).
 
 ---
 
