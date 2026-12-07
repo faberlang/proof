@@ -10,55 +10,23 @@ args = ["2", "0"]
 +++ faber
 # Inference rung: GGML IQ4_NL 4-bit non-linear quantization (block-32, 18 B/block).
 #
-#   faber run --device metal inference/iq4-nl-linear/main.fab -- <n> <form>
-#   faber run --device cuda  inference/iq4-nl-linear/main.fab -- <n> <form>
+#   faber run --device metal --library-home .. inference/iq4-nl-linear/main.fab -- <n> <form>
+#   faber run --device cuda  --library-home .. inference/iq4-nl-linear/main.fab -- <n> <form>
 #
-# Single-source portable Faber implementation compiling to CPU, Metal, and PTX:
-#   - Bit-exact 16-entry GGML kvalues_iq4nl non-linear codebook verification
-#   - 256x256 IQ4_NL (block_size=32) dequantization parity across u32, raw 18-byte u8,
-#     and structured IQ4_NL block layouts
-#   - 4096x4096 IQ4_NL linear projection in four forms:
-#       0  specialized u32-packed IQ4_NL Split-K (unsafe, KParts=16, hoisted f16 scale,
-#          direct single-LUT indexing, explicit .fma())
-#       1  raw u8-packed 18-byte GGML block Split-K (unsafe, KParts=16, zero re-layout)
-#       2  output-sharded 1D-lane u32 slab GEMV (unsafe, 1 launch, multi-GPU --partitions ready)
-#       3  Gradus-verbatim iq4_nl.fab 1-lane-per-row baseline over tensor<IQ4_NL, [4096, 128]>
-#
-# Before the timed ramp loop, all 16 kvalues_iq4nl entries and all three 256x256
-# dequantizations (u32, raw 18-byte u8, and IQ4_NL block genus) are hashed as raw
-# IEEE-754 f32 bit patterns (FNV-1a) and checked against reference.py. After the timed
-# loop, the host verifies 32 strided rows of the timed 4096x4096 output in f64 and
-# prints mismatches (0).
+# Imports the device-neutral IQ4_NL codebook, block layout, dequantization, and
+# linear GEMV kernels from `gradus:quant/iq4_nl`, keeping only synthetic input
+# generation, timing harness, and independent host f64 verification here:
+#   - Form 0: specialized u32-packed IQ4_NL Split-K (unsafe, KParts=16)
+#   - Form 1: raw u8-packed 18-byte GGML block Split-K (unsafe, KParts=16)
+#   - Form 2: output-sharded 1D-lane u32 slab GEMV (unsafe, 1 launch, --partitions ready)
+#   - Form 3: checked 1-lane-per-row baseline over tensor<IQ4_NL, [4096, 128]>
 
 import from "norma:console"
 
-# GGML's 16-entry signed non-linear codebook (`kvalues_iq4nl` in ggml-quants.c).
-const list<f32, size 16> KVALUES_IQ4NL_LUT = [
-    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
-    1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
-]
-
-# On-disk GGML block_iq4_nl layout: 2-byte f16 scale d + 16 packed nibble bytes qs[16].
-class IQ4_NL {
-    let f16 d
-    let list<u8, size 16> qs
-}
+import from "gradus:quant/iq4_nl" let iq4_nl
 
 # -------------------------------------------------------------------------
-# 1. Device Codebook Probe (bit-exact IEEE-754 f32)
-# -------------------------------------------------------------------------
-
-@ public
-kernel probe_iq4_nl_lut(tensor<u32, [16]> dom, mut tensor<u32, [16]> out_bits) → void {
-    for from dom at [i] thread lane {
-        let i32 idx ← (i ↦ i32) ∧ 15
-        let f32 v ← KVALUES_IQ4NL_LUT[idx]
-        out_bits[[i]] ← (v ↦ b32) ↦ u32
-    }
-}
-
-# -------------------------------------------------------------------------
-# 2. Deterministic On-Device Data Generators
+# 1. Deterministic On-Device Data Generators
 # -------------------------------------------------------------------------
 
 @ public
@@ -92,24 +60,36 @@ kernel synth_iq4_scales<size R, size BCols>(tensor<f16, [R, BCols]> dom, mut ten
 }
 
 @ public
-kernel pack_raw_blocks<size R, size WCols, size BCols, size RawCols>(tensor<u32, [R, WCols]> w_u32, tensor<f16, [R, BCols]> scales, mut tensor<u8, [R, RawCols]> raw) unsafe → void {
-    for from raw at [r, col] thread lane {
-        let i32 c ← col ↦ i32
-        let i32 b ← c / 18
-        let i32 off ← c % 18
+kernel synth_iq4_u32_flat<size Flat>(tensor<u32, [Flat]> dom, mut tensor<u32, [Flat]> out, i32 w_cols, i32 seed) unsafe → void {
+    assert w_cols ∈ 1 … 65536 panic "synth_iq4_u32_flat: invalid w_cols"
+    for from dom at [idx] thread lane {
+        let i32 ii ← idx ↦ i32
+        let u32 rr ← (ii / w_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 cc ← (ii % w_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
+        let wrapping<u32> x0 ← (rr ↦ wrapping<u32>) * 2654435761 + (cc ↦ wrapping<u32>) * 2246822519 + (s ↦ wrapping<u32>) * 668265263
+        let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+        out[[idx]] ← x1 ↦ u32
+    }
+}
 
-        if off ≺ 2 {
-            let u32 sb ← ((scales[[r, b]] ↦ b16) ↦ u16) ↦ u32
-            let u32 byte_u ← (off ≡ 0) ✓ (sb ∧ 255 ∷ u32) ✗ ((sb ⇒ 8 ∷ u32) ∧ 255 ∷ u32)
-            raw[[r, col]] ← byte_u ↦ wrapping<u8>
-        }
-        else {
-            let i32 qi ← off - 2
-            let i32 wi ← b * 4 + qi / 4
-            let u32 sh ← ((qi % 4) * 8) ↦ u32 ⊥ 0 ∷ u32
-            let b32 wb ← w_u32[[r, wi]] ↦ b32
-            raw[[r, col]] ← (((wb ⇒ sh) ↦ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
-        }
+@ public
+kernel synth_iq4_scales_flat<size Flat>(tensor<f16, [Flat]> dom, mut tensor<f16, [Flat]> out, i32 b_cols, i32 seed) unsafe → void {
+    assert b_cols ∈ 1 … 65536 panic "synth_iq4_scales_flat: invalid b_cols"
+    for from dom at [idx] thread lane {
+        let i32 ii ← idx ↦ i32
+        let u32 rr ← (ii / b_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 bb ← (ii % b_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
+        let wrapping<u32> x0 ← (rr ↦ wrapping<u32>) * 2246822519 + (bb ↦ wrapping<u32>) * 3266489917 + (s ↦ wrapping<u32>) * 668265263
+        let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+        let u32 v ← x1 ↦ u32
+        let u32 sgn ← (v ⇒ 20 ∷ u32) ∧ 1 ∷ u32
+        let u32 ebits ← (7 ∷ u32) + ((v ⇒ 12 ∷ u32) % 6 ∷ u32)
+        let u32 mant ← (v ⇒ 2 ∷ u32) ∧ 1023 ∷ u32
+        let b32 h_b32 ← ((sgn ↦ b32) ⇐ 15) ∨ ((ebits ↦ b32) ⇐ 10) ∨ (mant ↦ b32)
+        let u16 h_u16 ← (h_b32 ↦ u32) ↦ wrapping<u16>
+        out[[idx]] ← (h_u16 ↦ b16) ↦ f16
     }
 }
 
@@ -123,260 +103,13 @@ kernel synth_f32_vec<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, i32
 }
 
 # -------------------------------------------------------------------------
-# 3. 256x256 Dequantization Verification Kernels (u32, raw u8, IQ4_NL block)
+# 2. Host Verification Helpers (FNV-1a & Independent f64 Reference Dot)
 # -------------------------------------------------------------------------
 
-@ public
-kernel dequant_256_u32_bits(tensor<u32, [256, 32]> weight, tensor<f16, [256, 8]> scales, mut tensor<u32, [256, 256]> out_bits) → void {
-    for from out_bits at [r, j] thread lane {
-        let i32 jj ← j ↦ i32
-        let i32 b ← jj / 32
-        let i32 k ← jj % 32
-        let i32 qi ← k % 16
-        let i32 w_idx ← b * 4 + qi / 4
-        let i32 byte_sh ← (qi % 4) * 8
-        let i32 nib_sh ← byte_sh + ((k ≺ 16) ✓ 0 ✗ 4)
-        let u32 sh ← nib_sh ↦ u32 ⊥ 0 ∷ u32
-        let b32 word ← weight[[r, w_idx]] ↦ b32
-        let i32 q ← (((word ⇒ sh) ↦ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0
-        let f32 val ← KVALUES_IQ4NL_LUT[q] * (scales[[r, b]] ↦ f32)
-        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
-    }
-}
-
-@ public
-kernel dequant_256_u8_bits(tensor<u8, [256, 144]> blocks_raw, mut tensor<u32, [256, 256]> out_bits) unsafe → void {
-    for from out_bits at [r, j] thread lane {
-        let i32 jj ← j ↦ i32
-        let i32 b ← jj / 32
-        let i32 k ← jj % 32
-
-        if b ∈ 0 … 7 {
-            let i32 base ← b * 18
-            let b16 d_lo ← (blocks_raw[[r, base]] ↦ u16) ↦ b16
-            let b16 d_hi ← (blocks_raw[[r, base + 1]] ↦ u16) ↦ b16
-            let f32 d ← ((d_lo ∨ (d_hi ⇐ 8 ∷ u32)) ↦ f16) ↦ f32
-            let u32 byte ← blocks_raw[[r, base + 2 + (k % 16)]] ↦ u32
-            let u32 nib ← (k ≺ 16) ✓ (byte ∧ 15 ∷ u32) ✗ ((byte ⇒ 4 ∷ u32) ∧ 15 ∷ u32)
-            let f32 val ← KVALUES_IQ4NL_LUT[nib ↦ i32 ⊥ 0] * d
-            out_bits[[r, j]] ← (val ↦ b32) ↦ u32
-        }
-    }
-}
-
-@ public
-kernel dequant_256_blk_bits(tensor<IQ4_NL, [256, 8]> blocks, mut tensor<u32, [256, 256]> out_bits) → void {
-    for from out_bits at [r, j] thread lane {
-        let i32 jj ← j ↦ i32
-        let i32 b ← jj / 32
-        let i32 k ← jj % 32
-        let IQ4_NL blk ← blocks[[r, b]]
-        let f32 d ← blk.d ↦ f32
-        let i32 byte ← blk.qs[k % 16] ↦ i32
-        let i32 q ← (k ≺ 16) ✓ (byte % 16) ✗ (byte / 16)
-        let f32 val ← KVALUES_IQ4NL_LUT[q] * d
-        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
-    }
-}
-
-# -------------------------------------------------------------------------
-# 4. Timed 4096x4096 IQ4_NL Linear Forms (0, 1, 2, 3)
-# -------------------------------------------------------------------------
-
-# Form 0: Specialized u32-packed IQ4_NL (4 words/block), Split-K=16, unsafe,
-# hoisted f16 block scale, direct single-LUT indexing, explicit .fma().
-@ public
-kernel iq4_nl_u32_fast_part(tensor<u32, [4096, 512]> weight, tensor<f16, [4096, 128]> scales, tensor<f32, [4096]> x, mut tensor<f32, [4096, 16]> partials) unsafe → void {
-    for from partials at [row, part] thread lane {
-        let i32 b_start ← (part ↦ i32) * 8
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 8 let db ↦ i32 {
-            let i32 b ← b_start + db
-
-            if b ∈ 0 … 127 {
-                let f32 d ← scales[[row, b]] ↦ f32
-                let i32 w_base ← b * 4
-                let i32 x_base ← b * 32
-
-                let u32 w0 ← weight[[row, w_base]]
-                let u32 w1 ← weight[[row, w_base + 1]]
-                let u32 w2 ← weight[[row, w_base + 2]]
-                let u32 w3 ← weight[[row, w_base + 3]]
-
-                mut f32 g0 ← KVALUES_IQ4NL_LUT[(w0 ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base]]
-                mut f32 g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base + 16]]
-                g0 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 1]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 17]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 2]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 18]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 3]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 19]], g1)
-
-                g0 ← KVALUES_IQ4NL_LUT[(w1 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 4]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 20]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 5]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 21]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 6]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 22]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 7]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 23]], g1)
-
-                g0 ← KVALUES_IQ4NL_LUT[(w2 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 8]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 24]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 9]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 25]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 10]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 26]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 11]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 27]], g1)
-
-                g0 ← KVALUES_IQ4NL_LUT[(w3 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 12]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 28]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 13]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 29]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 14]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 30]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 15]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 31]], g1)
-
-                acc ← d.fma(g0 + g1, acc)
-            }
-        }
-
-        partials[[row, part]] ← acc
-    }
-}
-
-# Form 1: Raw u8-packed 18-byte GGML block Split-K (KParts=16, unsafe, zero re-layout).
-@ public
-kernel iq4_nl_u8_raw_part(tensor<u8, [4096, 2304]> blocks_raw, tensor<f32, [4096]> x, mut tensor<f32, [4096, 16]> partials) unsafe → void {
-    for from partials at [row, part] thread lane {
-        let i32 b_start ← (part ↦ i32) * 8
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 8 let db ↦ i32 {
-            let i32 b ← b_start + db
-
-            if b ∈ 0 … 127 {
-                let i32 base ← b * 18
-                let b16 d_lo ← (blocks_raw[[row, base]] ↦ u16) ↦ b16
-                let b16 d_hi ← (blocks_raw[[row, base + 1]] ↦ u16) ↦ b16
-                let f32 d ← ((d_lo ∨ (d_hi ⇐ 8 ∷ u32)) ↦ f16) ↦ f32
-                let i32 qs_base ← base + 2
-                let i32 x_base ← b * 32
-                mut f32 b_acc ← 0.0 ∷ f32
-
-                for exclusive 16 let j ↦ i32 {
-                    if j ∈ 0 … 15 {
-                        let u32 packed ← blocks_raw[[row, qs_base + j]] ↦ u32
-                        b_acc ← KVALUES_IQ4NL_LUT[(packed ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + j]], b_acc)
-                        b_acc ← KVALUES_IQ4NL_LUT[((packed ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + j + 16]], b_acc)
-                    }
-                }
-
-                acc ← d.fma(b_acc, acc)
-            }
-        }
-
-        partials[[row, part]] ← acc
-    }
-}
-
-# Form 2: Output-sharded 1D-lane u32 slab GEMV (1 launch, multi-GPU --partitions ready), unsafe.
-@ public
-kernel iq4_nl_u32_slab(tensor<u32, [4096, 512]> weight, tensor<f16, [4096, 128]> scales, tensor<f32, [4096]> x, mut tensor<f32, [4096]> y) unsafe → void {
-    for from y at [row] thread lane {
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 128 let b ↦ i32 {
-            if b ∈ 0 … 127 {
-                let f32 d ← scales[[row, b]] ↦ f32
-                let i32 w_base ← b * 4
-                let i32 x_base ← b * 32
-
-                let u32 w0 ← weight[[row, w_base]]
-                let u32 w1 ← weight[[row, w_base + 1]]
-                let u32 w2 ← weight[[row, w_base + 2]]
-                let u32 w3 ← weight[[row, w_base + 3]]
-
-                mut f32 g0 ← KVALUES_IQ4NL_LUT[(w0 ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base]]
-                mut f32 g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base + 16]]
-                g0 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 1]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 17]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 2]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 18]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 3]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w0 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 19]], g1)
-
-                g0 ← KVALUES_IQ4NL_LUT[(w1 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 4]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 20]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 5]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 21]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 6]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 22]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 7]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w1 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 23]], g1)
-
-                g0 ← KVALUES_IQ4NL_LUT[(w2 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 8]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 24]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 9]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 25]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 10]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 26]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 11]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w2 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 27]], g1)
-
-                g0 ← KVALUES_IQ4NL_LUT[(w3 ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 12]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 28]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 13]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 29]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 14]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 30]], g1)
-                g0 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 15]], g0)
-                g1 ← KVALUES_IQ4NL_LUT[((w3 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 31]], g1)
-
-                acc ← d.fma(g0 + g1, acc)
-            }
-        }
-
-        y[[row]] ← acc
-    }
-}
-
-# Form 3: Gradus-verbatim iq4_nl.fab linear_matvec 1-lane-per-row baseline (checked).
-@ public
-kernel iq4_nl_gradus_matvec<size Out, size Blocks, size In>(tensor<IQ4_NL, [Out, Blocks]> blocks, tensor<f32, [In]> x, mut tensor<f32, [Out]> y) → void {
-    assert (Blocks ↦ int) * 32 ≡ (In ↦ int)
-
-    for from y at [row] thread lane {
-        y[[row]] ← reduce via sum exclusive In let j {
-            let i32 b ← j / 32
-            let i32 k ← j % 32
-            let IQ4_NL blk ← blocks[[row, b]]
-            let i32 byte ← blk.qs[k % 16] ↦ i32
-            let i32 q ← (k ≺ 16) ✓ (byte % 16) ✗ (byte / 16)
-            return KVALUES_IQ4NL_LUT[q] * (blk.d ↦ f32) * x[[j]]
-        }
-    }
-}
-
-@ public
-kernel splitk_combine(tensor<f32, [4096, 16]> partials, mut tensor<f32, [4096]> y) unsafe → void {
-    for from y at [row] thread lane {
-        mut f32 s ← 0.0 ∷ f32
-
-        for exclusive 16 let kp ↦ i32 {
-            s ← s + partials[[row, kp]]
-        }
-
-        y[[row]] ← s
-    }
-}
-
-# -------------------------------------------------------------------------
-# 5. Host Verification Helpers (FNV-1a & f64 Reference Dot)
-# -------------------------------------------------------------------------
+const list<f32, size 16> REF_KVALUES_IQ4NL = [
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+    1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
+]
 
 fn fnv1a_u32_1d<size N>(tensor<u32, [N]> t) → u64 {
     mut wrapping<u64> h ← 14695981039346656037
@@ -402,7 +135,7 @@ fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
     return h ↦ u64
 }
 
-fn verify_iq4_nl_output(tensor<u32, [4096, 512]> w_u32, tensor<f16, [4096, 128]> scales, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
+fn verify_iq4_nl_output_flat(tensor<u32, [2097152]> w_flat, tensor<f16, [524288]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
     mut int mismatches ← 0
 
     # Verify 32 strided rows across [0..4096) in exact f64
@@ -411,19 +144,19 @@ fn verify_iq4_nl_output(tensor<u32, [4096, 512]> w_u32, tensor<f16, [4096, 128]>
         mut f64 acc ← 0.0
 
         for exclusive 128 let b {
-            let f64 d ← scales[[row, b]] ↦ f64
+            let f64 d ← s_flat[[row * 128 + b]] ↦ f64
             mut f64 b_acc ← 0.0
-            let int w_base ← b * 4
+            let int w_base ← row * 512 + b * 4
             let int x_base ← b * 32
 
             for exclusive 4 let w_off {
-                let int word ← w_u32[[row, w_base + w_off]] ↦ int
+                let int word ← w_flat[[w_base + w_off]] ↦ int
 
                 for exclusive 4 let bi {
                     let int byte ← (word ⇒ (bi * 8)) ∧ 255
                     let int j ← w_off * 4 + bi
-                    let f64 q_lo ← KVALUES_IQ4NL_LUT[byte ∧ 15] ↦ f64
-                    let f64 q_hi ← KVALUES_IQ4NL_LUT[(byte ⇒ 4) ∧ 15] ↦ f64
+                    let f64 q_lo ← REF_KVALUES_IQ4NL[byte ∧ 15] ↦ f64
+                    let f64 q_hi ← REF_KVALUES_IQ4NL[(byte ⇒ 4) ∧ 15] ↦ f64
                     b_acc ← b_acc + q_lo * (x[[x_base + j]] ↦ f64) + q_hi * (x[[x_base + j + 16]] ↦ f64)
                 }
             }
@@ -443,7 +176,7 @@ fn verify_iq4_nl_output(tensor<u32, [4096, 512]> w_u32, tensor<f16, [4096, 128]>
 }
 
 # -------------------------------------------------------------------------
-# 6. Entry Point (corpus-ramp contract)
+# 3. Entry Point (corpus-ramp contract)
 # -------------------------------------------------------------------------
 
 @ cli { name = "iq4-nl-linear" }
@@ -456,7 +189,7 @@ main args args {
     # Setup 1: Exhaustive 16-entry GGML kvalues_iq4nl codebook check
     let tensor<u32, [16]> dom16 ← tu32[16] {}
     mut tensor<u32, [16]> out_lut ← tu32[16] {}
-    probe_iq4_nl_lut(dom16, mut out_lut)
+    iq4_nl.probe_lut(dom16, mut out_lut)
     let u64 h_lut ← fnv1a_u32_1d(out_lut)
 
     # Setup 2: 256x256 IQ4_NL block dequant check across u32, raw 18-byte u8, and IQ4_NL genus
@@ -469,12 +202,12 @@ main args args {
     synth_iq4_scales(dom_s256, mut s256, 29 ∷ i32)
 
     mut tensor<u8, [256, 144]> raw256_u8 ← tu8[256, 144] {}
-    pack_raw_blocks(w256_u32, s256, mut raw256_u8)
+    iq4_nl.pack_raw_blocks(w256_u32, s256, mut raw256_u8)
 
     let list<b8> raw256_buf ↤ raw256_u8 via le
-    let tensor<IQ4_NL, [256, 8]> blks256
+    let tensor<iq4_nl.IQ4_NL, [256, 8]> blks256
     do {
-        blks256 ← raw256_buf ↦ tensor<IQ4_NL, [256, 8]> via le
+        blks256 ← raw256_buf ↦ tensor<iq4_nl.IQ4_NL, [256, 8]> via le
     }
     catch err {
         panic err
@@ -483,21 +216,21 @@ main args args {
     mut tensor<u32, [256, 256]> rec_u32 ← tu32[256, 256] {}
     mut tensor<u32, [256, 256]> rec_u8 ← tu32[256, 256] {}
     mut tensor<u32, [256, 256]> rec_blk ← tu32[256, 256] {}
-    dequant_256_u32_bits(w256_u32, s256, mut rec_u32)
-    dequant_256_u8_bits(raw256_u8, mut rec_u8)
-    dequant_256_blk_bits(blks256, mut rec_blk)
+    iq4_nl.dequant_u32_bits(w256_u32, s256, mut rec_u32)
+    iq4_nl.dequant_u8_bits(raw256_u8, mut rec_u8)
+    iq4_nl.dequant_blk_bits(blks256, mut rec_blk)
     let u64 h_rec_u32 ← fnv1a_u32_2d(rec_u32)
     let u64 h_rec_u8 ← fnv1a_u32_2d(rec_u8)
     let u64 h_rec_blk ← fnv1a_u32_2d(rec_blk)
 
     # Setup 3: 4096x4096 IQ4_NL weights, f16 scales, and activations
-    let tensor<u32, [4096, 512]> dom_w4k ← tu32[4096, 512] {}
-    mut tensor<u32, [4096, 512]> w4k_u32 ← tu32[4096, 512] {}
-    synth_iq4_u32(dom_w4k, mut w4k_u32, 107 ∷ i32)
+    let tensor<u32, [2097152]> dom_w4k ← tu32[2097152] {}
+    mut tensor<u32, [2097152]> w4k_flat ← tu32[2097152] {}
+    synth_iq4_u32_flat(dom_w4k, mut w4k_flat, 512 ∷ i32, 107 ∷ i32)
 
-    let tensor<f16, [4096, 128]> dom_s4k ← tf16[4096, 128] {}
-    mut tensor<f16, [4096, 128]> s4k ← tf16[4096, 128] {}
-    synth_iq4_scales(dom_s4k, mut s4k, 131 ∷ i32)
+    let tensor<f16, [524288]> dom_s4k ← tf16[524288] {}
+    mut tensor<f16, [524288]> s4k_flat ← tf16[524288] {}
+    synth_iq4_scales_flat(dom_s4k, mut s4k_flat, 128 ∷ i32, 131 ∷ i32)
 
     let tensor<f32, [4096]> dom_x4k ← tf32[4096] {}
     mut tensor<f32, [4096]> x4k ← tf32[4096] {}
@@ -510,8 +243,8 @@ main args args {
     if form ≡ 0 {
         do device {
             for exclusive n {
-                iq4_nl_u32_fast_part(w4k_u32, s4k, x4k, mut part4k)
-                splitk_combine(part4k, mut y4k)
+                iq4_nl.linear_matvec_u32_part(w4k_flat, s4k_flat, x4k, mut part4k)
+                iq4_nl.splitk_combine(part4k, mut y4k)
             }
         }
         catch err {
@@ -519,13 +252,13 @@ main args args {
         }
     }
     elif form ≡ 1 {
-        mut tensor<u8, [4096, 2304]> raw4k_u8 ← tu8[4096, 2304] {}
-        pack_raw_blocks(w4k_u32, s4k, mut raw4k_u8)
+        mut tensor<u8, [9437184]> raw4k_flat ← tu8[9437184] {}
+        iq4_nl.pack_raw_blocks_flat(w4k_flat, s4k_flat, mut raw4k_flat)
 
         do device {
             for exclusive n {
-                iq4_nl_u8_raw_part(raw4k_u8, x4k, mut part4k)
-                splitk_combine(part4k, mut y4k)
+                iq4_nl.linear_matvec_u8_raw_part(raw4k_flat, x4k, mut part4k)
+                iq4_nl.splitk_combine(part4k, mut y4k)
             }
         }
         catch err {
@@ -535,7 +268,7 @@ main args args {
     elif form ≡ 2 {
         do device {
             for exclusive n {
-                iq4_nl_u32_slab(w4k_u32, s4k, x4k, mut y4k)
+                iq4_nl.linear_matvec_u32_slab(w4k_flat, s4k_flat, x4k, mut y4k)
             }
         }
         catch err {
@@ -543,12 +276,18 @@ main args args {
         }
     }
     else {
+        let tensor<u32, [4096, 512]> dom_w2d ← tu32[4096, 512] {}
+        mut tensor<u32, [4096, 512]> w4k_u32 ← tu32[4096, 512] {}
+        synth_iq4_u32(dom_w2d, mut w4k_u32, 107 ∷ i32)
+        let tensor<f16, [4096, 128]> dom_s2d ← tf16[4096, 128] {}
+        mut tensor<f16, [4096, 128]> s4k ← tf16[4096, 128] {}
+        synth_iq4_scales(dom_s2d, mut s4k, 131 ∷ i32)
         mut tensor<u8, [4096, 2304]> raw4k_u8 ← tu8[4096, 2304] {}
-        pack_raw_blocks(w4k_u32, s4k, mut raw4k_u8)
+        iq4_nl.pack_raw_blocks(w4k_u32, s4k, mut raw4k_u8)
         let list<b8> raw4k_buf ↤ raw4k_u8 via le
-        let tensor<IQ4_NL, [4096, 128]> blks4k
+        let tensor<iq4_nl.IQ4_NL, [4096, 128]> blks4k
         do {
-            blks4k ← raw4k_buf ↦ tensor<IQ4_NL, [4096, 128]> via le
+            blks4k ← raw4k_buf ↦ tensor<iq4_nl.IQ4_NL, [4096, 128]> via le
         }
         catch err {
             panic err
@@ -556,7 +295,7 @@ main args args {
 
         do device {
             for exclusive n {
-                iq4_nl_gradus_matvec(blks4k, x4k, mut y4k)
+                iq4_nl.linear_matvec(blks4k, x4k, mut y4k)
             }
         }
         catch err {
@@ -564,7 +303,7 @@ main args args {
         }
     }
 
-    let int mismatches ← verify_iq4_nl_output(w4k_u32, s4k, x4k, y4k)
+    let int mismatches ← verify_iq4_nl_output_flat(w4k_flat, s4k_flat, x4k, y4k)
     console.print("unit iq4_nl_linear")
     console.print("bytes_per_unit 9469952")
     console.print("flops_per_unit 33554432")
