@@ -575,15 +575,42 @@ static void bench_rung(int n, int warmup, int steps, int reps) {
     cudaFree(interior); cudaFree(src_flat); cudaFree(d_mass);
 }
 
+static int run_frame_self_test() {
+    FlipProfile fp = make_flip_profile();
+    // Verify dynamic crust-flip forcing over 12h (720 steps x 60s) produces exact half-flip
+    // tilt and nonzero angular acceleration (distinguishing dynamic forcing from fixed spin).
+    double dt = 60.0, t = 0.0, theta = 0.0;
+    double max_al_norm = 0.0, max_om_tilt = 0.0;
+    for (int s = 0; s < 720; ++s) {
+        FrameStep fs = advance_frame(fp, t, dt, theta);
+        t += dt;
+        theta = fs.next_theta;
+        double al_norm = sqrt(fs.al_e[0]*fs.al_e[0] + fs.al_e[1]*fs.al_e[1] + fs.al_e[2]*fs.al_e[2]);
+        double om_xy = sqrt(fs.om_e[0]*fs.om_e[0] + fs.om_e[1]*fs.om_e[1]);
+        if (al_norm > max_al_norm) max_al_norm = al_norm;
+        if (om_xy > max_om_tilt) max_om_tilt = om_xy;
+    }
+    double expected_half_angle = 0.5 * (0.5 * PI - (-13.5) * PI / 180.0);
+    bool ok = (fabs(theta - expected_half_angle) < 1e-3) && (max_al_norm > 1e-9) && (max_om_tilt > 1e-5);
+    printf(
+        "JSON: {\"self_test\":\"dynamic_crust_flip\",\"ok\":%s,\"steps\":720,\"dt_s\":60.0,"
+        "\"theta_12h_rad\":%.6f,\"expected_half_rad\":%.6f,\"max_alpha_rad_s2\":%.6e,\"max_omega_xy_rad_s\":%.6e}\n",
+        ok ? "true" : "false", theta, expected_half_angle, max_al_norm, max_om_tilt);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::string rungs_s = "64,256,512,1024,1536";
     int warmup = 3, steps = 10, reps = 3;
+    bool self_test = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--rungs") == 0 && i + 1 < argc) rungs_s = argv[++i];
         else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--self-test") == 0) self_test = true;
     }
+    if (self_test) return run_frame_self_test();
     printf("=== Global Flood CUDA C++ Baseline (nvcc -O3, f64, reps=%d) ===\n", reps);
     std::stringstream ss(rungs_s);
     std::string tok;
