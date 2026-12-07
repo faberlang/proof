@@ -1,0 +1,119 @@
++++ toml
+locale = "en"
+
++++ faber
+# 2D native-FP64 5-point diffusion stencil flattened to 1D for zero-overhead
+# multi-GPU NVLink halo exchange (`faber run --device cuda --partitions N`).
+#
+# Width W = 65536 (512 KB NVLink halo per inter-GPU boundary per step).
+# Analytical checkerboard eigenmode: u_0(r, c) = (-1)^(r + c) in {+1.0, -1.0}.
+# With alpha = 0.25, every interior cell—including the exact inter-GPU
+# partition seam rows r = k * rows / 8—satisfies:
+#   u_T(r, c) = (-1)^(r + c) * (0.5)^T   (bit-exact in IEEE binary64 up to T=500).
+
+import from "norma:console"
+import from "norma:process"
+
+const int W = 65536
+
+@ public
+kernel init_checker<size N>(tensor<f64, [N]> src, mut tensor<f64, [N]> dst) → void {
+    for from src at [i] thread lane let cur {
+        let i32 r ← i / 65536
+        let i32 c ← i % 65536
+        let i32 parity ← (r + c) % 2
+        if parity ≡ 0 {
+            dst[[i]] ← cur + 1.0
+        }
+        else {
+            dst[[i]] ← cur - 1.0
+        }
+    }
+}
+
+@ public
+kernel step_diffuse<size N>(
+    tensor<f64, [N]> src,
+    mut tensor<f64, [N]> dst
+) → void {
+    let tensor<f64, [N]> up ← src.shift([-65536]).edge<clamp>()
+    let tensor<f64, [N]> dn ← src.shift([65536]).edge<clamp>()
+    let tensor<f64, [N]> lf ← src.shift([-1]).edge<clamp>()
+    let tensor<f64, [N]> rt ← src.shift([1]).edge<clamp>()
+    for from src at [i] thread lane let cur {
+        let f64 avg ← (up[[i]] + dn[[i]] + lf[[i]] + rt[[i]]) * 0.25
+        dst[[i]] ← cur + (avg - cur) * 0.25
+    }
+}
+
+main args args {
+    mut int steps ← 10
+    mut int rows ← 64
+    if args.length() ≻ 0 {
+        steps ← args[0] ↦ int ⊥ (-1)
+    }
+    if args.length() ≻ 1 {
+        rows ← args[1] ↦ int ⊥ (-1)
+    }
+    if steps ≺ 2 or (steps % 2) ≢ 0 {
+        console.print("nvlink-stencil: steps must be an even integer >= 2")
+        process.exit_process(2)
+    }
+    if rows ≺ 16 {
+        console.print("nvlink-stencil: rows must be >= 16")
+        process.exit_process(2)
+    }
+
+    let int total ← rows * W
+    let size N ← total
+    mut tensor<f64, [size N]> a ← tensor<f64, [size N]> {}
+    mut tensor<f64, [size N]> b ← tensor<f64, [size N]> {}
+    let int pairs ← steps / 2
+
+    do device {
+        init_checker(b, mut a)
+        for exclusive pairs let ? {
+            step_diffuse(a, mut b)
+            step_diffuse(b, mut a)
+        }
+    }
+    catch err {
+        console.print("nvlink-stencil: kernel failure")
+        process.exit_process(1)
+    }
+
+    # Exact analytical amplitude after `steps` iterations: (0.5)^steps
+    mut f64 amp ← 1.0
+    for exclusive steps {
+        amp ← amp * 0.5
+    }
+
+    # Verify interior cells straddling every 8-way partition seam (r = k * rows / 8)
+    mut int checked ← 0
+    mut int mismatches ← 0
+    mut f64 max_err ← 0.0
+    for range 1 ‥ 8, range (-1) ‥ 2 let k, dr {
+        let int r ← (k * rows) / 8 + dr
+        if r ≽ steps + 1 and r ≺ rows - steps - 1 {
+            let int c ← 32768 + k * 13
+            let int idx ← r * W + c
+            let f64 got ← a[[idx]]
+            let f64 sign ← ((r + c) % 2 ≡ 0) ✓ 1.0 ✗ (-1.0)
+            let f64 want ← sign * amp
+            let f64 err ← (got - want).abs()
+            if err ≻ max_err {
+                max_err ← err
+            }
+            if err ≻ 0.000000000001 {
+                mismatches ← mismatches + 1
+            }
+            checked ← checked + 1
+        }
+    }
+
+    console.print("nvlink-stencil,rows,§,cols,§,cells,§,steps,§"(rows, W, total, steps))
+    console.print("nvlink-stencil,seam-checks,§,mismatches,§,max-err,§"(checked, mismatches, max_err))
+    if mismatches ≻ 0 or checked ≡ 0 {
+        process.exit_process(1)
+    }
+}
