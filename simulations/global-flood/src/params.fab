@@ -12,8 +12,6 @@ locale = "en"
 # `tensor<f64, [32]> prm` and `tensor<f64, [32]> clock`; the literal 32 in a
 # kernel signature is PRM_SIZE / CLOCK_SIZE.
 
-import from "norma:math"
-
 # --- Corpus-size run -----------------------------------------------------------
 
 # Cells along one cube-face edge of the corpus-size grid (C8: 6 x 8 x 8).
@@ -240,28 +238,26 @@ const float FLIP_DURATION_HOURS = 24.0
 # duration is a pure time stretch of the same shape.
 @ public
 fn flip_profile(float duration_hours) → FlipProfile {
-    let float rad ← math.PI() / 180.0
-    let float cos_lat ← math.cos(POLE_LAT * rad)
-    let float pole_x ← cos_lat * math.cos(POLE_LON * rad)
-    let float pole_y ← cos_lat * math.sin(POLE_LON * rad)
+    let float rad ← π / 180.0
+    let float cos_lat ← (POLE_LAT * rad).cos()
+    let float pole_x ← cos_lat * (POLE_LON * rad).cos()
+    let float pole_y ← cos_lat * (POLE_LON * rad).sin()
     # The crust turns the new pole up to the spin axis: axis = pole x north.
-    let float len ← math.sqrt(pole_y * pole_y + pole_x * pole_x)
+    let float len ← (pole_y * pole_y + pole_x * pole_x).sqrt()
     let float axis_x ← pole_y ÷ len
     let float axis_y ← -pole_x ÷ len
     # norma:math has no acos; for a latitude in [-90, 90], acos(sin(lat)) is
     # pi/2 - lat exactly.
-    let float angle ← math.PI() ÷ 2.0 - POLE_LAT * rad
+    let float angle ← π ÷ 2.0 - POLE_LAT * rad
     let float duration_seconds ← duration_hours * 3600.0
     let float core ← duration_seconds ÷ 3.0
-    let float delta ← (math.PI() * core ÷ (2.0 * duration_seconds)).minimum(math.PI() ÷ 2.0 - 0.000001)
-    let float power ← 0.5.maximum(-math.ln(2.0) ÷ (2.0 * math.ln(math.cos(delta))))
+    let float delta ← (π * core ÷ (2.0 * duration_seconds)).minimum(π ÷ 2.0 - 0.000001)
+    let float power ← 0.5.maximum(-2.0.ln() ÷ (2.0 * delta.cos().ln()))
     # Normalize so the rate integrates to the full angle over the duration.
     let int n ← 4000
-    mut float integral ← 0.0
-
-    for exclusive n let i {
+    let float integral ← reduce exclusive n carry 0.0 as acc let i {
         let float s ← ((i ↦ float) + 0.5) ÷ (n ↦ float) * duration_seconds
-        integral ← integral + (math.sin(math.PI() * s ÷ duration_seconds).power(2.0 * power) ⊥ 0.0)
+        return acc + ((π * s ÷ duration_seconds).sin().power(2.0 * power) ⊥ 0.0)
     }
 
     let float k ← angle ÷ (integral * duration_seconds ÷ (n ↦ float))
@@ -284,7 +280,7 @@ fn parameter_block(int n, FlipProfile flip) → list<f64> {
     block[PRM_P ↦ int] ↤ p
     block[PRM_ROWS ↦ int] ↤ 6 * p
     block[PRM_COLS ↦ int] ↤ p
-    block[PRM_DELTA ↦ int] ↤ math.PI() ÷ (2.0 * (n ↦ float))
+    block[PRM_DELTA ↦ int] ↤ π ÷ (2.0 * (n ↦ float))
     block[PRM_RADIUS ↦ int] ↤ EARTH_RADIUS
     block[PRM_GRAVITY ↦ int] ↤ GRAVITY
     block[PRM_CFL ↦ int] ↤ CFL
