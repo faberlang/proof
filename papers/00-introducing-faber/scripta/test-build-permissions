@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Regression tests for publication permissions in scripta/build.
+#
+# The published PDF must be public-readable regardless of the caller's umask,
+# and a failed build must leave the previous PDF's bytes and mode untouched.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BUILD="$SCRIPT_DIR/build"
+
+# Keep every fixture file private unless the build explicitly widens it.
+umask 077
+
+WORK="$(mktemp -d -t faber-paper00-permissions.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+
+FIXTURE="$WORK/fixture"
+PAPER="$FIXTURE/papers/00-introducing-faber"
+BIN="$WORK/bin"
+PUBLISHED="$PAPER/00-introducing-faber.pdf"
+
+mkdir -p "$PAPER/scripta" "$PAPER/examples" "$FIXTURE/papers/.cache/fonts" \
+  "$FIXTURE/scripta" "$BIN"
+
+cp "$BUILD" "$PAPER/scripta/build"
+chmod 0755 "$PAPER/scripta/build"
+printf '\\documentclass{article}\n' > "$PAPER/main.tex"
+printf 'fn main() -> void {\n}\n' > "$PAPER/examples/01_example.fab"
+for font in JuliaMono-Regular.ttf NotoSansMonoCJKsc-Regular.otf NotoSansMonoCJKsc-Bold.otf; do
+  : > "$FIXTURE/papers/.cache/fonts/$font"
+done
+
+cat > "$BIN/tectonic" <<'EOF'
+#!/bin/sh
+set -eu
+outdir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --outdir)
+      outdir="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+printf '%s' "$TECTONIC_PDF" > "$outdir/main.pdf"
+printf 'no missing glyphs\n' > "$outdir/main.log"
+EOF
+chmod 0755 "$BIN/tectonic"
+
+cat > "$BIN/pdftotext" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 0755 "$BIN/pdftotext"
+
+cat > "$BIN/python3" <<'EOF'
+#!/bin/sh
+exit "${VERIFIER_RC:-0}"
+EOF
+chmod 0755 "$BIN/python3"
+
+cat > "$FIXTURE/scripta/check-public-hygiene" <<'EOF'
+#!/bin/sh
+exit "${HYGIENE_RC:-0}"
+EOF
+chmod 0755 "$FIXTURE/scripta/check-public-hygiene"
+
+REAL_CP="$(command -v cp)"
+REAL_CHMOD="$(command -v chmod)"
+cat > "$BIN/cp" <<EOF
+#!/bin/sh
+if [ "\${FAIL_CP:-}" = 1 ]; then
+  exit 1
+fi
+exec "$REAL_CP" "\$@"
+EOF
+chmod 0755 "$BIN/cp"
+cat > "$BIN/chmod" <<EOF
+#!/bin/sh
+if [ "\${FAIL_CHMOD:-}" = 1 ]; then
+  exit 1
+fi
+exec "$REAL_CHMOD" "\$@"
+EOF
+chmod 0755 "$BIN/chmod"
+
+fail() {
+  echo "test-build-permissions: $*" >&2
+  exit 1
+}
+
+file_mode() {
+  if stat -c %a "$1" >/dev/null 2>&1; then
+    stat -c %a "$1"
+  else
+    stat -f %Lp "$1"
+  fi
+}
+
+assert_bytes() {
+  [ "$(cat "$1")" = "$2" ] || fail "unexpected bytes in $1"
+}
+
+assert_mode() {
+  mode="$(file_mode "$1")"
+  [ "$mode" = "$2" ] || fail "expected mode $2 on $1, got $mode"
+}
+
+assert_no_stage_files() {
+  leftovers="$(find "$PAPER" -maxdepth 1 -name '.00-introducing-faber.*' -print -quit)"
+  [ -z "$leftovers" ] || fail "staging file was not cleaned up: $leftovers"
+}
+
+run_build() {
+  candidate="$1"
+  verifier_rc="${2:-0}"
+  env -u BASH_ENV -u ENV PATH="$BIN:$PATH" TECTONIC_PDF="$candidate" \
+    VERIFIER_RC="$verifier_rc" FAIL_CP="${FAIL_CP:-}" FAIL_CHMOD="${FAIL_CHMOD:-}" \
+    bash "$PAPER/scripta/build" --skip-faber
+}
+
+# First publication: no prior artifact, with the caller's umask at 077.
+rm -f "$PUBLISHED"
+run_build first-publication-pdf >/dev/null
+assert_bytes "$PUBLISHED" first-publication-pdf
+assert_mode "$PUBLISHED" 644
+assert_no_stage_files
+
+# Replacement: a restrictive previous mode must not survive publication.
+printf 'previous-pdf' > "$PUBLISHED"
+chmod 0600 "$PUBLISHED"
+run_build replacement-publication-pdf >/dev/null
+assert_bytes "$PUBLISHED" replacement-publication-pdf
+assert_mode "$PUBLISHED" 644
+assert_no_stage_files
+
+# Rejected candidate: a failed gate must leave both bytes and mode untouched.
+printf 'keep-these-bytes' > "$PUBLISHED"
+chmod 0600 "$PUBLISHED"
+if run_build rejected-publication-pdf 1 >/dev/null 2>&1; then
+  fail "build succeeded despite a failed listing gate"
+fi
+assert_bytes "$PUBLISHED" keep-these-bytes
+assert_mode "$PUBLISHED" 600
+assert_no_stage_files
+
+# Copy failure: staging must not disturb the published PDF.
+printf 'keep-copy-bytes' > "$PUBLISHED"
+chmod 0600 "$PUBLISHED"
+if FAIL_CP=1 run_build copy-failure-pdf >/dev/null 2>&1; then
+  fail "build succeeded despite a failed staging copy"
+fi
+assert_bytes "$PUBLISHED" keep-copy-bytes
+assert_mode "$PUBLISHED" 600
+assert_no_stage_files
+
+# Chmod failure: staging must not disturb the published PDF.
+printf 'keep-chmod-bytes' > "$PUBLISHED"
+chmod 0600 "$PUBLISHED"
+if FAIL_CHMOD=1 run_build chmod-failure-pdf >/dev/null 2>&1; then
+  fail "build succeeded despite a failed publication chmod"
+fi
+assert_bytes "$PUBLISHED" keep-chmod-bytes
+assert_mode "$PUBLISHED" 600
+assert_no_stage_files
+
+echo "test-build-permissions: passed"

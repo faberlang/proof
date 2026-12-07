@@ -22,6 +22,7 @@ BUILD = Path(__file__).resolve().parent / "build"
 HOST_TOOLS = (
     "bash",
     "cat",
+    "chmod",
     "cp",
     "dirname",
     "grep",
