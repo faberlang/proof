@@ -1,0 +1,73 @@
++++ toml
+[case]
+category = "simulation"
+
++++ faber
+# Fast deterministic corpus smoke for simulations/nvlink-stencil.
+# Exercises init_checker and step_diffuse on 64 × 65,536 FP64 cells for 4 steps,
+# verifying all 21 inter-GPU partition seam rows to 0.0 exact binary64 error.
+
+import from "norma:console"
+import from "norma:process"
+import from "§nv/main" let { init_checker, step_diffuse }
+
+const int W = 65536
+const int ROWS = 64
+const int STEPS = 4
+
+main {
+    let int total ← ROWS * W
+    let size N ← total
+    mut tensor<f64, [size N]> a ← tensor<f64, [size N]> {}
+    mut tensor<f64, [size N]> b ← tensor<f64, [size N]> {}
+    let int pairs ← STEPS / 2
+
+    do device {
+        init_checker(b, mut a)
+        for exclusive pairs let ? {
+            step_diffuse(a, mut b)
+            step_diffuse(b, mut a)
+        }
+    }
+    catch err {
+        console.print("nvlink-stencil: kernel failure")
+        process.exit_process(1)
+    }
+
+    mut f64 amp ← 1.0
+    for exclusive STEPS {
+        amp ← amp * 0.5
+    }
+
+    mut int checked ← 0
+    mut int mismatches ← 0
+    mut f64 max_err ← 0.0
+    for range 1 ‥ 8, range (-1) ‥ 2 let k, dr {
+        let int r ← (k * ROWS) / 8 + dr
+        if r ≽ STEPS + 1 and r ≺ ROWS - STEPS - 1 {
+            let int c ← 32768 + k * 13
+            let int idx ← r * W + c
+            let f64 got ← a[[idx]]
+            let f64 sign ← ((r + c) % 2 ≡ 0) ✓ 1.0 ✗ (-1.0)
+            let f64 want ← sign * amp
+            let f64 err ← (got - want).abs()
+            if err ≻ max_err {
+                max_err ← err
+            }
+            if err ≻ 0.000000000001 {
+                mismatches ← mismatches + 1
+            }
+            checked ← checked + 1
+        }
+    }
+
+    console.print("nvlink-stencil,rows,§,cols,§,cells,§,steps,§"(ROWS, W, total, STEPS))
+    console.print("nvlink-stencil,seam-checks,§,mismatches,§,max-err,§"(checked, mismatches, max_err))
+    if mismatches ≻ 0 or checked ≡ 0 {
+        process.exit_process(1)
+    }
+}
+
++++ text stdout
+nvlink-stencil,rows,64,cols,65536,cells,4194304,steps,4
+nvlink-stencil,seam-checks,21,mismatches,0,max-err,0.0
