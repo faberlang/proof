@@ -66,89 +66,13 @@ args = ["2"]
 # output through `flatten()`, because a host index read of a device tensor costs
 # about 0.2 us.
 
+import from "gradus:optimize" let opt
+import from "norma:console"
+
 @ public
 kernel fill_grad<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
         w[[r, c]] ← ((r * 5 + c * 11 + layer * 3) % 13 ↦ f32) * 0.125 - 0.75
-    }
-}
-
-@ public
-kernel part_sq<size R, size C>(tensor<f32, [65536]> dom, tensor<f32, [R, C]> g, mut tensor<f32, [65536]> part) → void {
-    for from dom at [p] thread lane let e {
-        mut f32 acc ← 0.0
-        let i32 r0 ← p / 64
-        let i32 c0 ← p % 64
-
-        if R ≻ r0 and C ≻ c0 {
-            let i32 rsteps ← (R - r0 + 1023) / 1024
-            let i32 csteps ← (C - c0 + 63) / 64
-
-            for exclusive rsteps let ri {
-                let i32 r ← r0 + ri * 1024
-
-                if r ≽ 0 and r ≺ R {
-                    for exclusive csteps let ci {
-                        let i32 c ← c0 + ci * 64
-
-                        if c ≽ 0 and c ≺ C {
-                            let f32 x ← g[[r, c]]
-                            acc ← acc + x * x
-                        }
-                    }
-                }
-            }
-        }
-
-        part[[p]] ← acc
-    }
-}
-
-@ public
-kernel combine(tensor<f32, [512]> dom, tensor<f32, [65536]> p0, tensor<f32, [65536]> p1, tensor<f32, [65536]> p2, tensor<f32, [65536]> p3, tensor<f32, [65536]> p4, tensor<f32, [65536]> p5, tensor<f32, [65536]> p6, mut tensor<f32, [512]> mid) → void {
-    for from dom at [j] thread lane let e {
-        mut f32 acc ← 0.0
-
-        for exclusive 128 let step_idx {
-            let i32 c ← j + step_idx * 512
-
-            if c ≽ 0 and c ≺ 65536 {
-                acc ← acc + p0[[c]] + p1[[c]] + p2[[c]] + p3[[c]] + p4[[c]] + p5[[c]] + p6[[c]]
-            }
-        }
-
-        mid[[j]] ← acc
-    }
-}
-
-@ public
-kernel finish(tensor<f32, [2]> dom, tensor<f32, [512]> mid, mut tensor<f32, [2]> ns, f32 limit) → void {
-    for from dom at [z] thread lane let e {
-        mut f32 total ← 0.0
-
-        for exclusive 512 let j {
-            total ← total + mid[[j]]
-        }
-
-        let f32 norm ← total.sqrt()
-        mut f32 scale ← 1.0
-
-        if norm ≻ limit {
-            scale ← limit / norm
-        }
-
-        ns[[z]] ← norm
-
-        if z ≡ 1 {
-            ns[[z]] ← scale
-        }
-    }
-}
-
-@ public
-kernel scale_lane<size R, size C>(tensor<f32, [R, C]> g, tensor<f32, [2]> ns, mut tensor<f32, [R, C]> out) → void {
-    for from g at [r, c] thread lane let x {
-        out[[r, c]] ← x * ns[[1]]
     }
 }
 
@@ -214,14 +138,22 @@ main args args {
     let tensor<f32, [65536]> pdom ← tf32[65536] {}
     let tensor<f32, [512]> cdom ← tf32[512] {}
     let tensor<f32, [2]> fdom ← tf32[2] {}
-    mut tensor<f32, [65536]> p0 ← tf32[65536] {}
-    mut tensor<f32, [65536]> p1 ← tf32[65536] {}
-    mut tensor<f32, [65536]> p2 ← tf32[65536] {}
-    mut tensor<f32, [65536]> p3 ← tf32[65536] {}
-    mut tensor<f32, [65536]> p4 ← tf32[65536] {}
-    mut tensor<f32, [65536]> p5 ← tf32[65536] {}
-    mut tensor<f32, [65536]> p6 ← tf32[65536] {}
-    mut tensor<f32, [512]> mid ← tf32[512] {}
+    mut tensor<f32, [65536]> sc0 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sq0 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sc1 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sq1 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sc2 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sq2 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sc3 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sq3 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sc4 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sq4 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sc5 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sq5 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sc6 ← tf32[65536] {}
+    mut tensor<f32, [65536]> sq6 ← tf32[65536] {}
+    mut tensor<f32, [512]> mid_sc ← tf32[512] {}
+    mut tensor<f32, [512]> mid_ssq ← tf32[512] {}
     mut tensor<f32, [2]> ns ← tf32[2] {}
     fill_grad(mut g_q, 0)
     fill_grad(mut g_k, 1)
@@ -233,22 +165,22 @@ main args args {
 
     do device {
         for exclusive n let step {
-            part_sq(pdom, g_q, mut p0)
-            part_sq(pdom, g_k, mut p1)
-            part_sq(pdom, g_v, mut p2)
-            part_sq(pdom, g_o, mut p3)
-            part_sq(pdom, g_gate, mut p4)
-            part_sq(pdom, g_up, mut p5)
-            part_sq(pdom, g_down, mut p6)
-            combine(cdom, p0, p1, p2, p3, p4, p5, p6, mut mid)
-            finish(fdom, mid, mut ns, 1024.0)
-            scale_lane(g_q, ns, mut c_q)
-            scale_lane(g_k, ns, mut c_k)
-            scale_lane(g_v, ns, mut c_v)
-            scale_lane(g_o, ns, mut c_o)
-            scale_lane(g_gate, ns, mut c_gate)
-            scale_lane(g_up, ns, mut c_up)
-            scale_lane(g_down, ns, mut c_down)
+            opt.grad_sq_sum_part_2d(pdom, g_q, mut sc0, mut sq0, 64)
+            opt.grad_sq_sum_part_2d(pdom, g_k, mut sc1, mut sq1, 64)
+            opt.grad_sq_sum_part_2d(pdom, g_v, mut sc2, mut sq2, 64)
+            opt.grad_sq_sum_part_2d(pdom, g_o, mut sc3, mut sq3, 64)
+            opt.grad_sq_sum_part_2d(pdom, g_gate, mut sc4, mut sq4, 64)
+            opt.grad_sq_sum_part_2d(pdom, g_up, mut sc5, mut sq5, 64)
+            opt.grad_sq_sum_part_2d(pdom, g_down, mut sc6, mut sq6, 64)
+            opt.grad_sq_sum_reduce_7(cdom, sc0, sq0, sc1, sq1, sc2, sq2, sc3, sq3, sc4, sq4, sc5, sq5, sc6, sq6, mut mid_sc, mut mid_ssq)
+            opt.grad_clip_finish(fdom, mid_sc, mid_ssq, mut ns, 1024.0)
+            opt.grad_clip_scale_2d(g_q, ns, mut c_q)
+            opt.grad_clip_scale_2d(g_k, ns, mut c_k)
+            opt.grad_clip_scale_2d(g_v, ns, mut c_v)
+            opt.grad_clip_scale_2d(g_o, ns, mut c_o)
+            opt.grad_clip_scale_2d(g_gate, ns, mut c_gate)
+            opt.grad_clip_scale_2d(g_up, ns, mut c_up)
+            opt.grad_clip_scale_2d(g_down, ns, mut c_down)
         }
     }
     catch err {
@@ -270,19 +202,19 @@ main args args {
         clipped ← 1
     }
 
-    print "unit grad-clip"
-    print "bytes_per_unit 117964800"
-    print "clipped §"(clipped)
-    print "norm_outside_tolerance §"(outside(norm, want_norm, 0.0, 0.00001))
-    print "gradient_outside_tolerance §"(check(c_q, 0, scale) + check(c_k, 1, scale) + check(c_v, 2, scale) + check(c_o, 3, scale) + check(c_gate, 4, scale) + check(c_up, 5, scale) + check(c_down, 6, scale))
+    console.out ⇇ "unit grad-clip\n"
+    console.out ⇇ "bytes_per_unit 117964800\n"
+    console.out ⇇ "clipped §\n"(clipped)
+    console.out ⇇ "norm_outside_tolerance §\n"(outside(norm, want_norm, 0.0, 0.00001))
+    console.out ⇇ "gradient_outside_tolerance §\n"(check(c_q, 0, scale) + check(c_k, 1, scale) + check(c_v, 2, scale) + check(c_o, 3, scale) + check(c_gate, 4, scale) + check(c_up, 5, scale) + check(c_down, 6, scale))
 }
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.000000001, 0.00001) ≡ 1
+    assert outside(NaN, 0.0, 0.000000001, 0.00001) ≡ 1
     assert outside(∞, 1.0, 0.000000001, 0.00001) ≡ 1
     assert outside(-∞, 1.0, 0.000000001, 0.00001) ≡ 1
-    assert outside(1.0, nan, 0.000000001, 0.00001) ≡ 1
+    assert outside(1.0, NaN, 0.000000001, 0.00001) ≡ 1
     assert outside(1.0, 1.0, 0.000000001, 0.00001) ≡ 0
     assert outside(1.0, 0.0, 0.000000001, 0.00001) ≡ 1
 }

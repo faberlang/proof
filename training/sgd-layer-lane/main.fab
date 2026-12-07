@@ -32,6 +32,9 @@ args = ["2"]
 # 64 p' times (c mod 89 + 1) times (r mod 89 + 1), computed on the host after
 # the timed units. reference.py computes the same integers independently.
 
+import from "gradus:optimize" let opt
+import from "norma:console"
+
 @ public
 kernel fill_param<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
@@ -43,13 +46,6 @@ kernel fill_param<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void
 kernel fill_grad<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
         w[[r, c]] ← ((r * 5 + c * 11 + layer * 3) % 13 ↦ f32) * 0.125 - 0.75
-    }
-}
-
-@ public
-kernel sgd_step<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> out, f32 lr) → void {
-    for from out at [r, c] thread lane let old {
-        out[[r, c]] ← p[[r, c]] - lr * g[[r, c]]
     }
 }
 
@@ -112,29 +108,29 @@ main args args {
 
     do device {
         for exclusive n let step {
-            sgd_step(p_q, g_q, mut o_q, lr)
-            sgd_step(p_k, g_k, mut o_k, lr)
-            sgd_step(p_v, g_v, mut o_v, lr)
-            sgd_step(p_o, g_o, mut o_o, lr)
-            sgd_step(p_gate, g_gate, mut o_gate, lr)
-            sgd_step(p_up, g_up, mut o_up, lr)
-            sgd_step(p_down, g_down, mut o_down, lr)
+            opt.sgd_step_2d(p_q, g_q, mut o_q, lr)
+            opt.sgd_step_2d(p_k, g_k, mut o_k, lr)
+            opt.sgd_step_2d(p_v, g_v, mut o_v, lr)
+            opt.sgd_step_2d(p_o, g_o, mut o_o, lr)
+            opt.sgd_step_2d(p_gate, g_gate, mut o_gate, lr)
+            opt.sgd_step_2d(p_up, g_up, mut o_up, lr)
+            opt.sgd_step_2d(p_down, g_down, mut o_down, lr)
         }
     }
     catch err {
         panic err
     }
 
-    print "unit layer"
-    print "bytes_per_unit 117964800"
-    print "launches_per_unit 7"
-    print "q §"(weigh(o_q))
-    print "k §"(weigh(o_k))
-    print "v §"(weigh(o_v))
-    print "o §"(weigh(o_o))
-    print "gate §"(weigh(o_gate))
-    print "up §"(weigh(o_up))
-    print "down §"(weigh(o_down))
+    console.out ⇇ "unit layer\n"
+    console.out ⇇ "bytes_per_unit 117964800\n"
+    console.out ⇇ "launches_per_unit 7\n"
+    console.out ⇇ "q §\n"(weigh(o_q))
+    console.out ⇇ "k §\n"(weigh(o_k))
+    console.out ⇇ "v §\n"(weigh(o_v))
+    console.out ⇇ "o §\n"(weigh(o_o))
+    console.out ⇇ "gate §\n"(weigh(o_gate))
+    console.out ⇇ "up §\n"(weigh(o_up))
+    console.out ⇇ "down §\n"(weigh(o_down))
 }
 
 +++ text stdout

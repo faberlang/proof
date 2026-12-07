@@ -48,6 +48,9 @@ args = ["1"]
 # keys) and 5e-5 for dK and dV (summed across 3 query heads and up to 256 query
 # positions). Every non-finite value is counted outside tolerance.
 
+import from "gradus:attention_gqa" let gqa
+import from "norma:console"
+
 const size T = 256
 
 @ public
@@ -78,169 +81,6 @@ kernel fill_v(mut tensor<f32, [5, 256, 64]> v) → void {
 kernel fill_do(mut tensor<f32, [5, 3, 256, 64]> gdo) → void {
     for from gdo at [g, j, t, d] thread lane let old {
         gdo[[g, j, t, d]] ← ((((g * 3 + j) * 7 + t * 3 + d * 5) % 11 ↦ f32) - 5.0) * 0.125
-    }
-}
-
-@ public
-kernel scores_pass(tensor<f32, [5, 3, 256, 64]> q, tensor<f32, [5, 256, 64]> k, mut tensor<f32, [5, 3, 256, 256]> s) → void {
-    for from s at [g, h, i, j] thread lane let old {
-        if j ≼ i {
-            mut f32 acc ← 0.0
-
-            for exclusive 64 let d {
-                acc ← acc + q[[g, h, i, d]] * k[[g, j, d]]
-            }
-
-            s[[g, h, i, j]] ← acc * 0.125
-        }
-        else {
-            s[[g, h, i, j]] ← -3.0e38
-        }
-    }
-}
-
-@ public
-kernel row_part(tensor<f32, [5, 3, 256, 8]> dom, tensor<f32, [5, 3, 256, 256]> s, mut tensor<f32, [5, 3, 256, 8]> pmx, mut tensor<f32, [5, 3, 256, 8]> psm) → void {
-    for from dom at [g, h, i, p] thread lane let e {
-        mut f32 m ← -3.0e38
-        mut f32 acc ← 0.0
-
-        if i ≽ p {
-            let i32 steps ← (i - p) / 8 + 1
-
-            for exclusive steps let step_idx {
-                let i32 c ← p + step_idx * 8
-
-                if c ≽ 0 and c ≺ 256 {
-                    let f32 x ← s[[g, h, i, c]]
-
-                    if x ≻ m {
-                        acc ← acc * (m - x).exp() + 1.0
-                        m ← x
-                    }
-                    else {
-                        acc ← acc + (x - m).exp()
-                    }
-                }
-            }
-        }
-
-        pmx[[g, h, i, p]] ← m
-        psm[[g, h, i, p]] ← acc
-    }
-}
-
-@ public
-kernel row_fin(tensor<f32, [5, 3, 256]> dom, tensor<f32, [5, 3, 256, 8]> pmx, tensor<f32, [5, 3, 256, 8]> psm, mut tensor<f32, [5, 3, 256]> mx, mut tensor<f32, [5, 3, 256]> sm) → void {
-    for from dom at [g, h, i] thread lane let e {
-        mut f32 m ← -3.0e38
-
-        for exclusive 8 let p {
-            if pmx[[g, h, i, p]] ≻ m {
-                m ← pmx[[g, h, i, p]]
-            }
-        }
-
-        mut f32 total ← 0.0
-
-        for exclusive 8 let p {
-            total ← total + psm[[g, h, i, p]] * (pmx[[g, h, i, p]] - m).exp()
-        }
-
-        mx[[g, h, i]] ← m
-        sm[[g, h, i]] ← total
-    }
-}
-
-@ public
-kernel probs_and_dp(tensor<f32, [5, 3, 256, 256]> s, tensor<f32, [5, 3, 256]> mx, tensor<f32, [5, 3, 256]> sm, tensor<f32, [5, 3, 256, 64]> gdo, tensor<f32, [5, 256, 64]> v, mut tensor<f32, [5, 3, 256, 256]> p, mut tensor<f32, [5, 3, 256, 256]> dp) → void {
-    for from s at [g, h, i, j] thread lane let sv {
-        if j ≼ i {
-            p[[g, h, i, j]] ← (sv - mx[[g, h, i]]).exp() / sm[[g, h, i]]
-            mut f32 acc ← 0.0
-
-            for exclusive 64 let d {
-                acc ← acc + gdo[[g, h, i, d]] * v[[g, j, d]]
-            }
-
-            dp[[g, h, i, j]] ← acc
-        }
-        else {
-            p[[g, h, i, j]] ← 0.0
-            dp[[g, h, i, j]] ← 0.0
-        }
-    }
-}
-
-@ public
-kernel dot_part(tensor<f32, [5, 3, 256, 8]> dom, tensor<f32, [5, 3, 256, 256]> p, tensor<f32, [5, 3, 256, 256]> dp, mut tensor<f32, [5, 3, 256, 8]> pdot) → void {
-    for from dom at [g, h, i, b] thread lane let e {
-        mut f32 acc ← 0.0
-
-        if i ≽ b {
-            let i32 steps ← (i - b) / 8 + 1
-
-            for exclusive steps let step_idx {
-                let i32 c ← b + step_idx * 8
-
-                if c ≽ 0 and c ≺ 256 {
-                    acc ← acc + dp[[g, h, i, c]] * p[[g, h, i, c]]
-                }
-            }
-        }
-
-        pdot[[g, h, i, b]] ← acc
-    }
-}
-
-@ public
-kernel ds_pass(tensor<f32, [5, 3, 256, 256]> p, tensor<f32, [5, 3, 256, 256]> dp, tensor<f32, [5, 3, 256, 8]> pdot, mut tensor<f32, [5, 3, 256, 256]> ds) → void {
-    for from p at [g, h, i, j] thread lane let pv {
-        if j ≼ i {
-            mut f32 dot ← 0.0
-
-            for exclusive 8 let b {
-                dot ← dot + pdot[[g, h, i, b]]
-            }
-
-            ds[[g, h, i, j]] ← pv * (dp[[g, h, i, j]] - dot)
-        }
-        else {
-            ds[[g, h, i, j]] ← 0.0
-        }
-    }
-}
-
-@ public
-kernel dq_pass(tensor<f32, [5, 3, 256, 256]> ds, tensor<f32, [5, 256, 64]> k, mut tensor<f32, [5, 3, 256, 64]> dq) → void {
-    for from dq at [g, h, i, d] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive i + 1 let j {
-            acc ← acc + ds[[g, h, i, j]] * k[[g, j, d]]
-        }
-
-        dq[[g, h, i, d]] ← acc * 0.125
-    }
-}
-
-@ public
-kernel dk_dv_pass(tensor<f32, [5, 3, 256, 256]> p, tensor<f32, [5, 3, 256, 256]> ds, tensor<f32, [5, 3, 256, 64]> q, tensor<f32, [5, 3, 256, 64]> gdo, mut tensor<f32, [5, 256, 64]> dk, mut tensor<f32, [5, 256, 64]> dv) → void {
-    for from dk at [g, j, d] thread lane let old {
-        mut f32 ak ← 0.0
-        mut f32 av ← 0.0
-
-        for exclusive 3 let h {
-            for exclusive 256 let i {
-                if i ≽ j {
-                    ak ← ak + ds[[g, h, i, j]] * q[[g, h, i, d]]
-                    av ← av + p[[g, h, i, j]] * gdo[[g, h, i, d]]
-                }
-            }
-        }
-
-        dk[[g, j, d]] ← ak * 0.125
-        dv[[g, j, d]] ← av
     }
 }
 
@@ -406,14 +246,15 @@ main args args {
 
     do device {
         for exclusive n let step {
-            scores_pass(q, k, mut s)
-            row_part(pdom, s, mut pmx, mut psm)
-            row_fin(rdom, pmx, psm, mut mx, mut sm)
-            probs_and_dp(s, mx, sm, gdo, v, mut p, mut dp)
-            dot_part(pdom, p, dp, mut pdot)
-            ds_pass(p, dp, pdot, mut ds)
-            dq_pass(ds, k, mut dq)
-            dk_dv_pass(p, ds, q, gdo, mut dk, mut dv)
+            gqa.gqa_causal_scores(q, k, mut s, 0.125 ∷ f32)
+            gqa.gqa_softmax_part(pdom, s, mut pmx, mut psm)
+            gqa.gqa_softmax_max(rdom, pmx, psm, mut mx)
+            gqa.gqa_softmax_sum(mx, pmx, psm, mut sm)
+            gqa.gqa_causal_probs_and_dp(s, mx, sm, gdo, v, mut p, mut dp)
+            gqa.gqa_dot_part(pdom, p, dp, mut pdot)
+            gqa.gqa_causal_ds(p, dp, pdot, mut ds)
+            gqa.gqa_causal_dq(ds, k, mut dq, 0.125 ∷ f32)
+            gqa.gqa_causal_dk_dv(p, ds, q, gdo, mut dk, mut dv, 0.125 ∷ f32)
         }
     }
     catch err {
@@ -434,20 +275,20 @@ main args args {
         bad_dv ← bad_dv + b[2]
     }
 
-    print "unit attention-backward"
-    print "bytes_per_unit 4259840"
-    print "flops_per_unit 315801600"
-    print "dq_outside_tolerance §"(bad_dq)
-    print "dk_outside_tolerance §"(bad_dk)
-    print "dv_outside_tolerance §"(bad_dv)
+    console.out ⇇ "unit attention-backward\n"
+    console.out ⇇ "bytes_per_unit 4259840\n"
+    console.out ⇇ "flops_per_unit 315801600\n"
+    console.out ⇇ "dq_outside_tolerance §\n"(bad_dq)
+    console.out ⇇ "dk_outside_tolerance §\n"(bad_dk)
+    console.out ⇇ "dv_outside_tolerance §\n"(bad_dv)
 }
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.00001) ≡ 1
+    assert outside(NaN, 0.0, 0.00001) ≡ 1
     assert outside(∞, 1.0, 0.00001) ≡ 1
     assert outside(-∞, 1.0, 0.00001) ≡ 1
-    assert outside(1.0, nan, 0.00001) ≡ 1
+    assert outside(1.0, NaN, 0.00001) ≡ 1
     assert outside(1.0, 1.0, 0.00001) ≡ 0
     assert outside(1.0, 0.0, 0.00001) ≡ 1
 }

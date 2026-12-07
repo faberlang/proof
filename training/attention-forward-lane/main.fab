@@ -79,6 +79,9 @@ args = ["2"]
 # scale of 0.12512 (0.1% off) misses 221,096 of 245,760 entries, and row statistics that
 # leave out the diagonal key miss 241,900.
 
+import from "gradus:attention_gqa" let gqa
+import from "norma:console"
+
 const size T = 256
 
 @ public
@@ -99,96 +102,6 @@ kernel fill_k(mut tensor<f32, [5, 256, 64]> k) → void {
 kernel fill_v(mut tensor<f32, [5, 256, 64]> v) → void {
     for from v at [g, t, d] thread lane let old {
         v[[g, t, d]] ← ((((g ↦ i32) * 7 + t * 3 + d * 5) % 17 - 8) ↦ f32) * 0.0625
-    }
-}
-
-@ public
-kernel scores(tensor<f32, [5, 3, 256, 64]> q, tensor<f32, [5, 256, 64]> k, mut tensor<f32, [5, 3, 256, 256]> s) → void {
-    for from s at [g, h, i, j] thread lane let old {
-        if j ≼ i {
-            mut f32 acc ← 0.0
-
-            for exclusive 64 let d {
-                acc ← acc + q[[g, h, i, d]] * k[[g, j, d]]
-            }
-
-            s[[g, h, i, j]] ← acc * 0.125
-        }
-    }
-}
-
-@ public
-kernel row_part(tensor<f32, [5, 3, 256, 8]> dom, tensor<f32, [5, 3, 256, 256]> s, mut tensor<f32, [5, 3, 256, 8]> pmx, mut tensor<f32, [5, 3, 256, 8]> psm) → void {
-    for from dom at [g, h, i, p] thread lane let e {
-        mut f32 m ← -3.0e38
-        mut f32 acc ← 0.0
-
-        if i ≽ p {
-            let i32 steps ← (i - p) / 8 + 1
-
-            for exclusive steps let step_idx {
-                let i32 c ← p + step_idx * 8
-
-                if c ≽ 0 and c ≺ 256 {
-                    let f32 x ← s[[g, h, i, c]]
-
-                    if x ≻ m {
-                        acc ← acc * (m - x).exp() + 1.0
-                        m ← x
-                    }
-                    else {
-                        acc ← acc + (x - m).exp()
-                    }
-                }
-            }
-        }
-
-        pmx[[g, h, i, p]] ← m
-        psm[[g, h, i, p]] ← acc
-    }
-}
-
-@ public
-kernel row_fin(tensor<f32, [5, 3, 256]> dom, tensor<f32, [5, 3, 256, 8]> pmx, tensor<f32, [5, 3, 256, 8]> psm, mut tensor<f32, [5, 3, 256]> mx, mut tensor<f32, [5, 3, 256]> sm) → void {
-    for from dom at [g, h, i] thread lane let e {
-        mut f32 m ← -3.0e38
-
-        for exclusive 8 let p {
-            if pmx[[g, h, i, p]] ≻ m {
-                m ← pmx[[g, h, i, p]]
-            }
-        }
-
-        mut f32 total ← 0.0
-
-        for exclusive 8 let p {
-            total ← total + psm[[g, h, i, p]] * (pmx[[g, h, i, p]] - m).exp()
-        }
-
-        mx[[g, h, i]] ← m
-        sm[[g, h, i]] ← total
-    }
-}
-
-@ public
-kernel probs(tensor<f32, [5, 3, 256, 256]> s, tensor<f32, [5, 3, 256]> mx, tensor<f32, [5, 3, 256]> sm, mut tensor<f32, [5, 3, 256, 256]> p) → void {
-    for from s at [g, h, i, j] thread lane let x {
-        if j ≼ i {
-            p[[g, h, i, j]] ← (x - mx[[g, h, i]]).exp() / sm[[g, h, i]]
-        }
-    }
-}
-
-@ public
-kernel context(tensor<f32, [5, 3, 256, 256]> p, tensor<f32, [5, 256, 64]> v, mut tensor<f32, [5, 3, 256, 64]> o) → void {
-    for from o at [g, h, i, d] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive i + 1 let j {
-            acc ← acc + p[[g, h, i, j]] * v[[g, j, d]]
-        }
-
-        o[[g, h, i, d]] ← acc
     }
 }
 
@@ -293,11 +206,12 @@ main args args {
 
     do device {
         for exclusive n let step {
-            scores(q, k, mut s)
-            row_part(pdom, s, mut pmx, mut psm)
-            row_fin(rdom, pmx, psm, mut mx, mut sm)
-            probs(s, mx, sm, mut p)
-            context(p, v, mut o)
+            gqa.gqa_causal_scores(q, k, mut s, 0.125 ∷ f32)
+            gqa.gqa_softmax_part(pdom, s, mut pmx, mut psm)
+            gqa.gqa_softmax_max(rdom, pmx, psm, mut mx)
+            gqa.gqa_softmax_sum(mx, pmx, psm, mut sm)
+            gqa.gqa_causal_probs(s, mx, sm, mut p)
+            gqa.gqa_causal_context(p, v, mut o)
         }
     }
     catch err {
@@ -306,16 +220,16 @@ main args args {
 
     let list<f32> flat ← o.flatten()
     let int bad ← check_group(0, flat) + check_group(1, flat) + check_group(2, flat) + check_group(3, flat) + check_group(4, flat)
-    print "unit attention-forward"
-    print "bytes_per_unit 2621440"
-    print "flops_per_unit 126320640"
-    print "output_elements_checked 245760"
-    print "output_outside_tolerance §"(bad)
+    console.out ⇇ "unit attention-forward\n"
+    console.out ⇇ "bytes_per_unit 2621440\n"
+    console.out ⇇ "flops_per_unit 126320640\n"
+    console.out ⇇ "output_elements_checked 245760\n"
+    console.out ⇇ "output_outside_tolerance §\n"(bad)
 }
 
 +++ faber test
 test "NaN results fall outside tolerance" {
-    assert outside_tolerance(nan, 0.0, 1.0e-6)
+    assert outside_tolerance(NaN, 0.0, 1.0e-6)
     assert not outside_tolerance(1.0, 1.0, 1.0e-6)
     assert outside_tolerance(1.0, 0.0, 1.0e-6)
 }

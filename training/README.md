@@ -23,8 +23,13 @@ The inference README's "ramp contract" holds here unchanged:
   known, then integer checksums.
 - The oracle is the case's `+++ text stdout` section. Exact results come from
   an independent `reference.py`, never from a Faber run.
-- Cases are clean-room: they import nothing beyond Norma. Gradus is the
-  library to compare against later, not a dependency.
+- Clean-room rungs live under `training/clean-room/` and import nothing beyond
+  Norma. Non-clean-room training workloads import their device kernels from
+  `gradus:*` via `--library-home <dir>` (minimum compatible `gradus` commit:
+  `cd500958` for Wave 3 cases: `attention-forward-lane`,
+  `attention-backward-hand`, `swiglu-backward-hand`, `cross-entropy-hand`,
+  `sgd-layer-lane`, `adamw-layer-lane`, `grad-clip-lane`,
+  `lora-frozen-base-hand`, and `lora-train-step-hand`).
 - Weights and inputs come from closed-form patterns or are generated on the
   device. No model files.
 - Cases run with no interpreter fallback: `faber run` refuses any landing on

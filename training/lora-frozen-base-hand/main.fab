@@ -63,6 +63,9 @@ args = ["1"]
 # AND verifies 100% of dA, 100% of dB, and 8 evenly-spaced rows of dX directly
 # against a host f64 oracle (0 outside tolerance).
 
+import from "gradus:lora" let lora
+import from "norma:console"
+
 @ public
 kernel fill_x(mut tensor<f32, [256, 960]> x) → void {
     for from x at [t, k] thread lane let old {
@@ -95,37 +98,6 @@ kernel fill_b(mut tensor<f32, [16, 2560]> b) → void {
 kernel fill_dy(mut tensor<f32, [256, 2560]> dy) → void {
     for from dy at [t, n] thread lane let old {
         dy[[t, n]] ← (((t * 5 + n * 3 + 4) % 7 ↦ f32) - 3.0) * 0.125
-    }
-}
-
-@ public
-kernel matmul_fwd<size M, size K, size N>(tensor<f32, [M, K]> lhs, tensor<f32, [K, N]> rhs, mut tensor<f32, [M, N]> out) → void {
-    out ⇇ lhs ⋅ rhs
-}
-
-@ public
-kernel grad_x<size M, size K, size N>(tensor<f32, [M, N]> dy, tensor<f32, [K, N]> w, mut tensor<f32, [M, K]> dx) → void {
-    let _ wt ← w.transpose()
-    dx ⇇ dy ⋅ wt
-}
-
-@ public
-kernel grad_w<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [M, N]> dy, mut tensor<f32, [K, N]> dw) → void {
-    let _ xt ← x.transpose()
-    dw ⇇ xt ⋅ dy
-}
-
-@ public
-kernel scale_tensor<size R, size C>(tensor<f32, [R, C]> src, f32 s, mut tensor<f32, [R, C]> dst) → void {
-    for from src at [r, c] thread lane let v {
-        dst[[r, c]] ← v * s
-    }
-}
-
-@ public
-kernel add_tensors<size R, size C>(tensor<f32, [R, C]> lhs, tensor<f32, [R, C]> rhs, mut tensor<f32, [R, C]> dst) → void {
-    for from lhs at [r, c] thread lane let v {
-        dst[[r, c]] ← v + rhs[[r, c]]
     }
 }
 
@@ -202,15 +174,15 @@ main args args {
 
     do device {
         for exclusive n let step {
-            matmul_fwd(x, a, mut h)
-            scale_tensor(h, 0.25, mut hs)
-            grad_x(dy, b, mut dh_raw)
-            scale_tensor(dh_raw, 0.25, mut dh)
-            grad_w(hs, dy, mut db)
-            grad_w(x, dh, mut da)
-            grad_x(dh, a, mut dx_lora)
-            grad_x(dy, w_base, mut dx_base)
-            add_tensors(dx_base, dx_lora, mut dx)
+            lora.matmul_2d(x, a, mut h)
+            lora.scale_2d(h, 0.25 ∷ f32, mut hs)
+            lora.grad_x(dy, b, mut dh_raw)
+            lora.scale_2d(dh_raw, 0.25 ∷ f32, mut dh)
+            lora.grad_w(hs, dy, mut db)
+            lora.grad_w(x, dh, mut da)
+            lora.grad_x(dh, a, mut dx_lora)
+            lora.grad_x(dy, w_base, mut dx_base)
+            lora.add_2d(dx_base, dx_lora, mut dx)
         }
     }
     catch err {
@@ -292,23 +264,23 @@ main args args {
         }
     }
 
-    print "unit lora-frozen-base"
-    print "flops_per_unit 1324081152"
-    print "bytes_per_unit 14870528"
-    print "dx_checksum §"(weigh2048(dx))
-    print "da_checksum §"(weigh2048(da))
-    print "db_checksum §"(weigh2048(db))
-    print "dx_sample_outside_tolerance §"(bad_dx)
-    print "da_outside_tolerance §"(bad_da)
-    print "db_outside_tolerance §"(bad_db)
+    console.out ⇇ "unit lora-frozen-base\n"
+    console.out ⇇ "flops_per_unit 1324081152\n"
+    console.out ⇇ "bytes_per_unit 14870528\n"
+    console.out ⇇ "dx_checksum §\n"(weigh2048(dx))
+    console.out ⇇ "da_checksum §\n"(weigh2048(da))
+    console.out ⇇ "db_checksum §\n"(weigh2048(db))
+    console.out ⇇ "dx_sample_outside_tolerance §\n"(bad_dx)
+    console.out ⇇ "da_outside_tolerance §\n"(bad_da)
+    console.out ⇇ "db_outside_tolerance §\n"(bad_db)
 }
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0) ≡ 1
+    assert outside(NaN, 0.0) ≡ 1
     assert outside(∞, 1.0) ≡ 1
     assert outside(-∞, 1.0) ≡ 1
-    assert outside(1.0, nan) ≡ 1
+    assert outside(1.0, NaN) ≡ 1
     assert outside(1.0, 1.0) ≡ 0
     assert outside(1.0, 0.0) ≡ 1
 }
