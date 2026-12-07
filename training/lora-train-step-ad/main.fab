@@ -10,7 +10,8 @@ args = ["1"]
 +++ faber
 # Training rung: end-to-end 2-layer frozen-base LoRA SFT step, from AD.
 #
-#   faber run --device metal training/lora-train-step-ad/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/lora-train-step-ad/main.fab -- <n>
+#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
 #
 # Twin of lora-train-step-hand: identical L = 2 frozen-base geometry (T = 16 per
 # microbatch, M = 2 microbatches with 6 + 4 = 10 active response tokens,
@@ -42,6 +43,10 @@ args = ["1"]
 #
 # Floor: compute (9,437,184 useful matmul FLOPs per unit, matching -hand).
 
+import from "gradus:embedding_bwd" let emb_k
+import from "gradus:lora" let lora
+import from "gradus:loss" let loss
+import from "gradus:optimize" let opt
 import from "norma:console"
 
 const f32 TOTAL_VALID = 10.0
@@ -156,135 +161,6 @@ kernel fill_v<size R, size C>(mut tensor<f32, [R, C]> v, i32 seed) → void {
         let i32 ri ← r
         let i32 ci ← c
         v[[r, c]] ← (((ri * 5 + ci * 3 + seed * 11 + 2) % 9 ↦ f32) + 1.0) * 0.0009765625
-    }
-}
-
-@ public
-kernel embed_fwd(tensor<f32, [128, 64]> emb, tensor<i32, [16]> inp, mut tensor<f32, [16, 64]> out) → void {
-    for from out at [t, c] thread lane {
-        let i32 tok ← inp[[t]]
-
-        if tok ≽ 0 and tok ≺ 128 {
-            out[[t, c]] ← emb[[tok, c]]
-        }
-    }
-}
-
-@ public
-kernel add_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, mut tensor<f32, [R, C]> out) → void {
-    for from out at [r, c] thread lane {
-        out[[r, c]] ← a[[r, c]] + b[[r, c]]
-    }
-}
-
-@ public
-kernel ce_row_stats(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32, [16]> msk, mut tensor<f32, [16]> lse, mut tensor<f32, [16]> row_loss) → void {
-    for from lse at [t] thread lane {
-        mut f32 mx ← lg[[t, 0]]
-
-        for range 1 ‥ 128 let c {
-            let f32 v ← lg[[t, c]]
-
-            if v ≻ mx {
-                mx ← v
-            }
-        }
-
-        mut f32 se ← 0.0
-
-        for exclusive 128 let c {
-            se ← se + (lg[[t, c]] - mx).exp()
-        }
-
-        let f32 lv ← mx + se.ln()
-        lse[[t]] ← lv
-        let i32 y ← tgt[[t]]
-
-        if y ≽ 0 and y ≺ 128 {
-            row_loss[[t]] ← msk[[t]] * (lv - lg[[t, y]])
-        }
-        else {
-            row_loss[[t]] ← 0.0
-        }
-    }
-}
-
-@ public
-kernel ce_logit_grad(tensor<f32, [16, 128]> lg, tensor<i32, [16]> tgt, tensor<f32, [16]> msk, tensor<f32, [16]> lse, f32 inv_valid, mut tensor<f32, [16, 128]> dl) → void {
-    for from dl at [t, c] thread lane {
-        let f32 w ← msk[[t]] * inv_valid
-        let f32 p ← (lg[[t, c]] - lse[[t]]).exp()
-        let i32 ci ← c
-        mut f32 ind ← 0.0
-
-        if ci ≡ tgt[[t]] {
-            ind ← 1.0
-        }
-
-        dl[[t, c]] ← w * (p - ind)
-    }
-}
-
-@ public
-kernel sq_sum_2d<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [R]> row_sq) → void {
-    for from row_sq at [r] thread lane {
-        mut f32 s ← 0.0
-
-        for exclusive C let c {
-            let f32 v ← g[[r, c]]
-            s ← s + v * v
-        }
-
-        row_sq[[r]] ← s
-    }
-}
-
-@ public
-kernel sum_vec<size N>(tensor<f32, [N]> v, mut tensor<f32, [1]> out) → void {
-    for from out at [i] thread lane {
-        mut f32 s ← 0.0
-
-        for exclusive N let k {
-            s ← s + v[[k]]
-        }
-
-        out[[i]] ← s
-    }
-}
-
-@ public
-kernel clip_finish_12(tensor<f32, [2]> dom, tensor<f32, [1]> s0, tensor<f32, [1]> s1, tensor<f32, [1]> s2, tensor<f32, [1]> s3, tensor<f32, [1]> s4, tensor<f32, [1]> s5, tensor<f32, [1]> s6, tensor<f32, [1]> s7, tensor<f32, [1]> s8, tensor<f32, [1]> s9, tensor<f32, [1]> s10, tensor<f32, [1]> s11, mut tensor<f32, [2]> ns, f32 limit) → void {
-    for from dom at [i] thread lane {
-        let f32 tot ← s0[[0]] + s1[[0]] + s2[[0]] + s3[[0]] + s4[[0]] + s5[[0]] + s6[[0]] + s7[[0]] + s8[[0]] + s9[[0]] + s10[[0]] + s11[[0]]
-        let f32 nrm ← tot.sqrt()
-        mut f32 sc ← 1.0
-
-        if nrm ≻ limit {
-            sc ← limit / nrm
-        }
-
-        let i32 ii ← i
-
-        if ii ≡ 0 {
-            ns[[i]] ← nrm
-        }
-        else {
-            ns[[i]] ← sc
-        }
-    }
-}
-
-@ public
-kernel adamw_clip_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, tensor<f32, [2]> ns, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
-    for from p at [r, c] thread lane let pv {
-        let f32 gv ← g[[r, c]] * ns[[1]]
-        let f32 m1 ← b1 * m[[r, c]] + omb1 * gv
-        let f32 v1 ← b2 * v[[r, c]] + omb2 * gv * gv
-        let f32 mh ← m1 / bc1
-        let f32 vh ← v1 / bc2
-        pn[[r, c]] ← pv - lr * (mh / (vh.sqrt() + eps) + decay * pv)
-        mn[[r, c]] ← m1
-        vn[[r, c]] ← v1
     }
 }
 
@@ -642,7 +518,9 @@ main args args {
     mut tensor<f32, [16, 64]> x0 ← empty
     mut tensor<f32, [16, 64]> h1 ← empty
     mut tensor<f32, [16, 64]> h2 ← empty
-    mut tensor<f32, [16]> lse ← empty
+    mut tensor<f32, [16]> row_max ← empty
+    mut tensor<f32, [16]> row_logsum ← empty
+    mut tensor<i32, [16]> row_invalid ← empty
     mut tensor<f32, [16]> rl0 ← empty
     mut tensor<f32, [16]> rl1 ← empty
     mut tensor<f32, [16, 128]> dlogits ← empty
@@ -665,21 +543,24 @@ main args args {
     mut tensor<f32, [160, 8]> g_l1_ad ← empty
     mut tensor<f32, [8, 64]> g_l1_bd ← empty
 
-    mut tensor<f32, [64]> rs64 ← empty
-    mut tensor<f32, [8]> rs8 ← empty
-    mut tensor<f32, [160]> rs160 ← empty
-    mut tensor<f32, [1]> s0 ← empty
-    mut tensor<f32, [1]> s1 ← empty
-    mut tensor<f32, [1]> s2 ← empty
-    mut tensor<f32, [1]> s3 ← empty
-    mut tensor<f32, [1]> s4 ← empty
-    mut tensor<f32, [1]> s5 ← empty
-    mut tensor<f32, [1]> s6 ← empty
-    mut tensor<f32, [1]> s7 ← empty
-    mut tensor<f32, [1]> s8 ← empty
-    mut tensor<f32, [1]> s9 ← empty
-    mut tensor<f32, [1]> s10 ← empty
-    mut tensor<f32, [1]> s11 ← empty
+    mut tensor<f32, [64]> rs64_sc ← empty
+    mut tensor<f32, [64]> rs64_sq ← empty
+    mut tensor<f32, [8]> rs8_sc ← empty
+    mut tensor<f32, [8]> rs8_sq ← empty
+    mut tensor<f32, [160]> rs160_sc ← empty
+    mut tensor<f32, [160]> rs160_sq ← empty
+    mut tensor<f32, [2]> s0 ← empty
+    mut tensor<f32, [2]> s1 ← empty
+    mut tensor<f32, [2]> s2 ← empty
+    mut tensor<f32, [2]> s3 ← empty
+    mut tensor<f32, [2]> s4 ← empty
+    mut tensor<f32, [2]> s5 ← empty
+    mut tensor<f32, [2]> s6 ← empty
+    mut tensor<f32, [2]> s7 ← empty
+    mut tensor<f32, [2]> s8 ← empty
+    mut tensor<f32, [2]> s9 ← empty
+    mut tensor<f32, [2]> s10 ← empty
+    mut tensor<f32, [2]> s11 ← empty
     let tensor<f32, [2]> dom2 ← empty
     mut tensor<f32, [2]> ns ← empty
 
@@ -722,11 +603,12 @@ main args args {
     mut tensor<f32, [8, 64]> vn_l1_bd ← empty
 
     let f32 inv_valid ← 1.0 / TOTAL_VALID
+    let f32 decay_factor ← 1.0 ∷ f32 - LR * DECAY
 
     do batch {
         for exclusive n {
             # --- Microbatch 0 (6 active response tokens) ---
-            embed_fwd(emb, inp0, mut x0)
+            emb_k.embedding_forward_i32(emb, inp0, mut x0)
             let _ l0_xn0 ← rmsnorm(x0, l0_g)
             let _ l0_gb0 ← projection(l0_xn0, l0_wg)
             let _ l0_hg0 ← projection(l0_xn0, l0_ag)
@@ -741,7 +623,7 @@ main args args {
             let _ l0_hd0 ← projection(l0_act0, l0_ad)
             let _ l0_dl0 ← projection(l0_hd0, l0_bd)
             let _ l0_down0 ← lora_combine(l0_db0, l0_dl0)
-            add_2d(x0, l0_down0, mut h1)
+            lora.add_2d(x0, l0_down0, mut h1)
 
             let _ l1_xn0 ← rmsnorm(h1, l1_g)
             let _ l1_gb0 ← projection(l1_xn0, l1_wg)
@@ -757,12 +639,12 @@ main args args {
             let _ l1_hd0 ← projection(l1_act0, l1_ad)
             let _ l1_dl0 ← projection(l1_hd0, l1_bd)
             let _ l1_down0 ← lora_combine(l1_db0, l1_dl0)
-            add_2d(h1, l1_down0, mut h2)
+            lora.add_2d(h1, l1_down0, mut h2)
 
             let _ hn0 ← rmsnorm(h2, gf)
             let _ logits0 ← projection(hn0, w_lm)
-            ce_row_stats(logits0, tgt0, msk0, mut lse, mut rl0)
-            ce_logit_grad(logits0, tgt0, msk0, lse, inv_valid, mut dlogits)
+            loss.ce_masked_row_stats(logits0, tgt0, msk0, mut row_max, mut row_logsum, mut rl0, mut row_invalid)
+            loss.ce_masked_backward(logits0, tgt0, msk0, row_max, row_logsum, inv_valid, mut dlogits)
 
             let [dhn0, ?] ← projection_backward(hn0, w_lm, nil(), dlogits)
             let [dh2_0, ?] ← rmsnorm_backward(h2, gf, nil(), dhn0)
@@ -771,30 +653,30 @@ main args args {
             let [d_act1_b0, ?] ← projection_backward(l1_act0, l1_wd, nil(), d_db1_0)
             let [d_hd1_0, g0_l1_bd] ← projection_backward(l1_hd0, l1_bd, nil(), d_dl1_0)
             let [d_act1_l0, g0_l1_ad] ← projection_backward(l1_act0, l1_ad, nil(), d_hd1_0)
-            add_2d(d_act1_b0, d_act1_l0, mut d_act_tmp)
+            lora.add_2d(d_act1_b0, d_act1_l0, mut d_act_tmp)
             let [d_gate1_0, d_up1_0] ← swiglu_backward(l1_gate0, l1_up0, nil(), d_act_tmp)
 
             let [d_gb1_0, d_gl1_0] ← lora_combine_backward(l1_gb0, l1_gl0, nil(), d_gate1_0)
             let [dx_gb1_0, ?] ← projection_backward(l1_xn0, l1_wg, nil(), d_gb1_0)
             let [d_hg1_0, g0_l1_bg] ← projection_backward(l1_hg0, l1_bg, nil(), d_gl1_0)
             let [dx_gl1_0, g0_l1_ag] ← projection_backward(l1_xn0, l1_ag, nil(), d_hg1_0)
-            add_2d(dx_gb1_0, dx_gl1_0, mut dx_g_tmp)
+            lora.add_2d(dx_gb1_0, dx_gl1_0, mut dx_g_tmp)
 
             let [d_ub1_0, d_ul1_0] ← lora_combine_backward(l1_ub0, l1_ul0, nil(), d_up1_0)
             let [dx_ub1_0, ?] ← projection_backward(l1_xn0, l1_wu, nil(), d_ub1_0)
             let [d_hu1_0, g0_l1_bu] ← projection_backward(l1_hu0, l1_bu, nil(), d_ul1_0)
             let [dx_ul1_0, g0_l1_au] ← projection_backward(l1_xn0, l1_au, nil(), d_hu1_0)
-            add_2d(dx_ub1_0, dx_ul1_0, mut dx_u_tmp)
+            lora.add_2d(dx_ub1_0, dx_ul1_0, mut dx_u_tmp)
 
-            add_2d(dx_g_tmp, dx_u_tmp, mut d_xn)
+            lora.add_2d(dx_g_tmp, dx_u_tmp, mut d_xn)
             let [dx_n1_0, ?] ← rmsnorm_backward(h1, l1_g, nil(), d_xn)
-            add_2d(dh2_0, dx_n1_0, mut dh1)
+            lora.add_2d(dh2_0, dx_n1_0, mut dh1)
 
             let [d_db0_0, d_dl0_0] ← lora_combine_backward(l0_db0, l0_dl0, nil(), dh1)
             let [d_act0_b0, ?] ← projection_backward(l0_act0, l0_wd, nil(), d_db0_0)
             let [d_hd0_0, g0_l0_bd] ← projection_backward(l0_hd0, l0_bd, nil(), d_dl0_0)
             let [d_act0_l0, g0_l0_ad] ← projection_backward(l0_act0, l0_ad, nil(), d_hd0_0)
-            add_2d(d_act0_b0, d_act0_l0, mut d_act_tmp)
+            lora.add_2d(d_act0_b0, d_act0_l0, mut d_act_tmp)
             let [d_gate0_0, d_up0_0] ← swiglu_backward(l0_gate0, l0_up0, nil(), d_act_tmp)
 
             let [?, d_gl0_0] ← lora_combine_backward(l0_gb0, l0_gl0, nil(), d_gate0_0)
@@ -806,7 +688,7 @@ main args args {
             let [?, g0_l0_au] ← projection_backward(l0_xn0, l0_au, nil(), d_hu0_0)
 
             # --- Microbatch 1 (4 active response tokens) ---
-            embed_fwd(emb, inp1, mut x0)
+            emb_k.embedding_forward_i32(emb, inp1, mut x0)
             let _ l0_xn1 ← rmsnorm(x0, l0_g)
             let _ l0_gb1 ← projection(l0_xn1, l0_wg)
             let _ l0_hg1 ← projection(l0_xn1, l0_ag)
@@ -821,7 +703,7 @@ main args args {
             let _ l0_hd1 ← projection(l0_act1, l0_ad)
             let _ l0_dl1 ← projection(l0_hd1, l0_bd)
             let _ l0_down1 ← lora_combine(l0_db1, l0_dl1)
-            add_2d(x0, l0_down1, mut h1)
+            lora.add_2d(x0, l0_down1, mut h1)
 
             let _ l1_xn1 ← rmsnorm(h1, l1_g)
             let _ l1_gb1 ← projection(l1_xn1, l1_wg)
@@ -837,12 +719,12 @@ main args args {
             let _ l1_hd1 ← projection(l1_act1, l1_ad)
             let _ l1_dl1 ← projection(l1_hd1, l1_bd)
             let _ l1_down1 ← lora_combine(l1_db1, l1_dl1)
-            add_2d(h1, l1_down1, mut h2)
+            lora.add_2d(h1, l1_down1, mut h2)
 
             let _ hn1 ← rmsnorm(h2, gf)
             let _ logits1 ← projection(hn1, w_lm)
-            ce_row_stats(logits1, tgt1, msk1, mut lse, mut rl1)
-            ce_logit_grad(logits1, tgt1, msk1, lse, inv_valid, mut dlogits)
+            loss.ce_masked_row_stats(logits1, tgt1, msk1, mut row_max, mut row_logsum, mut rl1, mut row_invalid)
+            loss.ce_masked_backward(logits1, tgt1, msk1, row_max, row_logsum, inv_valid, mut dlogits)
 
             let [dhn1, ?] ← projection_backward(hn1, w_lm, nil(), dlogits)
             let [dh2_1, ?] ← rmsnorm_backward(h2, gf, nil(), dhn1)
@@ -851,30 +733,30 @@ main args args {
             let [d_act1_b1, ?] ← projection_backward(l1_act1, l1_wd, nil(), d_db1_1)
             let [d_hd1_1, g1_l1_bd] ← projection_backward(l1_hd1, l1_bd, nil(), d_dl1_1)
             let [d_act1_l1, g1_l1_ad] ← projection_backward(l1_act1, l1_ad, nil(), d_hd1_1)
-            add_2d(d_act1_b1, d_act1_l1, mut d_act_tmp)
+            lora.add_2d(d_act1_b1, d_act1_l1, mut d_act_tmp)
             let [d_gate1_1, d_up1_1] ← swiglu_backward(l1_gate1, l1_up1, nil(), d_act_tmp)
 
             let [d_gb1_1, d_gl1_1] ← lora_combine_backward(l1_gb1, l1_gl1, nil(), d_gate1_1)
             let [dx_gb1_1, ?] ← projection_backward(l1_xn1, l1_wg, nil(), d_gb1_1)
             let [d_hg1_1, g1_l1_bg] ← projection_backward(l1_hg1, l1_bg, nil(), d_gl1_1)
             let [dx_gl1_1, g1_l1_ag] ← projection_backward(l1_xn1, l1_ag, nil(), d_hg1_1)
-            add_2d(dx_gb1_1, dx_gl1_1, mut dx_g_tmp)
+            lora.add_2d(dx_gb1_1, dx_gl1_1, mut dx_g_tmp)
 
             let [d_ub1_1, d_ul1_1] ← lora_combine_backward(l1_ub1, l1_ul1, nil(), d_up1_1)
             let [dx_ub1_1, ?] ← projection_backward(l1_xn1, l1_wu, nil(), d_ub1_1)
             let [d_hu1_1, g1_l1_bu] ← projection_backward(l1_hu1, l1_bu, nil(), d_ul1_1)
             let [dx_ul1_1, g1_l1_au] ← projection_backward(l1_xn1, l1_au, nil(), d_hu1_1)
-            add_2d(dx_ub1_1, dx_ul1_1, mut dx_u_tmp)
+            lora.add_2d(dx_ub1_1, dx_ul1_1, mut dx_u_tmp)
 
-            add_2d(dx_g_tmp, dx_u_tmp, mut d_xn)
+            lora.add_2d(dx_g_tmp, dx_u_tmp, mut d_xn)
             let [dx_n1_1, ?] ← rmsnorm_backward(h1, l1_g, nil(), d_xn)
-            add_2d(dh2_1, dx_n1_1, mut dh1)
+            lora.add_2d(dh2_1, dx_n1_1, mut dh1)
 
             let [d_db0_1, d_dl0_1] ← lora_combine_backward(l0_db1, l0_dl1, nil(), dh1)
             let [d_act0_b1, ?] ← projection_backward(l0_act1, l0_wd, nil(), d_db0_1)
             let [d_hd0_1, g1_l0_bd] ← projection_backward(l0_hd1, l0_bd, nil(), d_dl0_1)
             let [d_act0_l1, g1_l0_ad] ← projection_backward(l0_act1, l0_ad, nil(), d_hd0_1)
-            add_2d(d_act0_b1, d_act0_l1, mut d_act_tmp)
+            lora.add_2d(d_act0_b1, d_act0_l1, mut d_act_tmp)
             let [d_gate0_1, d_up0_1] ← swiglu_backward(l0_gate1, l0_up1, nil(), d_act_tmp)
 
             let [?, d_gl0_1] ← lora_combine_backward(l0_gb1, l0_gl1, nil(), d_gate0_1)
@@ -886,59 +768,59 @@ main args args {
             let [?, g1_l0_au] ← projection_backward(l0_xn1, l0_au, nil(), d_hu0_1)
 
             # --- Accumulate microbatch 0 + microbatch 1 adapter gradients ---
-            add_2d(g0_l0_ag, g1_l0_ag, mut g_l0_ag)
-            add_2d(g0_l0_bg, g1_l0_bg, mut g_l0_bg)
-            add_2d(g0_l0_au, g1_l0_au, mut g_l0_au)
-            add_2d(g0_l0_bu, g1_l0_bu, mut g_l0_bu)
-            add_2d(g0_l0_ad, g1_l0_ad, mut g_l0_ad)
-            add_2d(g0_l0_bd, g1_l0_bd, mut g_l0_bd)
-            add_2d(g0_l1_ag, g1_l1_ag, mut g_l1_ag)
-            add_2d(g0_l1_bg, g1_l1_bg, mut g_l1_bg)
-            add_2d(g0_l1_au, g1_l1_au, mut g_l1_au)
-            add_2d(g0_l1_bu, g1_l1_bu, mut g_l1_bu)
-            add_2d(g0_l1_ad, g1_l1_ad, mut g_l1_ad)
-            add_2d(g0_l1_bd, g1_l1_bd, mut g_l1_bd)
+            lora.add_2d(g0_l0_ag, g1_l0_ag, mut g_l0_ag)
+            lora.add_2d(g0_l0_bg, g1_l0_bg, mut g_l0_bg)
+            lora.add_2d(g0_l0_au, g1_l0_au, mut g_l0_au)
+            lora.add_2d(g0_l0_bu, g1_l0_bu, mut g_l0_bu)
+            lora.add_2d(g0_l0_ad, g1_l0_ad, mut g_l0_ad)
+            lora.add_2d(g0_l0_bd, g1_l0_bd, mut g_l0_bd)
+            lora.add_2d(g0_l1_ag, g1_l1_ag, mut g_l1_ag)
+            lora.add_2d(g0_l1_bg, g1_l1_bg, mut g_l1_bg)
+            lora.add_2d(g0_l1_au, g1_l1_au, mut g_l1_au)
+            lora.add_2d(g0_l1_bu, g1_l1_bu, mut g_l1_bu)
+            lora.add_2d(g0_l1_ad, g1_l1_ad, mut g_l1_ad)
+            lora.add_2d(g0_l1_bd, g1_l1_bd, mut g_l1_bd)
 
             # --- Global L2 clip across 12 adapter gradients ---
-            sq_sum_2d(g_l0_ag, mut rs64)
-            sum_vec(rs64, mut s0)
-            sq_sum_2d(g_l0_bg, mut rs8)
-            sum_vec(rs8, mut s1)
-            sq_sum_2d(g_l0_au, mut rs64)
-            sum_vec(rs64, mut s2)
-            sq_sum_2d(g_l0_bu, mut rs8)
-            sum_vec(rs8, mut s3)
-            sq_sum_2d(g_l0_ad, mut rs160)
-            sum_vec(rs160, mut s4)
-            sq_sum_2d(g_l0_bd, mut rs8)
-            sum_vec(rs8, mut s5)
-            sq_sum_2d(g_l1_ag, mut rs64)
-            sum_vec(rs64, mut s6)
-            sq_sum_2d(g_l1_bg, mut rs8)
-            sum_vec(rs8, mut s7)
-            sq_sum_2d(g_l1_au, mut rs64)
-            sum_vec(rs64, mut s8)
-            sq_sum_2d(g_l1_bu, mut rs8)
-            sum_vec(rs8, mut s9)
-            sq_sum_2d(g_l1_ad, mut rs160)
-            sum_vec(rs160, mut s10)
-            sq_sum_2d(g_l1_bd, mut rs8)
-            sum_vec(rs8, mut s11)
-            clip_finish_12(dom2, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, mut ns, CLIP_LIMIT)
+            opt.grad_scaled_sq_rows_2d(g_l0_ag, mut rs64_sc, mut rs64_sq)
+            opt.grad_scaled_sq_reduce_1d(rs64_sc, rs64_sq, mut s0)
+            opt.grad_scaled_sq_rows_2d(g_l0_bg, mut rs8_sc, mut rs8_sq)
+            opt.grad_scaled_sq_reduce_1d(rs8_sc, rs8_sq, mut s1)
+            opt.grad_scaled_sq_rows_2d(g_l0_au, mut rs64_sc, mut rs64_sq)
+            opt.grad_scaled_sq_reduce_1d(rs64_sc, rs64_sq, mut s2)
+            opt.grad_scaled_sq_rows_2d(g_l0_bu, mut rs8_sc, mut rs8_sq)
+            opt.grad_scaled_sq_reduce_1d(rs8_sc, rs8_sq, mut s3)
+            opt.grad_scaled_sq_rows_2d(g_l0_ad, mut rs160_sc, mut rs160_sq)
+            opt.grad_scaled_sq_reduce_1d(rs160_sc, rs160_sq, mut s4)
+            opt.grad_scaled_sq_rows_2d(g_l0_bd, mut rs8_sc, mut rs8_sq)
+            opt.grad_scaled_sq_reduce_1d(rs8_sc, rs8_sq, mut s5)
+            opt.grad_scaled_sq_rows_2d(g_l1_ag, mut rs64_sc, mut rs64_sq)
+            opt.grad_scaled_sq_reduce_1d(rs64_sc, rs64_sq, mut s6)
+            opt.grad_scaled_sq_rows_2d(g_l1_bg, mut rs8_sc, mut rs8_sq)
+            opt.grad_scaled_sq_reduce_1d(rs8_sc, rs8_sq, mut s7)
+            opt.grad_scaled_sq_rows_2d(g_l1_au, mut rs64_sc, mut rs64_sq)
+            opt.grad_scaled_sq_reduce_1d(rs64_sc, rs64_sq, mut s8)
+            opt.grad_scaled_sq_rows_2d(g_l1_bu, mut rs8_sc, mut rs8_sq)
+            opt.grad_scaled_sq_reduce_1d(rs8_sc, rs8_sq, mut s9)
+            opt.grad_scaled_sq_rows_2d(g_l1_ad, mut rs160_sc, mut rs160_sq)
+            opt.grad_scaled_sq_reduce_1d(rs160_sc, rs160_sq, mut s10)
+            opt.grad_scaled_sq_rows_2d(g_l1_bd, mut rs8_sc, mut rs8_sq)
+            opt.grad_scaled_sq_reduce_1d(rs8_sc, rs8_sq, mut s11)
+            opt.grad_clip_finish_12(dom2, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, mut ns, CLIP_LIMIT)
 
             # --- Out-of-place AdamW over 12 LoRA adapters only ---
-            adamw_clip_2d(l0_ag, g_l0_ag, m_l0_ag, v_l0_ag, ns, mut pn_l0_ag, mut mn_l0_ag, mut vn_l0_ag, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l0_bg, g_l0_bg, m_l0_bg, v_l0_bg, ns, mut pn_l0_bg, mut mn_l0_bg, mut vn_l0_bg, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l0_au, g_l0_au, m_l0_au, v_l0_au, ns, mut pn_l0_au, mut mn_l0_au, mut vn_l0_au, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l0_bu, g_l0_bu, m_l0_bu, v_l0_bu, ns, mut pn_l0_bu, mut mn_l0_bu, mut vn_l0_bu, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l0_ad, g_l0_ad, m_l0_ad, v_l0_ad, ns, mut pn_l0_ad, mut mn_l0_ad, mut vn_l0_ad, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l0_bd, g_l0_bd, m_l0_bd, v_l0_bd, ns, mut pn_l0_bd, mut mn_l0_bd, mut vn_l0_bd, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l1_ag, g_l1_ag, m_l1_ag, v_l1_ag, ns, mut pn_l1_ag, mut mn_l1_ag, mut vn_l1_ag, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l1_bg, g_l1_bg, m_l1_bg, v_l1_bg, ns, mut pn_l1_bg, mut mn_l1_bg, mut vn_l1_bg, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l1_au, g_l1_au, m_l1_au, v_l1_au, ns, mut pn_l1_au, mut mn_l1_au, mut vn_l1_au, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l1_bu, g_l1_bu, m_l1_bu, v_l1_bu, ns, mut pn_l1_bu, mut mn_l1_bu, mut vn_l1_bu, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l1_ad, g_l1_ad, m_l1_ad, v_l1_ad, ns, mut pn_l1_ad, mut mn_l1_ad, mut vn_l1_ad, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
-            adamw_clip_2d(l1_bd, g_l1_bd, m_l1_bd, v_l1_bd, ns, mut pn_l1_bd, mut mn_l1_bd, mut vn_l1_bd, LR, DECAY, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l0_ag, g_l0_ag, m_l0_ag, v_l0_ag, ns, mut pn_l0_ag, mut mn_l0_ag, mut vn_l0_ag, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l0_bg, g_l0_bg, m_l0_bg, v_l0_bg, ns, mut pn_l0_bg, mut mn_l0_bg, mut vn_l0_bg, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l0_au, g_l0_au, m_l0_au, v_l0_au, ns, mut pn_l0_au, mut mn_l0_au, mut vn_l0_au, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l0_bu, g_l0_bu, m_l0_bu, v_l0_bu, ns, mut pn_l0_bu, mut mn_l0_bu, mut vn_l0_bu, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l0_ad, g_l0_ad, m_l0_ad, v_l0_ad, ns, mut pn_l0_ad, mut mn_l0_ad, mut vn_l0_ad, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l0_bd, g_l0_bd, m_l0_bd, v_l0_bd, ns, mut pn_l0_bd, mut mn_l0_bd, mut vn_l0_bd, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l1_ag, g_l1_ag, m_l1_ag, v_l1_ag, ns, mut pn_l1_ag, mut mn_l1_ag, mut vn_l1_ag, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l1_bg, g_l1_bg, m_l1_bg, v_l1_bg, ns, mut pn_l1_bg, mut mn_l1_bg, mut vn_l1_bg, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l1_au, g_l1_au, m_l1_au, v_l1_au, ns, mut pn_l1_au, mut mn_l1_au, mut vn_l1_au, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l1_bu, g_l1_bu, m_l1_bu, v_l1_bu, ns, mut pn_l1_bu, mut mn_l1_bu, mut vn_l1_bu, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l1_ad, g_l1_ad, m_l1_ad, v_l1_ad, ns, mut pn_l1_ad, mut mn_l1_ad, mut vn_l1_ad, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
+            opt.adamw_step_clipped_dev_2d(l1_bd, g_l1_bd, m_l1_bd, v_l1_bd, ns, mut pn_l1_bd, mut mn_l1_bd, mut vn_l1_bd, LR, decay_factor, B1, OMB1, B2, OMB2, ADAM_EPS, BC1, BC2)
         }
     }
 

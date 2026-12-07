@@ -8,9 +8,14 @@ work = "N complete decoder layer forward + AD backward + AdamW steps at T = 16, 
 args = ["1"]
 
 +++ faber
-# Training rung: one complete decoder layer step (forward + backward + AdamW), from AD.
+import from "gradus:lora" let lora
+import from "gradus:loss" let loss
+import from "gradus:optimize" let opt
+
+# Training rung: one complete decoder layer step (forward + backward + AdamW), from AD with `gradus:*` helpers.
 #
-#   faber run --device metal training/train-layer-ad/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/train-layer-ad/main.fab -- <n>
+#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
 #
 # Twin of train-layer-hand: identical geometry (T = 16, D = 96, H_q = 6,
 # H_kv = 2, head_dim = 16, F = 256), identical closed-form inputs and weights,
@@ -329,11 +334,17 @@ kernel unpack_o_groups(tensor<f32, [48, 16]> o0, tensor<f32, [48, 16]> o1, mut t
 @ public
 kernel unpack_dk_groups(tensor<f32, [16, 16]> dkt0, tensor<f32, [16, 16]> dkt1, mut tensor<f32, [16, 32]> dk) → void {
     for from dk at [t, c] thread lane let old {
-        if c ≺ 16 {
-            dk[[t, c]] ← dkt0[[c, t]]
+        let i32 ci ← c
+
+        if ci ≽ 0 and ci ≺ 16 {
+            dk[[t, c]] ← dkt0[[ci, t]]
         }
         else {
-            dk[[t, c]] ← dkt1[[c - 16, t]]
+            let i32 c1 ← ci - 16
+
+            if c1 ≽ 0 and c1 ≺ 16 {
+                dk[[t, c]] ← dkt1[[c1, t]]
+            }
         }
     }
 }
@@ -341,71 +352,18 @@ kernel unpack_dk_groups(tensor<f32, [16, 16]> dkt0, tensor<f32, [16, 16]> dkt1, 
 @ public
 kernel unpack_dv_groups(tensor<f32, [16, 16]> dv0, tensor<f32, [16, 16]> dv1, mut tensor<f32, [16, 32]> dv) → void {
     for from dv at [t, c] thread lane let old {
-        if c ≺ 16 {
-            dv[[t, c]] ← dv0[[t, c]]
+        let i32 ci ← c
+
+        if ci ≽ 0 and ci ≺ 16 {
+            dv[[t, c]] ← dv0[[t, ci]]
         }
         else {
-            dv[[t, c]] ← dv1[[t, c - 16]]
+            let i32 c1 ← ci - 16
+
+            if c1 ≽ 0 and c1 ≺ 16 {
+                dv[[t, c]] ← dv1[[t, c1]]
+            }
         }
-    }
-}
-
-@ public
-kernel add_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, mut tensor<f32, [R, C]> out) → void {
-    for from out at [r, c] thread lane let old {
-        out[[r, c]] ← a[[r, c]] + b[[r, c]]
-    }
-}
-
-@ public
-kernel add3_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, tensor<f32, [R, C]> z, mut tensor<f32, [R, C]> out) → void {
-    for from out at [r, c] thread lane let old {
-        out[[r, c]] ← a[[r, c]] + b[[r, c]] + z[[r, c]]
-    }
-}
-
-@ public
-kernel mse_grad(tensor<f32, [16, 96]> y, tensor<f32, [16, 96]> tgt, mut tensor<f32, [16, 96]> dy) → void {
-    for from dy at [t, c] thread lane let old {
-        dy[[t, c]] ← (y[[t, c]] - tgt[[t, c]]) / 1536.0
-    }
-}
-
-@ public
-kernel mse_row_sq(tensor<f32, [16, 96]> y, tensor<f32, [16, 96]> tgt, mut tensor<f32, [16]> row_sq) → void {
-    for from row_sq at [t] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive 96 let c {
-            let f32 df ← y[[t, c]] - tgt[[t, c]]
-            acc ← acc + df * df
-        }
-
-        row_sq[[t]] ← acc
-    }
-}
-
-@ public
-kernel adamw_1d<size N>(tensor<f32, [N]> p, tensor<f32, [N]> g, tensor<f32, [N]> m, tensor<f32, [N]> v, mut tensor<f32, [N]> pn, mut tensor<f32, [N]> mn, mut tensor<f32, [N]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
-    for from pn at [j] thread lane let old {
-        let f32 gi ← g[[j]]
-        let f32 mi ← m[[j]] * b1 + gi * omb1
-        let f32 vi ← v[[j]] * b2 + gi * gi * omb2
-        mn[[j]] ← mi
-        vn[[j]] ← vi
-        pn[[j]] ← p[[j]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
-    }
-}
-
-@ public
-kernel adamw_2d<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
-    for from pn at [r, c] thread lane let old {
-        let f32 gi ← g[[r, c]]
-        let f32 mi ← m[[r, c]] * b1 + gi * omb1
-        let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
-        mn[[r, c]] ← mi
-        vn[[r, c]] ← vi
-        pn[[r, c]] ← p[[r, c]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
     }
 }
 
@@ -844,15 +802,15 @@ main args args {
         let _ og1 ← attend_group(qg1, ktg1, vg1, mask)
         unpack_o_groups(og0, og1, mut attn_o)
         let _ o_proj ← projection(attn_o, wo)
-        add_2d(x, o_proj, mut h1)
+        lora.add_2d(x, o_proj, mut h1)
         let _ xn2 ← rmsnorm(h1, g2)
         let _ gate ← projection(xn2, wg)
         let _ up ← projection(xn2, wu)
         let _ act ← swiglu(gate, up)
         let _ down ← projection(act, wd)
-        add_2d(h1, down, mut y)
-        mse_grad(y, tgt, mut dy)
-        mse_row_sq(y, tgt, mut row_sq)
+        lora.add_2d(h1, down, mut y)
+        loss.half_mse_grad_2d(y, tgt, mut dy)
+        loss.half_mse_row_sq_2d(y, tgt, mut row_sq)
         let _ r_down ← projection_backward(act, wd, nil(), dy)
         let [dact, g_wd] ← r_down
         dwd ← g_wd
@@ -864,11 +822,11 @@ main args args {
         let _ r_wu ← projection_backward(xn2, wu, nil(), dup)
         let [dxn2_u, g_wu] ← r_wu
         dwu ← g_wu
-        add_2d(dxn2_g, dxn2_u, mut dxn2)
+        lora.add_2d(dxn2_g, dxn2_u, mut dxn2)
         let _ r_rn2 ← rmsnorm_backward(h1, g2, nil(), dxn2)
         let [dh1_mlp, g_g2] ← r_rn2
         dg2 ← g_g2
-        add_2d(dy, dh1_mlp, mut dh1)
+        lora.add_2d(dy, dh1_mlp, mut dh1)
         let _ r_wo ← projection_backward(attn_o, wo, nil(), dh1)
         let [do_attn, g_wo] ← r_wo
         dwo ← g_wo
@@ -894,20 +852,20 @@ main args args {
         let _ r_wv ← projection_backward(xn1, wv, nil(), dv)
         let [dxn1_v, g_wv] ← r_wv
         dwv ← g_wv
-        add3_2d(dxn1_q, dxn1_k, dxn1_v, mut dxn1)
+        lora.add3_2d(dxn1_q, dxn1_k, dxn1_v, mut dxn1)
         let _ r_rn1 ← rmsnorm_backward(x, g1, nil(), dxn1)
         let [dx_norm, g_g1] ← r_rn1
         dg1 ← g_g1
-        add_2d(dh1, dx_norm, mut dx)
-        adamw_1d(g1, dg1, m_g1, v_g1, mut pn_g1, mut mn_g1, mut vn_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_2d(wq, dwq, m_wq, v_wq, mut pn_wq, mut mn_wq, mut vn_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_2d(wk, dwk, m_wk, v_wk, mut pn_wk, mut mn_wk, mut vn_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_2d(wv, dwv, m_wv, v_wv, mut pn_wv, mut mn_wv, mut vn_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_2d(wo, dwo, m_wo, v_wo, mut pn_wo, mut mn_wo, mut vn_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_1d(g2, dg2, m_g2, v_g2, mut pn_g2, mut mn_g2, mut vn_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_2d(wg, dwg, m_wg, v_wg, mut pn_wg, mut mn_wg, mut vn_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_2d(wu, dwu, m_wu, v_wu, mut pn_wu, mut mn_wu, mut vn_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-        adamw_2d(wd, dwd, m_wd, v_wd, mut pn_wd, mut mn_wd, mut vn_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        lora.add_2d(dh1, dx_norm, mut dx)
+        opt.adamw_step_1d(g1, dg1, m_g1, v_g1, mut pn_g1, mut mn_g1, mut vn_g1, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_2d(wq, dwq, m_wq, v_wq, mut pn_wq, mut mn_wq, mut vn_wq, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_2d(wk, dwk, m_wk, v_wk, mut pn_wk, mut mn_wk, mut vn_wk, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_2d(wv, dwv, m_wv, v_wv, mut pn_wv, mut mn_wv, mut vn_wv, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_2d(wo, dwo, m_wo, v_wo, mut pn_wo, mut mn_wo, mut vn_wo, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_1d(g2, dg2, m_g2, v_g2, mut pn_g2, mut mn_g2, mut vn_g2, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_2d(wg, dwg, m_wg, v_wg, mut pn_wg, mut mn_wg, mut vn_wg, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_2d(wu, dwu, m_wu, v_wu, mut pn_wu, mut mn_wu, mut vn_wu, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+        opt.adamw_step_2d(wd, dwd, m_wd, v_wd, mut pn_wd, mut mn_wd, mut vn_wd, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
     }
 
     let list<f32> sq_list ← row_sq.flatten()
@@ -943,10 +901,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.0001, 0.0001) ≡ 1
+    assert outside(NaN, 0.0, 0.0001, 0.0001) ≡ 1
     assert outside(∞, 1.0, 0.0001, 0.0001) ≡ 1
     assert outside(-∞, 1.0, 0.0001, 0.0001) ≡ 1
-    assert outside(1.0, nan, 0.0001, 0.0001) ≡ 1
+    assert outside(1.0, NaN, 0.0001, 0.0001) ≡ 1
     assert outside(1.0, 1.0, 0.0001, 0.0001) ≡ 0
     assert outside(1.0, 0.0, 0.0001, 0.0001) ≡ 1
 }

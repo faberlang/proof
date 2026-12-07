@@ -8,9 +8,12 @@ work = "N RMSNorm backwards over [256, 960]"
 args = ["2"]
 
 +++ faber
-# Training rung: RMSNorm backward, hand-written.
+import from "gradus:rmsnorm_bwd" let rn
+
+# Training rung: RMSNorm backward, hand-written (imported from `gradus:rmsnorm_bwd`).
 #
-#   faber run --device metal training/rmsnorm-backward-hand/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/rmsnorm-backward-hand/main.fab -- <n>
+#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
 #
 # One norm of the decoder at SmolLM2-360M's width: T = 256 tokens of D = 960,
 # eps = 1e-5. Forward y[t, j] = x[t, j] * r[t] * g[j] with r[t] = 1 / sqrt(mean over
@@ -93,71 +96,6 @@ kernel fill_dy(mut tensor<f32, [256, 960]> g) → void {
     }
 }
 
-@ public
-kernel row_part(tensor<f32, [256, 32]> dom, tensor<f32, [256, 960]> x, tensor<f32, [256, 960]> dy, tensor<f32, [960]> g, mut tensor<f32, [256, 32]> pss, mut tensor<f32, [256, 32]> pdt) → void {
-    for from dom at [t, p] thread lane let e {
-        mut f32 ss ← 0.0
-        mut f32 dt ← 0.0
-
-        for exclusive 30 let step_idx {
-            let i32 j ← p + step_idx * 32
-
-            if j ≽ 0 and j ≺ 960 {
-                let f32 xv ← x[[t, j]]
-                ss ← ss + xv * xv
-                dt ← dt + dy[[t, j]] * g[[j]] * xv
-            }
-        }
-
-        pss[[t, p]] ← ss
-        pdt[[t, p]] ← dt
-    }
-}
-
-@ public
-kernel row_fin(tensor<f32, [256]> dom, tensor<f32, [256, 32]> pss, tensor<f32, [256, 32]> pdt, mut tensor<f32, [256]> rinv, mut tensor<f32, [256]> coef) → void {
-    for from dom at [t] thread lane let e {
-        mut f32 ss ← 0.0
-        mut f32 dt ← 0.0
-
-        for exclusive 32 let p {
-            ss ← ss + pss[[t, p]]
-            dt ← dt + pdt[[t, p]]
-        }
-
-        let f32 r ← 1.0 / (ss / 960.0 + 0.00001).sqrt()
-        rinv[[t]] ← r
-        coef[[t]] ← r * r * r * dt / 960.0
-    }
-}
-
-@ public
-kernel dx_pass(tensor<f32, [256, 960]> x, tensor<f32, [256, 960]> dy, tensor<f32, [960]> g, tensor<f32, [256]> rinv, tensor<f32, [256]> coef, mut tensor<f32, [256, 960]> dx) → void {
-    for from x at [t, j] thread lane let xv {
-        dx[[t, j]] ← dy[[t, j]] * g[[j]] * rinv[[t]] - xv * coef[[t]]
-    }
-}
-
-@ public
-kernel dg_part(tensor<f32, [32, 960]> dom, tensor<f32, [256, 960]> x, tensor<f32, [256, 960]> dy, tensor<f32, [256]> rinv, mut tensor<f32, [32, 960]> part) → void {
-    for from dom at [q, j] thread lane let e {
-        part[[q, j]] ← dy[[q * 8 + 0, j]] * x[[q * 8 + 0, j]] * rinv[[q * 8 + 0]] + dy[[q * 8 + 1, j]] * x[[q * 8 + 1, j]] * rinv[[q * 8 + 1]] + dy[[q * 8 + 2, j]] * x[[q * 8 + 2, j]] * rinv[[q * 8 + 2]] + dy[[q * 8 + 3, j]] * x[[q * 8 + 3, j]] * rinv[[q * 8 + 3]] + dy[[q * 8 + 4, j]] * x[[q * 8 + 4, j]] * rinv[[q * 8 + 4]] + dy[[q * 8 + 5, j]] * x[[q * 8 + 5, j]] * rinv[[q * 8 + 5]] + dy[[q * 8 + 6, j]] * x[[q * 8 + 6, j]] * rinv[[q * 8 + 6]] + dy[[q * 8 + 7, j]] * x[[q * 8 + 7, j]] * rinv[[q * 8 + 7]]
-    }
-}
-
-@ public
-kernel dg_fin(tensor<f32, [960]> dom, tensor<f32, [32, 960]> part, mut tensor<f32, [960]> dg) → void {
-    for from dom at [j] thread lane let e {
-        mut f32 acc ← 0.0
-
-        for exclusive 32 let q {
-            acc ← acc + part[[q, j]]
-        }
-
-        dg[[j]] ← acc
-    }
-}
-
 fn xval(int t, int j) → f64 {
     return ((t * 7 + j * 3 + 1) % 13 ↦ f64) * 0.25 - 1.5
 }
@@ -208,11 +146,11 @@ main args args {
 
     do device {
         for exclusive n let step {
-            row_part(pdom, x, dy, g, mut pss, mut pdt)
-            row_fin(rdom, pss, pdt, mut rinv, mut coef)
-            dx_pass(x, dy, g, rinv, coef, mut dx)
-            dg_part(qdom, x, dy, rinv, mut part)
-            dg_fin(cdom, part, mut dg)
+            rn.rmsnorm_bwd_row_part(pdom, x, dy, g, mut pss, mut pdt)
+            rn.rmsnorm_bwd_row_fin(rdom, pss, pdt, mut rinv, mut coef, 960.0 ∷ f32, 0.00001 ∷ f32)
+            rn.rmsnorm_bwd_dx(x, dy, g, rinv, coef, mut dx)
+            rn.rmsnorm_bwd_dg_part(qdom, x, dy, rinv, mut part)
+            rn.rmsnorm_bwd_dg_fin(cdom, part, mut dg)
         }
     }
     catch err {
@@ -259,10 +197,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.0000002, 0.000001) ≡ 1
+    assert outside(NaN, 0.0, 0.0000002, 0.000001) ≡ 1
     assert outside(∞, 1.0, 0.0000002, 0.000001) ≡ 1
     assert outside(-∞, 1.0, 0.0000002, 0.000001) ≡ 1
-    assert outside(1.0, nan, 0.0000002, 0.000001) ≡ 1
+    assert outside(1.0, NaN, 0.0000002, 0.000001) ≡ 1
     assert outside(1.0, 1.0, 0.0000002, 0.000001) ≡ 0
     assert outside(1.0, 0.0, 0.0000002, 0.000001) ≡ 1
 }

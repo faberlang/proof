@@ -8,9 +8,12 @@ work = "N embedding gradients of a [49152, 960] table over 256 tokens; each writ
 args = ["2"]
 
 +++ faber
-# Training rung: the embedding gradient of one batch, hand-written.
+import from "gradus:embedding_bwd" let emb
+
+# Training rung: the embedding gradient of one batch (imported from `gradus:embedding_bwd`).
 #
-#   faber run --device metal training/embedding-backward-hand/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/embedding-backward-hand/main.fab -- <n>
+#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
 #
 # SmolLM2-360M's tied embedding table is [V = 49152, D = 960]. The backward of
 # the lookup `E[t] = table[id(t)]` over T = 256 tokens takes the upstream rows
@@ -94,51 +97,6 @@ kernel fill_upstream(mut tensor<f32, [256, 960]> de) → void {
     }
 }
 
-@ public
-kernel row_hits(tensor<i32, [256]> tok, mut tensor<i32, [49152]> hits) → void {
-    for from hits at [r] thread lane let old {
-        mut i32 count ← 0
-
-        for exclusive 256 let t {
-            if tok[[t]] ≡ r {
-                count ← count + 1
-            }
-        }
-
-        hits[[r]] ← count
-    }
-}
-
-@ public
-kernel gather_table(tensor<f32, [256, 960]> de, tensor<i32, [256]> tok, tensor<i32, [49152]> hits, mut tensor<f32, [49152, 960]> g) → void {
-    for from g at [r, c] thread lane let old {
-        mut f32 acc ← 0.0
-
-        if hits[[r]] ≻ 0 {
-            for exclusive 256 let t {
-                if tok[[t]] ≡ r {
-                    acc ← acc + de[[t, c]]
-                }
-            }
-        }
-
-        g[[r, c]] ← acc
-    }
-}
-
-@ public
-kernel row_abs(tensor<f32, [49152, 960]> g, mut tensor<f32, [49152]> ra) → void {
-    for from ra at [r] thread lane let old {
-        mut f32 s ← 0.0
-
-        for exclusive 960 let c {
-            s ← s + g[[r, c]].abs()
-        }
-
-        ra[[r]] ← s
-    }
-}
-
 fn token(int t) → int {
     return (t * t + t / 4) % 97 * 499 + 7
 }
@@ -173,15 +131,15 @@ main args args {
 
     do device {
         for exclusive n let step {
-            row_hits(tok, mut hits)
-            gather_table(de, tok, hits, mut g)
+            emb.embedding_row_hits(tok, mut hits)
+            emb.embedding_gather_grad(de, tok, hits, mut g)
         }
     }
     catch err {
         panic err
     }
 
-    row_abs(g, mut ra)
+    emb.embedding_row_abs(g, mut ra)
     let list<f32> row_sums ← ra.flatten()
     mut int stray ← 0
 
