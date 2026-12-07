@@ -386,7 +386,7 @@ Notable findings on `faber 1.28.0`:
 
 ## 2026-12-07, Apple M5 Max, AC power: `faber 1.32.0` integer expression-depth ladder (`clif-jit`)
 
-Command: `faber perf bench --library-home /Volumes/Lanes/vivi/trees/faber-agent-15/repos/faberlang/radix/lib --targets clif-jit --threads 1 --case int-depth-0/main.fab,int-depth-1/main.fab,int-depth-2/main.fab,int-depth-3/main.fab,int-depth-4/main.fab --warmup 1 --reps 5 --max-load 20`, run on `proof` `7ed4356` with the full `faber 1.32.0` build at `/Volumes/Lanes/vivi/cache/faber-builds/full/current/faber` (`ff552cbfca8937a4`), host `studio-01` (Apple M5 Max, macOS 27.2.1, 18 CPUs), AC power (`lowpowermode 0`), 1-minute load average 15.70 at start and 15.96 at end.
+Command: `faber perf bench --library-home "$RADIX_LIB" --targets clif-jit --threads 1 --case int-depth-0/main.fab,int-depth-1/main.fab,int-depth-2/main.fab,int-depth-3/main.fab,int-depth-4/main.fab --warmup 1 --reps 5 --max-load 20`, run on `proof` `7ed4356` with the full `faber 1.32.0` build (`ff552cbfca8937a4`), host Apple M5 Max (macOS 27.2.1, 18 CPUs), AC power (`lowpowermode 0`), 1-minute load average 15.70 at start and 15.96 at end.
 
 Times are whole-process wall time in milliseconds, including compile, JIT-link and run, as the suite's `clif-jit` column measures it. Each cell is the median of five timed runs after one warm-up.
 
