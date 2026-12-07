@@ -33,6 +33,7 @@ FORBIDDEN_FILE_RE = re.compile(
 )
 
 ALLOWED_DOCKER_IMAGE_RE = re.compile(r'^\s*"image"\s*:\s*"runpod/pytorch:[^"]+",?\s*$')
+CLEAN_ROOM_EXTERNAL_IMPORT_RE = re.compile(r'^\s*import\s+from\s+"(?!norma:|\./)[^"]+"')
 
 
 def tracked_and_untracked_files() -> list[str]:
@@ -46,6 +47,7 @@ def tracked_and_untracked_files() -> list[str]:
 def main() -> int:
     hits: list[str] = []
     bad_files: list[str] = []
+    clean_room_leaks: list[str] = []
 
     for rel in tracked_and_untracked_files():
         if FORBIDDEN_FILE_RE.search(rel):
@@ -60,7 +62,10 @@ def main() -> int:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
+        is_clean_room_fab = "/clean-room/" in f"/{rel}" and rel.endswith(".fab")
         for lineno, line in enumerate(text.splitlines(), 1):
+            if is_clean_room_fab and CLEAN_ROOM_EXTERNAL_IMPORT_RE.match(line):
+                clean_room_leaks.append(f"{rel}:{lineno}: {line.strip()[:120]}")
             if rel.startswith("workload_profiles/") and rel.endswith(".json") and ALLOWED_DOCKER_IMAGE_RE.match(line):
                 continue
             if FORBIDDEN_RE.search(line):
@@ -74,7 +79,11 @@ def main() -> int:
         print("ERROR: internal hygiene references found:", file=sys.stderr)
         for h in hits:
             print(f"  {h}", file=sys.stderr)
-    if bad_files or hits:
+    if clean_room_leaks:
+        print("ERROR: external library imports found inside clean-room/ cases:", file=sys.stderr)
+        for leak in clean_room_leaks:
+            print(f"  {leak}", file=sys.stderr)
+    if bad_files or hits or clean_room_leaks:
         return 1
     print("check-public-hygiene: clean")
     return 0
