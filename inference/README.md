@@ -5,10 +5,14 @@ on a device. The question each case answers is whether that step runs near
 the device's floor. Inference math is well known, so a rung that runs an order
 of magnitude off its floor is a defect to explain, not a fact to accept.
 
-The cases are clean-room: they import nothing beyond Norma. A slow case is a
-language, compiler or runtime problem. When a case here is fast but the same
-step inside Gradus or Inferentia is slow, the gap is in the library or the
-product, and this case is the fast version to compare against.
+Pure compiler/runtime floors live under [`clean-room/`](clean-room/README.md)
+and import nothing beyond Norma. ML codecs and model layers outside
+`clean-room/` import device-neutral kernels from
+[`faberlang/gradus`](https://github.com/faberlang/gradus) (`gradus:*`); pass
+`--library-home <parent-dir-of-gradus>` (for example `--library-home ..` when
+`gradus/` is checked out alongside `proof/`). `scripta/corpus-ramp`,
+`scripta/check-smoke`, and `scripta/audit-codegen` auto-detect `../gradus/src`
+and automatically omit `--library-home` for `clean-room/` cases.
 
 | Case | Step | Unit | Floor |
 | --- | --- | --- | --- |
@@ -108,10 +112,10 @@ measure it. Measure on a quiet host on AC power; the script records the power
 state at the start and the end.
 
 The same cases are an ordinary corpus suite for correctness at their small
-header `args`:
+header `args` (with a sibling `../gradus` checkout providing `gradus:*`):
 
 ```bash
-target/release/faber corpus inference --target clif-jit
+target/release/faber corpus inference --library-home .. --target clif-jit
 ```
 
 ## Adding a case

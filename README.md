@@ -22,16 +22,23 @@ Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com
 
 ## Running Suites & Drivers
 
+ML workloads under `inference/` and `training/` (outside `clean-room/`) import
+device-neutral kernels from [`faberlang/gradus`](https://github.com/faberlang/gradus).
+Check out `gradus` alongside `proof` (`../gradus/src`) or pass
+`--library-home <parent-dir-of-gradus>`. The `scripta/check-smoke`,
+`scripta/corpus-ramp`, and `scripta/audit-codegen` drivers auto-detect a
+sibling `../gradus/src` checkout when present.
+
 ```bash
 # Smoke check across the Phase 1 suites
 ./scripta/check-smoke --device cpu
 ./scripta/check-smoke --device metal
 
-# Run individual corpus suites
+# Run individual corpus suites (pass --library-home .. when gradus sits beside proof)
 faber corpus bench --target clif-jit --device cpu
 faber corpus simulations --target clif-jit --device cpu
-faber corpus inference --target clif-jit --device metal
-faber corpus training --target clif-jit --device metal
+faber corpus inference --library-home .. --target clif-jit --device metal
+faber corpus training --library-home .. --target clif-jit --device metal
 
 # Cross-target fixed-work timing
 faber perf bench
