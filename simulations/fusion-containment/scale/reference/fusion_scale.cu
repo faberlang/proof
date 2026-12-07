@@ -645,6 +645,12 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Allocate pinned host buffers for asynchronous bank-0 summary gather.
+    Real* h_f[8]{};
+    for (int i = 0; i < 8; ++i) {
+        CUDA_CHECK(cudaMallocHost(&h_f[i], static_cast<size_t>(num_blocks) * sizeof(Real)));
+    }
+
     auto t_compute_start = std::chrono::steady_clock::now();
 
     // 1. Build 65x65 field table on every GPU.
@@ -738,16 +744,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Gather bank 0 block summaries from all partitions.
-    std::vector<Real> h_f[8];
-    for (int i = 0; i < 8; ++i) h_f[i].resize(static_cast<size_t>(num_blocks));
-
+    // Gather bank 0 block summaries from all partitions into pinned host memory
+    // so cudaMemcpyAsync stays genuinely asynchronous across streams.
     for (int d = 0; d < partitions; ++d) {
         auto& pt = parts[d];
         CUDA_CHECK(cudaSetDevice(d));
         for (int i = 0; i < 8; ++i) {
             CUDA_CHECK(cudaMemcpyAsync(
-                h_f[i].data() + pt.b_start,
+                h_f[i] + pt.b_start,
                 pt.f_blk[i],
                 static_cast<size_t>(pt.b_local) * sizeof(Real),
                 cudaMemcpyDeviceToHost,
@@ -774,6 +778,7 @@ int main(int argc, char** argv) {
     }
 
     auto t_exec_end = std::chrono::steady_clock::now();
+    for (int i = 0; i < 8; ++i) CUDA_CHECK(cudaFreeHost(h_f[i]));
 
     double stage_ms[5] = {0, 0, 0, 0, 0};
     double gpu_busy_ms = 0.0;
