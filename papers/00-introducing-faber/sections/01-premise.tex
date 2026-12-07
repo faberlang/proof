@@ -6,15 +6,15 @@ Every mainstream programming language in wide use today was shaped by a physical
 That constraint produced a familiar set of everyday ambiguities:
 \begin{itemize}[leftmargin=*,nosep]
   \item Does \code{<} open a generic parameter list, start a bit shift, or test less-than?
-  \item Does \code{-} negate a number, subtract two values, or begin a multi-character arrow (\code{->})?
   \item Does \code{=} define a compile-time constant, mutate a runtime cell, or begin \code{==} or \code{=>}?
   \item Does \code{\&} take a reference, mask bits, or begin short-circuit logical conjunction (\code{\&\&})?
-  \item Does \code{\_} infer a type, discard an unused variable, or serve as a wildcard match arm?
+  \item Does \code{\_} infer a type or discard an unused variable name?
   \item Does \code{?} mark a nullable type, open a ternary conditional, or propagate an error?
+  \item Does \code{->} return a type, dereference a field, or begin a closure?
   \item Does indentation merely format the page, or silently change block nesting when one space drifts?
 \end{itemize}
 
-When humans wrote every token by hand, these context-sensitive overloadings were a reasonable trade for keystroke economy. When \textbf{an LLM writes the code and a human reads it}, that trade collapses. Today's BPE tokenizers still spend extra bytes on rare Unicode symbols and pretrained models carry strong C/Python priors, but those are transient vocabulary artifacts of ASCII-dominated corpora—whereas lexical ambiguity (\code{<}, \code{=}, \code{-}, \code{\_}) is permanent in a grammar. Pairing mechanical consistency with a fail-closed compiler loop (\code{[EWI]nnnn} diagnostics and a concise language skill) catches leaked ASCII habits immediately at parse or check rather than letting them silently compile. What slows down automated authorship and human review alike is \emph{local uncertainty}: ambiguous tokens, implicit coercions, and non-local conventions requiring IDE hover state.
+When humans wrote every token by hand, these context-sensitive overloadings were a reasonable trade for keystroke economy. When \textbf{an LLM writes the code and a human reads it}, that trade shifts. Pretrained models carry deep C and Python priors and today's BPE tokenizers spend extra tokens on uncommon Unicode symbols; Faber makes an explicit design bet that a compact in-context language guide paired with fail-closed diagnostics (\code{[EWI]nnnn}) can offset zero-shot familiarity while removing permanent grammatical friction (\code{<}, \code{=}, \code{\&}, \code{?}) and giving human reviewers a distinct visual vocabulary. What slows down automated authorship and human review alike is \emph{local uncertainty}: ambiguous tokens, implicit coercions, and non-local conventions requiring IDE hover state.
 
 \paragraph{One Core Principle}
 \textbf{Faber} is built around one guiding premise:
@@ -34,25 +34,25 @@ Before introducing a single rule, Page~\pageref{page:vignettes} presents three l
 \end{center}
 \vspace{-2pt}
 
-\noindent\textbf{\sffamily\footnotesize 1.\; Mathematical Tensor Expressions (\code{en} locale)} {\scriptsize\color{muted}--- $\mathrm{softmax}(QK^{\mathsf{T}}/\sqrt{D})V$, parameterized at compile time by \code{via Mask}.}
+\noindent\textbf{\sffamily\footnotesize 1.\; Mathematical Tensor Expressions (\code{en} locale)} {\scriptsize\color{muted}--- explicit textbook $\mathrm{softmax}(QK^{\mathsf{T}}/\sqrt{D})V$, parameterized at compile time by \code{via Mask} (fused \code{.attention<via causal>} in \S\ref{sec:facts} avoids materializing \code{[L, L]}).}
 \vspace{-4pt}
 \VerbatimInput[fontsize=\scriptsize,framesep=2pt,baselinestretch=0.88]{examples/01_attention_en.fab}
 \vspace{-4pt}
-{\scriptsize\color{muted}\textbf{Glyph key:}\; \code{←} runtime bind/store \;\textbar\; \code{↤} convert-assign \;\textbar\; \code{↦} inline conversion \;\textbar\; \code{→} return type \;\textbar\; \code{⋅} inner/matrix product \;\textbar\; \code{⊺} transpose \;\textbar\; \code{∈} policy domain.}
+{\scriptsize\color{muted}\textbf{Output:}\; \code{[1.0, 0.0, 0.33023846, 0.66976154]}. \;\textbf{Notation:}\; \code{tf32[L, D]} $\equiv$ \code{tensor<f32, [L, D]>} (IEEE \code{f32}, not NVIDIA TF32) \;\textbar\; \code{"§"(x)} format template \;\textbar\; \code{←} bind/store \;\textbar\; \code{↤} convert-assign \;\textbar\; \code{↦} inline cast \;\textbar\; \code{→} return \;\textbar\; \code{⋅} matmul \;\textbar\; \code{⊺} transpose \;\textbar\; \code{∈} policy domain.}
 
 \vspace{4pt}
-\noindent\textbf{\sffamily\footnotesize 2.\; Parallel 2D Stencil Kernel Without Index Arithmetic (\code{en} locale)} {\scriptsize\color{muted}--- zero-copy \code{.shift().edge<clamp>()} views and proven \code{[[row, col]]} lane indexing.}
+\noindent\textbf{\sffamily\footnotesize 2.\; Parallel 2D Stencil Kernel Without Index Arithmetic (\code{en} locale)} {\scriptsize\color{muted}--- zero-copy \code{.shift().edge<clamp>()} views, zero-initialized \code{empty} tensor, and bounds-proven 2D coordinate \code{[[row, col]]} indexing.}
 \vspace{-4pt}
 \VerbatimInput[fontsize=\scriptsize,framesep=2pt,baselinestretch=0.88]{examples/02_heat_diffusion_en.fab}
 \vspace{-4pt}
-{\scriptsize\color{muted}\textbf{Output (CPU \& Metal):}\; \code{[0.0, 0.8, 0.0, 0.8, 0.79999995, 0.8, 0.0, 0.8, 0.0]}.}
+{\scriptsize\color{muted}\textbf{Output (CPU; matches Apple Metal):}\; \code{[0.0, 0.8, 0.0, 0.8, 0.79999995, 0.8, 0.0, 0.8, 0.0]}.}
 
 \vspace{4pt}
-\noindent\textbf{\sffamily\footnotesize 3.\; The Same Kernel Authored Natively in Simplified Chinese (\code{zh-Hans} locale)} {\scriptsize\color{muted}--- keywords, core tensor ops (\code{.平移}, \code{.边界<钳制>}), aliased \code{打印}, and user bindings (\code{温度}, \code{新温度}, \code{行}, \code{列}) in Chinese; width tags (\code{f32}/\code{tf32}), \code{lane}, and \code{flatten} stay canonical.}
+\noindent\textbf{\sffamily\footnotesize 3.\; The Same Kernel Authored Natively in Simplified Chinese (\code{zh-Hans} locale)} {\scriptsize\color{muted}--- keywords, core tensor ops (\code{.平移}, \code{.边界<钳制>}), aliased \code{打印}, and user bindings (\code{温度}, \code{新温度}, \code{行}, \code{列}) in Chinese; type tags (\code{f32}, \code{tf32[...]} $\equiv$ \code{tensor<f32, [...]>}), \code{lane}, and \code{flatten} stay canonical.}
 \vspace{-4pt}
 \VerbatimInput[fontsize=\scriptsize,framesep=2pt,baselinestretch=0.88]{examples/03_heat_diffusion_zh.fab}
 \vspace{-4pt}
-{\scriptsize\color{muted}\textbf{Verified equivalence:}\; Vignettes~2 and~3 lower through the same semantic \code{HIR} layer to structurally identical \code{MIR}/\code{KIR} kernels (differing only in source names) and are asserted on every verified build to produce byte-identical output on CPU.}
+{\scriptsize\color{muted}\textbf{Verified equivalence:}\; Vignettes~2 and~3 lower through the same semantic \code{HIR} representation and kernel pipeline; every verified build asserts byte-identical CPU output between them.}
 
 \clearpage
 
@@ -62,11 +62,11 @@ Every major architectural decision in Faber follows from the post-keyboard premi
 \begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
   \item \textbf{Unambiguous, convention-grounded tokens (\S\ref{sec:surface}):} Operators and phase markers use single, distinct Unicode glyphs chosen for their established mathematical or engineering roles rather than ASCII availability, eliminating lexer lookahead hacks and context-sensitive punctuation.
   \item \textbf{Sealed multi-locale code surfaces (\S\ref{sec:surface}):} Separating the compiler's canonical semantic AST from the human reader's natural language allows the same program to be read natively in English, Simplified Chinese, Latin, and other locales without ever letting mixed tokens bleed across files.
-  \item \textbf{Explicit values, errors, and memory ownership (\S\ref{sec:values}):} Mutability, copying vs.\ sharing, absence (\code{T ∪ none}), and recoverable failure (\code{⇥ E}) appear directly in the tokens on the page, paired with a predictable host root arena rather than hidden lifetime annotations or stop-the-world heap scanning.
+  \item \textbf{Explicit values, errors, and memory ownership (\S\ref{sec:values}):} Mutability, copying vs.\ sharing, absence (\code{T ∪ none}), and recoverable failure (\code{⇥ E}) appear directly in the tokens on the page, paired with a predictable host root arena rather than pervasive lifetime annotations or stop-the-world heap scanning.
   \item \textbf{Destination-owned numerics (\S\ref{sec:numerics}):} Arithmetic expressions mean ordinary mathematics rather than register-width wraparound—exact across arbitrary static widths on host and inside a 64-bit envelope on device kernels—while width truncation, clamping, and wrapping live explicitly on destination cells.
   \item \textbf{Local static facts without SMT (\S\ref{sec:facts}):} Bounds safety, affine parallel lane independence, compile-time policy dispatch, and callable purity are checked locally and deterministically, giving both the automated author and the human reviewer predictable verification without opaque solver timeouts.
   \item \textbf{One language across host, GPU, and differentiation (\S\ref{sec:arch}):} Unifying native host execution, structured GPU kernels, and compile-time reverse-mode AD under one syntax removes the Python/C++/CUDA glue seam where non-local bugs hide.
 \end{enumerate}
 
 \paragraph{How to Read This Paper}
-This document (\textbf{Paper~00}) is a living conceptual introduction to what Faber is. Exhaustive syntax, grammar productions, and idioms live in the language skill (\code{SKILL.md}) and generated \code{EBNF.md}. Deep subsystem mechanics—including full tensor lowering, kernel compilation, and pinned empirical benchmarks—belong to numbered companion technical reports (\textbf{Paper~01} onward).
+This document (\textbf{Paper~00}) is a living conceptual introduction to what Faber is. Exhaustive syntax, grammar productions, and idioms live in the language guide for LLM authors (\code{SKILL.md}) and generated \code{EBNF.md}. Deep subsystem mechanics and pinned empirical evaluations belong to numbered companion technical reports, starting with \textbf{Paper~01} on single-source GPU scaling.
