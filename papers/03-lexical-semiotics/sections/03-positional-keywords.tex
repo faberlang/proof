@@ -1,0 +1,67 @@
+\section{Zero Global Reserved Keywords: Positional Slot Claiming}
+\label{sec:keywords}
+
+The primary engineering motivation for eliminating globally reserved keywords is \emph{evolutionary and cross-locale stability}, not writing pathological code like \code{if if ≡ 1}. In conventional compilers, reserving words such as \code{match}, \code{async}, \code{yield}, or \code{static} inside the lexer breaks ordinary user variable names whenever new features land, forcing C\# into legacy-reserved vs.\ contextual tiers~\cite{ecma334_2023} and Swift into backtick escaping~\cite{swift_language_ref}. Across thirteen human locales, a global reserved-word table would multiply identifier collisions thirteenfold; keeping keywords strictly positional ensures domain words like \code{list}, \code{size}, \code{axis}, \code{from}, and \code{static} remain legal names everywhere their grammar slot does not appear.
+
+\subsection{Identifier-Only Lexing, Side-Table Identity, and Unicode Normalization}
+
+Faber's lexer emits \emph{zero} reserved keyword tokens from source scanning. All 231 canonical keyword identities in the registry (142 carrying dedicated parser-side tags and 89 matched directly by canonical key) scan uniformly as ordinary identifier tokens after Unicode NFKC normalization, with an optional canonical-identity tag recorded in a parallel side table beside the unmodified source spelling. All 231 entries belong to four scoped categories---203 contextual, 14 annotation-scoped, 12 test-scoped, and 2 legacy compatibility aliases---with zero globally reserved scope entries.
+
+\paragraph{Unicode Normalization and Confusable Defense}
+Unicode Standard Annex~\#31 (UAX~\#31) recommends Normalization Form~C (NFC) rather than NFKC for programming-language identifiers because compatibility decomposition can collapse distinct visual forms~\cite{unicode_uax31}. Faber deliberately chooses NFKC so compatibility-equivalent spellings cannot silently create distinct bindings, paired with three concrete defenses: (1) stopping identifier scanning before NFKC on \code{ᵀ}, \code{ᵗ}, and \code{ⅈ} (\S\ref{sec:partition}) so postfix math atoms never fold into ASCII letters; (2) rejecting 17 visual operator lookalikes with \code{E0079}; and (3) emitting non-fatal \code{W0003} mixed-script advisories on identifiers mixing Latin and non-Latin scripts. We note candidly that these checks target accidental operator confusion and mixed-script typos rather than full adversarial Unicode Technical Standard~\#39 (UTS~\#39) confusable or bidirectional Trojan Source~\cite{boucher2023trojan} defense, which remains future work.
+
+\subsection{Positional Dispatch and Bounded Speculative Lookahead}
+
+Because every statement header and declaration follows a fixed positional skeleton---type before name, glyph between pattern and initializer, and braces around blocks---the parser identifies keywords strictly at their expected positions. In pack-authoritative mode (used for \code{en} and the eleven translated packs), positional checks inspect the canonical-identity side table produced by the active locale pack; in direct canonical mode (used for \code{la}), checks match the canonical Latin spelling directly.
+
+Where a keyword appears at the start of an expression rather than a statement, bounded speculative lookahead prevents it from stealing function calls or arithmetic expressions:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Conditional expressions (\code{when c then a else b}):} The parser claims \code{when} as a conditional expression only when an \code{or}-precedence condition expression is followed immediately by \code{then}; otherwise, \code{when(x)} parses cleanly as an ordinary call.
+  \item \textbf{Prefix math words (17 built-ins):} Built-in elementary math words (\code{sin}, \code{cos}, \code{tan}, \code{asin}, \code{acos}, \code{atan}, \code{sinh}, \code{cosh}, \code{tanh}, \code{asinh}, \code{acosh}, \code{atanh}, \code{exp}, \code{ln}, \code{abs}, \code{sigmoid}, \code{rsqrt}) claim an argument in prefix form (\code{sin x}) only on the same physical line before an operand-only token or \code{(}; writing \code{sin - x} parses as subtraction on a local variable named \code{sin}. Four built-in output statement words follow the same closed-table discipline.
+\end{itemize}
+
+\begin{listing}[htbp]
+\VerbatimInput[fontsize=\footnotesize,framesep=3pt,baselinestretch=0.90]{examples/02_positional_keywords.fab}
+\vspace{-4pt}
+\caption{\code{examples/02\_positional\_keywords.fab}: adversarial parser stress test reusing \code{via}, \code{list}, \code{size}, \code{axis}, \code{from}, \code{static}, \code{if}, \code{for}, and \code{return} as variable, parameter, and generic names alongside active control flow.}
+\label{lst:positional-keywords}
+\end{listing}
+
+Listing~\ref{lst:positional-keywords}---intended as an adversarial stress test rather than recommended naming style---compiles with zero warnings under \code{faber check --deny-warnings} and prints \code{9}. Inside \code{step}, \code{list<T> list} binds a parameter named \code{list}, \code{for from list} uses \code{for} and \code{from} as loop keywords followed immediately by the variable \code{list}, and \code{main} binds \code{if}, \code{for}, and \code{return} as local integers before running \code{if out ≻ 0}. Additional probes confirm \code{fn echo\_ret(int return) → int \{ return return \}} returns \code{-7}, \code{for from for} and \code{if if ≡ 1} resolve cleanly, and empty or negative inputs to \code{step} return \code{0} and \code{-4}.
+
+\FloatBarrier
+\subsection{Exhaustive 226-Keyword Slot Census and Expression Exceptions}
+\label{sec:keyword-caveats}
+
+Rather than extrapolating from a small sample, we ran an exhaustive automated census of all \textbf{226} unique ASCII-identifier English keyword spellings in the active \code{en} pack against \code{faber 1.33.0} across nine distinct syntactic contexts (Table~\ref{tab:keyword-census}).
+
+\begin{table}[htbp]
+\centering
+\caption{Exhaustive 226-keyword slot census across the English locale pack (\code{faber 1.33.0}).}
+\label{tab:keyword-census}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}llclX@{}}
+\toprule
+\textbf{Context} & \textbf{Probe Template} & \textbf{Pass} & \textbf{Fail} & \textbf{Exact Failing Words \& Cause} \\
+\midrule
+Local binding & \code{let int <w> ← 1} & 226/226 & 0 & None. \\
+Parameter & \code{fn f(int <w>) → int \{...\}} & 226/226 & 0 & None. \\
+Class field & \code{class C \{ let int <w> \}} & 226/226 & 0 & None. \\
+Function name & \code{fn <w>() → int \{...\}} & 225/226 & 1 & \code{forma} (\code{E0559}, built-in type collision). \\
+Constructor field & \code{C \{ <w> ← 1 \}} & 225/226 & 1 & \code{spread} (\code{E0266}/\code{E0397}, field spread syntax). \\
+Class name & \code{class <w> \{ let int x \}} & 221/226 & 5 & \code{any}, \code{forma}, \code{json}, \code{map}, \code{range} (\code{E0559}, built-in types). \\
+Value read & \code{let int y ← <w> + 1} & 218/226 & 8 & \code{call} (\code{E0094}), \code{comptime} (\code{E0113}), \code{lambda} (\code{E0421}), \code{not} (\code{E0397}), \code{only} (\code{E0510}, bug), \code{self} (\code{E0615}), \code{tuple} (\code{E0184}), \code{variant} (\code{E0141}). \\
+\code{return} tail & \code{return <w> + 1} & 216/226 & 10 & The 8 value-read words plus \code{await}, \code{thread} (\code{E0397}, same-line \code{return} modifiers). \\
+Call head & \code{let int y ← <w>()} & 210/226 & 16 & The 8 value-read words plus \code{copy}, \code{false}, \code{fn}, \code{forma}, \code{format}, \code{null}, \code{own}, \code{true}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:keyword-census} exposes an important boundary between \emph{declaration slots} and \emph{expression-primary positions}:
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{Unconditional declaration openness (226/226):} Local bindings, function parameters, and class field declarations accept every single English keyword---including \code{if}, \code{for}, \code{while}, \code{until}, \code{match}, \code{switch}, \code{throw}, \code{panic}, \code{let}, \code{mut}, \code{const}, \code{fn}, \code{class}, \code{kernel}, and all call-site modifiers.
+  \item \textbf{Shadowing advisories (\code{W0038}, \code{W0037}, \code{W0036}):} Binding \code{true}, \code{false}, \code{null}, or \code{NaN} succeeds at exit \code{0} with warning \code{W0038} (shadows a value literal); binding \code{empty} emits \code{W0037}; and binding built-in words such as \code{print}, \code{sin}, \code{cos}, or \code{exp} emits \code{W0036} (reading \code{sin + 1} reads the variable, whereas calling shadowed \code{sin(1.0)} fails with \code{E0504}).
+  \item \textbf{Expression-primary reservations (7 intentional + 1 confirmed bug):} In \code{let int y ← <w> + 1}, seven words are claimed unconditionally as expression heads by the parser (\code{call}, \code{comptime}, \code{lambda}, \code{not}, \code{self}, \code{tuple}, \code{variant}). The eighth failure---\code{only} (\code{E0510})---is a confirmed parser localization defect in \code{faber 1.33.0}: expression-primary parsing rewrites \code{only} to its canonical Latin key \code{solum} while declarations bind the authored spelling \code{only}.
+  \item \textbf{Scoped collisions:} \code{return <w> + 1} additionally claims \code{await} and \code{thread} on the same line; calling \code{<w>()} collides on 8 more prefix/literal words; \code{C \{ spread ← 1 \}} reserves \code{spread} inside constructor literals (though \code{c.spread} reads back cleanly if defaulted via \code{=}); and declaring a generic \code{<via>} alongside a parameter \code{int via} in the same signature is a normal duplicate-definition error (\code{E0559}).
+\end{enumerate}
+Thus, Faber's guarantee is precise rather than absolute: the lexer holds zero globally reserved tokens and local/parameter/field declarations accept 226/226 keywords, while expression heads retain a small, enumerable set of positional claims (7 intentional plus the \code{only} bug in \code{1.33.0}).

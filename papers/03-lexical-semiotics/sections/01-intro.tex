@@ -1,0 +1,29 @@
+\section{Introduction: The Lexical Tax of Legacy ASCII Grammars}
+\label{sec:intro}
+
+Programming language syntax has long been governed by a quiet hardware constraint: source programs had to be typed comfortably on a 7-bit ASCII keyboard. With roughly thirty punctuation characters available to encode declarations, runtime stores, comparisons, generic brackets, lambdas, optionality, ranges, and error propagation, mainstream grammars multiplexed individual ASCII signs across unrelated syntactic and semantic roles.
+
+That multiplexing imposes a recurring lexical and cognitive tax across every toolchain layer:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Delimiter vs.\ operator collisions:} In C++, overloading \code{<} and \code{>} for both comparisons and template brackets turned nested templates such as \code{vector<vector<int>>} into bit-shift hazards prior to C++11~\cite{vandevoorde2005n1757}, leaves dependent \code{.template} disambiguators~\cite{vandevoorde2017templates}, and couples declaration-vs.-expression ambiguity (the ``most vexing parse'') into the parser~\cite{meyers2001stl}. Rust keeps \code{<...>} disambiguation independent of symbol-table type resolution by requiring the turbofish \code{::<...>} in expression paths~\cite{rust_reference_paths}.
+  \item \textbf{Static vs.\ runtime equality and assignment:} Overloading \code{=} for binding, mutation, and comparison (\code{==}) produces classic typos (\code{if (x = y)}), while compound \code{+=} and \code{<-} operators multiply parser rules.
+  \item \textbf{Range-dot vs.\ float-dot collisions:} Using \code{..} for ranges beside \code{.} for decimal literals and member access forces lexer lookahead hacks to separate \code{0..5} from \code{0.5} and \code{1.method()}.
+  \item \textbf{Hole overloading and invisible call effects:} Reusing \code{\_} for both type inference and discarded bindings blurs intent, reusing \code{?} across nullability, ternary conditionals, and error propagation crowds one sign, and omitting call-site markers (as in C++ \code{T\&} parameters) hides in-place mutation from code diffs---a pain point that historically motivated pointer-output conventions in pre-2020 editions of the Google C++ Style Guide~\cite{google_cpp_style}.
+  \item \textbf{Global keyword reservations:} Hardcoding reserved English words into the lexer breaks user variable names whenever a language evolves, forcing C\# to split reserved and contextual keywords~\cite{ecma334_2023} and Swift to rely on backtick escapes~\cite{swift_language_ref}.
+\end{itemize}
+
+Faber explores a \emph{post-keyboard design hypothesis}: as automated tools and large language models (LLMs) author a growing share of source code while human engineers focus on reading diffs and auditing behavior locally, optimizing concrete syntax for 7-bit ASCII keystroke compression may be the wrong trade-off. Under this hypothesis, an automated author emits canonical Unicode glyphs consistently when guided by fail-closed diagnostics, while human reviewers benefit when every sign on the page carries a bounded, locally visible role. This paper treats that premise strictly as a design motivation, not an empirically proven result.
+
+\paragraph{Thesis and Scope}
+This report specifies the lexical and front-end architecture of \code{faber 1.33.0}. By partitioning its surface between universal mathematical and engineering glyphs for structural operators and strictly positional words with zero globally reserved lexer tokens---paired with type-first declarations, disjoint inference (\code{\_}) and name-discard (\code{?}) holes, call-site echoing, braced semicolon-free statements, and pre-lexed \code{+++} multi-section files---Faber eliminates classical ASCII tokenization hazards and makes individual diffs locally self-describing without sacrificing deterministic parsing.
+
+\paragraph{Explicit Non-Claims and Boundaries}
+To keep structural guarantees separate from unmeasured bets, we state four explicit boundaries upfront:
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{No empirical productivity claim:} This report specifies structural properties of the grammar and front end; it does \emph{not} measure LLM pass@1, token cost, or human comprehension speed (scoped to dedicated future studies).
+  \item \textbf{No claim of universal monosemy or unrestricted keyword reuse:} Several symbols intentionally retain scoped lexical/syntactic or semantic multi-role dispatch (including \code{/} for division vs.\ regex literals, \S\ref{sec:multi-role}), and our exhaustive 226-keyword census documents 8 value-read and 16 call-head exceptions despite 226/226 declaration-slot openness (\S\ref{sec:keyword-caveats}).
+  \item \textbf{No shipped IDE input plugin:} Faber currently ships without a Language Server Protocol (LSP) server or editor glyph-input plugin; practical human keyboard ergonomics remain a real adoption hurdle (\S\ref{sec:tradeoffs}).
+  \item \textbf{Scoped locale coverage:} Faber's thirteen reader locale packs motivate positional keywords (\S\ref{sec:keywords}); the full cross-locale translation and diagnostic localization pipeline belongs to a dedicated companion report.
+\end{enumerate}
+
+The remainder of this paper examines the sign partition (\S\ref{sec:partition}), positional keyword dispatch and our 226-keyword census (\S\ref{sec:keywords}), disjoint holes and call-site echoing (\S\ref{sec:holes-echoing}), semicolon-free braces and \code{+++} multi-section files (\S\ref{sec:braces-sections}), fail-closed C-family diagnostics and ergonomic trade-offs (\S\ref{sec:diagnostics-tradeoffs}), related work (\S\ref{sec:related}), and artifact provenance (\S\ref{sec:conclusion}).
