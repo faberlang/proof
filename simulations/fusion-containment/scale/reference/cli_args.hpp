@@ -12,6 +12,7 @@ struct FusionScaleArgs {
     int ripple_bps = 0;
     int coll_bps = 0;
     int block_size = 256;
+    int partitions = 1;
 };
 
 inline bool parse_strict_int(const char* s, int& out) {
@@ -26,9 +27,9 @@ inline bool parse_strict_int(const char* s, int& out) {
 inline bool parse_fusion_scale_args(int argc, const char* const* argv,
                                     FusionScaleArgs& out, std::string& err) {
     out = FusionScaleArgs{};
-    if (argc > 8) {
-        err = "fusion_scale: expected at most 7 positional args: "
-              "[particles [steps [epochs [banks [ripple_bps [coll_bps [block_size]]]]]]]";
+    if (argc > 9) {
+        err = "fusion_scale: expected at most 8 positional args: "
+              "[particles [steps [epochs [banks [ripple_bps [coll_bps [block_size [partitions]]]]]]]]";
         return false;
     }
     if (argc > 1 && !parse_strict_int(argv[1], out.particles)) {
@@ -59,6 +60,10 @@ inline bool parse_fusion_scale_args(int argc, const char* const* argv,
         err = "fusion_scale: invalid block_size";
         return false;
     }
+    if (argc > 8 && !parse_strict_int(argv[8], out.partitions)) {
+        err = "fusion_scale: invalid partitions";
+        return false;
+    }
     if (out.particles < 2048 || (out.particles % 2048) != 0 || out.particles > 262144000) {
         err = "fusion_scale: particles must be a multiple of 2048 in [2048, 262144000]";
         return false;
@@ -87,6 +92,11 @@ inline bool parse_fusion_scale_args(int argc, const char* const* argv,
         err = "fusion_scale: block_size must be a multiple of 32 in [32, 1024]";
         return false;
     }
+    int num_blocks = out.particles / 256;
+    if (out.partitions < 1 || out.partitions > 64 || out.partitions > num_blocks) {
+        err = "fusion_scale: partitions must be in [1, min(64, particles / 256)]";
+        return false;
+    }
     return true;
 }
 
@@ -99,4 +109,21 @@ inline bool check_kernel_block_limit(const char* kernel_name, int block_size,
         return false;
     }
     return true;
+}
+
+inline bool check_device_partition_count(int partitions, int device_count, std::string& err) {
+    if (device_count <= 0 || partitions > device_count) {
+        err = std::string("fusion_scale: requested ") + std::to_string(partitions) +
+              " partitions, but only " + std::to_string(device_count) + " CUDA devices are visible";
+        return false;
+    }
+    return true;
+}
+
+inline void partition_block_range(int num_blocks, int partitions, int part_idx,
+                                  int& b_start, int& b_end) {
+    long long base = static_cast<long long>(part_idx) * num_blocks / partitions;
+    long long next = static_cast<long long>(part_idx + 1) * num_blocks / partitions;
+    b_start = static_cast<int>(base);
+    b_end = static_cast<int>(next);
 }
