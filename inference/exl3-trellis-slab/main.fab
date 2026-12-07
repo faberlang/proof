@@ -10,95 +10,19 @@ args = ["2", "4096", "2"]
 +++ faber
 # EXL3 Multi-GPU Owned-Slab Trellis Linear Projection (ExLlamaV3 / QTIP Codec)
 #
-# Single-source portable Faber implementation compiling to CPU, Metal, and CUDA
-# with zero-overhead multi-GPU owned-slab partitioning (`--partitions 1|2|4|8`):
-#   - All 3 EXL3 procedural codebooks verified exhaustively (65,536 states each):
-#       3INST (cb=0), MCG (cb=1), MUL1 (cb=2) into native tensor<u16, [65536]>
-#   - K = 16,384 (frontier LLM hidden dimension; 128 blocks of FWHT-128)
-#   - Exact 4.000 bpw row-wise 16-weight tail-biting EXL3 trellis blocks:
-#       2 u32 words (64 bits) -> 16 overlapping 16-bit trellis states, zero
-#       branching, zero warp divergence, 2 loads per 16 weights
-#   - 1D warp-coalesced owned-slab layout (32-row super-tiles, align_rows=32):
-#       dom:      tensor<u8,  [WFlat]>   (shared 1-byte init domain, owned-slab)
-#       w_slab:   tensor<u32, [WFlat]>   (rows * 2048 u32s = 8 KB/row, warp-interleaved)
-#       partials: tensor<f32, [B]>       (rows * 16 f32s, 32-row super-tiles)
-#       y:        tensor<f32, [Out]>     (rows f32s, owned-slab)
-#     Each 32-lane warp shares the same Split-K slice `kp = (b / 32) & 15`
-#     (1x uniform L1 broadcast on x_had) and reads 32 consecutive u32 words
-#     (one 128-byte cache line) per load from `w_slab[warp * 4096 + blk * 64 + lid]`.
-#     Every GPU owns 1/P of w_slab, partials, and y with 0 B inter-GPU weight
-#     or partial traffic.
-#   - Scales from (rows=4096, layers=1) = 33.6 MB up to rows=1,048,320
-#     (8.59 GB/layer = 17.18B 4-bit weights = 34.35 GB FP16-eq/layer) across
-#     arbitrary multi-layer banks (e.g., 40 layers = 343.5 GB 4-bit = 1.37 TB
-#     FP16-equivalent across 8x multi-GPU owned-slab clusters).
-#   - Verifies 23 output rows straddling every 8-way GPU partition seam in f64
-#     using an independent FP16-bit-pattern host oracle without copying w_slab
-#     back to the host.
+# Imports the device-neutral EXL3 procedural codebooks, block-128 FWHT, and
+# 32-row warp-coalesced owned-slab Split-K kernels from `gradus:quant/exl3`,
+# keeping only owned-slab synthetic data generation, timing harness, and
+# independent host f64 seam verification here.
 
 import from "norma:console"
 
 import from "norma:process"
 
-const f32 INV_SQRT_128 = 0.08838834764831845
-
-# Exact IEEE-754 f32 values for EXL3 MUL1:
-#   f16_from_bits(0x6400 + bsum) * f16(0x1eee) + f16(0xc931)
-# equals
-#   f32_from_bits(0x4B000000 + bsum) * MUL1_K_INV + MUL1_K_BIAS_32
-# rounded to f16 with 0/65,536 bit differences across all codebook states.
-const f32 MUL1_K_INV = 0.00676727294921875
-const f32 MUL1_K_BIAS_32 = -56771.453125
+import from "gradus:quant/exl3" let exl3
 
 # -------------------------------------------------------------------------
-# 1. Exact EXL3 Procedural Codebooks (bit-exact IEEE-754 f16)
-# -------------------------------------------------------------------------
-
-kernel decode_3inst_f16(u32 idx) → f16 {
-    let wrapping<u32> w ← (idx ↦ wrapping<u32>) * 89226354 + 64248484
-    let u32 p ← w ↦ u32
-    let u32 h ← p ∧ 2415890431 ∷ u32 ⊻ 996162400 ∷ u32
-    let f16 lo ← (((h ∧ 65535 ∷ u32) ↦ u16 ⊥ 0 ∷ u16) ↦ b16) ↦ f16
-    let f16 hi ← (((h ⇒ 16 ∷ u32) ↦ u16 ⊥ 0 ∷ u16) ↦ b16) ↦ f16
-    return lo + hi
-}
-
-kernel decode_mcg_f16(u32 idx) → f16 {
-    let wrapping<u32> w ← (idx ↦ wrapping<u32>) * 3417055213
-    let u32 p ← w ↦ u32
-    let u32 h ← p ∧ 2415890431 ∷ u32 ⊻ 996162400 ∷ u32
-    let f16 lo ← (((h ∧ 65535 ∷ u32) ↦ u16 ⊥ 0 ∷ u16) ↦ b16) ↦ f16
-    let f16 hi ← (((h ⇒ 16 ∷ u32) ↦ u16 ⊥ 0 ∷ u16) ↦ b16) ↦ f16
-    return lo + hi
-}
-
-kernel decode_mul1_f16(u32 idx) → f16 {
-    let wrapping<u32> w ← (idx ↦ wrapping<u32>) * 2212286765
-    let u32 p ← w ↦ u32
-    let u32 lo ← p ∧ 16711935 ∷ u32
-    let u32 hi ← p ⇒ 8 ∷ u32 ∧ 16711935 ∷ u32
-    let wrapping<u32> s ← ((lo + hi) ↦ wrapping<u32>) * 65537
-    let u32 bsum ← s ↦ u32 ⇒ 16 ∷ u32
-    let u32 fbits ← 1258291200 ∷ u32 + bsum
-    let f32 h ← (fbits ↦ b32) ↦ f32
-    return h.fma(MUL1_K_INV, MUL1_K_BIAS_32) ↦ f16
-}
-
-@ public
-kernel probe_codebooks(tensor<u32, [65536]> dom, mut tensor<u16, [65536]> out_3inst, mut tensor<u16, [65536]> out_mcg, mut tensor<u16, [65536]> out_mul1) → void {
-    for from dom at [i] thread lane {
-        let u32 idx ← i ↦ u32 ⊥ 0 ∷ u32
-        let f16 v0 ← decode_3inst_f16(idx)
-        let f16 v1 ← decode_mcg_f16(idx)
-        let f16 v2 ← decode_mul1_f16(idx)
-        out_3inst[[i]] ← (v0 ↦ b16) ↦ u16
-        out_mcg[[i]] ← (v1 ↦ b16) ↦ u16
-        out_mul1[[i]] ← (v2 ↦ b16) ↦ u16
-    }
-}
-
-# -------------------------------------------------------------------------
-# 2. Owned-Slab Deterministic Device Weight & Activation Generators
+# 1. Owned-Slab Deterministic Device Weight & Activation Generators
 # -------------------------------------------------------------------------
 
 # Closed-form 32-bit hash matching host_synth_word exactly so seam rows can be
@@ -145,154 +69,7 @@ kernel synth_sign_scale<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, 
 }
 
 # -------------------------------------------------------------------------
-# 3. Block-128 Fast Walsh-Hadamard Transform (H_128 = H_8 x H_16)
-# -------------------------------------------------------------------------
-
-kernel had_sign(u32 m, f32 v) → f32 {
-    let u32 p ← (m ⊻ m ⇒ 1 ∷ u32 ⊻ m ⇒ 2 ∷ u32 ⊻ m ⇒ 3 ∷ u32) ∧ 1 ∷ u32
-    return when p ≡ 0 ∷ u32 then v else -v
-}
-
-@ public
-kernel fwht128_pass1_pre<size N>(tensor<f32, [N]> x, tensor<f32, [N]> suh, mut tensor<f32, [N]> tmp) unsafe → void {
-    assert N ≽ 128 and N % 128 ≡ 0 panic "fwht128_pass1_pre: N must be a positive multiple of 128"
-
-    for from tmp at [i] thread lane {
-        let i32 ii ← i ↦ i32
-        let i32 r ← ii ∧ 15
-        let u32 ru ← r ↦ u32 ⊥ 0 ∷ u32
-        let i32 base ← ii - r
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 16 let j ↦ i32 {
-            let i32 idx ← base + j
-            let u32 ju ← j ↦ u32 ⊥ 0 ∷ u32
-            let f32 v ← x[[idx]] * suh[[idx]]
-            acc ← acc + had_sign(ru ∧ ju, v)
-        }
-
-        tmp[[i]] ← acc
-    }
-}
-
-@ public
-kernel fwht128_pass2_norm<size N>(tensor<f32, [N]> tmp, mut tensor<f32, [N]> out) unsafe → void {
-    assert N ≽ 128 and N % 128 ≡ 0 panic "fwht128_pass2_norm: N must be a positive multiple of 128"
-
-    for from out at [i] thread lane {
-        let i32 ii ← i ↦ i32
-        let i32 blk ← ii ⇒ 7
-        let i32 rem ← ii ∧ 127
-        let i32 k ← rem ⇒ 4
-        let u32 ku ← k ↦ u32 ⊥ 0 ∷ u32
-        let i32 lane16 ← rem ∧ 15
-        let i32 base ← blk * 128 + lane16
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 8 let j ↦ i32 {
-            let i32 idx ← base + j * 16
-            let u32 ju ← j ↦ u32 ⊥ 0 ∷ u32
-            acc ← acc + had_sign(ku ∧ ju, tmp[[idx]])
-        }
-
-        out[[i]] ← acc * INV_SQRT_128
-    }
-}
-
-# -------------------------------------------------------------------------
-# 4. Owned-Slab EXL3 K=4 MUL1 16384-Wide Split-K GEMV (Warp-Coalesced)
-# -------------------------------------------------------------------------
-#
-# K = 16,384, KParts = 16, 32-row super-tiles (1 warp = 32 lanes):
-#   - Lane `b = tile * 512 + kp * 32 + lid` (`tile = row / 32`, `lid = row & 31`,
-#     `warp = b / 32 = tile * 16 + kp`, `kp = warp & 15`).
-#   - All 32 lanes in a warp share the exact same `kp`, giving a 1x uniform L1
-#     broadcast on `x_had[k_base + blk * 16 + i]`.
-#   - Each warp owns 4,096 contiguous u32 words (64 blocks x 2 words x 32 lanes)
-#     at `w_slab[warp * 4096 + blk * 64 + lid]` and `+ 32`, so every warp load
-#     reads 32 consecutive u32s (one 128-byte cache line, 100% coalesced).
-#   - Both `w_slab` (`(b / 32) * 4096 + bounded`) and `partials`
-#     (`(n / 32) * 512 + bounded`) are zero-halo warp-tiled owned-slab windows
-#     with `align_rows = 32`.
-
-@ public
-kernel exl3_owned_slab_part<size B, size WFlat>(tensor<u32, [WFlat]> w_slab, tensor<f32, [16384]> x_had, mut tensor<f32, [B]> partials) unsafe → void {
-    for from partials at [b] thread lane {
-        let i32 bi ← b ↦ i32
-        let i32 warp ← bi / 32
-        let i32 lid ← bi ∧ 31
-        let i32 kp ← warp ∧ 15
-        let i32 k_base ← kp * 1024
-        let i32 w_base ← warp * 4096
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 64 let blk ↦ i32 {
-            let i32 j0 ← w_base + blk * 64 + lid
-            let i32 j1 ← j0 + 32
-            let u32 a ← w_slab[[j0]]
-            let u32 c ← w_slab[[j1]]
-            let b32 ab ← a ↦ b32
-            let b32 cb ← c ↦ b32
-            let u32 m01 ← (cb ⇐ 12 ∨ ab ⇒ 20) ↦ u32
-            let u32 m10 ← (ab ⇐ 12 ∨ cb ⇒ 20) ↦ u32
-            let i32 kb ← k_base + blk * 16
-            let i32 k1 ← kb + 1
-            let i32 k2 ← kb + 2
-            let i32 k3 ← kb + 3
-            let i32 k4 ← kb + 4
-            let i32 k5 ← kb + 5
-            let i32 k6 ← kb + 6
-            let i32 k7 ← kb + 7
-            let i32 k8 ← kb + 8
-            let i32 k9 ← kb + 9
-            let i32 k10 ← kb + 10
-            let i32 k11 ← kb + 11
-            let i32 k12 ← kb + 12
-            let i32 k13 ← kb + 13
-            let i32 k14 ← kb + 14
-            let i32 k15 ← kb + 15
-            acc ← acc + (decode_mul1_f16(a ∧ 65535 ∷ u32) ↦ f32) * x_had[[kb]]
-            acc ← acc + (decode_mul1_f16(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k1]]
-            acc ← acc + (decode_mul1_f16(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k2]]
-            acc ← acc + (decode_mul1_f16(a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k3]]
-            acc ← acc + (decode_mul1_f16(a ⇒ 16 ∷ u32) ↦ f32) * x_had[[k4]]
-            acc ← acc + (decode_mul1_f16(m01 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k5]]
-            acc ← acc + (decode_mul1_f16(m01 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k6]]
-            acc ← acc + (decode_mul1_f16(m01 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k7]]
-            acc ← acc + (decode_mul1_f16(c ∧ 65535 ∷ u32) ↦ f32) * x_had[[k8]]
-            acc ← acc + (decode_mul1_f16(c ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k9]]
-            acc ← acc + (decode_mul1_f16(c ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k10]]
-            acc ← acc + (decode_mul1_f16(c ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k11]]
-            acc ← acc + (decode_mul1_f16(c ⇒ 16 ∷ u32) ↦ f32) * x_had[[k12]]
-            acc ← acc + (decode_mul1_f16(m10 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k13]]
-            acc ← acc + (decode_mul1_f16(m10 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k14]]
-            acc ← acc + (decode_mul1_f16(m10 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k15]]
-        }
-
-        partials[[b]] ← acc
-    }
-}
-
-@ public
-kernel exl3_owned_slab_combine<size Out, size B>(tensor<f32, [B]> partials, mut tensor<f32, [Out]> y) unsafe → void {
-    for from y at [n] thread lane {
-        let i32 ni ← n ↦ i32
-        let i32 tile ← ni / 32
-        let i32 r ← ni ∧ 31
-        let i32 base ← tile * 512 + r
-        mut f32 sum ← 0.0 ∷ f32
-
-        for exclusive 16 let kp ↦ i32 {
-            let i32 idx ← base + kp * 32
-            sum ← sum + partials[[idx]]
-        }
-
-        y[[n]] ← sum
-    }
-}
-
-# -------------------------------------------------------------------------
-# 5. Independent Host f64 Seam Oracle (No Weight Readback)
+# 2. Independent Host f64 Seam Oracle (No Weight Readback)
 # -------------------------------------------------------------------------
 
 fn fnv1a_u16_1d<size N>(tensor<u16, [N]> xs) → u64 {
@@ -432,7 +209,7 @@ fn verify_seams_f64<size Out>(int rows, tensor<f32, [Out]> y, list<f64> x_had, u
 }
 
 # -------------------------------------------------------------------------
-# 6. Entry Point (corpus-ramp & multi-GPU B300 scaling contract)
+# 3. Entry Point (corpus-ramp & multi-GPU owned-slab scaling contract)
 # -------------------------------------------------------------------------
 
 @ cli { name = "exl3-trellis-slab" }
@@ -459,7 +236,7 @@ main args args {
     mut tensor<u16, [65536]> cb_3inst ← tu16[65536] {}
     mut tensor<u16, [65536]> cb_mcg ← tu16[65536] {}
     mut tensor<u16, [65536]> cb_mul1 ← tu16[65536] {}
-    probe_codebooks(dom64k, mut cb_3inst, mut cb_mcg, mut cb_mul1)
+    exl3.probe_codebooks(dom64k, mut cb_3inst, mut cb_mcg, mut cb_mul1)
     let u64 h_3inst ← fnv1a_u16_1d(cb_3inst)
     let u64 h_mcg ← fnv1a_u16_1d(cb_mcg)
     let u64 h_mul1 ← fnv1a_u16_1d(cb_mul1)
@@ -495,18 +272,18 @@ main args args {
     # bank 0's output in y_first and the final bank's output in y.
     do device {
         for exclusive n {
-            fwht128_pass1_pre(x16k, suh16k, mut tmp16k)
-            fwht128_pass2_norm(tmp16k, mut xhad16k)
+            exl3.fwht128_pass1_pre(x16k, suh16k, mut tmp16k)
+            exl3.fwht128_pass2_norm(tmp16k, mut xhad16k)
 
             for exclusive layers let k {
                 if k ∈ 0 … 255 {
-                    exl3_owned_slab_part(banks[k], xhad16k, mut partials)
+                    exl3.owned_slab_k16384_part(banks[k], xhad16k, mut partials)
 
                     if k ≡ 0 {
-                        exl3_owned_slab_combine(partials, mut y_first)
+                        exl3.owned_slab_combine(partials, mut y_first)
                     }
                     else {
-                        exl3_owned_slab_combine(partials, mut y)
+                        exl3.owned_slab_combine(partials, mut y)
                     }
                 }
             }

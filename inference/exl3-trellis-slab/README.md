@@ -27,6 +27,11 @@ Single-source portable Faber implementation of an **EXL3 (`K=4`, `MUL1`) 4.000 b
 
 ## Running
 
+`exl3-trellis-slab` imports its EXL3 codebooks, block-128 FWHT, and owned-slab
+Split-K kernels from `gradus:quant/exl3` ([`faberlang/gradus`](https://github.com/faberlang/gradus),
+at or after PR #437). Check out `gradus` alongside `proof` (`../gradus/src`) or
+pass `--library-home <parent-dir-of-gradus>`.
+
 CLI operands: `<n> <rows> <layers>`
 - `n`: timed passes inside `do device`
 - `rows`: output rows, must be a multiple of `256` in `[256, 1048320]` (`1,048,320` rows = `17.18B` 4-bit params = `8.59 GB` 4-bit / `34.35 GB` FP16-eq per layer)
@@ -35,22 +40,22 @@ CLI operands: `<n> <rows> <layers>`
 ```bash
 # 1. Verify default contract against independent Python oracle
 diff -u <(python3 inference/exl3-trellis-slab/reference.py --rows 4096 --layers 2) \
-        <(faber run --device metal inference/exl3-trellis-slab/main.fab -- 2 4096 2)
+        <(faber run --device metal --library-home .. inference/exl3-trellis-slab/main.fab -- 2 4096 2)
 
 # 2. CPU correctness smoke
-faber run --device cpu inference/exl3-trellis-slab/main.fab -- 1 512 2
+faber run --device cpu --library-home .. inference/exl3-trellis-slab/main.fab -- 1 512 2
 
 # 3. Single-GPU stress runs (Metal or CUDA)
-faber run --device metal inference/exl3-trellis-slab/main.fab -- 4 262144 1
-faber run --device cuda  inference/exl3-trellis-slab/main.fab -- 4 262144 3
+faber run --device metal --library-home .. inference/exl3-trellis-slab/main.fab -- 4 262144 1
+faber run --device cuda  --library-home .. inference/exl3-trellis-slab/main.fab -- 4 262144 3
 
 # 4. Multi-GPU scaling (identical .fab source)
-faber run --device cuda --partitions 8 --stats-file /tmp/stats.json \
+faber run --device cuda --partitions 8 --library-home .. --stats-file /tmp/stats.json \
       inference/exl3-trellis-slab/main.fab -- 12 1048320 8
 
 # 5. Offline 8-partition planner audit & PTX emission
-faber check --device cuda --partitions 8 inference/exl3-trellis-slab/main.fab
-faber emit --target ptx-text inference/exl3-trellis-slab/main.fab
+faber check --device cuda --partitions 8 --library-home .. inference/exl3-trellis-slab/main.fab
+faber emit --target ptx-text --library-home .. inference/exl3-trellis-slab/main.fab
 ```
 
 **Measurement methodology:** Measure steady-state per-pass latency by taking the slope across paired `--stats-file` runs (`n_lo` vs `n_hi`, subtracting compilation, cold clock ramp, and one-time `init_trellis_slab` initialization):
