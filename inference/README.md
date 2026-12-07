@@ -576,25 +576,22 @@ Key optimization takeaways (compared against the initial baseline of `62.0 / 52.
 - **SWAR 4-byte sum + exact `0x4B000000` FP32 bit-cast in `decode_mul1_f16`:** Summing the four unsigned bytes of `idx * 2212286765` via `((lo + hi) * 65537) >> 16` and decoding `f32_from_bits(0x4B000000 + bsum) * 0.00676727294921875 - 56771.453125` avoids both 64-bit `i64 -> f32` conversions and `u16` range clamps while staying 100% bit-identical across all 65,536 states (`FNV-1a` match across CPU, Metal, and CUDA). Combined with 5-word sliding-window loads and `w12 = (ab << 12) | (bb >> 20)` shift factoring in the `c_hi == 0` half, Form `1` reaches **`730.3 GB/s` FP16-equivalent** on M5 Max Metal and Form `2` reaches **`442.6 GB/s` FP16-equivalent** on RTX 5070 CUDA.
 - **Metal codegen audit (`./scripta/audit-codegen inference/exl3-trellis/main.fab`):** `kir_k3` (`probe_codebooks`) uses native `ushort*` buffers (`184` MSL lines, `0` fault sites); Form `0`/`1` `kir_k16` (`836` MSL lines, `388` `long`, `0` fault sites) and Form `2` `kir_k18` (`834` MSL lines, `383` `long`, `0` fault sites) have zero runtime bounds traps, while checked Form `3` `kir_k44` (`1,077` lines, `49` fault sites, `4` floor-div helpers) tracks remaining compiler codegen headroom (constant-count 32-bit shifts, `assert`-bounded `Div`/`Rem` elision, `i64 -> f32` narrowing on 32-bit-bounded values, and `u32` `W4` load vectorization).
 
-## EXL3 Multi-GPU Owned-Slab Scaling (`exl3-trellis-slab`, 2026-12-06, `faber 1.32.0`)
+## EXL3 Multi-GPU Owned-Slab Scaling (`exl3-trellis-slab`, 2026-12-07, `faber 1.32.0`)
 
-See [`exl3-trellis-slab/README.md`](exl3-trellis-slab/README.md) for full architecture notes, CLI recipes, multi-GPU B300 baseline tables, and current caveats.
+See [`exl3-trellis-slab/README.md`](exl3-trellis-slab/README.md) for the complete cross-hardware scaling tables, 3-way RTX 5070 and `8× NVIDIA B300 SXM6` comparisons against hand-written `nvcc -O3` and official ExLlamaV3 v1.7.0, reproducible reference harnesses, and structured JSON run records under [`exl3-trellis-slab/runs/2026-12-07/`](exl3-trellis-slab/runs/2026-12-07).
 
-`exl3-trellis-slab` scales the EXL3 `K=4` `MUL1` trellis linear projection (`K = 16,384`, exact 4.000 bpw 16-weight tail-biting row trellis with 2 `u32` loads per 16 weights, zero warp divergence, and block-128 pre-FWHT) to multi-GB single-GPU and multi-GPU (`--partitions 1|2|4|8`) execution from one portable Faber source. `partials` groups lanes into 32-row super-tiles (`b = (row / 32) * 512 + kp * 32 + (row & 31)`) for a 1× uniform L1 broadcast on `x_had`, and `w_slab` interleaves each warp's 64 blocks across 32 warp lanes (`w_slab[warp * 4096 + blk * 64 + lid]` and `+ 32`) for 100% coalesced 128-byte warp loads (`align_rows = 32`, `rows` multiple of `256` in `[256, 1048320]`).
+`exl3-trellis-slab` imports its EXL3 `K=4` `MUL1` codecs, block-128 Kronecker FWHT, and 32-row warp-coalesced owned-slab Split-K kernels from `gradus:quant/exl3` and scales **unchanged** across **420× real bandwidth** and **3,580× parameter count** from an **8 GB Apple M1 Mac Mini (Metal)** to an **8× NVIDIA B300 SXM6** cluster (`2.30 TB` HBM3e, `--partitions 1|2|4|8`), verifying all `65,536` codebook states, all `16,384` FWHT-128 elements, and `23`/`46` host `f64` seam rows on every run (`mismatches 0`).
 
-Every run verifies all 65,536 states of `3INST`, `MCG`, and `MUL1` into native `tensor<u16, [65536]>` buffers against [`exl3-trellis-slab/reference.py`](exl3-trellis-slab/reference.py), verifies all 16,384 FWHT-128 activation elements independently on the host (NaN-safe), retains bank `0`'s output (`y_first`) and the final bank's output (`y`) directly from the timed loop to verify 23 seam rows per retained bank (`seam_checks 46` for `layers >= 2`) without copying weight slabs back to the host, and exits non-zero on any mismatch.
+Headline cross-hardware ladder (`faber 1.32.0`, `mismatches 0`, per-GPU `loop_gpu` steady-state deltas):
 
-Current warp-coalesced layout (`faber 1.32.0`, paired `gpu_busy_ns` delta, exact `f16` `MUL1` weights, `mismatches 0`):
-
-| Device | Config (`rows × layers`) | Params | 4-bit Weights | FP16-Equiv | `ms/pass` | Real BW | FP16-Equiv BW |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| NVIDIA RTX 5070 (CUDA, `672 GB/s`) | `262,144 × 3` | `12.9B` | `6.45 GB` | `25.77 GB` | **`17.92 ms`** | **`359.7 GB/s`** (53.5%) | **`1,438.1 GB/s`** |
-| NVIDIA RTX 5070 (CUDA, `672 GB/s`) | `524,288 × 1` | `8.6B` | `4.30 GB` | `17.18 GB` | **`11.82 ms`** | **`363.6 GB/s`** (54.1%) | **`1,453.7 GB/s`** |
-| Apple M5 Max (Metal, AC, `546 GB/s`) | `262,144 × 1` | `4.3B` | `2.15 GB` | `8.59 GB` | **`5.45 ms`** | **`394.2 GB/s`** (72.2%) | **`1,576.9 GB/s`** |
-
-Earlier pre-warp-coalescing scale baselines (also `mismatches 0`; full tables and caveats in [`exl3-trellis-slab/README.md`](exl3-trellis-slab/README.md)):
-- **Apple M5 Max Metal (AC, earlier `1.32.0`):** `466.6 GB/s` (85%) at `262,144 × 1` (`4.61 ms`), `391.7 GB/s` at `1,048,320 × 4` (`34.37 GB` / `68.7B` params), and `353.6 GB/s` (`1,413.5 GB/s` FP16-eq) at `1,048,320 × 8` (`68.74 GB` / `137.4B` params / `274.8 GB` FP16-eq).
-- **8× NVIDIA B300 SXM6 PC (`NV18`, `2.31 TB` HBM3e, pre-coalescing / pre-owned-slab-promotion baseline):** scaled `1× → 2× → 4× → 8×` on `68.74 GB` (`137.4B` params) from `276.8 ms` → `132.1 ms` → `73.9 ms` → `58.9 ms` (`1.17 TB/s` real / `4.67 TB/s` FP16-eq, `4.84×` scaling), and reached `1.21 TB/s` real / `4.83 TB/s` FP16-eq on `171.8 GB` (`343.5B` params / `687.1 GB` FP16-eq, `1.39 TB` aggregate VRAM). Re-measuring multi-GPU scaling with the warp-coalesced layout and updated compiler passes is pending.
+| Hardware | Backend / `P` | Config (`rows × layers`) | Params / 4-bit Size | `ms/pass` (`tok/s`) | Real BW | FP16-Equiv BW | vs Reference |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Apple M1** (`8`-core, `8 GB`) | Metal (`P=1`) | `65,536 × 1` | `1.07B` / `537 MB` | `14.92 ms` (`67.0`) | `36.0 GB/s` | `144.0 GB/s` | Baseline (`1.0×`) |
+| **Apple M5 Max** (`32`-core, `36 GB`) | Metal (`P=1`) | `524,288 × 1` | `8.59B` / `4.30 GB` | `10.61 ms` (`94.3`) | **`405.1 GB/s`** | **`1.62 TB/s`** | **`98.8%`** of `410 GB/s` peak |
+| **NVIDIA RTX 5070** (`12 GB` GDDR7) | CUDA (`P=1`) | `1,048,320 × 1` | `17.18B` / `8.59 GB` | `13.69 ms` (`73.1`) | **`627.8 GB/s`** | **`2.51 TB/s`** | **`99.9%`** of `nvcc`, **`1.47×`** ExLlamaV3 |
+| **1× NVIDIA B300 SXM6** (`275 GiB`) | CUDA (`P=1`) | `1,048,320 × 16` | `274.8B` / `137.5 GB` | `69.11 ms` (`14.5`) | **`1.99 TB/s`** | **`7.95 TB/s`** | **`102.9%`** of `nvcc`, `89.8%` ExLlamaV3 |
+| **8× NVIDIA B300 SXM6** (`2.20 TiB`) | CUDA (`P=8`) | `1,048,320 × 80` | `1.37T` / `687.4 GB` | `45.48 ms` (`22.0`) | **`15.11 TB/s`** | **`60.43 TB/s`** | **`101.5%`** of `nvcc`, `85.7%` ExLlamaV3 (`420×` M1) |
+| **8× NVIDIA B300 SXM6** (`2.20 TiB`) | CUDA (`P=8`) | `1,048,320 × 224` | **`3.85T` / `1.92 TB`** | **`127.59 ms` (`7.84`)** | **`15.08 TB/s`** | **`60.31 TB/s`** | **`101.4%`** of `nvcc`, `85.6%` ExLlamaV3 (`240.7 GB`/GPU, `560 KB/pass` NVLink) |
 
 ## NVFP4 Dual-Scaled Quantization (`nvfp4-linear`, 2026-12-06, `faber 1.32.0`, M5 Max, Metal, AC)
 
