@@ -3,7 +3,9 @@
 
 The build must verify the freshly compiled candidate PDF inside its temporary
 directory and must leave an already published PDF untouched whenever a gate
-fails or the round-trip verifier cannot run.
+fails or the round-trip verifier cannot run. The XeLaTeX fallback must also
+make the paper directory searchable by BibTeX while keeping its outputs in the
+temporary build directory.
 """
 
 from __future__ import annotations
@@ -44,14 +46,21 @@ class BuildPublicationTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="paper00-build-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
-        self.paper = self.tmp / "papers" / "00-introducing-faber"
+        # A space in the path also checks that the bibliography search path is
+        # quoted as one directory rather than split into separate words.
+        self.paper = self.tmp / "papers root" / "00-introducing-faber"
         (self.paper / "scripta").mkdir(parents=True)
         (self.paper / "examples").mkdir()
         (self.paper / "examples" / "01_example.fab").write_text("fn main() -> void {\n}\n", encoding="utf-8")
         (self.paper / "main.tex").write_text("\\documentclass{article}\n", encoding="utf-8")
+        (self.paper / "references.bib").write_text(
+            "@book{iverson1962apl,\n  author = {Kenneth E. Iverson},\n"
+            "  title = {A Programming Language},\n  year = {1962}\n}\n",
+            encoding="utf-8",
+        )
 
         # Pre-seed the font cache so the build never downloads.
-        fonts = self.tmp / "papers" / ".cache" / "fonts"
+        fonts = self.tmp / "papers root" / ".cache" / "fonts"
         fonts.mkdir(parents=True)
         for name in (
             "JuliaMono-Regular.ttf",
@@ -75,6 +84,7 @@ class BuildPublicationTest(unittest.TestCase):
 
         self.call_log = self.tmp / "calls.log"
         self.verifier_log = self.tmp / "verifier.log"
+        self.bibtex_log = self.tmp / "bibtex.log"
 
         self.write_script(
             self.bindir / "tectonic",
@@ -88,6 +98,53 @@ while [ "$#" -gt 0 ]; do
 done
 printf '%s' "$TECTONIC_PDF" > "$outdir/main.pdf"
 printf 'no missing glyphs\\n' > "$outdir/main.log"
+""",
+        )
+        self.write_script(
+            self.bindir / "xelatex",
+            """#!/bin/sh
+outdir=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -output-directory) outdir="$2"; shift 2 ;;
+    -output-directory=*) outdir="${1#*=}"; shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$outdir" ] || outdir="."
+printf '%s' "$TECTONIC_PDF" > "$outdir/main.pdf"
+printf 'no missing glyphs\\n' > "$outdir/main.log"
+printf '\\\\relax\\n\\\\bibdata{references}\\n\\\\bibstyle{plain}\\n' > "$outdir/main.aux"
+""",
+        )
+        self.write_script(
+            self.bindir / "bibtex",
+            """#!/bin/sh
+set -eu
+name="${1:-main}"
+aux="$name.aux"
+[ -f "$aux" ] || { echo "bibtex: cannot find $aux" >&2; exit 1; }
+bib="$(sed -n 's/.*\\\\bibdata{\\([^}]*\\)}.*/\\1/p' "$aux")"
+[ -n "$bib" ] || { echo "bibtex: no bibdata in $aux" >&2; exit 1; }
+found=0
+old_ifs="$IFS"
+IFS=:
+set -f
+for dir in . ${BIBINPUTS:-}; do
+  [ -n "$dir" ] || dir=.
+  if [ -f "$dir/$bib.bib" ]; then found=1; break; fi
+done
+IFS="$old_ifs"
+set +f
+if [ "$found" -ne 1 ]; then
+  echo "bibtex: cannot find $bib.bib in '.' or BIBINPUTS=${BIBINPUTS-<unset>}" >&2
+  exit 1
+fi
+printf '\\\\begin{thebibliography}{1}\\n\\\\bibitem{iverson1962apl} Kenneth E. Iverson. A Programming Language. 1962.\\n\\\\end{thebibliography}\\n' > "$name.bbl"
+{
+  printf 'cwd=%s\\n' "$PWD"
+  printf 'bibinputs=%s\\n' "${BIBINPUTS-<unset>}"
+} >> "${BIBTEX_LOG:?}"
 """,
         )
         self.write_script(
@@ -118,9 +175,14 @@ exit "${{HYGIENE_RC:-0}}"
 
     def run_build(self, **overrides: str) -> subprocess.CompletedProcess[str]:
         # Drop BASH_ENV/ENV so a host shell profile cannot widen the sandboxed PATH.
-        env = {k: v for k, v in os.environ.items() if k not in {"BASH_ENV", "ENV", "FABER_BIN"}}
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"BASH_ENV", "ENV", "FABER_BIN", "BIBINPUTS"}
+        }
         env["PATH"] = str(self.bindir)
         env["CALL_LOG"] = str(self.call_log)
+        env["BIBTEX_LOG"] = str(self.bibtex_log)
         env["TECTONIC_PDF"] = NEW_PDF
         env.update(overrides)
         return subprocess.run(
@@ -193,8 +255,12 @@ exec "{real_cp}" "$@"
 ''',
         )
         os.symlink(shutil.which("sleep"), self.bindir / "sleep")
-        env = {k: v for k, v in os.environ.items() if k not in {"BASH_ENV", "ENV", "FABER_BIN"}}
-        env.update(PATH=str(self.bindir), TECTONIC_PDF=NEW_PDF, PAUSE_COPY="1")
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"BASH_ENV", "ENV", "FABER_BIN", "BIBINPUTS"}
+        }
+        env.update(PATH=str(self.bindir), BIBTEX_LOG=str(self.bibtex_log), TECTONIC_PDF=NEW_PDF, PAUSE_COPY="1")
         first = subprocess.Popen(
             [shutil.which("bash") or "/bin/bash", str(self.paper / "scripta" / "build"), "--skip-faber"],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -227,6 +293,39 @@ exec "{real_cp}" "$@"
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+
+    def use_xelatex_fallback(self) -> None:
+        (self.bindir / "tectonic").unlink()
+
+    def read_bibtex_log(self) -> dict[str, str]:
+        self.assertTrue(self.bibtex_log.is_file(), "bibtex did not run")
+        lines = self.bibtex_log.read_text(encoding="utf-8").splitlines()
+        return dict(line.split("=", 1) for line in lines)
+
+    def test_xelatex_fallback_finds_bibliography_and_cleans_outputs(self) -> None:
+        self.use_xelatex_fallback()
+
+        result = self.run_build()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = self.read_bibtex_log()
+        search_path = fields["bibinputs"].split(":")
+        self.assertEqual(search_path[0], str(self.paper))
+        self.assertIn("", search_path, "an unset BIBINPUTS must leave the default lookup in place")
+        self.assertFalse(Path(fields["cwd"]).exists(), "the temporary build directory was not removed")
+        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+
+    def test_xelatex_fallback_preserves_a_preexisting_bibinputs(self) -> None:
+        self.use_xelatex_fallback()
+        inherited = self.tmp / "inherited bib dir"
+        inherited.mkdir()
+
+        result = self.run_build(BIBINPUTS=str(inherited))
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        search_path = self.read_bibtex_log()["bibinputs"].split(":")
+        self.assertEqual(search_path[0], str(self.paper))
+        self.assertEqual(search_path[1:], [str(inherited)])
 
 
 if __name__ == "__main__":
