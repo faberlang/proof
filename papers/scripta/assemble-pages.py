@@ -11,6 +11,18 @@ import sys
 from pathlib import Path
 
 
+def series_sort_key(path: Path) -> tuple[int, int, int, str]:
+    """Order numbered papers cleanly so `06-...` precedes `06-01-...`, `06-02-...`, etc."""
+    name = path.name
+    m = re.match(r"^(\d+)(?:-(\d+))?(?:-|$)", name)
+    if m:
+        major = int(m.group(1))
+        if m.group(2) is None:
+            return (major, 0, 0, name)
+        return (major, 1, int(m.group(2)), name)
+    return (sys.maxsize, 1, sys.maxsize, name)
+
+
 def extract_title(readme_path: Path, fallback: str) -> str:
     if readme_path.is_file():
         for line in readme_path.read_text(encoding="utf-8").splitlines():
@@ -34,7 +46,11 @@ def main() -> int:
 
     series_entries: list[tuple[str, str, str]] = []
     papers_root = repo_root / "papers"
-    for paper_dir in sorted(p for p in papers_root.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name != "scripta"):
+    paper_dirs = sorted(
+        (p for p in papers_root.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name != "scripta"),
+        key=series_sort_key,
+    )
+    for paper_dir in paper_dirs:
         slug = paper_dir.name
         pdf_src = paper_dir / f"{slug}.pdf"
         if not pdf_src.is_file():
