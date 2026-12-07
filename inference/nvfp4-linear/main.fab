@@ -10,91 +10,28 @@ args = ["2", "0"]
 +++ faber
 # Inference rung: NVFP4 dual-scaled 4-bit quantization (Blackwell native format).
 #
-#   faber run --device metal inference/nvfp4-linear/main.fab -- <n> <form>
-#   faber run --device cuda  inference/nvfp4-linear/main.fab -- <n> <form>
+#   faber run --device metal --library-home .. inference/nvfp4-linear/main.fab -- <n> <form>
+#   faber run --device cuda  --library-home .. inference/nvfp4-linear/main.fab -- <n> <form>
 #
-# Single-source portable Faber implementation compiling to CPU, Metal, and PTX:
-#   - Bit-exact FP4 E2M1 nibble decode (all 16 states including -0.0)
-#   - Bit-exact FP8 E4M3FN scale decode (all 256 states including subnormals, -0.0, NaN)
-#   - 256x256 NVFP4 (group_size=16) dequantization parity across u32 and u8 layouts
-#   - 4096x4096 NVFP4 linear projection in four forms:
-#       0  specialized u32 (8 nibbles/word) G=16 Split-K (unsafe, KParts=16) + fast FP8 bit decode
-#       1  specialized u8  (ModelOpt raw)   G=16 Split-K (unsafe, KParts=16) + fast FP8 bit decode
-#       2  output-sharded 1D-lane u32 G=16 GEMV (unsafe, 1 launch, multi-GPU --partitions ready)
-#       3  Gradus-verbatim dual_scaled_fp4 u8 checked Split-K baseline (runtime group_size, branchy FP8)
-#
-# Before the timed ramp loop, all 16 E2M1 states, all 256 FP8 E4M3FN states, and
-# both 256x256 u32/u8 dequantizations are hashed as raw IEEE-754 f32 bit patterns
-# (FNV-1a) and checked against reference.py. After the timed loop, the host verifies
-# 32 strided rows of the timed 4096x4096 output in f64 and prints mismatches (0).
+# Imports the device-neutral NVFP4 codec probes, unpackers, dequantization probes,
+# and all four GEMV forms from `gradus:quant/dual_scaled_fp4` (requires
+# `faberlang/gradus` main at or after `6072d519` / #452), keeping only
+# synthetic input generation, timing harness, and independent host f64
+# verification here:
+#   0  specialized u32 (8 nibbles/word) G=16 Split-K (unsafe, KParts=16) + fast FP8 bit decode
+#   1  specialized u8  (ModelOpt raw)   G=16 Split-K (unsafe, KParts=16) + fast FP8 bit decode
+#   2  output-sharded 1D-lane u32 G=16 GEMV (unsafe, 1 launch, multi-GPU --partitions ready)
+#   3  checked dual_scaled_fp4 u8 Split-K baseline (runtime group_size)
 
 import from "norma:console"
 
-const list<f32, size 8> E2M1_MAG = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-const list<f32, size 16> E2M1_LUT = [
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
-]
+import from "gradus:quant/dual_scaled_fp4" let fp4
 
+const list<f32, size 8> REF_E2M1_MAG = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 const f32 GLOBAL_SCALE = 0.1875
 
 # -------------------------------------------------------------------------
-# 1. Device Codec Helpers (bit-exact IEEE-754 f32)
-# -------------------------------------------------------------------------
-
-# Bit-exact FP8 E4M3FN byte -> f32 using IEEE-754 exponent rebiasing.
-# All 238 normal values take one shift + one add + bitcast (zero pow2 tree).
-kernel decode_fp8_e4m3fn_fast(u32 b) → f32 {
-    let b32 bb ← b ↦ b32
-    let b32 sign_bits ← (bb ∧ (128 ∷ b32)) ⇐ 24
-    let u32 mag_bits ← b ∧ 127 ∷ u32
-
-    if mag_bits ≡ 127 ∷ u32 {
-        return (2143289344 ∷ u32 ↦ b32) ↦ f32
-    }
-
-    if mag_bits ≺ 8 ∷ u32 {
-        if mag_bits ≡ 0 ∷ u32 {
-            return sign_bits ↦ f32
-        }
-
-        let b32 sub_bits ← (1015021568 ∷ b32) ∨ ((mag_bits ↦ b32) ⇐ 20)
-        let f32 sub_f ← (sub_bits ↦ f32) - (0.015625 ∷ f32)
-        return (sign_bits ∨ (sub_f ↦ b32)) ↦ f32
-    }
-
-    let u32 shifted ← ((mag_bits ↦ b32) ⇐ 20) ↦ u32
-    let wrapping<u32> norm_w ← (shifted ↦ wrapping<u32>) + 1006632960
-    let b32 norm_bits ← sign_bits ∨ ((norm_w ↦ u32) ↦ b32)
-    return norm_bits ↦ f32
-}
-
-# Bit-exact FP4 E2M1 nibble -> f32 via 16-entry constant table (preserves -0.0).
-kernel decode_e2m1(u32 nib) → f32 {
-    let i32 idx ← (nib ∧ 15 ∷ u32) ↦ i32 ⊥ 0
-    return E2M1_LUT[idx]
-}
-
-@ public
-kernel probe_e2m1(tensor<u32, [16]> dom, mut tensor<u32, [16]> out_bits) → void {
-    for from dom at [i] thread lane {
-        let u32 nib ← i ↦ u32 ⊥ 0 ∷ u32
-        let f32 v ← decode_e2m1(nib)
-        out_bits[[i]] ← (v ↦ b32) ↦ u32
-    }
-}
-
-@ public
-kernel probe_fp8_e4m3fn(tensor<u32, [256]> dom, mut tensor<u32, [256]> out_bits) → void {
-    for from dom at [i] thread lane {
-        let u32 b ← i ↦ u32 ⊥ 0 ∷ u32
-        let f32 v ← decode_fp8_e4m3fn_fast(b)
-        out_bits[[i]] ← (v ↦ b32) ↦ u32
-    }
-}
-
-# -------------------------------------------------------------------------
-# 2. Deterministic On-Device Data Generators
+# 1. Deterministic On-Device Data Generators
 # -------------------------------------------------------------------------
 
 @ public
@@ -110,13 +47,16 @@ kernel synth_nvfp4_u32<size R, size WCols>(tensor<u32, [R, WCols]> dom, mut tens
 }
 
 @ public
-kernel unpack_u32_to_u8<size R, size WCols, size BCols>(tensor<u32, [R, WCols]> src, mut tensor<u8, [R, BCols]> dst) → void {
-    for from dst at [r, b] thread lane {
-        let i32 bi ← b ↦ i32
-        let i32 wi ← bi / 4
-        let u32 sh ← ((bi % 4) * 8) ↦ u32 ⊥ 0 ∷ u32
-        let b32 wb ← src[[r, wi]] ↦ b32
-        dst[[r, b]] ← (((wb ⇒ sh) ↦ u32) ∧ 255 ∷ u32) ↦ wrapping<u8>
+kernel synth_nvfp4_u32_flat<size Flat>(tensor<u32, [Flat]> dom, mut tensor<u32, [Flat]> out, i32 w_cols, i32 seed) unsafe → void {
+    assert w_cols ∈ 1 … 65536 panic "synth_nvfp4_u32_flat: invalid w_cols"
+    for from dom at [idx] thread lane {
+        let i32 ii ← idx ↦ i32
+        let u32 rr ← (ii / w_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 cc ← (ii % w_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
+        let wrapping<u32> x0 ← (rr ↦ wrapping<u32>) * 2654435761 + (cc ↦ wrapping<u32>) * 2246822519 + (s ↦ wrapping<u32>) * 668265263
+        let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+        out[[idx]] ← x1 ↦ u32
     }
 }
 
@@ -138,6 +78,25 @@ kernel synth_nvfp4_scales<size R, size GCols>(tensor<u8, [R, GCols]> dom, mut te
 }
 
 @ public
+kernel synth_nvfp4_scales_flat<size Flat>(tensor<u8, [Flat]> dom, mut tensor<u8, [Flat]> out, i32 g_cols, i32 seed) unsafe → void {
+    assert g_cols ∈ 1 … 65536 panic "synth_nvfp4_scales_flat: invalid g_cols"
+    for from dom at [idx] thread lane {
+        let i32 ii ← idx ↦ i32
+        let u32 rr ← (ii / g_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 gg ← (ii % g_cols) ↦ u32 ⊥ 0 ∷ u32
+        let u32 s ← seed ↦ u32 ⊥ 0 ∷ u32
+        let wrapping<u32> x0 ← (rr ↦ wrapping<u32>) * 2246822519 + (gg ↦ wrapping<u32>) * 3266489917 + (s ↦ wrapping<u32>) * 668265263
+        let wrapping<u32> x1 ← x0 * 73244475 + 295559667
+        let u32 v ← x1 ↦ u32
+        let u32 sgn ← (v ⇒ 15 ∷ u32) ∧ 1 ∷ u32
+        let u32 ebits ← (4 ∷ u32) + ((v ⇒ 8 ∷ u32) % 7 ∷ u32)
+        let u32 mant ← (v ⇒ 4 ∷ u32) ∧ 7 ∷ u32
+        let b32 byte_b ← ((sgn ↦ b32) ⇐ 7) ∨ ((ebits ↦ b32) ⇐ 3) ∨ (mant ↦ b32)
+        out[[idx]] ← (byte_b ↦ u32) ↦ wrapping<u8>
+    }
+}
+
+@ public
 kernel synth_f32_vec<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, i32 seed) → void {
     for from dom at [i] thread lane {
         let i32 ii ← i ↦ i32
@@ -147,226 +106,7 @@ kernel synth_f32_vec<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, i32
 }
 
 # -------------------------------------------------------------------------
-# 3. 256x256 Dequantization Verification Kernels (u32 and u8 layouts)
-# -------------------------------------------------------------------------
-
-@ public
-kernel dequant_256_u32_bits(tensor<u32, [256, 32]> weight, tensor<u8, [256, 16]> scales, mut tensor<u32, [256, 256]> out_bits, f32 global_scale) → void {
-    for from out_bits at [r, j] thread lane {
-        let i32 jj ← j ↦ i32
-        let i32 w_idx ← jj / 8
-        let u32 sh ← ((jj % 8) * 4) ↦ u32 ⊥ 0 ∷ u32
-        let b32 word ← weight[[r, w_idx]] ↦ b32
-        let u32 nib ← ((word ⇒ sh) ↦ u32) ∧ 15 ∷ u32
-        let f32 q ← decode_e2m1(nib)
-        let f32 local_s ← decode_fp8_e4m3fn_fast(scales[[r, jj / 16]] ↦ u32)
-        let f32 val ← q * (local_s * global_scale)
-        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
-    }
-}
-
-@ public
-kernel dequant_256_u8_bits(tensor<u8, [256, 128]> weight, tensor<u8, [256, 16]> scales, mut tensor<u32, [256, 256]> out_bits, f32 global_scale) → void {
-    for from out_bits at [r, j] thread lane {
-        let i32 jj ← j ↦ i32
-        let u32 packed ← weight[[r, jj / 2]] ↦ u32
-        let u32 nib_u ← (jj % 2 ≡ 0) ✓ (packed ∧ 15 ∷ u32) ✗ ((packed ⇒ 4 ∷ u32) ∧ 15 ∷ u32)
-        let f32 q ← decode_e2m1(nib_u)
-        let f32 local_s ← decode_fp8_e4m3fn_fast(scales[[r, jj / 16]] ↦ u32)
-        let f32 val ← q * (local_s * global_scale)
-        out_bits[[r, j]] ← (val ↦ b32) ↦ u32
-    }
-}
-
-# -------------------------------------------------------------------------
-# 4. Timed 4096x4096 NVFP4 Linear Forms (0, 1, 2, 3)
-# -------------------------------------------------------------------------
-
-# Form 0: Specialized u32 (8 nibbles/word), G=16 (2 u32 words/group), Split-K=16, unsafe.
-@ public
-kernel nvfp4_u32_fast_part(tensor<u32, [4096, 512]> weight, tensor<u8, [4096, 256]> scales, tensor<f32, [4096]> x, mut tensor<f32, [4096, 16]> partials, f32 global_scale) unsafe → void {
-    for from partials at [row, part] thread lane {
-        let i32 g_start ← (part ↦ i32) * 16
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 16 let dg ↦ i32 {
-            let i32 g ← g_start + dg
-            if g ∈ 0 … 255 {
-                let f32 local_s ← decode_fp8_e4m3fn_fast(scales[[row, g]] ↦ u32)
-                let i32 w_base ← g * 2
-                let i32 x_base ← g * 16
-
-                let u32 w0 ← weight[[row, w_base]]
-                let u32 w1 ← weight[[row, w_base + 1]]
-
-                mut f32 g0 ← E2M1_LUT[(w0 ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base]]
-                mut f32 g1 ← E2M1_LUT[(w1 ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base + 8]]
-                g0 ← E2M1_LUT[((w0 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 1]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 9]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 2]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 10]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 3]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 11]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 4]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 12]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 5]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 13]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 6]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 14]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 7]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 15]], g1)
-
-                acc ← local_s.fma(g0 + g1, acc)
-            }
-        }
-
-        partials[[row, part]] ← acc * global_scale
-    }
-}
-
-# Form 1: Specialized u8 (ModelOpt raw byte-packed), G=16 (8 bytes/group), Split-K=16, unsafe.
-@ public
-kernel nvfp4_u8_fast_part(tensor<u8, [4096, 2048]> weight, tensor<u8, [4096, 256]> scales, tensor<f32, [4096]> x, mut tensor<f32, [4096, 16]> partials, f32 global_scale) unsafe → void {
-    for from partials at [row, part] thread lane {
-        let i32 g_start ← (part ↦ i32) * 16
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 16 let dg ↦ i32 {
-            let i32 g ← g_start + dg
-            if g ∈ 0 … 255 {
-                let f32 local_s ← decode_fp8_e4m3fn_fast(scales[[row, g]] ↦ u32)
-                let i32 w_base ← g * 8
-                let i32 x_base ← g * 16
-                mut f32 g_acc ← 0.0 ∷ f32
-
-                for exclusive 8 let bg ↦ i32 {
-                    if bg ∈ 0 … 7 {
-                        let u32 packed ← weight[[row, w_base + bg]] ↦ u32
-                        let i32 j0 ← x_base + bg * 2
-                        g_acc ← E2M1_LUT[(packed ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[j0]], g_acc)
-                        g_acc ← E2M1_LUT[((packed ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[j0 + 1]], g_acc)
-                    }
-                }
-
-                acc ← local_s.fma(g_acc, acc)
-            }
-        }
-
-        partials[[row, part]] ← acc * global_scale
-    }
-}
-
-# Form 2: Output-sharded 1D-lane u32 G=16 GEMV (1 launch, multi-GPU --partitions ready), unsafe.
-@ public
-kernel nvfp4_u32_slab(tensor<u32, [4096, 512]> weight, tensor<u8, [4096, 256]> scales, tensor<f32, [4096]> x, mut tensor<f32, [4096]> y, f32 global_scale) unsafe → void {
-    for from y at [row] thread lane {
-        mut f32 acc ← 0.0 ∷ f32
-
-        for exclusive 256 let g ↦ i32 {
-            if g ∈ 0 … 255 {
-                let f32 local_s ← decode_fp8_e4m3fn_fast(scales[[row, g]] ↦ u32)
-                let i32 w_base ← g * 2
-                let i32 x_base ← g * 16
-
-                let u32 w0 ← weight[[row, w_base]]
-                let u32 w1 ← weight[[row, w_base + 1]]
-
-                mut f32 g0 ← E2M1_LUT[(w0 ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base]]
-                mut f32 g1 ← E2M1_LUT[(w1 ∧ 15 ∷ u32) ↦ i32 ⊥ 0] * x[[x_base + 8]]
-                g0 ← E2M1_LUT[((w0 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 1]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 4 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 9]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 2]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 8 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 10]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 3]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 12 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 11]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 4]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 16 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 12]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 5]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 20 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 13]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 6]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 24 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 14]], g1)
-                g0 ← E2M1_LUT[((w0 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 7]], g0)
-                g1 ← E2M1_LUT[((w1 ⇒ 28 ∷ u32) ∧ 15 ∷ u32) ↦ i32 ⊥ 0].fma(x[[x_base + 15]], g1)
-
-                acc ← local_s.fma(g0 + g1, acc)
-            }
-        }
-
-        y[[row]] ← acc * global_scale
-    }
-}
-
-# Form 3: Gradus-verbatim dual_scaled_fp4.fab linear_matvec_u8_part baseline (checked, runtime group_size, branchy FP8).
-@ public
-kernel nvfp4_gradus_u8_part(tensor<u8, [4096, 2048]> weight, tensor<u8, [4096, 256]> scales, tensor<f32, [4096]> x, mut tensor<f32, [4096, 16]> partials, f32 global_scale, i32 group_size) → void {
-    assert group_size ∈ 1 … 4096 panic "nvfp4_gradus_u8_part: invalid geometry"
-    for from partials at [row, part] thread lane {
-        let i32 n_groups ← 256
-        let i32 k_parts ← 16
-        mut f32 acc ← 0.0 ∷ f32
-
-        if group_size % 2 ≡ 0 {
-            let i32 bytes_per_group ← group_size / 2
-            let i32 g_start ← part ↦ i32
-
-            if g_start ≺ n_groups and k_parts ≻ 0 {
-                let i32 n_steps ← (n_groups - 1 - g_start) / k_parts + 1
-
-                for exclusive n_steps let step_i {
-                    let i32 g ← g_start + step_i * k_parts
-                    let i32 sb ← scales[[row, g]] ↦ i32
-                    let i32 s_exp ← (sb ⇒ 3) ∧ 15
-                    let i32 s_mant ← sb ∧ 7
-                    let f32 sp ← (0.0078125 ∷ f32) * ((s_exp ∧ 1) ≢ 0 ✓ (2.0 ∷ f32) ✗ (1.0 ∷ f32)) * ((s_exp ∧ 2) ≢ 0 ✓ (4.0 ∷ f32) ✗ (1.0 ∷ f32)) * ((s_exp ∧ 4) ≢ 0 ✓ (16.0 ∷ f32) ✗ (1.0 ∷ f32)) * ((s_exp ∧ 8) ≢ 0 ✓ (256.0 ∷ f32) ✗ (1.0 ∷ f32))
-                    let f32 s_mag ← (s_exp ≡ 0) ✓ ((s_mant ↦ f32) * (0.001953125 ∷ f32)) ✗ (sp * ((1.0 ∷ f32) + (s_mant ↦ f32) * (0.125 ∷ f32)))
-                    let f32 s_sgn ← ((sb ∧ 128) ≢ 0) ✓ (-1.0 ∷ f32) ✗ (1.0 ∷ f32)
-                    let f32 local_s ← (s_exp ≡ 15 and s_mant ≡ 7) ✓ (NaN ↦ f32) ✗ (s_mag * s_sgn)
-
-                    let i32 w_base ← g * bytes_per_group
-                    let i32 x_base ← g * group_size
-                    mut f32 g_acc ← 0.0 ∷ f32
-
-                    for exclusive bytes_per_group let bg {
-                        let i32 w_idx ← w_base + bg
-                        let i32 packed ← weight[[row, w_idx]] ↦ i32
-                        let i32 j0 ← x_base + bg * 2
-                        let i32 j1 ← j0 + 1
-
-                        let i32 n0 ← packed ∧ 15
-                        let f32 m0 ← E2M1_MAG[n0 ∧ 7]
-                        let f32 q0 ← ((n0 ∧ 8) ≢ 0) ✓ -m0 ✗ m0
-
-                        let i32 n1 ← (packed ⇒ 4) ∧ 15
-                        let f32 m1 ← E2M1_MAG[n1 ∧ 7]
-                        let f32 q1 ← ((n1 ∧ 8) ≢ 0) ✓ -m1 ✗ m1
-
-                        g_acc ← g_acc + q0 * x[[j0]] + q1 * x[[j1]]
-                    }
-
-                    acc ← acc + local_s * g_acc
-                }
-            }
-        }
-
-        partials[[row, part]] ← acc * global_scale
-    }
-}
-
-@ public
-kernel splitk_combine(tensor<f32, [4096, 16]> partials, mut tensor<f32, [4096]> y) unsafe → void {
-    for from y at [row] thread lane {
-        mut f32 s ← 0.0 ∷ f32
-
-        for exclusive 16 let kp ↦ i32 {
-            s ← s + partials[[row, kp]]
-        }
-
-        y[[row]] ← s
-    }
-}
-
-# -------------------------------------------------------------------------
-# 5. Host Verification Helpers (FNV-1a & f64 Reference Dot)
+# 2. Host Verification Helpers (FNV-1a & Independent f64 Reference Dot)
 # -------------------------------------------------------------------------
 
 fn fnv1a_u32_1d<size N>(tensor<u32, [N]> t) → u64 {
@@ -395,7 +135,7 @@ fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
 
 fn host_e2m1_f64(int nib) → f64 {
     let int n ← nib ∧ 15
-    let f64 mag ← E2M1_MAG[n ∧ 7] ↦ f64
+    let f64 mag ← REF_E2M1_MAG[n ∧ 7] ↦ f64
     return ((n ∧ 8) ≢ 0) ✓ -mag ✗ mag
 }
 
@@ -413,7 +153,7 @@ fn host_fp8_e4m3fn_f64(u8 byte) → f64 {
     return sgn * p2 * (1.0 + (mant ↦ f64) * 0.125)
 }
 
-fn verify_nvfp4_output(tensor<u32, [4096, 512]> w_u32, tensor<u8, [4096, 256]> scales, tensor<f32, [4096]> x, tensor<f32, [4096]> y, f32 global_scale) → int {
+fn verify_nvfp4_output_flat(tensor<u32, [2097152]> w_flat, tensor<u8, [1048576]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y, f32 global_scale) → int {
     mut int mismatches ← 0
     let f64 gs ← global_scale ↦ f64
 
@@ -423,13 +163,13 @@ fn verify_nvfp4_output(tensor<u32, [4096, 512]> w_u32, tensor<u8, [4096, 256]> s
         mut f64 acc ← 0.0
 
         for exclusive 256 let g {
-            let f64 local_s ← host_fp8_e4m3fn_f64(scales[[row, g]])
+            let f64 local_s ← host_fp8_e4m3fn_f64(s_flat[[row * 256 + g]])
             mut f64 g_acc ← 0.0
-            let int w_base ← g * 2
+            let int w_base ← row * 512 + g * 2
             let int x_base ← g * 16
 
             for exclusive 2 let w_off {
-                let int word ← w_u32[[row, w_base + w_off]] ↦ int
+                let int word ← w_flat[[w_base + w_off]] ↦ int
                 let int j_base ← x_base + w_off * 8
 
                 for exclusive 8 let k {
@@ -445,7 +185,7 @@ fn verify_nvfp4_output(tensor<u32, [4096, 512]> w_u32, tensor<u8, [4096, 256]> s
         let f64 got ← y[[row]] ↦ f64
         let f64 tol ← 0.0005 + 0.0005 * ref_v.abs()
 
-        if (got - ref_v).abs() ≻ tol {
+        if not (got.finite() and ref_v.finite() and (got - ref_v).abs() ≼ tol) {
             mismatches ↑
         }
     }
@@ -454,7 +194,7 @@ fn verify_nvfp4_output(tensor<u32, [4096, 512]> w_u32, tensor<u8, [4096, 256]> s
 }
 
 # -------------------------------------------------------------------------
-# 6. Entry Point (corpus-ramp contract)
+# 3. Entry Point (corpus-ramp contract)
 # -------------------------------------------------------------------------
 
 @ cli { name = "nvfp4-linear" }
@@ -467,12 +207,12 @@ main args args {
     # Setup 1: Exhaustive 16-state E2M1 and 256-state FP8 E4M3FN codec checks
     let tensor<u32, [16]> dom16 ← tu32[16] {}
     mut tensor<u32, [16]> out_e2m1 ← tu32[16] {}
-    probe_e2m1(dom16, mut out_e2m1)
+    fp4.probe_e2m1(dom16, mut out_e2m1)
     let u64 h_e2m1 ← fnv1a_u32_1d(out_e2m1)
 
     let tensor<u32, [256]> dom256 ← tu32[256] {}
     mut tensor<u32, [256]> out_fp8 ← tu32[256] {}
-    probe_fp8_e4m3fn(dom256, mut out_fp8)
+    fp4.probe_fp8_e4m3fn(dom256, mut out_fp8)
     let u64 h_fp8 ← fnv1a_u32_1d(out_fp8)
 
     # Setup 2: 256x256 NVFP4 dequantization check in both u32 and u8 layouts
@@ -481,7 +221,7 @@ main args args {
     synth_nvfp4_u32(dom_w256, mut w256_u32, 17 ∷ i32)
 
     mut tensor<u8, [256, 128]> w256_u8 ← tu8[256, 128] {}
-    unpack_u32_to_u8(w256_u32, mut w256_u8)
+    fp4.unpack_u32_to_u8(w256_u32, mut w256_u8)
 
     let tensor<u8, [256, 16]> dom_s256 ← tu8[256, 16] {}
     mut tensor<u8, [256, 16]> s256 ← tu8[256, 16] {}
@@ -489,24 +229,19 @@ main args args {
 
     mut tensor<u32, [256, 256]> rec_u32 ← tu32[256, 256] {}
     mut tensor<u32, [256, 256]> rec_u8 ← tu32[256, 256] {}
-    dequant_256_u32_bits(w256_u32, s256, mut rec_u32, GLOBAL_SCALE)
-    dequant_256_u8_bits(w256_u8, s256, mut rec_u8, GLOBAL_SCALE)
+    fp4.dequant_u32_g16_bits(w256_u32, s256, mut rec_u32, GLOBAL_SCALE)
+    fp4.dequant_u8_g16_bits(w256_u8, s256, mut rec_u8, GLOBAL_SCALE)
     let u64 h_rec_u32 ← fnv1a_u32_2d(rec_u32)
     let u64 h_rec_u8 ← fnv1a_u32_2d(rec_u8)
 
     # Setup 3: 4096x4096 NVFP4 weights, FP8 scales, and activations
-    let tensor<u32, [4096, 512]> dom_w4k ← tu32[4096, 512] {}
-    mut tensor<u32, [4096, 512]> w4k_u32 ← tu32[4096, 512] {}
-    synth_nvfp4_u32(dom_w4k, mut w4k_u32, 107 ∷ i32)
+    let tensor<u32, [2097152]> dom_w4k ← tu32[2097152] {}
+    mut tensor<u32, [2097152]> w4k_flat ← tu32[2097152] {}
+    synth_nvfp4_u32_flat(dom_w4k, mut w4k_flat, 512 ∷ i32, 107 ∷ i32)
 
-    mut tensor<u8, [4096, 2048]> w4k_u8 ← tu8[4096, 2048] {}
-    if form ≡ 1 or form ≡ 3 {
-        unpack_u32_to_u8(w4k_u32, mut w4k_u8)
-    }
-
-    let tensor<u8, [4096, 256]> dom_s4k ← tu8[4096, 256] {}
-    mut tensor<u8, [4096, 256]> s4k ← tu8[4096, 256] {}
-    synth_nvfp4_scales(dom_s4k, mut s4k, 131 ∷ i32)
+    let tensor<u8, [1048576]> dom_s4k ← tu8[1048576] {}
+    mut tensor<u8, [1048576]> s4k_flat ← tu8[1048576] {}
+    synth_nvfp4_scales_flat(dom_s4k, mut s4k_flat, 256 ∷ i32, 131 ∷ i32)
 
     let tensor<f32, [4096]> dom_x4k ← tf32[4096] {}
     mut tensor<f32, [4096]> x4k ← tf32[4096] {}
@@ -516,36 +251,63 @@ main args args {
     mut tensor<f32, [4096]> y4k ← tf32[4096] {}
 
     # Timed ramp region: N repetitions of the selected 4096x4096 NVFP4 form
-    do device {
-        if form ≡ 0 {
+    if form ≡ 0 {
+        do device {
             for exclusive n {
-                nvfp4_u32_fast_part(w4k_u32, s4k, x4k, mut part4k, GLOBAL_SCALE)
-                splitk_combine(part4k, mut y4k)
+                fp4.linear_matvec_u32_g16_part(w4k_flat, s4k_flat, x4k, mut part4k, GLOBAL_SCALE)
+                fp4.splitk_combine_u32_g16(w4k_flat, s4k_flat, x4k, part4k, mut y4k, GLOBAL_SCALE)
             }
         }
-        elif form ≡ 1 {
-            for exclusive n {
-                nvfp4_u8_fast_part(w4k_u8, s4k, x4k, mut part4k, GLOBAL_SCALE)
-                splitk_combine(part4k, mut y4k)
-            }
-        }
-        elif form ≡ 2 {
-            for exclusive n {
-                nvfp4_u32_slab(w4k_u32, s4k, x4k, mut y4k, GLOBAL_SCALE)
-            }
-        }
-        else {
-            for exclusive n {
-                nvfp4_gradus_u8_part(w4k_u8, s4k, x4k, mut part4k, GLOBAL_SCALE, 16 ∷ i32)
-                splitk_combine(part4k, mut y4k)
-            }
+        catch err {
+            panic err
         }
     }
-    catch err {
-        panic err
+    elif form ≡ 1 {
+        mut tensor<u8, [8388608]> w4k_u8_flat ← tu8[8388608] {}
+        fp4.unpack_u32_to_u8_flat(w4k_flat, mut w4k_u8_flat)
+
+        do device {
+            for exclusive n {
+                fp4.linear_matvec_u8_g16_part(w4k_u8_flat, s4k_flat, x4k, mut part4k, GLOBAL_SCALE)
+                fp4.splitk_combine_u8_g16(w4k_u8_flat, s4k_flat, x4k, part4k, mut y4k, GLOBAL_SCALE)
+            }
+        }
+        catch err {
+            panic err
+        }
+    }
+    elif form ≡ 2 {
+        do device {
+            for exclusive n {
+                fp4.linear_matvec_u32_g16_slab(w4k_flat, s4k_flat, x4k, mut y4k, GLOBAL_SCALE)
+            }
+        }
+        catch err {
+            panic err
+        }
+    }
+    else {
+        let tensor<u32, [4096, 512]> dom_w2d ← tu32[4096, 512] {}
+        mut tensor<u32, [4096, 512]> w4k_u32 ← tu32[4096, 512] {}
+        synth_nvfp4_u32(dom_w2d, mut w4k_u32, 107 ∷ i32)
+        mut tensor<u8, [4096, 2048]> w4k_u8 ← tu8[4096, 2048] {}
+        fp4.unpack_u32_to_u8(w4k_u32, mut w4k_u8)
+        let tensor<u8, [4096, 256]> dom_s2d ← tu8[4096, 256] {}
+        mut tensor<u8, [4096, 256]> s4k ← tu8[4096, 256] {}
+        synth_nvfp4_scales(dom_s2d, mut s4k, 131 ∷ i32)
+
+        do device {
+            for exclusive n {
+                fp4.linear_matvec_u8_part(w4k_u8, s4k, x4k, mut part4k, GLOBAL_SCALE, 16 ∷ i32)
+                fp4.linear_matvec_combine(part4k, mut y4k)
+            }
+        }
+        catch err {
+            panic err
+        }
     }
 
-    let int mismatches ← verify_nvfp4_output(w4k_u32, s4k, x4k, y4k, GLOBAL_SCALE)
+    let int mismatches ← verify_nvfp4_output_flat(w4k_flat, s4k_flat, x4k, y4k, GLOBAL_SCALE)
     console.print("unit nvfp4_linear")
     console.print("bytes_per_unit 9469952")
     console.print("flops_per_unit 33554432")
