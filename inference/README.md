@@ -9,8 +9,8 @@ Pure compiler/runtime floors live under [`clean-room/`](clean-room/README.md)
 and import nothing beyond Norma. ML codecs and model layers outside
 `clean-room/` import device-neutral kernels from
 [`faberlang/gradus`](https://github.com/faberlang/gradus) (`gradus:*`, `main`
-at or after `dc405f67` for `iq4_nl` and ternary `tq1_0`/`tq2_0` fast GEMV
-exports); pass
+at or after `6072d519` for `iq4_nl`, ternary `tq1_0`/`tq2_0`, and NVFP4
+`dual_scaled_fp4` fast GEMV exports); pass
 `--library-home <parent-dir-of-gradus>` (for example `--library-home ..` when
 `gradus/` is checked out alongside `proof/`). `scripta/corpus-ramp`,
 `scripta/check-smoke`, and `scripta/audit-codegen` auto-detect `../gradus/src`
