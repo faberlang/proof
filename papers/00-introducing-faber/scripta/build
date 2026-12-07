@@ -5,20 +5,59 @@ PAPER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PAPERS_ROOT="$(cd "$PAPER_DIR/.." && pwd)"
 PROOF_DIR="$(cd "$PAPERS_ROOT/.." && pwd)"
 
-SKIP_FABER=0
+MODE=verified
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --skip-faber)
-      SKIP_FABER=1
+    --unverified|--skip-faber)
+      MODE=unverified
       shift
       ;;
     *)
-      echo "usage: $0 [--skip-faber]" >&2
+      echo "usage: $0 [--unverified|--skip-faber]" >&2
       exit 64
       ;;
   esac
 done
+
+# 0. Resolve the verification dependencies before doing any work. A verified
+# build fails closed when either dependency is missing or unusable; an
+# explicitly requested unverified build must still work without them.
+resolve_faber() {
+  FABER=""
+  if [ -n "${FABER_BIN:-}" ]; then
+    FABER="$FABER_BIN"
+  else
+    for cand in \
+      "$PROOF_DIR/../radix/target/debug/faber" \
+      "$PROOF_DIR/../radix/target/release/faber" \
+      "$(command -v faber 2>/dev/null || true)"; do
+      if [ -n "$cand" ] && [ -x "$cand" ]; then
+        FABER="$cand"
+        break
+      fi
+    done
+  fi
+  [ -n "$FABER" ] && [ -x "$FABER" ]
+}
+
+if [ "$MODE" = verified ]; then
+  echo "[build] Mode: verified (faber compiler and pdftotext required)"
+  if ! command -v pdftotext >/dev/null 2>&1; then
+    echo "error: verified build requires pdftotext (poppler-utils); pass --unverified for an explicitly unverified build" >&2
+    exit 69
+  fi
+  if ! resolve_faber; then
+    echo "error: verified build requires a usable faber compiler (set FABER_BIN or put faber on PATH); pass --unverified for an explicitly unverified build" >&2
+    exit 69
+  fi
+  if ! "$FABER" --version >/dev/null 2>&1; then
+    echo "error: faber at $FABER is not usable (faber --version failed)" >&2
+    exit 69
+  fi
+else
+  echo "[build] Mode: UNVERIFIED (no faber compiler verification)"
+fi
 
 # 1. Ensure JuliaMono + NotoSansMonoCJKsc fonts are cached in proof/papers/.cache/fonts/
 FONT_DIR="$PAPERS_ROOT/.cache/fonts"
@@ -51,48 +90,31 @@ if [ ! -f "$FONT_DIR/NotoSansMonoCJKsc-Bold.otf" ]; then
 fi
 
 # 2. Live-verify every .fab example and assert EN/ZH output identity
-if [ "$SKIP_FABER" -eq 0 ]; then
-  FABER="${FABER_BIN:-}"
-  if [ -z "$FABER" ]; then
-    for cand in \
-      "$PROOF_DIR/../radix/target/debug/faber" \
-      "$PROOF_DIR/../radix/target/release/faber" \
-      "$(command -v faber 2>/dev/null || true)"; do
-      if [ -n "$cand" ] && [ -x "$cand" ]; then
-        FABER="$cand"
-        break
-      fi
-    done
-  fi
-
-  if [ -n "$FABER" ]; then
-    echo "[build] Verifying examples/*.fab with $FABER..."
-    for f in "$PAPER_DIR"/examples/*.fab; do
-      "$FABER" check --deny-warnings "$f" >/dev/null
-      if grep -qE '(^|\s)(kernel|内核)\s' "$f"; then
-        "$FABER" run --device cpu "$f" >/dev/null
-      else
-        "$FABER" run "$f" >/dev/null
-      fi
-    done
-
-    EN_HEAT="$PAPER_DIR/examples/02_heat_diffusion_en.fab"
-    ZH_HEAT="$PAPER_DIR/examples/03_heat_diffusion_zh.fab"
-    if [ -f "$EN_HEAT" ] && [ -f "$ZH_HEAT" ]; then
-      en_out="$("$FABER" run --device cpu "$EN_HEAT" 2>/dev/null | tail -n 1)"
-      zh_out="$("$FABER" run --device cpu "$ZH_HEAT" 2>/dev/null | tail -n 1)"
-      if [ -z "$en_out" ] || [ "$en_out" != "$zh_out" ]; then
-        echo "error: EN/ZH heat diffusion outputs differ!" >&2
-        echo "  en: $en_out" >&2
-        echo "  zh: $zh_out" >&2
-        exit 1
-      fi
-      echo "[build] Verified identical EN/ZH CPU output: $en_out"
+if [ "$MODE" = verified ]; then
+  echo "[build] Verifying examples/*.fab with $FABER..."
+  for f in "$PAPER_DIR"/examples/*.fab; do
+    "$FABER" check --deny-warnings "$f" >/dev/null
+    if grep -qE '(^|\s)(kernel|内核)\s' "$f"; then
+      "$FABER" run --device cpu "$f" >/dev/null
+    else
+      "$FABER" run "$f" >/dev/null
     fi
-    echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples verified."
-  else
-    echo "[build] Warning: faber binary not found; skipping live .fab verification (pass FABER_BIN=...)" >&2
+  done
+
+  EN_HEAT="$PAPER_DIR/examples/02_heat_diffusion_en.fab"
+  ZH_HEAT="$PAPER_DIR/examples/03_heat_diffusion_zh.fab"
+  if [ -f "$EN_HEAT" ] && [ -f "$ZH_HEAT" ]; then
+    en_out="$("$FABER" run --device cpu "$EN_HEAT" 2>/dev/null | tail -n 1)"
+    zh_out="$("$FABER" run --device cpu "$ZH_HEAT" 2>/dev/null | tail -n 1)"
+    if [ -z "$en_out" ] || [ "$en_out" != "$zh_out" ]; then
+      echo "error: EN/ZH heat diffusion outputs differ!" >&2
+      echo "  en: $en_out" >&2
+      echo "  zh: $zh_out" >&2
+      exit 1
+    fi
+    echo "[build] Verified identical EN/ZH CPU output: $en_out"
   fi
+  echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples verified."
 fi
 
 # 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
@@ -130,21 +152,23 @@ if [ -f "$LOG_FILE" ]; then
 fi
 
 # 5. Verify the candidate PDF text extraction matches every listing verbatim
-# (and passes faber check) before it can replace the published artifact.
-if ! command -v pdftotext >/dev/null 2>&1; then
-  echo "error: pdftotext is required to verify PDF listings before publication" >&2
-  exit 69
-fi
-
-if [ "$SKIP_FABER" -eq 0 ] && [ -n "${FABER:-}" ]; then
+# (and, in a verified build, passes faber check) before it can replace the
+# published artifact.
+if [ "$MODE" = verified ]; then
+  if ! command -v pdftotext >/dev/null 2>&1; then
+    echo "error: verified build requires pdftotext to verify PDF listings before publication" >&2
+    exit 69
+  fi
   python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
     "$BUILD_TMP/main.pdf" \
     "$PAPER_DIR/examples" \
     --faber "$FABER"
-else
+elif command -v pdftotext >/dev/null 2>&1; then
   python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
     "$BUILD_TMP/main.pdf" \
     "$PAPER_DIR/examples"
+else
+  echo "[build] Skipping PDF listing extraction: pdftotext not found (unverified build)" >&2
 fi
 
 # 6. Public repository hygiene gate
