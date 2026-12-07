@@ -513,14 +513,66 @@ static Real* alloc_dev(size_t count) {
     return p;
 }
 
+static bool parse_int_arg(const char* s, int& out) {
+    if (!s || *s == '\0') return false;
+    char* end = nullptr;
+    long v = std::strtol(s, &end, 10);
+    if (*end != '\0' || v < -2147483648L || v > 2147483647L) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
 int main(int argc, char** argv) {
-    int particles = (argc > 1) ? std::atoi(argv[1]) : 65536;
-    int steps = (argc > 2) ? std::atoi(argv[2]) : 256;
-    int epochs = (argc > 3) ? std::atoi(argv[3]) : 2;
-    int num_banks = (argc > 4) ? std::atoi(argv[4]) : 2;
-    int ripple_bps = (argc > 5) ? std::atoi(argv[5]) : 150;
-    int coll_bps = (argc > 6) ? std::atoi(argv[6]) : 0;
-    int block_size = (argc > 7) ? std::atoi(argv[7]) : 256;
+    // Defaults match simulations/fusion-containment/scale/src/main.fab (plus optional block_size=256).
+    int particles = 65536;
+    int steps = 250;
+    int epochs = 2;
+    int num_banks = 2;
+    int ripple_bps = 0;
+    int coll_bps = 0;
+    int block_size = 256;
+
+    if (argc > 8) {
+        std::fprintf(stderr, "fusion_scale: expected at most 7 positional args: "
+                             "[particles [steps [epochs [banks [ripple_bps [coll_bps [block_size]]]]]]]\n");
+        return 2;
+    }
+    if (argc > 1 && !parse_int_arg(argv[1], particles)) { std::fprintf(stderr, "fusion_scale: invalid particles\n"); return 2; }
+    if (argc > 2 && !parse_int_arg(argv[2], steps)) { std::fprintf(stderr, "fusion_scale: invalid steps\n"); return 2; }
+    if (argc > 3 && !parse_int_arg(argv[3], epochs)) { std::fprintf(stderr, "fusion_scale: invalid epochs\n"); return 2; }
+    if (argc > 4 && !parse_int_arg(argv[4], num_banks)) { std::fprintf(stderr, "fusion_scale: invalid banks\n"); return 2; }
+    if (argc > 5 && !parse_int_arg(argv[5], ripple_bps)) { std::fprintf(stderr, "fusion_scale: invalid ripple_bps\n"); return 2; }
+    if (argc > 6 && !parse_int_arg(argv[6], coll_bps)) { std::fprintf(stderr, "fusion_scale: invalid coll_bps\n"); return 2; }
+    if (argc > 7 && !parse_int_arg(argv[7], block_size)) { std::fprintf(stderr, "fusion_scale: invalid block_size\n"); return 2; }
+
+    if (particles < 2048 || (particles % 2048) != 0 || particles > 262144000) {
+        std::fprintf(stderr, "fusion_scale: particles must be a multiple of 2048 in [2048, 262144000]\n");
+        return 2;
+    }
+    if (steps < 1 || steps > 50000) {
+        std::fprintf(stderr, "fusion_scale: steps per epoch must be in [1, 50000]\n");
+        return 2;
+    }
+    if (epochs < 1 || epochs > 64) {
+        std::fprintf(stderr, "fusion_scale: epochs must be in [1, 64]\n");
+        return 2;
+    }
+    if (num_banks < 1 || num_banks > 512) {
+        std::fprintf(stderr, "fusion_scale: banks must be in [1, 512]\n");
+        return 2;
+    }
+    if (ripple_bps < 0 || ripple_bps > 1000) {
+        std::fprintf(stderr, "fusion_scale: ripple_bps must be in [0, 1000]\n");
+        return 2;
+    }
+    if (coll_bps < 0 || coll_bps > 1000) {
+        std::fprintf(stderr, "fusion_scale: coll_bps must be in [0, 1000]\n");
+        return 2;
+    }
+    if (block_size < 32 || block_size > 1024 || (block_size % 32) != 0) {
+        std::fprintf(stderr, "fusion_scale: block_size must be a multiple of 32 in [32, 1024]\n");
+        return 2;
+    }
 
     // Warm up CUDA primary context outside execution_ns (matches Faber's admit vs execution_ns)
     CUDA_CHECK(cudaFree(0));
