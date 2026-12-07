@@ -34,6 +34,12 @@ Cases are grouped by feature: each names a `category`, and `corpus.toml`'s
 | numerics | [int-depth-2](int-depth-2/main.fab) | two chained integer additions per iteration | 9,006,001 iterations, 2 chained additions |
 | numerics | [int-depth-3](int-depth-3/main.fab) | three chained integer additions per iteration | 9,006,001 iterations, 3 chained additions |
 | numerics | [int-depth-4](int-depth-4/main.fab) | four chained integer additions per iteration | 9,006,001 iterations, 4 chained additions |
+| numerics | [int-operand-mod](int-operand-mod/main.fab) | remainder-only operand ladder control | 20 M iterations |
+| numerics | [int-operand-var](int-operand-var/main.fab) | addition of another int variable | 20 M iterations |
+| numerics | [int-operand-const](int-operand-const/main.fab) | addition of a literal constant | 20 M iterations |
+| numerics | [int-operand-counter](int-operand-counter/main.fab) | addition of the loop counter | 20 M iterations |
+| numerics | [int-operand-times](int-operand-times/main.fab) | multiplication by a literal constant | 20 M iterations |
+| numerics | [int-operand-u64](int-operand-u64/main.fab) | addition of a converted u64 variable; also updates u | 20 M iterations |
 | numerics | [float-mandelbrot](float-mandelbrot/main.fab) | `f64` multiply-add and compare | 250 K points, up to 200 iterations each |
 | numerics | [float-nbody](float-nbody/main.fab) | `f64` with `√` over lists | 116 K steps of 6 body pairs |
 | numerics | [decimal-ledger](decimal-ledger/main.fab) | `d64` multiply, sums, compares | 450 K ledger lines |
@@ -399,3 +405,20 @@ Times are whole-process wall time in milliseconds, including compile, JIT-link a
 | `int-depth-4` | 148.9 |
 
 The per-addition cost `(time at depth k − time at depth 0) / k` is 3.0, 3.5, 1.3 and 1.7 ms at depths 1 to 4.
+
+## 2026-12-07, Apple M5 Max, AC power: `faber 1.32.0` integer operand ladder (`clif-jit`)
+
+Command: `faber perf bench --targets clif-jit --threads 1 --case int-operand-mod/main.fab,int-operand-var/main.fab,int-operand-const/main.fab,int-operand-counter/main.fab,int-operand-times/main.fab,int-operand-u64/main.fab --warmup 1 --reps 5 --max-load 50`, using the full prebuilt `faber 1.32.0` build (`a88e327b97a0e995`) on macOS 27.2.1, 18 CPUs, AC power (`lowpowermode 0`). The 1-minute load average was about 21.3 at the start and 18.2 at the end; the raised load limit, concurrent checks, and shared host make these measurements indicative rather than a controlled comparison.
+
+Times are median whole-process wall time in milliseconds, including compile, JIT-link and run, over five runs after one warm-up.
+
+| Case | `clif-jit` (ms) |
+| --- | ---: |
+| `int-operand-mod` | 245.4 |
+| `int-operand-var` | 375.5 |
+| `int-operand-const` | 251.1 |
+| `int-operand-counter` | 241.7 |
+| `int-operand-times` | 260.9 |
+| `int-operand-u64` | 10907.0 |
+
+Compare each case with the control within a target; the `u64` case also updates `u` with two extra statements. The tested operation is deliberately separate from the remainder: folding them into one expression measures a different probe.
