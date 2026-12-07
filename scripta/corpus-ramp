@@ -118,17 +118,26 @@ def discover_case_names(suite: Path) -> list[str]:
 
 def resolve_case_name(suite: Path, requested: str) -> str:
     """Resolve either an exact relative case name (`clean-room/launch-chain`) or bare basename (`launch-chain`)."""
+    suite_resolved = suite.resolve()
     direct = suite / requested
     if (direct / "main.fab").exists() or (direct / "faber.toml").exists():
+        resolved = direct.resolve()
+        if resolved.is_relative_to(suite_resolved):
+            return resolved.relative_to(suite_resolved).as_posix()
         return requested
     nested = suite / "clean-room" / requested
     if (nested / "main.fab").exists() or (nested / "faber.toml").exists():
+        resolved = nested.resolve()
+        if resolved.is_relative_to(suite_resolved):
+            return resolved.relative_to(suite_resolved).as_posix()
         return f"clean-room/{requested}"
     return requested
 
 
-def is_clean_room_case(suite: Path, name: str) -> bool:
-    return name == "clean-room" or name.startswith("clean-room/")
+def is_clean_room_case(suite: Path, case: Path) -> bool:
+    """Classify the resolved case path against `<suite>/clean-room`."""
+    clean_room_root = (suite / "clean-room").resolve()
+    return case.resolve().is_relative_to(clean_room_root)
 
 
 def case_header(path: Path) -> Path:
@@ -336,7 +345,12 @@ def main() -> int:
     parser.add_argument("--json", type=Path, help="write every point and result here")
     args = parser.parse_args()
 
-    suite = args.suite if args.suite.is_absolute() else (Path.cwd() / args.suite)
+    suite = (args.suite if args.suite.is_absolute() else (Path.cwd() / args.suite)).resolve()
+    library_home = (
+        (args.library_home if args.library_home.is_absolute() else (Path.cwd() / args.library_home)).resolve()
+        if args.library_home is not None
+        else None
+    )
     if not args.faber.exists():
         raise SystemExit(f"corpus-ramp: no faber at {args.faber}; pass --faber <path> or set FABER_BIN")
     names = [resolve_case_name(suite, c) for c in args.case] if args.case else discover_case_names(suite)
@@ -348,7 +362,7 @@ def main() -> int:
     results = {}
     for name in names:
         case = case_path(suite, name)
-        case_lib_home = None if is_clean_room_case(suite, name) else args.library_home
+        case_lib_home = None if is_clean_room_case(suite, case) else library_home
         skip_reason = case_skip_reason(case)
         if skip_reason is not None:
             results[name] = {"status": "skipped", "reason": skip_reason}
