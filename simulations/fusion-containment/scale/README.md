@@ -70,7 +70,7 @@ faber run --device cpu --threads 8 --partitions 4 simulations/fusion-containment
 
 ## Measured Cross-Hardware Ladder (`faber 1.32.0`, 2026-12-07)
 
-All results below were measured on the **unchanged [`src/main.fab`](src/main.fab)** (`f32` default; single-line `type Real = f64` toggle for binary64 CUDA runs) using `--stats-file` with `epochs = 2`, `ripple_bps = 150`, `coll_bps = 0`, and **`mismatches = 0`** across all 32 host-oracle seam checks and population/conservation gates on every run.
+All results below were measured on the **unchanged [`src/main.fab`](src/main.fab)** (`f32` default; single-line `type Real = f64` toggle for binary64 CUDA runs) using `--stats-file` with `epochs = 2`, `ripple_bps = 150`, `coll_bps = 0`, and **`mismatches = 0`** across all 32 host-oracle seam checks and population/conservation gates on every run. The complete 24-file raw `--stats-file` JSON archive for all hardware tiers is preserved at immutable commit [`5991a31`](https://github.com/faberlang/proof/tree/5991a319828229e37ca3d2b48e5da0f59420c965/simulations/fusion-containment/scale/receipts/2026-12-07).
 
 **Throughput definitions:**
 - `Exec` is end-to-end device execution time (`device.execution_ns`, including on-device slab initialization, all kernel stages, and final host summary readback).
