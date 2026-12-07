@@ -47,12 +47,17 @@ DIAG_PROBES: list[tuple[str, str, tuple[str, ...], bool]] = [
     ("bare_policy_hole", "enum Mode { Fast, Safe }\nclass Box<via P ∈ Mode> { let int v }\nfn take<via P ∈ Mode>(Box<via P> b) → int { return b.v }\nmain { let Box<via Fast> b ← Box<via Fast> { v ← 1 }\n let int n ← take<_>(b) }", ("E0705",), True),
     ("unsolved_policy_hole", "enum Mode { Fast, Safe }\nfn tag<via P ∈ Mode>(int x) → int { return x }\nmain { let int n ← tag<via _>(1) }", ("E0706",), True),
     ("schema_two_columns_same_line", "schema S { column int a column int b }\nmain { }", ("E1671",), True),
+    ("unbraced_annotation_same_line", "@ public fn f() → int { return 1 }\nmain { }", ("E0353",), True),
+    ("throw_newline_unreachable", 'fn f() → int ⇥ string { throw "e"\n if true { return 1 }\n return 0 }\nmain { }', ("W0016",), False),
+    ("return_newline_void", "fn f() → int { return\n 1 }\nmain { }", ("E1040", "W0016"), True),
+    ("await_expr_same_line", "fn f(promise<int> p) async → int { let int x ← 1 + await p\n return x }\nmain { }", ("E1850",), True),
     ("cross_line_call_capture", "fn f() → int { return 1 }\nmain { let int x ← f()\n (1 + 2) }", ("E1314",), True),
 ]
 
 PASS_PROBES: list[tuple[str, str]] = [
     ("schema_single_col_same_line", "schema S { column int id }\nmain { }"),
-    ("ternary_check_ballot", "main { let int x ← true ✓ 1 ✗ 2 }"),
+    ("guarded_throw_same_line", 'fn f() → int ⇥ string { throw "e" if true\n return 1 }\nmain { let int ? ← f() ⊥ 0 }'),
+    ("ternary_check_ballot", "main { let int ? ← true ✓ 1 ✗ 2 }"),
 ]
 
 RUN_PROBES: list[tuple[str, str, bytes]] = [
@@ -92,7 +97,7 @@ def main() -> int:
 
         for name, src in PASS_PROBES:
             probe.write_text(src + "\n", encoding="utf-8")
-            proc = subprocess.run([faber, "check", "--no-diagnostics", str(probe)], capture_output=True, text=True)
+            proc = subprocess.run([faber, "check", "--deny-warnings", "--no-diagnostics", str(probe)], capture_output=True, text=True)
             if proc.returncode != 0:
                 print(f"error: pass probe `{name}` failed (rc={proc.returncode}): {(proc.stdout + proc.stderr).strip()}", file=sys.stderr)
                 return 1
