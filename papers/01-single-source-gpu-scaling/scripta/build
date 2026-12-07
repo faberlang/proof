@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PAPER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PAPERS_ROOT="$(cd "$PAPER_DIR/.." && pwd)"
+PROOF_DIR="$(cd "$PAPERS_ROOT/.." && pwd)"
+
+MODE=verified
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --unverified|--skip-faber)
+      MODE=unverified
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--unverified|--skip-faber]" >&2
+      exit 64
+      ;;
+  esac
+done
+
+echo "[build] Paper 01 mode: $MODE"
+
+# 1. Ensure JuliaMono fonts are cached in proof/papers/.cache/fonts/
+FONT_DIR="$PAPERS_ROOT/.cache/fonts"
+mkdir -p "$FONT_DIR"
+
+if [ ! -f "$FONT_DIR/JuliaMono-Regular.ttf" ]; then
+  echo "[build] Downloading JuliaMono v0.059..."
+  tmp_tar="$(mktemp -t juliamono.XXXXXX.tar.gz)"
+  trap 'rm -f "$tmp_tar"' EXIT
+  curl -fsSL -o "$tmp_tar" "https://github.com/cormullion/juliamono/releases/download/v0.059/JuliaMono-ttf.tar.gz"
+  tar -xzf "$tmp_tar" -C "$FONT_DIR" \
+    JuliaMono-Regular.ttf \
+    JuliaMono-Bold.ttf \
+    JuliaMono-RegularItalic.ttf \
+    JuliaMono-BoldItalic.ttf
+  rm -f "$tmp_tar"
+  trap - EXIT
+fi
+
+# 2. Verify committed JSON receipts exist and match manuscript numbers
+python3 "$PAPER_DIR/scripta/verify-receipts.py" --proof-root "$PROOF_DIR" --tex-dir "$PAPER_DIR"
+
+# 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
+cd "$PAPER_DIR"
+BUILD_TMP="$(mktemp -d -t faber-paper01-build.XXXXXX)"
+PUBLISHED_PDF="$PAPER_DIR/01-single-source-gpu-scaling.pdf"
+STAGE_FILE=""
+trap 'rm -rf "$BUILD_TMP"; if [ -n "$STAGE_FILE" ]; then rm -f "$STAGE_FILE"; fi' EXIT
+
+if command -v tectonic >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with tectonic..."
+  tectonic -X compile main.tex --keep-logs --outdir "$BUILD_TMP"
+elif command -v xelatex >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with xelatex + bibtex..."
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  (cd "$BUILD_TMP" && BIBINPUTS="$PAPER_DIR:${BIBINPUTS:-}" bibtex main)
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+else
+  echo "error: tectonic or xelatex is required" >&2
+  exit 69
+fi
+
+# 4. Audit log for missing glyphs or undefined refs/citations
+LOG_FILE="$BUILD_TMP/main.log"
+if [ -f "$LOG_FILE" ]; then
+  if grep -E "Missing character: There is no" "$LOG_FILE" >&2; then
+    echo "error: missing Unicode glyph detected in main.log" >&2
+    exit 1
+  fi
+  if grep -E "LaTeX Warning: (Citation|Reference) .* undefined" "$LOG_FILE" >&2; then
+    echo "error: undefined citation or cross-reference detected in main.log" >&2
+    exit 1
+  fi
+fi
+
+# 5. Audit extracted PDF text for unresolved refs (??) when pdftotext is present
+if command -v pdftotext >/dev/null 2>&1; then
+  python3 "$PAPER_DIR/scripta/verify-receipts.py" --proof-root "$PROOF_DIR" --tex-dir "$PAPER_DIR" --pdf "$BUILD_TMP/main.pdf"
+fi
+
+# 6. Public repository hygiene gate
+"$PROOF_DIR/scripta/check-public-hygiene"
+
+# 7. Publish atomically
+STAGE_FILE="$(mktemp "$PAPER_DIR/.01-single-source-gpu-scaling.XXXXXX")"
+cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
+chmod 0644 "$STAGE_FILE"
+mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
+STAGE_FILE=""
+echo "[build] Wrote $PUBLISHED_PDF"
