@@ -137,25 +137,24 @@ main {
     w1_list.append(1.0)
     w1_list.append(0.0)
     w1_list.append(0.0)
-    let tensor<f64, [4]> w1 ← w1_list ↦ tensor<f64, [4]>
+
     mut list<f64> w2_list ← []
     w2_list.append(0.5)
     w2_list.append(0.5)
     w2_list.append(1.0)
     w2_list.append(0.0)
-    let tensor<f64, [4]> w2 ← w2_list ↦ tensor<f64, [4]>
+
     mut list<f64> wpre_list ← []
     wpre_list.append(1.0)
     wpre_list.append(0.0)
     wpre_list.append(0.0)
     wpre_list.append(1.0)
-    let tensor<f64, [4]> w_pre ← wpre_list ↦ tensor<f64, [4]> ⊥ tensor<f64, [4]> {}
+
     mut list<f64> wpost_list ← []
     wpost_list.append(1.0)
     wpost_list.append(0.0)
     wpost_list.append(0.0)
     wpost_list.append(2.0)
-    let tensor<f64, [4]> w_post ← wpost_list ↦ tensor<f64, [4]> ⊥ tensor<f64, [4]> {}
 
     mut list<f64> aq ← []
     aq.append(params.AQUA_DEPTH ↦ f64)
@@ -173,7 +172,7 @@ main {
         sphere.ghost_interp_tables(prm, mut dr_r0, mut dr_r1, mut dr_c0, mut dr_c1, mut wtx, mut wty)
         sphere.seam_mirrors(prm, mut mx_row, mut mx_col, mut mx_code, mut my_row, mut my_col, mut my_code)
         sphere.neighbour_tables(prm, src_row, src_col, mut fe_col, mut fn_row, mut nW_col, mut nE_col, mut nS_row, mut nN_row)
-        terrain.aquaplanet(prm, aqr, mut bed_raw, mut sill_static_x, mut open_x, mut sill_static_y, mut open_y)
+        terrain.aquaplanet(aqr, mut bed_raw, mut sill_static_x, mut open_x, mut sill_static_y, mut open_y)
         terrain.fill_ghosts(src_row, src_col, bed_raw, mut bed_static)
         kernels.init_state(prm, bed_static, mut ha, mut hax, mut hay, mut haz)
         terrain.fill_ghosts(src_row, src_col, ha, mut h_ref)
@@ -205,21 +204,21 @@ main {
             # device-visible step counter, a later call).
             kernels.potential(prm, clock, src_row, src_col, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, ha, bed_static, sill_static_x, sill_static_y, nx, ny, nz, mut bed, mut sill_x, mut sill_y)
             # Strang pre-half: hb = R(dt/2, Omega_start) ha.
-            kernels.combine(prm, clock, w_pre, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, ha, hax, hay, haz, hc, hcx, hcy, hcz, mut hb, mut hbx, mut hby, mut hbz)
+            kernels.combine(prm, clock, 2, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, ha, hax, hay, haz, hc, hcx, hcy, hcz, mut hb, mut hbx, mut hby, mut hbz)
             # First stage on the rotated state (u0 = hb): u1 -> ha.
-            kernels.flux_x(prm, clock, hb, hbx, hby, hbz, bed, sill_x, open_x, xn_x, xn_y, xn_z, x_len, mut xfm, mut xfqx, mut xfqy, mut xfqz, mut xpl, mut xpr)
-            kernels.flux_y(prm, clock, hb, hbx, hby, hbz, bed, sill_y, open_y, yn_x, yn_y, yn_z, y_len, mut yfm, mut yfqx, mut yfqy, mut yfqz, mut ypl, mut ypr)
+            kernels.flux_x(prm, hb, hbx, hby, hbz, bed, sill_x, open_x, xn_x, xn_y, xn_z, x_len, mut xfm, mut xfqx, mut xfqy, mut xfqz, mut xpl, mut xpr)
+            kernels.flux_y(prm, hb, hbx, hby, hbz, bed, sill_y, open_y, yn_x, yn_y, yn_z, y_len, mut yfm, mut yfqx, mut yfqy, mut yfqz, mut ypl, mut ypr)
             kernels.rhs_x(prm, hb, bed, src_row, src_col, fe_col, nW_col, nE_col, mx_row, mx_col, mx_code, xn_x, xn_y, xn_z, x_len, xfm, xfqx, xfqy, xfqz, xpl, xpr, yfm, yfqx, yfqy, yfqz, mut x_mass, mut x_rx, mut x_ry, mut x_rz)
             kernels.rhs_y(prm, hb, bed, src_row, src_col, fn_row, nS_row, nN_row, my_row, my_col, my_code, yn_x, yn_y, yn_z, y_len, yfm, yfqx, yfqy, yfqz, ypl, ypr, xfm, xfqx, xfqy, xfqz, mut x_mass, mut x_rx, mut x_ry, mut x_rz)
-            kernels.combine(prm, clock, w1, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, hc, hcx, hcy, hcz, hb, hbx, hby, hbz, mut ha, mut hax, mut hay, mut haz)
+            kernels.combine(prm, clock, 0, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, hc, hcx, hcy, hcz, hb, hbx, hby, hbz, mut ha, mut hax, mut hay, mut haz)
             # Second stage on u1: u2 -> hc.
-            kernels.flux_x(prm, clock, ha, hax, hay, haz, bed, sill_x, open_x, xn_x, xn_y, xn_z, x_len, mut xfm, mut xfqx, mut xfqy, mut xfqz, mut xpl, mut xpr)
-            kernels.flux_y(prm, clock, ha, hax, hay, haz, bed, sill_y, open_y, yn_x, yn_y, yn_z, y_len, mut yfm, mut yfqx, mut yfqy, mut yfqz, mut ypl, mut ypr)
+            kernels.flux_x(prm, ha, hax, hay, haz, bed, sill_x, open_x, xn_x, xn_y, xn_z, x_len, mut xfm, mut xfqx, mut xfqy, mut xfqz, mut xpl, mut xpr)
+            kernels.flux_y(prm, ha, hax, hay, haz, bed, sill_y, open_y, yn_x, yn_y, yn_z, y_len, mut yfm, mut yfqx, mut yfqy, mut yfqz, mut ypl, mut ypr)
             kernels.rhs_x(prm, ha, bed, src_row, src_col, fe_col, nW_col, nE_col, mx_row, mx_col, mx_code, xn_x, xn_y, xn_z, x_len, xfm, xfqx, xfqy, xfqz, xpl, xpr, yfm, yfqx, yfqy, yfqz, mut x_mass, mut x_rx, mut x_ry, mut x_rz)
             kernels.rhs_y(prm, ha, bed, src_row, src_col, fn_row, nS_row, nN_row, my_row, my_col, my_code, yn_x, yn_y, yn_z, y_len, yfm, yfqx, yfqy, yfqz, ypl, ypr, xfm, xfqx, xfqy, xfqz, mut x_mass, mut x_rx, mut x_ry, mut x_rz)
-            kernels.combine(prm, clock, w2, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, hb, hbx, hby, hbz, ha, hax, hay, haz, mut hc, mut hcx, mut hcy, mut hcz)
+            kernels.combine(prm, clock, 1, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, hb, hbx, hby, hbz, ha, hax, hay, haz, mut hc, mut hcx, mut hcy, mut hcz)
             # Strang post-half: ha = R(dt/2, Omega_end) hc.
-            kernels.combine(prm, clock, w_post, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, hc, hcx, hcy, hcz, hb, hbx, hby, hbz, mut ha, mut hax, mut hay, mut haz)
+            kernels.combine(prm, clock, 3, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, x_mass, x_rx, x_ry, x_rz, hc, hcx, hcy, hcz, hb, hbx, hby, hbz, mut ha, mut hax, mut hay, mut haz)
             kernels.cell_rate(prm, ha, hax, hay, haz, inv_ds, mut scratch)
             kernels.wave_speed(scratch, mut clock)
         }

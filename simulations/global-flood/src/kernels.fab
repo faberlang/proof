@@ -438,12 +438,12 @@ kernel hll_sr(f64 h_l, f64 un_l, f64 h_r, f64 un_r, f64 c_l, f64 c_r) → f64 {
 # One component of the HLL combination: f_l, f_r the physical flux components
 # of the left and right state, u_l, u_r the state components (A2 hll's return:
 # upwind part, or the middle state).
-kernel hll_w(f64 f_l, f64 f_r, f64 u_l, f64 u_r, f64 s_l, f64 s_r) → f64 {
+kernel hll_w(f64 f_l, f64 f_r, f64 u_l, f64 u_r, f64 s_l, f64 s_r, f64 inv_ds) → f64 {
     if s_l ≽ 0.0 then return f_l
 
     if s_r ≼ 0.0 then return f_r
 
-    return (f_l * s_r - f_r * s_l + (u_r - u_l) * (s_l * s_r)) / (s_r - s_l)
+    return (f_l * s_r - f_r * s_l + (u_r - u_l) * (s_l * s_r)) * inv_ds
 }
 
 # X-face fluxes (west faces; CONTRACT, "Fluxes"): per lane the x-face at
@@ -456,12 +456,13 @@ kernel hll_w(f64 f_l, f64 f_r, f64 u_l, f64 u_r, f64 s_l, f64 s_r) → f64 {
 # (lc = 0 or N) are computed from this face's own ghosts; the update combines
 # the two sides through the mirror tables.
 @ public
-kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> bed, tensor<f64, [R, C]> sill_x, tensor<f64, [R, C]> open_x, tensor<f64, [R, C]> xn_x, tensor<f64, [R, C]> xn_y, tensor<f64, [R, C]> xn_z, tensor<f64, [R, C]> x_len, mut tensor<f64, [R, C]> fm, mut tensor<f64, [R, C]> fqx, mut tensor<f64, [R, C]> fqy, mut tensor<f64, [R, C]> fqz, mut tensor<f64, [R, C]> pl, mut tensor<f64, [R, C]> pr) → void {
+kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> bed, tensor<f64, [R, C]> sill_x, tensor<f64, [R, C]> open_x, tensor<f64, [R, C]> xn_x, tensor<f64, [R, C]> xn_y, tensor<f64, [R, C]> xn_z, tensor<f64, [R, C]> x_len, mut tensor<f64, [R, C]> fm, mut tensor<f64, [R, C]> fqx, mut tensor<f64, [R, C]> fqy, mut tensor<f64, [R, C]> fqz, mut tensor<f64, [R, C]> pl, mut tensor<f64, [R, C]> pr) → void {
     let f64 g ← prm[PRM_GRAVITY]
     let f64 h_dry ← prm[PRM_H_DRY]
-    let f64 n ← prm[PRM_N]
-    let f64 p ← prm[PRM_P]
-    let f64 gg ← prm[PRM_G]
+    let i32 n ← prm[PRM_N] ↦ i32 via floor ⊥ 0
+    # Panel pitch is positive; the bound also makes integer division portable.
+    let i32 p ← (prm[PRM_P] ↦ i32 via floor ⊥ 0).maximum(1)
+    let i32 gg ← prm[PRM_G] ↦ i32 via floor ⊥ 0
     # The row stencil's neighbour views (the nonzero clamped shifts); the
     # centre cell of every plane is read directly at the lane coordinate.
     let tensor<f64, [R, C]> h_a ← h.shift([0, -2]).edge<clamp>()
@@ -480,19 +481,15 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
     let tensor<f64, [R, C]> zb ← qz.shift([0, -1]).edge<clamp>()
     let tensor<f64, [R, C]> zd ← qz.shift([0, 1]).edge<clamp>()
 
-    for from fm at [i, j] thread lane let ? {
-        let f64 r ← i ↦ f64
-        let f64 cf ← j ↦ f64
-        let f64 fblk ← r / p - r / p % 1.0
-        let f64 lr ← r - fblk * p - gg
-        let f64 lc ← cf - gg
+    for from h at [i, j] thread lane let hc {
+        let i32 lr ← i % p - gg
+        let i32 lc ← j - gg
 
-        if lr ≽ 0.0 and lr ≺ n and lc ≽ 0.0 and lc ≼ n {
+        if lr ≽ 0 and lr ≺ n and lc ≽ 0 and lc ≼ n {
             # The four stencil cells of the row: a = (i, j-2), b = (i, j-1)
             # left, c = (i, j) right (the direct centre read), d = (i, j+1).
             let f64 ha ← h_a[[i, j]]
             let f64 hb ← h_b[[i, j]]
-            let f64 hc ← h[[i, j]]
             let f64 hd ← h_d[[i, j]]
             let f64 ba ← z_a[[i, j]]
             let f64 bb ← z_b[[i, j]]
@@ -503,18 +500,22 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
             let f64 ec ← hc + bc
             let f64 ed ← hd + bd
             # Velocities: zero on dry cells (A2 vel).
-            let f64 uax ← ha ≺ h_dry ✓ 0.0 ✗ xa[[i, j]] / ha
-            let f64 ubx ← hb ≺ h_dry ✓ 0.0 ✗ xb[[i, j]] / hb
-            let f64 ucx ← hc ≺ h_dry ✓ 0.0 ✗ qx[[i, j]] / hc
-            let f64 udx ← hd ≺ h_dry ✓ 0.0 ✗ xd[[i, j]] / hd
-            let f64 uay ← ha ≺ h_dry ✓ 0.0 ✗ ya[[i, j]] / ha
-            let f64 uby ← hb ≺ h_dry ✓ 0.0 ✗ yb[[i, j]] / hb
-            let f64 ucy ← hc ≺ h_dry ✓ 0.0 ✗ qy[[i, j]] / hc
-            let f64 udy ← hd ≺ h_dry ✓ 0.0 ✗ yd[[i, j]] / hd
-            let f64 uaz ← ha ≺ h_dry ✓ 0.0 ✗ za[[i, j]] / ha
-            let f64 ubz ← hb ≺ h_dry ✓ 0.0 ✗ zb[[i, j]] / hb
-            let f64 ucz ← hc ≺ h_dry ✓ 0.0 ✗ qz[[i, j]] / hc
-            let f64 udz ← hd ≺ h_dry ✓ 0.0 ✗ zd[[i, j]] / hd
+            let f64 inv_ha ← ha ≺ h_dry ✓ 0.0 ✗ 1.0 / ha
+            let f64 inv_hb ← hb ≺ h_dry ✓ 0.0 ✗ 1.0 / hb
+            let f64 inv_hc ← hc ≺ h_dry ✓ 0.0 ✗ 1.0 / hc
+            let f64 inv_hd ← hd ≺ h_dry ✓ 0.0 ✗ 1.0 / hd
+            let f64 uax ← xa[[i, j]] * inv_ha
+            let f64 ubx ← xb[[i, j]] * inv_hb
+            let f64 ucx ← qx[[i, j]] * inv_hc
+            let f64 udx ← xd[[i, j]] * inv_hd
+            let f64 uay ← ya[[i, j]] * inv_ha
+            let f64 uby ← yb[[i, j]] * inv_hb
+            let f64 ucy ← qy[[i, j]] * inv_hc
+            let f64 udy ← yd[[i, j]] * inv_hd
+            let f64 uaz ← za[[i, j]] * inv_ha
+            let f64 ubz ← zb[[i, j]] * inv_hb
+            let f64 ucz ← qz[[i, j]] * inv_hc
+            let f64 udz ← zd[[i, j]] * inv_hd
             # MUSCL slopes (MC limiter), first order beside dry cells (A2
             # recon): the left cell's east face over (a, b, c), the right
             # cell's west face over (b, c, d).
@@ -598,10 +599,11 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
                 let f64 m_r ← hrs * unr
                 let f64 px_l ← 0.5 * g * hls * hls
                 let f64 px_r ← 0.5 * g * hrs * hrs
-                m ← hll_w(m_l, m_r, hls, hrs, s_l, s_r)
-                ffx ← hll_w(m_l * ulx + px_l * nvx, m_r * urx + px_r * nvx, hls * ulx, hrs * urx, s_l, s_r)
-                ffy ← hll_w(m_l * uly + px_l * nvy, m_r * ury + px_r * nvy, hls * uly, hrs * ury, s_l, s_r)
-                ffz ← hll_w(m_l * ulz + px_l * nvz, m_r * urz + px_r * nvz, hls * ulz, hrs * urz, s_l, s_r)
+                let f64 inv_ds ← s_l ≺ 0.0 and s_r ≻ 0.0 ✓ 1.0 / (s_r - s_l) ✗ 0.0
+                m ← hll_w(m_l, m_r, hls, hrs, s_l, s_r, inv_ds)
+                ffx ← hll_w(m_l * ulx + px_l * nvx, m_r * urx + px_r * nvx, hls * ulx, hrs * urx, s_l, s_r, inv_ds)
+                ffy ← hll_w(m_l * uly + px_l * nvy, m_r * ury + px_r * nvy, hls * uly, hrs * ury, s_l, s_r, inv_ds)
+                ffz ← hll_w(m_l * ulz + px_l * nvz, m_r * urz + px_r * nvz, hls * ulz, hrs * urz, s_l, s_r, inv_ds)
             }
 
             let f64 open_len ← om * len
@@ -629,12 +631,13 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
 # centre read directly), the y-face at (i, j) between cells (i-1, j) [left]
 # and (i, j) [right], normal along +b.
 @ public
-kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> bed, tensor<f64, [R, C]> sill_y, tensor<f64, [R, C]> open_y, tensor<f64, [R, C]> yn_x, tensor<f64, [R, C]> yn_y, tensor<f64, [R, C]> yn_z, tensor<f64, [R, C]> y_len, mut tensor<f64, [R, C]> fm, mut tensor<f64, [R, C]> fqx, mut tensor<f64, [R, C]> fqy, mut tensor<f64, [R, C]> fqz, mut tensor<f64, [R, C]> pl, mut tensor<f64, [R, C]> pr) → void {
+kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> bed, tensor<f64, [R, C]> sill_y, tensor<f64, [R, C]> open_y, tensor<f64, [R, C]> yn_x, tensor<f64, [R, C]> yn_y, tensor<f64, [R, C]> yn_z, tensor<f64, [R, C]> y_len, mut tensor<f64, [R, C]> fm, mut tensor<f64, [R, C]> fqx, mut tensor<f64, [R, C]> fqy, mut tensor<f64, [R, C]> fqz, mut tensor<f64, [R, C]> pl, mut tensor<f64, [R, C]> pr) → void {
     let f64 g ← prm[PRM_GRAVITY]
     let f64 h_dry ← prm[PRM_H_DRY]
-    let f64 n ← prm[PRM_N]
-    let f64 p ← prm[PRM_P]
-    let f64 gg ← prm[PRM_G]
+    let i32 n ← prm[PRM_N] ↦ i32 via floor ⊥ 0
+    # Panel pitch is positive; the bound also makes integer division portable.
+    let i32 p ← (prm[PRM_P] ↦ i32 via floor ⊥ 0).maximum(1)
+    let i32 gg ← prm[PRM_G] ↦ i32 via floor ⊥ 0
     # The column stencil's neighbour views (the nonzero clamped shifts); the
     # centre cell of every plane is read directly at the lane coordinate.
     let tensor<f64, [R, C]> h_a ← h.shift([-2, 0]).edge<clamp>()
@@ -653,19 +656,15 @@ kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
     let tensor<f64, [R, C]> zb ← qz.shift([-1, 0]).edge<clamp>()
     let tensor<f64, [R, C]> zd ← qz.shift([1, 0]).edge<clamp>()
 
-    for from fm at [i, j] thread lane let ? {
-        let f64 r ← i ↦ f64
-        let f64 cf ← j ↦ f64
-        let f64 fblk ← r / p - r / p % 1.0
-        let f64 lr ← r - fblk * p - gg
-        let f64 lc ← cf - gg
+    for from h at [i, j] thread lane let hc {
+        let i32 lr ← i % p - gg
+        let i32 lc ← j - gg
 
-        if lc ≽ 0.0 and lc ≺ n and lr ≽ 0.0 and lr ≼ n {
+        if lc ≽ 0 and lc ≺ n and lr ≽ 0 and lr ≼ n {
             # The four stencil cells of the column: a = (i-2, j), b = (i-1, j)
             # left, c = (i, j) right (the direct centre read), d = (i+1, j).
             let f64 ha ← h_a[[i, j]]
             let f64 hb ← h_b[[i, j]]
-            let f64 hc ← h[[i, j]]
             let f64 hd ← h_d[[i, j]]
             let f64 ba ← z_a[[i, j]]
             let f64 bb ← z_b[[i, j]]
@@ -675,18 +674,22 @@ kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
             let f64 eb ← hb + bb
             let f64 ec ← hc + bc
             let f64 ed ← hd + bd
-            let f64 uax ← ha ≺ h_dry ✓ 0.0 ✗ xa[[i, j]] / ha
-            let f64 ubx ← hb ≺ h_dry ✓ 0.0 ✗ xb[[i, j]] / hb
-            let f64 ucx ← hc ≺ h_dry ✓ 0.0 ✗ qx[[i, j]] / hc
-            let f64 udx ← hd ≺ h_dry ✓ 0.0 ✗ xd[[i, j]] / hd
-            let f64 uay ← ha ≺ h_dry ✓ 0.0 ✗ ya[[i, j]] / ha
-            let f64 uby ← hb ≺ h_dry ✓ 0.0 ✗ yb[[i, j]] / hb
-            let f64 ucy ← hc ≺ h_dry ✓ 0.0 ✗ qy[[i, j]] / hc
-            let f64 udy ← hd ≺ h_dry ✓ 0.0 ✗ yd[[i, j]] / hd
-            let f64 uaz ← ha ≺ h_dry ✓ 0.0 ✗ za[[i, j]] / ha
-            let f64 ubz ← hb ≺ h_dry ✓ 0.0 ✗ zb[[i, j]] / hb
-            let f64 ucz ← hc ≺ h_dry ✓ 0.0 ✗ qz[[i, j]] / hc
-            let f64 udz ← hd ≺ h_dry ✓ 0.0 ✗ zd[[i, j]] / hd
+            let f64 inv_ha ← ha ≺ h_dry ✓ 0.0 ✗ 1.0 / ha
+            let f64 inv_hb ← hb ≺ h_dry ✓ 0.0 ✗ 1.0 / hb
+            let f64 inv_hc ← hc ≺ h_dry ✓ 0.0 ✗ 1.0 / hc
+            let f64 inv_hd ← hd ≺ h_dry ✓ 0.0 ✗ 1.0 / hd
+            let f64 uax ← xa[[i, j]] * inv_ha
+            let f64 ubx ← xb[[i, j]] * inv_hb
+            let f64 ucx ← qx[[i, j]] * inv_hc
+            let f64 udx ← xd[[i, j]] * inv_hd
+            let f64 uay ← ya[[i, j]] * inv_ha
+            let f64 uby ← yb[[i, j]] * inv_hb
+            let f64 ucy ← qy[[i, j]] * inv_hc
+            let f64 udy ← yd[[i, j]] * inv_hd
+            let f64 uaz ← za[[i, j]] * inv_ha
+            let f64 ubz ← zb[[i, j]] * inv_hb
+            let f64 ucz ← qz[[i, j]] * inv_hc
+            let f64 udz ← zd[[i, j]] * inv_hd
             mut f64 sh_l ← 0.0
             mut f64 se_l ← 0.0
             mut f64 sux_l ← 0.0
@@ -764,10 +767,11 @@ kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, te
                 let f64 m_r ← hrs * unr
                 let f64 px_l ← 0.5 * g * hls * hls
                 let f64 px_r ← 0.5 * g * hrs * hrs
-                m ← hll_w(m_l, m_r, hls, hrs, s_l, s_r)
-                ffx ← hll_w(m_l * ulx + px_l * nvx, m_r * urx + px_r * nvx, hls * ulx, hrs * urx, s_l, s_r)
-                ffy ← hll_w(m_l * uly + px_l * nvy, m_r * ury + px_r * nvy, hls * uly, hrs * ury, s_l, s_r)
-                ffz ← hll_w(m_l * ulz + px_l * nvz, m_r * urz + px_r * nvz, hls * ulz, hrs * urz, s_l, s_r)
+                let f64 inv_ds ← s_l ≺ 0.0 and s_r ≻ 0.0 ✓ 1.0 / (s_r - s_l) ✗ 0.0
+                m ← hll_w(m_l, m_r, hls, hrs, s_l, s_r, inv_ds)
+                ffx ← hll_w(m_l * ulx + px_l * nvx, m_r * urx + px_r * nvx, hls * ulx, hrs * urx, s_l, s_r, inv_ds)
+                ffy ← hll_w(m_l * uly + px_l * nvy, m_r * ury + px_r * nvy, hls * uly, hrs * ury, s_l, s_r, inv_ds)
+                ffz ← hll_w(m_l * ulz + px_l * nvz, m_r * urz + px_r * nvz, hls * ulz, hrs * urz, s_l, s_r, inv_ds)
             }
 
             let f64 open_len ← om * len
@@ -807,7 +811,7 @@ kernel rhs_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
     let f64 g ← prm[PRM_GRAVITY]
     let f64 h_dry ← prm[PRM_H_DRY]
 
-    for from mass at [i, j] thread lane let old {
+    for from mass at [i, j] thread lane let ? {
         let i32 sr ← src_row[[i, j]]
         let i32 sc ← src_col[[i, j]]
         let i32 nw ← nW_col[[i, j]]
@@ -816,6 +820,7 @@ kernel rhs_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
 
         if sr ≽ 0 and sr ≺ R and sc ≽ 0 and sc ≺ C and nw ≽ 0 and nw ≺ C and ne ≽ 0 and ne ≺ C and ec ≽ 0 and ec ≺ C {
             let f64 h0 ← cur_h[[sr, sc]]
+            let f64 eta0 ← h0 + bed[[sr, sc]]
             let f64 hW ← cur_h[[sr, nw]]
             let f64 hE ← cur_h[[sr, ne]]
             mut f64 sx ← 0.0
@@ -823,14 +828,14 @@ kernel rhs_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
 
             if hW ≻ h_dry and h0 ≻ h_dry and hE ≻ h_dry {
                 sx ← mc(h0 - hW, hE - h0)
-                se ← mc(h0 + bed[[sr, sc]] - (hW + bed[[sr, nw]]), hE + bed[[sr, ne]] - (h0 + bed[[sr, sc]]))
+                se ← mc(eta0 - (hW + bed[[sr, nw]]), hE + bed[[sr, ne]] - (eta0))
             }
 
             let f64 hfw ← h0 - 0.5 * sx
             let f64 hfe ← h0 + 0.5 * sx
             # The cell's own surface (eta) face values for the source correction.
-            let f64 etw ← h0 + bed[[sr, sc]] - 0.5 * se
-            let f64 ete ← h0 + bed[[sr, sc]] + 0.5 * se
+            let f64 etw ← eta0 - 0.5 * se
+            let f64 ete ← eta0 + 0.5 * se
             # The west face (at (sr, sc), cell on its right): flux, correction,
             # geometry, seam mean.
             let i32 wcode ← mx_code[[sr, sc]]
@@ -919,7 +924,7 @@ kernel rhs_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
     let f64 g ← prm[PRM_GRAVITY]
     let f64 h_dry ← prm[PRM_H_DRY]
 
-    for from mass at [i, j] thread lane let old {
+    for from mass at [i, j] thread lane let ? {
         let i32 sr ← src_row[[i, j]]
         let i32 sc ← src_col[[i, j]]
         let i32 ns ← nS_row[[i, j]]
@@ -928,6 +933,7 @@ kernel rhs_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
 
         if sr ≽ 0 and sr ≺ R and sc ≽ 0 and sc ≺ C and ns ≽ 0 and ns ≺ R and nn ≽ 0 and nn ≺ R and nr ≽ 0 and nr ≺ R {
             let f64 h0 ← cur_h[[sr, sc]]
+            let f64 eta0 ← h0 + bed[[sr, sc]]
             let f64 hS ← cur_h[[ns, sc]]
             let f64 hN ← cur_h[[nn, sc]]
             mut f64 sy ← 0.0
@@ -935,13 +941,13 @@ kernel rhs_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
 
             if hS ≻ h_dry and h0 ≻ h_dry and hN ≻ h_dry {
                 sy ← mc(h0 - hS, hN - h0)
-                se ← mc(h0 + bed[[sr, sc]] - (hS + bed[[ns, sc]]), hN + bed[[nn, sc]] - (h0 + bed[[sr, sc]]))
+                se ← mc(eta0 - (hS + bed[[ns, sc]]), hN + bed[[nn, sc]] - (eta0))
             }
 
             let f64 hfs ← h0 - 0.5 * sy
             let f64 hfn ← h0 + 0.5 * sy
-            let f64 ets ← h0 + bed[[sr, sc]] - 0.5 * se
-            let f64 etn ← h0 + bed[[sr, sc]] + 0.5 * se
+            let f64 ets ← eta0 - 0.5 * se
+            let f64 etn ← eta0 + 0.5 * se
             # The south face (at (sr, sc), cell on its right).
             let i32 scode ← my_code[[sr, sc]]
             let i32 smr ← my_row[[sr, sc]]
@@ -1021,19 +1027,18 @@ kernel rhs_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
     }
 }
 
-# The SSP-RK2 stage combination (the update proper): out = a0 * base +
-# a1 * (cur + dt L(cur)) with (a0, a1) from weights[0], weights[1];
-# weights[2] is 1 on second stage. L is rhs_x + rhs_y plus the Euler force of the
+# The SSP-RK2 stage combination: stage 1 uses cur + dt L(cur); stage 2
+# averages base and that update. L is rhs_x + rhs_y plus the Euler force of the
 # turning frame, -R (alpha x n) on wet cells, alpha the frame angular
 # acceleration at the stage's half of the step. On second stage, A2's `finish`:
 # Manning friction. Coriolis is the Cartesian-vector form, a rotation of q
 # about the cell centre n -- A2's u tan(lat) / R metric term of the
 # component form is replaced by the Cartesian momentum plus the radial
 # projection -- applied since 2026-11-08 by Strang splitting: this kernel
-# in rotation mode (weights = [1, 0, 0, rot], rot = 1 before the step's
-# rhs with Omega at the step start, rot = 2 after it with Omega at the
+# in rotation mode (mode = 2 before the step's
+# rhs with Omega at the step start, mode = 3 after it with Omega at the
 # step end) rotates its base by the exact half turn 1/2 (Omega . n) dt,
-# and the stage calls (rot = 0) apply no rotation at all. One rotation per
+# and the stage calls (modes 0 and 1) apply no rotation at all. One rotation per
 # RK step was first order in velocity (the once-per-step rotation leaves
 # the stage rhs evaluated at un-rotated velocities; the per-stage
 # increment (R - I) q form is first order too -- 1/2 (I + R^2) carries a
@@ -1053,402 +1058,1336 @@ kernel rhs_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
 # rhs_x's, same order combine used to sum) because GF13's 31-tensor limit
 # has no room for both sets beside the four donor tables.
 @ public
-kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, tensor<f64, [4]> weights, tensor<i32, [R, C]> kind, tensor<i32, [R, C]> dr_r0, tensor<i32, [R, C]> dr_r1, tensor<i32, [R, C]> dr_c0, tensor<i32, [R, C]> dr_c1, tensor<f64, [R, C]> wtx, tensor<f64, [R, C]> wty, tensor<f64, [R, C]> area, tensor<f64, [R, C]> nx, tensor<f64, [R, C]> ny, tensor<f64, [R, C]> nz, tensor<f64, [R, C]> mass, tensor<f64, [R, C]> rx, tensor<f64, [R, C]> ry, tensor<f64, [R, C]> rz, tensor<f64, [R, C]> base_h, tensor<f64, [R, C]> base_qx, tensor<f64, [R, C]> base_qy, tensor<f64, [R, C]> base_qz, tensor<f64, [R, C]> cur_h, tensor<f64, [R, C]> cur_qx, tensor<f64, [R, C]> cur_qy, tensor<f64, [R, C]> cur_qz, mut tensor<f64, [R, C]> out_h, mut tensor<f64, [R, C]> out_qx, mut tensor<f64, [R, C]> out_qy, mut tensor<f64, [R, C]> out_qz) → void {
-    let f64 dt ← clock[CLK_DT]
-    let f64 stage2 ← weights[2]
-    let f64 rot ← weights[3]
-    let f64 al_x ← weights[2] ≡ 0.0 ✓ clock[CLK_AL_START_0] ✗ clock[CLK_AL_END_0]
-    let f64 al_y ← weights[2] ≡ 0.0 ✓ clock[CLK_AL_START_1] ✗ clock[CLK_AL_END_1]
-    let f64 al_z ← weights[2] ≡ 0.0 ✓ clock[CLK_AL_START_2] ✗ clock[CLK_AL_END_2]
-    let f64 om_ex ← rot ≡ 2.0 ✓ clock[CLK_OM_END_0] ✗ clock[CLK_OM_START_0]
-    let f64 om_ey ← rot ≡ 2.0 ✓ clock[CLK_OM_END_1] ✗ clock[CLK_OM_START_1]
-    let f64 om_ez ← rot ≡ 2.0 ✓ clock[CLK_OM_END_2] ✗ clock[CLK_OM_START_2]
-    let f64 h_dry ← prm[PRM_H_DRY]
-    let f64 manning ← prm[PRM_MANNING]
-    let f64 g ← prm[PRM_GRAVITY]
-    let f64 rad ← prm[PRM_RADIUS]
-    let f64 a0 ← weights[0]
-    let f64 a1 ← weights[1]
+kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i32 mode, tensor<i32, [R, C]> kind, tensor<i32, [R, C]> dr_r0, tensor<i32, [R, C]> dr_r1, tensor<i32, [R, C]> dr_c0, tensor<i32, [R, C]> dr_c1, tensor<f64, [R, C]> wtx, tensor<f64, [R, C]> wty, tensor<f64, [R, C]> area, tensor<f64, [R, C]> nx, tensor<f64, [R, C]> ny, tensor<f64, [R, C]> nz, tensor<f64, [R, C]> mass, tensor<f64, [R, C]> rx, tensor<f64, [R, C]> ry, tensor<f64, [R, C]> rz, tensor<f64, [R, C]> base_h, tensor<f64, [R, C]> base_qx, tensor<f64, [R, C]> base_qy, tensor<f64, [R, C]> base_qz, tensor<f64, [R, C]> cur_h, tensor<f64, [R, C]> cur_qx, tensor<f64, [R, C]> cur_qy, tensor<f64, [R, C]> cur_qz, mut tensor<f64, [R, C]> out_h, mut tensor<f64, [R, C]> out_qx, mut tensor<f64, [R, C]> out_qy, mut tensor<f64, [R, C]> out_qz) → void {
+    # Keep one lane loop: device decomposition cannot place it inside a branch.
+    # Dispatch the uniform mode here, before any donor or mode-specific reads.
+    for from out_h at [i, j] thread lane let ? {
+        if mode ≺ 1 {
+            let f64 dt ← clock[CLK_DT]
+            let f64 h_dry ← prm[PRM_H_DRY]
+            let f64 al_x ← clock[CLK_AL_START_0]
+            let f64 al_y ← clock[CLK_AL_START_1]
+            let f64 al_z ← clock[CLK_AL_START_2]
+            let f64 rad ← prm[PRM_RADIUS]
 
-    for from out_h at [i, j] thread lane let old {
-        # The plain-read cell: the donor block corner, which the setup sets
-        # to the lane's own coordinate for interior and corner lanes.
-        let i32 dr0 ← dr_r0[[i, j]]
-        let i32 dc0 ← dr_c0[[i, j]]
-        let i32 dr1 ← dr_r1[[i, j]]
-        let i32 dc1 ← dr_c1[[i, j]]
+            # The plain-read cell: the donor block corner, which the setup sets
+            # to the lane's own coordinate for interior and corner lanes.
+            let i32 dr0 ← dr_r0[[i, j]]
+            let i32 dc0 ← dr_c0[[i, j]]
+            let i32 dr1 ← dr_r1[[i, j]]
+            let i32 dc1 ← dr_c1[[i, j]]
 
-        if kind[[i, j]] ≡ 2 {
-            # Corner ghosts copy their input: the stage's cur, or the base
-            # when this call is a Strang rotation of it.
-            let f64 hx ← rot ≡ 0.0 ✓ cur_h[[i, j]] ✗ base_h[[i, j]]
-            let f64 px ← rot ≡ 0.0 ✓ cur_qx[[i, j]] ✗ base_qx[[i, j]]
-            let f64 py ← rot ≡ 0.0 ✓ cur_qy[[i, j]] ✗ base_qy[[i, j]]
-            let f64 pz ← rot ≡ 0.0 ✓ cur_qz[[i, j]] ✗ base_qz[[i, j]]
-            out_h[[i, j]] ← hx
-            out_qx[[i, j]] ← px
-            out_qy[[i, j]] ← py
-            out_qz[[i, j]] ← pz
-        }
-        else {
-            # Only ghost lanes read the donors (interior and corner lanes'
-            # inert table values would run off the tensor), and only when
-            # every donor is wet. The fallback target is the FIRST WET donor
-            # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
-            # every fill of a ghost -- h, q, the reconstruction bed -- takes
-            # the same branch against the same wetness or the ghost surface
-            # tilts, and a dry fallback renders wet ground across the seam
-            # dry and half-closes the face.
-            mut f64 interp ← 0.0
-            mut i32 fr ← dr0
-            mut i32 fc ← dc0
+            if kind[[i, j]] ≡ 2 {
+                # Corner ghosts copy their input: the stage's cur, or the base
+                # when this call is a Strang rotation of it.
+                let f64 hx ← cur_h[[i, j]]
+                let f64 px ← cur_qx[[i, j]]
+                let f64 py ← cur_qy[[i, j]]
+                let f64 pz ← cur_qz[[i, j]]
+                out_h[[i, j]] ← hx
+                out_qx[[i, j]] ← px
+                out_qy[[i, j]] ← py
+                out_qz[[i, j]] ← pz
+            }
+            else {
+                # Only ghost lanes read the donors (interior and corner lanes'
+                # inert table values would run off the tensor), and only when
+                # every donor is wet. The fallback target is the FIRST WET donor
+                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
+                # every fill of a ghost -- h, q, the reconstruction bed -- takes
+                # the same branch against the same wetness or the ghost surface
+                # tilts, and a dry fallback renders wet ground across the seam
+                # dry and half-closes the face.
+                mut f64 interp ← 0.0
+                mut i32 fr ← dr0
+                mut i32 fc ← dc0
 
-            if kind[[i, j]] ≡ 1 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
-                let f64 hd00 ← rot ≡ 0.0 ✓ cur_h[[dr0, dc0]] ✗ base_h[[dr0, dc0]]
-                let f64 hd01 ← rot ≡ 0.0 ✓ cur_h[[dr0, dc1]] ✗ base_h[[dr0, dc1]]
-                let f64 hd10 ← rot ≡ 0.0 ✓ cur_h[[dr1, dc0]] ✗ base_h[[dr1, dc0]]
-                let f64 hd11 ← rot ≡ 0.0 ✓ cur_h[[dr1, dc1]] ✗ base_h[[dr1, dc1]]
-                interp ← hd00 ≽ h_dry and hd01 ≽ h_dry and hd10 ≽ h_dry and hd11 ≽ h_dry ✓ 1.0 ✗ 0.0
+                if kind[[i, j]] ≡ 1 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 hd00 ← cur_h[[dr0, dc0]]
+                    let f64 hd01 ← cur_h[[dr0, dc1]]
+                    let f64 hd10 ← cur_h[[dr1, dc0]]
+                    let f64 hd11 ← cur_h[[dr1, dc1]]
+                    interp ← hd00 ≽ h_dry and hd01 ≽ h_dry and hd10 ≽ h_dry and hd11 ≽ h_dry ✓ 1.0 ✗ 0.0
 
-                if hd00 ≺ h_dry {
-                    if hd01 ≽ h_dry {
-                        fc ← dc1
-                    }
-                    else {
-                        if hd10 ≽ h_dry {
-                            fr ← dr1
+                    if hd00 ≺ h_dry {
+                        if hd01 ≽ h_dry {
+                            fc ← dc1
                         }
                         else {
-                            if hd11 ≽ h_dry {
+                            if hd10 ≽ h_dry {
                                 fr ← dr1
-                                fc ← dc1
+                            }
+                            else {
+                                if hd11 ≽ h_dry {
+                                    fr ← dr1
+                                    fc ← dc1
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
-                let f64 wx ← wtx[[i, j]]
-                let f64 wy ← wty[[i, j]]
-                # The interpolated fill: the same update run for each donor
-                # (its own rhs, area, centre and Euler force; each donor's
-                # rotation is about its own centre), combined with the
-                # separable weights.
-                let f64 w00 ← (1.0 - wx) * (1.0 - wy)
-                let f64 w01 ← wx * (1.0 - wy)
-                let f64 w10 ← (1.0 - wx) * wy
-                let f64 w11 ← wx * wy
-                mut f64 hn ← 0.0
-                mut f64 qxn ← 0.0
-                mut f64 qyn ← 0.0
-                mut f64 qzn ← 0.0
-                # donor (dr0, dc0)
-                let f64 h0 ← cur_h[[dr0, dc0]]
-                let f64 ca ← area[[dr0, dc0]]
-                let f64 cx ← nx[[dr0, dc0]]
-                let f64 cy ← ny[[dr0, dc0]]
-                let f64 cz ← nz[[dr0, dc0]]
-                let f64 efx ← -rad * (al_y * cz - al_z * cy)
-                let f64 efy ← -rad * (al_z * cx - al_x * cz)
-                let f64 efz ← -rad * (al_x * cy - al_y * cx)
-                let f64 euler ← h0 ≽ h_dry ✓ h0 ✗ 0.0
-                mut f64 dhn ← a0 * base_h[[dr0, dc0]] + a1 * (h0 + dt * mass[[dr0, dc0]] / ca)
-                let f64 rrx ← rx[[dr0, dc0]] + euler * efx * ca
-                let f64 rry ← ry[[dr0, dc0]] + euler * efy * ca
-                let f64 rrz ← rz[[dr0, dc0]] + euler * efz * ca
-                mut f64 dqx ← a0 * base_qx[[dr0, dc0]] + a1 * (cur_qx[[dr0, dc0]] + dt * rrx / ca)
-                mut f64 dqy ← a0 * base_qy[[dr0, dc0]] + a1 * (cur_qy[[dr0, dc0]] + dt * rry / ca)
-                mut f64 dqz ← a0 * base_qz[[dr0, dc0]] + a1 * (cur_qz[[dr0, dc0]] + dt * rrz / ca)
+                if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 wx ← wtx[[i, j]]
+                    let f64 wy ← wty[[i, j]]
+                    # The interpolated fill: the same update run for each donor
+                    # (its own rhs, area, centre and Euler force; each donor's
+                    # rotation is about its own centre), combined with the
+                    # separable weights.
+                    let f64 w00 ← (1.0 - wx) * (1.0 - wy)
+                    let f64 w01 ← wx * (1.0 - wy)
+                    let f64 w10 ← (1.0 - wx) * wy
+                    let f64 w11 ← wx * wy
+                    mut f64 hn ← 0.0
+                    mut f64 qxn ← 0.0
+                    mut f64 qyn ← 0.0
+                    mut f64 qzn ← 0.0
+                    # donor (dr0, dc0)
+                    let f64 cx ← nx[[dr0, dc0]]
+                    let f64 cy ← ny[[dr0, dc0]]
+                    let f64 cz ← nz[[dr0, dc0]]
+                    mut f64 dhn ← 0.0
+                    mut f64 dqx ← 0.0
+                    mut f64 dqy ← 0.0
+                    mut f64 dqz ← 0.0
 
-                if stage2 ≡ 1.0 and dhn ≽ h_dry {
-                    let f64 vmag ← (dqx * dqx + dqy * dqy + dqz * dqz).sqrt() / dhn
-                    let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dhn.ln()).exp()
-                    let f64 damp ← 1.0 / (1.0 + dt * sf)
-                    dqx ← dqx * damp
-                    dqy ← dqy * damp
-                    dqz ← dqz * damp
-                }
-
-                if rot ≢ 0.0 and dhn ≽ h_dry {
-                    let f64 th ← (om_ex * cx + om_ey * cy + om_ez * cz) * dt
-                    let f64 cth ← th.cos()
-                    let f64 sth ← th.sin()
-                    let f64 crx ← cy * dqz - cz * dqy
-                    let f64 cry ← cz * dqx - cx * dqz
-                    let f64 crz ← cx * dqy - cy * dqx
-                    dqx ← dqx * cth - crx * sth
-                    dqy ← dqy * cth - cry * sth
-                    dqz ← dqz * cth - crz * sth
-                }
-
-                let f64 dd0 ← dqx * cx + dqy * cy + dqz * cz
-                dqx ← dqx - dd0 * cx
-                dqy ← dqy - dd0 * cy
-                dqz ← dqz - dd0 * cz
-
-                if dhn ≺ 0.0 {
-                    dhn ← 0.0
-                }
-
-                if dhn ≺ h_dry {
-                    dqx ← 0.0
-                    dqy ← 0.0
-                    dqz ← 0.0
-                }
-
-                hn ← hn + w00 * dhn
-                qxn ← qxn + w00 * dqx
-                qyn ← qyn + w00 * dqy
-                qzn ← qzn + w00 * dqz
-                # donor (dr0, dc0 + 1)
-                let f64 h1 ← cur_h[[dr0, dc1]]
-                let f64 cb0 ← area[[dr0, dc1]]
-                let f64 kx1 ← nx[[dr0, dc1]]
-                let f64 ky1 ← ny[[dr0, dc1]]
-                let f64 kz1 ← nz[[dr0, dc1]]
-                let f64 ef1x ← -rad * (al_y * kz1 - al_z * ky1)
-                let f64 ef1y ← -rad * (al_z * kx1 - al_x * kz1)
-                let f64 ef1z ← -rad * (al_x * ky1 - al_y * kx1)
-                let f64 eu1 ← h1 ≽ h_dry ✓ h1 ✗ 0.0
-                mut f64 dh1 ← a0 * base_h[[dr0, dc1]] + a1 * (h1 + dt * mass[[dr0, dc1]] / cb0)
-                let f64 rr1x ← rx[[dr0, dc1]] + eu1 * ef1x * cb0
-                let f64 rr1y ← ry[[dr0, dc1]] + eu1 * ef1y * cb0
-                let f64 rr1z ← rz[[dr0, dc1]] + eu1 * ef1z * cb0
-                mut f64 dq1x ← a0 * base_qx[[dr0, dc1]] + a1 * (cur_qx[[dr0, dc1]] + dt * rr1x / cb0)
-                mut f64 dq1y ← a0 * base_qy[[dr0, dc1]] + a1 * (cur_qy[[dr0, dc1]] + dt * rr1y / cb0)
-                mut f64 dq1z ← a0 * base_qz[[dr0, dc1]] + a1 * (cur_qz[[dr0, dc1]] + dt * rr1z / cb0)
-
-                if stage2 ≡ 1.0 and dh1 ≽ h_dry {
-                    let f64 vmag ← (dq1x * dq1x + dq1y * dq1y + dq1z * dq1z).sqrt() / dh1
-                    let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dh1.ln()).exp()
-                    let f64 damp ← 1.0 / (1.0 + dt * sf)
-                    dq1x ← dq1x * damp
-                    dq1y ← dq1y * damp
-                    dq1z ← dq1z * damp
-                }
-
-                if rot ≢ 0.0 and dh1 ≽ h_dry {
-                    let f64 th ← (om_ex * kx1 + om_ey * ky1 + om_ez * kz1) * dt
-                    let f64 cth ← th.cos()
-                    let f64 sth ← th.sin()
-                    let f64 crx ← ky1 * dq1z - kz1 * dq1y
-                    let f64 cry ← kz1 * dq1x - kx1 * dq1z
-                    let f64 crz ← kx1 * dq1y - ky1 * dq1x
-                    dq1x ← dq1x * cth - crx * sth
-                    dq1y ← dq1y * cth - cry * sth
-                    dq1z ← dq1z * cth - crz * sth
-                }
-
-                let f64 dd1 ← dq1x * kx1 + dq1y * ky1 + dq1z * kz1
-                dq1x ← dq1x - dd1 * kx1
-                dq1y ← dq1y - dd1 * ky1
-                dq1z ← dq1z - dd1 * kz1
-
-                if dh1 ≺ 0.0 {
-                    dh1 ← 0.0
-                }
-
-                if dh1 ≺ h_dry {
-                    dq1x ← 0.0
-                    dq1y ← 0.0
-                    dq1z ← 0.0
-                }
-
-                hn ← hn + w01 * dh1
-                qxn ← qxn + w01 * dq1x
-                qyn ← qyn + w01 * dq1y
-                qzn ← qzn + w01 * dq1z
-                # donor (dr0 + 1, dc0)
-                let f64 h2 ← cur_h[[dr1, dc0]]
-                let f64 cb2 ← area[[dr1, dc0]]
-                let f64 kx2 ← nx[[dr1, dc0]]
-                let f64 ky2 ← ny[[dr1, dc0]]
-                let f64 kz2 ← nz[[dr1, dc0]]
-                let f64 ef2x ← -rad * (al_y * kz2 - al_z * ky2)
-                let f64 ef2y ← -rad * (al_z * kx2 - al_x * kz2)
-                let f64 ef2z ← -rad * (al_x * ky2 - al_y * kx2)
-                let f64 eu2 ← h2 ≽ h_dry ✓ h2 ✗ 0.0
-                mut f64 dh2 ← a0 * base_h[[dr1, dc0]] + a1 * (h2 + dt * mass[[dr1, dc0]] / cb2)
-                let f64 rr2x ← rx[[dr1, dc0]] + eu2 * ef2x * cb2
-                let f64 rr2y ← ry[[dr1, dc0]] + eu2 * ef2y * cb2
-                let f64 rr2z ← rz[[dr1, dc0]] + eu2 * ef2z * cb2
-                mut f64 dq2x ← a0 * base_qx[[dr1, dc0]] + a1 * (cur_qx[[dr1, dc0]] + dt * rr2x / cb2)
-                mut f64 dq2y ← a0 * base_qy[[dr1, dc0]] + a1 * (cur_qy[[dr1, dc0]] + dt * rr2y / cb2)
-                mut f64 dq2z ← a0 * base_qz[[dr1, dc0]] + a1 * (cur_qz[[dr1, dc0]] + dt * rr2z / cb2)
-
-                if stage2 ≡ 1.0 and dh2 ≽ h_dry {
-                    let f64 vmag ← (dq2x * dq2x + dq2y * dq2y + dq2z * dq2z).sqrt() / dh2
-                    let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dh2.ln()).exp()
-                    let f64 damp ← 1.0 / (1.0 + dt * sf)
-                    dq2x ← dq2x * damp
-                    dq2y ← dq2y * damp
-                    dq2z ← dq2z * damp
-                }
-
-                if rot ≢ 0.0 and dh2 ≽ h_dry {
-                    let f64 th ← (om_ex * kx2 + om_ey * ky2 + om_ez * kz2) * dt
-                    let f64 cth ← th.cos()
-                    let f64 sth ← th.sin()
-                    let f64 crx ← ky2 * dq2z - kz2 * dq2y
-                    let f64 cry ← kz2 * dq2x - kx2 * dq2z
-                    let f64 crz ← kx2 * dq2y - ky2 * dq2x
-                    dq2x ← dq2x * cth - crx * sth
-                    dq2y ← dq2y * cth - cry * sth
-                    dq2z ← dq2z * cth - crz * sth
-                }
-
-                let f64 dd2 ← dq2x * kx2 + dq2y * ky2 + dq2z * kz2
-                dq2x ← dq2x - dd2 * kx2
-                dq2y ← dq2y - dd2 * ky2
-                dq2z ← dq2z - dd2 * kz2
-
-                if dh2 ≺ 0.0 {
-                    dh2 ← 0.0
-                }
-
-                if dh2 ≺ h_dry {
-                    dq2x ← 0.0
-                    dq2y ← 0.0
-                    dq2z ← 0.0
-                }
-
-                hn ← hn + w10 * dh2
-                qxn ← qxn + w10 * dq2x
-                qyn ← qyn + w10 * dq2y
-                qzn ← qzn + w10 * dq2z
-                # donor (dr0 + 1, dc0 + 1)
-                let f64 h3 ← cur_h[[dr1, dc1]]
-                let f64 cb3 ← area[[dr1, dc1]]
-                let f64 kx3 ← nx[[dr1, dc1]]
-                let f64 ky3 ← ny[[dr1, dc1]]
-                let f64 kz3 ← nz[[dr1, dc1]]
-                let f64 ef3x ← -rad * (al_y * kz3 - al_z * ky3)
-                let f64 ef3y ← -rad * (al_z * kx3 - al_x * kz3)
-                let f64 ef3z ← -rad * (al_x * ky3 - al_y * kx3)
-                let f64 eu3 ← h3 ≽ h_dry ✓ h3 ✗ 0.0
-                mut f64 dh3 ← a0 * base_h[[dr1, dc1]] + a1 * (h3 + dt * mass[[dr1, dc1]] / cb3)
-                let f64 rr3x ← rx[[dr1, dc1]] + eu3 * ef3x * cb3
-                let f64 rr3y ← ry[[dr1, dc1]] + eu3 * ef3y * cb3
-                let f64 rr3z ← rz[[dr1, dc1]] + eu3 * ef3z * cb3
-                mut f64 dq3x ← a0 * base_qx[[dr1, dc1]] + a1 * (cur_qx[[dr1, dc1]] + dt * rr3x / cb3)
-                mut f64 dq3y ← a0 * base_qy[[dr1, dc1]] + a1 * (cur_qy[[dr1, dc1]] + dt * rr3y / cb3)
-                mut f64 dq3z ← a0 * base_qz[[dr1, dc1]] + a1 * (cur_qz[[dr1, dc1]] + dt * rr3z / cb3)
-
-                if stage2 ≡ 1.0 and dh3 ≽ h_dry {
-                    let f64 vmag ← (dq3x * dq3x + dq3y * dq3y + dq3z * dq3z).sqrt() / dh3
-                    let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dh3.ln()).exp()
-                    let f64 damp ← 1.0 / (1.0 + dt * sf)
-                    dq3x ← dq3x * damp
-                    dq3y ← dq3y * damp
-                    dq3z ← dq3z * damp
-                }
-
-                if rot ≢ 0.0 and dh3 ≽ h_dry {
-                    let f64 th ← (om_ex * kx3 + om_ey * ky3 + om_ez * kz3) * dt
-                    let f64 cth ← th.cos()
-                    let f64 sth ← th.sin()
-                    let f64 crx ← ky3 * dq3z - kz3 * dq3y
-                    let f64 cry ← kz3 * dq3x - kx3 * dq3z
-                    let f64 crz ← kx3 * dq3y - ky3 * dq3x
-                    dq3x ← dq3x * cth - crx * sth
-                    dq3y ← dq3y * cth - cry * sth
-                    dq3z ← dq3z * cth - crz * sth
-                }
-
-                let f64 dd3 ← dq3x * kx3 + dq3y * ky3 + dq3z * kz3
-                dq3x ← dq3x - dd3 * kx3
-                dq3y ← dq3y - dd3 * ky3
-                dq3z ← dq3z - dd3 * kz3
-
-                if dh3 ≺ 0.0 {
-                    dh3 ← 0.0
-                }
-
-                if dh3 ≺ h_dry {
-                    dq3x ← 0.0
-                    dq3y ← 0.0
-                    dq3z ← 0.0
-                }
-
-                hn ← hn + w11 * dh3
-                qxn ← qxn + w11 * dq3x
-                qyn ← qyn + w11 * dq3y
-                qzn ← qzn + w11 * dq3z
-                out_h[[i, j]] ← hn
-                out_qx[[i, j]] ← qxn
-                out_qy[[i, j]] ← qyn
-                out_qz[[i, j]] ← qzn
-            }
-            else {
-                if fr ≽ 0 and fr ≺ R and fc ≽ 0 and fc ≺ C {
-                    let f64 h0 ← cur_h[[fr, fc]]
-                    let f64 cell_area ← area[[fr, fc]]
-                    let f64 cnx ← nx[[fr, fc]]
-                    let f64 cny ← ny[[fr, fc]]
-                    let f64 cnz ← nz[[fr, fc]]
-                    # The Euler force on wet cells, -R (alpha x n), per area.
-                    let f64 efx ← -rad * (al_y * cnz - al_z * cny)
-                    let f64 efy ← -rad * (al_z * cnx - al_x * cnz)
-                    let f64 efz ← -rad * (al_x * cny - al_y * cnx)
+                    let f64 h0 ← cur_h[[dr0, dc0]]
+                    let f64 ca ← area[[dr0, dc0]]
+                    let f64 dt_area ← dt / ca
+                    let f64 efx ← -rad * (al_y * cz - al_z * cy)
+                    let f64 efy ← -rad * (al_z * cx - al_x * cz)
+                    let f64 efz ← -rad * (al_x * cy - al_y * cx)
                     let f64 euler ← h0 ≽ h_dry ✓ h0 ✗ 0.0
-                    # Copy the selected donor's update, including its own RHS.
-                    mut f64 hn ← a0 * base_h[[fr, fc]] + a1 * (h0 + dt * mass[[fr, fc]] / cell_area)
-                    let f64 r_x ← rx[[fr, fc]] + euler * efx * cell_area
-                    let f64 r_y ← ry[[fr, fc]] + euler * efy * cell_area
-                    let f64 r_z ← rz[[fr, fc]] + euler * efz * cell_area
-                    mut f64 qxn ← a0 * base_qx[[fr, fc]] + a1 * (cur_qx[[fr, fc]] + dt * r_x / cell_area)
-                    mut f64 qyn ← a0 * base_qy[[fr, fc]] + a1 * (cur_qy[[fr, fc]] + dt * r_y / cell_area)
-                    mut f64 qzn ← a0 * base_qz[[fr, fc]] + a1 * (cur_qz[[fr, fc]] + dt * r_z / cell_area)
+                    dhn ← h0 + dt_area * mass[[dr0, dc0]]
+                    let f64 rrx ← rx[[dr0, dc0]] + euler * efx * ca
+                    let f64 rry ← ry[[dr0, dc0]] + euler * efy * ca
+                    let f64 rrz ← rz[[dr0, dc0]] + euler * efz * ca
+                    dqx ← cur_qx[[dr0, dc0]] + dt_area * rrx
+                    dqy ← cur_qy[[dr0, dc0]] + dt_area * rry
+                    dqz ← cur_qz[[dr0, dc0]] + dt_area * rrz
 
-                    # Second stage: Manning friction (A2 finish).
-                    if stage2 ≡ 1.0 and hn ≽ h_dry {
-                        let f64 vmag ← (qxn * qxn + qyn * qyn + qzn * qzn).sqrt() / hn
-                        let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * hn.ln()).exp()
-                        let f64 damp ← 1.0 / (1.0 + dt * sf)
-                        qxn ← qxn * damp
-                        qyn ← qyn * damp
-                        qzn ← qzn * damp
+                    let f64 dd0 ← dqx * cx + dqy * cy + dqz * cz
+                    dqx ← dqx - dd0 * cx
+                    dqy ← dqy - dd0 * cy
+                    dqz ← dqz - dd0 * cz
+
+                    if dhn ≺ 0.0 {
+                        dhn ← 0.0
                     }
 
-                    # Strang rotation mode: the exact half turn of the base state,
-                    # half the full Coriolis turn 2 (Omega . n) dt, about the cell
-                    # centre (Omega at the step end for rot 2, the step start for
-                    # rot 1; stage calls pass rot 0 and skip this entirely).
-                    if rot ≢ 0.0 and hn ≽ h_dry {
-                        let f64 th ← (om_ex * cnx + om_ey * cny + om_ez * cnz) * dt
-                        let f64 cth ← th.cos()
-                        let f64 sth ← th.sin()
-                        let f64 crx ← cny * qzn - cnz * qyn
-                        let f64 cry ← cnz * qxn - cnx * qzn
-                        let f64 crz ← cnx * qyn - cny * qxn
-                        qxn ← qxn * cth - crx * sth
-                        qyn ← qyn * cth - cry * sth
-                        qzn ← qzn * cth - crz * sth
+                    if dhn ≺ h_dry {
+                        dqx ← 0.0
+                        dqy ← 0.0
+                        dqz ← 0.0
                     }
 
-                    # Remove the radial part of q, then clip dry cells.
-                    let f64 dd ← qxn * cnx + qyn * cny + qzn * cnz
-                    qxn ← qxn - dd * cnx
-                    qyn ← qyn - dd * cny
-                    qzn ← qzn - dd * cnz
+                    hn ← hn + w00 * dhn
+                    qxn ← qxn + w00 * dqx
+                    qyn ← qyn + w00 * dqy
+                    qzn ← qzn + w00 * dqz
+                    # donor (dr0, dc0 + 1)
+                    let f64 kx1 ← nx[[dr0, dc1]]
+                    let f64 ky1 ← ny[[dr0, dc1]]
+                    let f64 kz1 ← nz[[dr0, dc1]]
+                    mut f64 dh1 ← 0.0
+                    mut f64 dq1x ← 0.0
+                    mut f64 dq1y ← 0.0
+                    mut f64 dq1z ← 0.0
 
-                    if hn ≺ 0.0 {
-                        hn ← 0.0
+                    let f64 h1 ← cur_h[[dr0, dc1]]
+                    let f64 cb0 ← area[[dr0, dc1]]
+                    let f64 dt_area_cb0 ← dt / cb0
+                    let f64 ef1x ← -rad * (al_y * kz1 - al_z * ky1)
+                    let f64 ef1y ← -rad * (al_z * kx1 - al_x * kz1)
+                    let f64 ef1z ← -rad * (al_x * ky1 - al_y * kx1)
+                    let f64 eu1 ← h1 ≽ h_dry ✓ h1 ✗ 0.0
+                    dh1 ← h1 + dt_area_cb0 * mass[[dr0, dc1]]
+                    let f64 rr1x ← rx[[dr0, dc1]] + eu1 * ef1x * cb0
+                    let f64 rr1y ← ry[[dr0, dc1]] + eu1 * ef1y * cb0
+                    let f64 rr1z ← rz[[dr0, dc1]] + eu1 * ef1z * cb0
+                    dq1x ← cur_qx[[dr0, dc1]] + dt_area_cb0 * rr1x
+                    dq1y ← cur_qy[[dr0, dc1]] + dt_area_cb0 * rr1y
+                    dq1z ← cur_qz[[dr0, dc1]] + dt_area_cb0 * rr1z
+
+                    let f64 dd1 ← dq1x * kx1 + dq1y * ky1 + dq1z * kz1
+                    dq1x ← dq1x - dd1 * kx1
+                    dq1y ← dq1y - dd1 * ky1
+                    dq1z ← dq1z - dd1 * kz1
+
+                    if dh1 ≺ 0.0 {
+                        dh1 ← 0.0
                     }
 
-                    if hn ≺ h_dry {
-                        qxn ← 0.0
-                        qyn ← 0.0
-                        qzn ← 0.0
+                    if dh1 ≺ h_dry {
+                        dq1x ← 0.0
+                        dq1y ← 0.0
+                        dq1z ← 0.0
                     }
 
+                    hn ← hn + w01 * dh1
+                    qxn ← qxn + w01 * dq1x
+                    qyn ← qyn + w01 * dq1y
+                    qzn ← qzn + w01 * dq1z
+                    # donor (dr0 + 1, dc0)
+                    let f64 kx2 ← nx[[dr1, dc0]]
+                    let f64 ky2 ← ny[[dr1, dc0]]
+                    let f64 kz2 ← nz[[dr1, dc0]]
+                    mut f64 dh2 ← 0.0
+                    mut f64 dq2x ← 0.0
+                    mut f64 dq2y ← 0.0
+                    mut f64 dq2z ← 0.0
+
+                    let f64 h2 ← cur_h[[dr1, dc0]]
+                    let f64 cb2 ← area[[dr1, dc0]]
+                    let f64 dt_area_cb2 ← dt / cb2
+                    let f64 ef2x ← -rad * (al_y * kz2 - al_z * ky2)
+                    let f64 ef2y ← -rad * (al_z * kx2 - al_x * kz2)
+                    let f64 ef2z ← -rad * (al_x * ky2 - al_y * kx2)
+                    let f64 eu2 ← h2 ≽ h_dry ✓ h2 ✗ 0.0
+                    dh2 ← h2 + dt_area_cb2 * mass[[dr1, dc0]]
+                    let f64 rr2x ← rx[[dr1, dc0]] + eu2 * ef2x * cb2
+                    let f64 rr2y ← ry[[dr1, dc0]] + eu2 * ef2y * cb2
+                    let f64 rr2z ← rz[[dr1, dc0]] + eu2 * ef2z * cb2
+                    dq2x ← cur_qx[[dr1, dc0]] + dt_area_cb2 * rr2x
+                    dq2y ← cur_qy[[dr1, dc0]] + dt_area_cb2 * rr2y
+                    dq2z ← cur_qz[[dr1, dc0]] + dt_area_cb2 * rr2z
+
+                    let f64 dd2 ← dq2x * kx2 + dq2y * ky2 + dq2z * kz2
+                    dq2x ← dq2x - dd2 * kx2
+                    dq2y ← dq2y - dd2 * ky2
+                    dq2z ← dq2z - dd2 * kz2
+
+                    if dh2 ≺ 0.0 {
+                        dh2 ← 0.0
+                    }
+
+                    if dh2 ≺ h_dry {
+                        dq2x ← 0.0
+                        dq2y ← 0.0
+                        dq2z ← 0.0
+                    }
+
+                    hn ← hn + w10 * dh2
+                    qxn ← qxn + w10 * dq2x
+                    qyn ← qyn + w10 * dq2y
+                    qzn ← qzn + w10 * dq2z
+                    # donor (dr0 + 1, dc0 + 1)
+                    let f64 kx3 ← nx[[dr1, dc1]]
+                    let f64 ky3 ← ny[[dr1, dc1]]
+                    let f64 kz3 ← nz[[dr1, dc1]]
+                    mut f64 dh3 ← 0.0
+                    mut f64 dq3x ← 0.0
+                    mut f64 dq3y ← 0.0
+                    mut f64 dq3z ← 0.0
+
+                    let f64 h3 ← cur_h[[dr1, dc1]]
+                    let f64 cb3 ← area[[dr1, dc1]]
+                    let f64 dt_area_cb3 ← dt / cb3
+                    let f64 ef3x ← -rad * (al_y * kz3 - al_z * ky3)
+                    let f64 ef3y ← -rad * (al_z * kx3 - al_x * kz3)
+                    let f64 ef3z ← -rad * (al_x * ky3 - al_y * kx3)
+                    let f64 eu3 ← h3 ≽ h_dry ✓ h3 ✗ 0.0
+                    dh3 ← h3 + dt_area_cb3 * mass[[dr1, dc1]]
+                    let f64 rr3x ← rx[[dr1, dc1]] + eu3 * ef3x * cb3
+                    let f64 rr3y ← ry[[dr1, dc1]] + eu3 * ef3y * cb3
+                    let f64 rr3z ← rz[[dr1, dc1]] + eu3 * ef3z * cb3
+                    dq3x ← cur_qx[[dr1, dc1]] + dt_area_cb3 * rr3x
+                    dq3y ← cur_qy[[dr1, dc1]] + dt_area_cb3 * rr3y
+                    dq3z ← cur_qz[[dr1, dc1]] + dt_area_cb3 * rr3z
+
+                    let f64 dd3 ← dq3x * kx3 + dq3y * ky3 + dq3z * kz3
+                    dq3x ← dq3x - dd3 * kx3
+                    dq3y ← dq3y - dd3 * ky3
+                    dq3z ← dq3z - dd3 * kz3
+
+                    if dh3 ≺ 0.0 {
+                        dh3 ← 0.0
+                    }
+
+                    if dh3 ≺ h_dry {
+                        dq3x ← 0.0
+                        dq3y ← 0.0
+                        dq3z ← 0.0
+                    }
+
+                    hn ← hn + w11 * dh3
+                    qxn ← qxn + w11 * dq3x
+                    qyn ← qyn + w11 * dq3y
+                    qzn ← qzn + w11 * dq3z
                     out_h[[i, j]] ← hn
                     out_qx[[i, j]] ← qxn
                     out_qy[[i, j]] ← qyn
                     out_qz[[i, j]] ← qzn
                 }
+                else {
+                    if fr ≽ 0 and fr ≺ R and fc ≽ 0 and fc ≺ C {
+                        let f64 cnx ← nx[[fr, fc]]
+                        let f64 cny ← ny[[fr, fc]]
+                        let f64 cnz ← nz[[fr, fc]]
+                        mut f64 hn ← 0.0
+                        mut f64 qxn ← 0.0
+                        mut f64 qyn ← 0.0
+                        mut f64 qzn ← 0.0
+
+                        let f64 h0 ← cur_h[[fr, fc]]
+                        let f64 cell_area ← area[[fr, fc]]
+                        let f64 dt_area ← dt / cell_area
+                        let f64 efx ← -rad * (al_y * cnz - al_z * cny)
+                        let f64 efy ← -rad * (al_z * cnx - al_x * cnz)
+                        let f64 efz ← -rad * (al_x * cny - al_y * cnx)
+                        let f64 euler ← h0 ≽ h_dry ✓ h0 ✗ 0.0
+                        hn ← h0 + dt_area * mass[[fr, fc]]
+                        let f64 r_x ← rx[[fr, fc]] + euler * efx * cell_area
+                        let f64 r_y ← ry[[fr, fc]] + euler * efy * cell_area
+                        let f64 r_z ← rz[[fr, fc]] + euler * efz * cell_area
+                        qxn ← cur_qx[[fr, fc]] + dt_area * r_x
+                        qyn ← cur_qy[[fr, fc]] + dt_area * r_y
+                        qzn ← cur_qz[[fr, fc]] + dt_area * r_z
+
+                        # Remove the radial part of q, then clip dry cells.
+                        let f64 dd ← qxn * cnx + qyn * cny + qzn * cnz
+                        qxn ← qxn - dd * cnx
+                        qyn ← qyn - dd * cny
+                        qzn ← qzn - dd * cnz
+
+                        if hn ≺ 0.0 {
+                            hn ← 0.0
+                        }
+
+                        if hn ≺ h_dry {
+                            qxn ← 0.0
+                            qyn ← 0.0
+                            qzn ← 0.0
+                        }
+
+                        out_h[[i, j]] ← hn
+                        out_qx[[i, j]] ← qxn
+                        out_qy[[i, j]] ← qyn
+                        out_qz[[i, j]] ← qzn
+                    }
+                }
             }
+
+        }
+        elif mode ≡ 1 {
+            let f64 dt ← clock[CLK_DT]
+            let f64 h_dry ← prm[PRM_H_DRY]
+            let f64 al_x ← clock[CLK_AL_END_0]
+            let f64 al_y ← clock[CLK_AL_END_1]
+            let f64 al_z ← clock[CLK_AL_END_2]
+            let f64 rad ← prm[PRM_RADIUS]
+            let f64 manning ← prm[PRM_MANNING]
+            let f64 g ← prm[PRM_GRAVITY]
+
+            # The plain-read cell: the donor block corner, which the setup sets
+            # to the lane's own coordinate for interior and corner lanes.
+            let i32 dr0 ← dr_r0[[i, j]]
+            let i32 dc0 ← dr_c0[[i, j]]
+            let i32 dr1 ← dr_r1[[i, j]]
+            let i32 dc1 ← dr_c1[[i, j]]
+
+            if kind[[i, j]] ≡ 2 {
+                # Corner ghosts copy their input: the stage's cur, or the base
+                # when this call is a Strang rotation of it.
+                let f64 hx ← cur_h[[i, j]]
+                let f64 px ← cur_qx[[i, j]]
+                let f64 py ← cur_qy[[i, j]]
+                let f64 pz ← cur_qz[[i, j]]
+                out_h[[i, j]] ← hx
+                out_qx[[i, j]] ← px
+                out_qy[[i, j]] ← py
+                out_qz[[i, j]] ← pz
+            }
+            else {
+                # Only ghost lanes read the donors (interior and corner lanes'
+                # inert table values would run off the tensor), and only when
+                # every donor is wet. The fallback target is the FIRST WET donor
+                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
+                # every fill of a ghost -- h, q, the reconstruction bed -- takes
+                # the same branch against the same wetness or the ghost surface
+                # tilts, and a dry fallback renders wet ground across the seam
+                # dry and half-closes the face.
+                mut f64 interp ← 0.0
+                mut i32 fr ← dr0
+                mut i32 fc ← dc0
+
+                if kind[[i, j]] ≡ 1 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 hd00 ← cur_h[[dr0, dc0]]
+                    let f64 hd01 ← cur_h[[dr0, dc1]]
+                    let f64 hd10 ← cur_h[[dr1, dc0]]
+                    let f64 hd11 ← cur_h[[dr1, dc1]]
+                    interp ← hd00 ≽ h_dry and hd01 ≽ h_dry and hd10 ≽ h_dry and hd11 ≽ h_dry ✓ 1.0 ✗ 0.0
+
+                    if hd00 ≺ h_dry {
+                        if hd01 ≽ h_dry {
+                            fc ← dc1
+                        }
+                        else {
+                            if hd10 ≽ h_dry {
+                                fr ← dr1
+                            }
+                            else {
+                                if hd11 ≽ h_dry {
+                                    fr ← dr1
+                                    fc ← dc1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 wx ← wtx[[i, j]]
+                    let f64 wy ← wty[[i, j]]
+                    # The interpolated fill: the same update run for each donor
+                    # (its own rhs, area, centre and Euler force; each donor's
+                    # rotation is about its own centre), combined with the
+                    # separable weights.
+                    let f64 w00 ← (1.0 - wx) * (1.0 - wy)
+                    let f64 w01 ← wx * (1.0 - wy)
+                    let f64 w10 ← (1.0 - wx) * wy
+                    let f64 w11 ← wx * wy
+                    mut f64 hn ← 0.0
+                    mut f64 qxn ← 0.0
+                    mut f64 qyn ← 0.0
+                    mut f64 qzn ← 0.0
+                    # donor (dr0, dc0)
+                    let f64 cx ← nx[[dr0, dc0]]
+                    let f64 cy ← ny[[dr0, dc0]]
+                    let f64 cz ← nz[[dr0, dc0]]
+                    mut f64 dhn ← 0.0
+                    mut f64 dqx ← 0.0
+                    mut f64 dqy ← 0.0
+                    mut f64 dqz ← 0.0
+
+                    let f64 h0 ← cur_h[[dr0, dc0]]
+                    let f64 ca ← area[[dr0, dc0]]
+                    let f64 dt_area ← dt / ca
+                    let f64 efx ← -rad * (al_y * cz - al_z * cy)
+                    let f64 efy ← -rad * (al_z * cx - al_x * cz)
+                    let f64 efz ← -rad * (al_x * cy - al_y * cx)
+                    let f64 euler ← h0 ≽ h_dry ✓ h0 ✗ 0.0
+                    dhn ← h0 + dt_area * mass[[dr0, dc0]]
+                    let f64 rrx ← rx[[dr0, dc0]] + euler * efx * ca
+                    let f64 rry ← ry[[dr0, dc0]] + euler * efy * ca
+                    let f64 rrz ← rz[[dr0, dc0]] + euler * efz * ca
+                    dqx ← cur_qx[[dr0, dc0]] + dt_area * rrx
+                    dqy ← cur_qy[[dr0, dc0]] + dt_area * rry
+                    dqz ← cur_qz[[dr0, dc0]] + dt_area * rrz
+
+                    dhn ← 0.5 * base_h[[dr0, dc0]] + 0.5 * dhn
+                    dqx ← 0.5 * base_qx[[dr0, dc0]] + 0.5 * dqx
+                    dqy ← 0.5 * base_qy[[dr0, dc0]] + 0.5 * dqy
+                    dqz ← 0.5 * base_qz[[dr0, dc0]] + 0.5 * dqz
+
+                    if dhn ≽ h_dry {
+                        let f64 vmag ← (dqx * dqx + dqy * dqy + dqz * dqz).sqrt() / dhn
+                        let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dhn.ln()).exp()
+                        let f64 damp ← 1.0 / (1.0 + dt * sf)
+                        dqx ← dqx * damp
+                        dqy ← dqy * damp
+                        dqz ← dqz * damp
+                    }
+
+                    let f64 dd0 ← dqx * cx + dqy * cy + dqz * cz
+                    dqx ← dqx - dd0 * cx
+                    dqy ← dqy - dd0 * cy
+                    dqz ← dqz - dd0 * cz
+
+                    if dhn ≺ 0.0 {
+                        dhn ← 0.0
+                    }
+
+                    if dhn ≺ h_dry {
+                        dqx ← 0.0
+                        dqy ← 0.0
+                        dqz ← 0.0
+                    }
+
+                    hn ← hn + w00 * dhn
+                    qxn ← qxn + w00 * dqx
+                    qyn ← qyn + w00 * dqy
+                    qzn ← qzn + w00 * dqz
+                    # donor (dr0, dc0 + 1)
+                    let f64 kx1 ← nx[[dr0, dc1]]
+                    let f64 ky1 ← ny[[dr0, dc1]]
+                    let f64 kz1 ← nz[[dr0, dc1]]
+                    mut f64 dh1 ← 0.0
+                    mut f64 dq1x ← 0.0
+                    mut f64 dq1y ← 0.0
+                    mut f64 dq1z ← 0.0
+
+                    let f64 h1 ← cur_h[[dr0, dc1]]
+                    let f64 cb0 ← area[[dr0, dc1]]
+                    let f64 dt_area_cb0 ← dt / cb0
+                    let f64 ef1x ← -rad * (al_y * kz1 - al_z * ky1)
+                    let f64 ef1y ← -rad * (al_z * kx1 - al_x * kz1)
+                    let f64 ef1z ← -rad * (al_x * ky1 - al_y * kx1)
+                    let f64 eu1 ← h1 ≽ h_dry ✓ h1 ✗ 0.0
+                    dh1 ← h1 + dt_area_cb0 * mass[[dr0, dc1]]
+                    let f64 rr1x ← rx[[dr0, dc1]] + eu1 * ef1x * cb0
+                    let f64 rr1y ← ry[[dr0, dc1]] + eu1 * ef1y * cb0
+                    let f64 rr1z ← rz[[dr0, dc1]] + eu1 * ef1z * cb0
+                    dq1x ← cur_qx[[dr0, dc1]] + dt_area_cb0 * rr1x
+                    dq1y ← cur_qy[[dr0, dc1]] + dt_area_cb0 * rr1y
+                    dq1z ← cur_qz[[dr0, dc1]] + dt_area_cb0 * rr1z
+
+                    dh1 ← 0.5 * base_h[[dr0, dc1]] + 0.5 * dh1
+                    dq1x ← 0.5 * base_qx[[dr0, dc1]] + 0.5 * dq1x
+                    dq1y ← 0.5 * base_qy[[dr0, dc1]] + 0.5 * dq1y
+                    dq1z ← 0.5 * base_qz[[dr0, dc1]] + 0.5 * dq1z
+
+                    if dh1 ≽ h_dry {
+                        let f64 vmag ← (dq1x * dq1x + dq1y * dq1y + dq1z * dq1z).sqrt() / dh1
+                        let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dh1.ln()).exp()
+                        let f64 damp ← 1.0 / (1.0 + dt * sf)
+                        dq1x ← dq1x * damp
+                        dq1y ← dq1y * damp
+                        dq1z ← dq1z * damp
+                    }
+
+                    let f64 dd1 ← dq1x * kx1 + dq1y * ky1 + dq1z * kz1
+                    dq1x ← dq1x - dd1 * kx1
+                    dq1y ← dq1y - dd1 * ky1
+                    dq1z ← dq1z - dd1 * kz1
+
+                    if dh1 ≺ 0.0 {
+                        dh1 ← 0.0
+                    }
+
+                    if dh1 ≺ h_dry {
+                        dq1x ← 0.0
+                        dq1y ← 0.0
+                        dq1z ← 0.0
+                    }
+
+                    hn ← hn + w01 * dh1
+                    qxn ← qxn + w01 * dq1x
+                    qyn ← qyn + w01 * dq1y
+                    qzn ← qzn + w01 * dq1z
+                    # donor (dr0 + 1, dc0)
+                    let f64 kx2 ← nx[[dr1, dc0]]
+                    let f64 ky2 ← ny[[dr1, dc0]]
+                    let f64 kz2 ← nz[[dr1, dc0]]
+                    mut f64 dh2 ← 0.0
+                    mut f64 dq2x ← 0.0
+                    mut f64 dq2y ← 0.0
+                    mut f64 dq2z ← 0.0
+
+                    let f64 h2 ← cur_h[[dr1, dc0]]
+                    let f64 cb2 ← area[[dr1, dc0]]
+                    let f64 dt_area_cb2 ← dt / cb2
+                    let f64 ef2x ← -rad * (al_y * kz2 - al_z * ky2)
+                    let f64 ef2y ← -rad * (al_z * kx2 - al_x * kz2)
+                    let f64 ef2z ← -rad * (al_x * ky2 - al_y * kx2)
+                    let f64 eu2 ← h2 ≽ h_dry ✓ h2 ✗ 0.0
+                    dh2 ← h2 + dt_area_cb2 * mass[[dr1, dc0]]
+                    let f64 rr2x ← rx[[dr1, dc0]] + eu2 * ef2x * cb2
+                    let f64 rr2y ← ry[[dr1, dc0]] + eu2 * ef2y * cb2
+                    let f64 rr2z ← rz[[dr1, dc0]] + eu2 * ef2z * cb2
+                    dq2x ← cur_qx[[dr1, dc0]] + dt_area_cb2 * rr2x
+                    dq2y ← cur_qy[[dr1, dc0]] + dt_area_cb2 * rr2y
+                    dq2z ← cur_qz[[dr1, dc0]] + dt_area_cb2 * rr2z
+
+                    dh2 ← 0.5 * base_h[[dr1, dc0]] + 0.5 * dh2
+                    dq2x ← 0.5 * base_qx[[dr1, dc0]] + 0.5 * dq2x
+                    dq2y ← 0.5 * base_qy[[dr1, dc0]] + 0.5 * dq2y
+                    dq2z ← 0.5 * base_qz[[dr1, dc0]] + 0.5 * dq2z
+
+                    if dh2 ≽ h_dry {
+                        let f64 vmag ← (dq2x * dq2x + dq2y * dq2y + dq2z * dq2z).sqrt() / dh2
+                        let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dh2.ln()).exp()
+                        let f64 damp ← 1.0 / (1.0 + dt * sf)
+                        dq2x ← dq2x * damp
+                        dq2y ← dq2y * damp
+                        dq2z ← dq2z * damp
+                    }
+
+                    let f64 dd2 ← dq2x * kx2 + dq2y * ky2 + dq2z * kz2
+                    dq2x ← dq2x - dd2 * kx2
+                    dq2y ← dq2y - dd2 * ky2
+                    dq2z ← dq2z - dd2 * kz2
+
+                    if dh2 ≺ 0.0 {
+                        dh2 ← 0.0
+                    }
+
+                    if dh2 ≺ h_dry {
+                        dq2x ← 0.0
+                        dq2y ← 0.0
+                        dq2z ← 0.0
+                    }
+
+                    hn ← hn + w10 * dh2
+                    qxn ← qxn + w10 * dq2x
+                    qyn ← qyn + w10 * dq2y
+                    qzn ← qzn + w10 * dq2z
+                    # donor (dr0 + 1, dc0 + 1)
+                    let f64 kx3 ← nx[[dr1, dc1]]
+                    let f64 ky3 ← ny[[dr1, dc1]]
+                    let f64 kz3 ← nz[[dr1, dc1]]
+                    mut f64 dh3 ← 0.0
+                    mut f64 dq3x ← 0.0
+                    mut f64 dq3y ← 0.0
+                    mut f64 dq3z ← 0.0
+
+                    let f64 h3 ← cur_h[[dr1, dc1]]
+                    let f64 cb3 ← area[[dr1, dc1]]
+                    let f64 dt_area_cb3 ← dt / cb3
+                    let f64 ef3x ← -rad * (al_y * kz3 - al_z * ky3)
+                    let f64 ef3y ← -rad * (al_z * kx3 - al_x * kz3)
+                    let f64 ef3z ← -rad * (al_x * ky3 - al_y * kx3)
+                    let f64 eu3 ← h3 ≽ h_dry ✓ h3 ✗ 0.0
+                    dh3 ← h3 + dt_area_cb3 * mass[[dr1, dc1]]
+                    let f64 rr3x ← rx[[dr1, dc1]] + eu3 * ef3x * cb3
+                    let f64 rr3y ← ry[[dr1, dc1]] + eu3 * ef3y * cb3
+                    let f64 rr3z ← rz[[dr1, dc1]] + eu3 * ef3z * cb3
+                    dq3x ← cur_qx[[dr1, dc1]] + dt_area_cb3 * rr3x
+                    dq3y ← cur_qy[[dr1, dc1]] + dt_area_cb3 * rr3y
+                    dq3z ← cur_qz[[dr1, dc1]] + dt_area_cb3 * rr3z
+
+                    dh3 ← 0.5 * base_h[[dr1, dc1]] + 0.5 * dh3
+                    dq3x ← 0.5 * base_qx[[dr1, dc1]] + 0.5 * dq3x
+                    dq3y ← 0.5 * base_qy[[dr1, dc1]] + 0.5 * dq3y
+                    dq3z ← 0.5 * base_qz[[dr1, dc1]] + 0.5 * dq3z
+
+                    if dh3 ≽ h_dry {
+                        let f64 vmag ← (dq3x * dq3x + dq3y * dq3y + dq3z * dq3z).sqrt() / dh3
+                        let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * dh3.ln()).exp()
+                        let f64 damp ← 1.0 / (1.0 + dt * sf)
+                        dq3x ← dq3x * damp
+                        dq3y ← dq3y * damp
+                        dq3z ← dq3z * damp
+                    }
+
+                    let f64 dd3 ← dq3x * kx3 + dq3y * ky3 + dq3z * kz3
+                    dq3x ← dq3x - dd3 * kx3
+                    dq3y ← dq3y - dd3 * ky3
+                    dq3z ← dq3z - dd3 * kz3
+
+                    if dh3 ≺ 0.0 {
+                        dh3 ← 0.0
+                    }
+
+                    if dh3 ≺ h_dry {
+                        dq3x ← 0.0
+                        dq3y ← 0.0
+                        dq3z ← 0.0
+                    }
+
+                    hn ← hn + w11 * dh3
+                    qxn ← qxn + w11 * dq3x
+                    qyn ← qyn + w11 * dq3y
+                    qzn ← qzn + w11 * dq3z
+                    out_h[[i, j]] ← hn
+                    out_qx[[i, j]] ← qxn
+                    out_qy[[i, j]] ← qyn
+                    out_qz[[i, j]] ← qzn
+                }
+                else {
+                    if fr ≽ 0 and fr ≺ R and fc ≽ 0 and fc ≺ C {
+                        let f64 cnx ← nx[[fr, fc]]
+                        let f64 cny ← ny[[fr, fc]]
+                        let f64 cnz ← nz[[fr, fc]]
+                        mut f64 hn ← 0.0
+                        mut f64 qxn ← 0.0
+                        mut f64 qyn ← 0.0
+                        mut f64 qzn ← 0.0
+
+                        let f64 h0 ← cur_h[[fr, fc]]
+                        let f64 cell_area ← area[[fr, fc]]
+                        let f64 dt_area ← dt / cell_area
+                        let f64 efx ← -rad * (al_y * cnz - al_z * cny)
+                        let f64 efy ← -rad * (al_z * cnx - al_x * cnz)
+                        let f64 efz ← -rad * (al_x * cny - al_y * cnx)
+                        let f64 euler ← h0 ≽ h_dry ✓ h0 ✗ 0.0
+                        hn ← h0 + dt_area * mass[[fr, fc]]
+                        let f64 r_x ← rx[[fr, fc]] + euler * efx * cell_area
+                        let f64 r_y ← ry[[fr, fc]] + euler * efy * cell_area
+                        let f64 r_z ← rz[[fr, fc]] + euler * efz * cell_area
+                        qxn ← cur_qx[[fr, fc]] + dt_area * r_x
+                        qyn ← cur_qy[[fr, fc]] + dt_area * r_y
+                        qzn ← cur_qz[[fr, fc]] + dt_area * r_z
+
+                        hn ← 0.5 * base_h[[fr, fc]] + 0.5 * hn
+                        qxn ← 0.5 * base_qx[[fr, fc]] + 0.5 * qxn
+                        qyn ← 0.5 * base_qy[[fr, fc]] + 0.5 * qyn
+                        qzn ← 0.5 * base_qz[[fr, fc]] + 0.5 * qzn
+
+                        # Second stage: Manning friction (A2 finish).
+                        if hn ≽ h_dry {
+                            let f64 vmag ← (qxn * qxn + qyn * qyn + qzn * qzn).sqrt() / hn
+                            let f64 sf ← g * manning * manning * vmag / ((4.0 ÷ 3.0) * hn.ln()).exp()
+                            let f64 damp ← 1.0 / (1.0 + dt * sf)
+                            qxn ← qxn * damp
+                            qyn ← qyn * damp
+                            qzn ← qzn * damp
+                        }
+
+                        # Remove the radial part of q, then clip dry cells.
+                        let f64 dd ← qxn * cnx + qyn * cny + qzn * cnz
+                        qxn ← qxn - dd * cnx
+                        qyn ← qyn - dd * cny
+                        qzn ← qzn - dd * cnz
+
+                        if hn ≺ 0.0 {
+                            hn ← 0.0
+                        }
+
+                        if hn ≺ h_dry {
+                            qxn ← 0.0
+                            qyn ← 0.0
+                            qzn ← 0.0
+                        }
+
+                        out_h[[i, j]] ← hn
+                        out_qx[[i, j]] ← qxn
+                        out_qy[[i, j]] ← qyn
+                        out_qz[[i, j]] ← qzn
+                    }
+                }
+            }
+
+        }
+        elif mode ≢ 3 {
+            let f64 dt ← clock[CLK_DT]
+            let f64 h_dry ← prm[PRM_H_DRY]
+            let f64 om_ex ← clock[CLK_OM_START_0]
+            let f64 om_ey ← clock[CLK_OM_START_1]
+            let f64 om_ez ← clock[CLK_OM_START_2]
+
+            # The plain-read cell: the donor block corner, which the setup sets
+            # to the lane's own coordinate for interior and corner lanes.
+            let i32 dr0 ← dr_r0[[i, j]]
+            let i32 dc0 ← dr_c0[[i, j]]
+            let i32 dr1 ← dr_r1[[i, j]]
+            let i32 dc1 ← dr_c1[[i, j]]
+
+            if kind[[i, j]] ≡ 2 {
+                # Corner ghosts copy their input: the stage's cur, or the base
+                # when this call is a Strang rotation of it.
+                let f64 hx ← base_h[[i, j]]
+                let f64 px ← base_qx[[i, j]]
+                let f64 py ← base_qy[[i, j]]
+                let f64 pz ← base_qz[[i, j]]
+                out_h[[i, j]] ← hx
+                out_qx[[i, j]] ← px
+                out_qy[[i, j]] ← py
+                out_qz[[i, j]] ← pz
+            }
+            else {
+                # Only ghost lanes read the donors (interior and corner lanes'
+                # inert table values would run off the tensor), and only when
+                # every donor is wet. The fallback target is the FIRST WET donor
+                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
+                # every fill of a ghost -- h, q, the reconstruction bed -- takes
+                # the same branch against the same wetness or the ghost surface
+                # tilts, and a dry fallback renders wet ground across the seam
+                # dry and half-closes the face.
+                mut f64 interp ← 0.0
+                mut i32 fr ← dr0
+                mut i32 fc ← dc0
+
+                if kind[[i, j]] ≡ 1 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 hd00 ← base_h[[dr0, dc0]]
+                    let f64 hd01 ← base_h[[dr0, dc1]]
+                    let f64 hd10 ← base_h[[dr1, dc0]]
+                    let f64 hd11 ← base_h[[dr1, dc1]]
+                    interp ← hd00 ≽ h_dry and hd01 ≽ h_dry and hd10 ≽ h_dry and hd11 ≽ h_dry ✓ 1.0 ✗ 0.0
+
+                    if hd00 ≺ h_dry {
+                        if hd01 ≽ h_dry {
+                            fc ← dc1
+                        }
+                        else {
+                            if hd10 ≽ h_dry {
+                                fr ← dr1
+                            }
+                            else {
+                                if hd11 ≽ h_dry {
+                                    fr ← dr1
+                                    fc ← dc1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 wx ← wtx[[i, j]]
+                    let f64 wy ← wty[[i, j]]
+                    # The interpolated fill: the same update run for each donor
+                    # (its own rhs, area, centre and Euler force; each donor's
+                    # rotation is about its own centre), combined with the
+                    # separable weights.
+                    let f64 w00 ← (1.0 - wx) * (1.0 - wy)
+                    let f64 w01 ← wx * (1.0 - wy)
+                    let f64 w10 ← (1.0 - wx) * wy
+                    let f64 w11 ← wx * wy
+                    mut f64 hn ← 0.0
+                    mut f64 qxn ← 0.0
+                    mut f64 qyn ← 0.0
+                    mut f64 qzn ← 0.0
+                    # donor (dr0, dc0)
+                    let f64 cx ← nx[[dr0, dc0]]
+                    let f64 cy ← ny[[dr0, dc0]]
+                    let f64 cz ← nz[[dr0, dc0]]
+                    mut f64 dhn ← 0.0
+                    mut f64 dqx ← 0.0
+                    mut f64 dqy ← 0.0
+                    mut f64 dqz ← 0.0
+
+                    dhn ← base_h[[dr0, dc0]]
+                    dqx ← base_qx[[dr0, dc0]]
+                    dqy ← base_qy[[dr0, dc0]]
+                    dqz ← base_qz[[dr0, dc0]]
+
+                    if dhn ≽ h_dry {
+                        let f64 th ← (om_ex * cx + om_ey * cy + om_ez * cz) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← cy * dqz - cz * dqy
+                        let f64 cry ← cz * dqx - cx * dqz
+                        let f64 crz ← cx * dqy - cy * dqx
+                        dqx ← dqx * cth - crx * sth
+                        dqy ← dqy * cth - cry * sth
+                        dqz ← dqz * cth - crz * sth
+                    }
+
+                    let f64 dd0 ← dqx * cx + dqy * cy + dqz * cz
+                    dqx ← dqx - dd0 * cx
+                    dqy ← dqy - dd0 * cy
+                    dqz ← dqz - dd0 * cz
+
+                    if dhn ≺ 0.0 {
+                        dhn ← 0.0
+                    }
+
+                    if dhn ≺ h_dry {
+                        dqx ← 0.0
+                        dqy ← 0.0
+                        dqz ← 0.0
+                    }
+
+                    hn ← hn + w00 * dhn
+                    qxn ← qxn + w00 * dqx
+                    qyn ← qyn + w00 * dqy
+                    qzn ← qzn + w00 * dqz
+                    # donor (dr0, dc0 + 1)
+                    let f64 kx1 ← nx[[dr0, dc1]]
+                    let f64 ky1 ← ny[[dr0, dc1]]
+                    let f64 kz1 ← nz[[dr0, dc1]]
+                    mut f64 dh1 ← 0.0
+                    mut f64 dq1x ← 0.0
+                    mut f64 dq1y ← 0.0
+                    mut f64 dq1z ← 0.0
+
+                    dh1 ← base_h[[dr0, dc1]]
+                    dq1x ← base_qx[[dr0, dc1]]
+                    dq1y ← base_qy[[dr0, dc1]]
+                    dq1z ← base_qz[[dr0, dc1]]
+
+                    if dh1 ≽ h_dry {
+                        let f64 th ← (om_ex * kx1 + om_ey * ky1 + om_ez * kz1) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← ky1 * dq1z - kz1 * dq1y
+                        let f64 cry ← kz1 * dq1x - kx1 * dq1z
+                        let f64 crz ← kx1 * dq1y - ky1 * dq1x
+                        dq1x ← dq1x * cth - crx * sth
+                        dq1y ← dq1y * cth - cry * sth
+                        dq1z ← dq1z * cth - crz * sth
+                    }
+
+                    let f64 dd1 ← dq1x * kx1 + dq1y * ky1 + dq1z * kz1
+                    dq1x ← dq1x - dd1 * kx1
+                    dq1y ← dq1y - dd1 * ky1
+                    dq1z ← dq1z - dd1 * kz1
+
+                    if dh1 ≺ 0.0 {
+                        dh1 ← 0.0
+                    }
+
+                    if dh1 ≺ h_dry {
+                        dq1x ← 0.0
+                        dq1y ← 0.0
+                        dq1z ← 0.0
+                    }
+
+                    hn ← hn + w01 * dh1
+                    qxn ← qxn + w01 * dq1x
+                    qyn ← qyn + w01 * dq1y
+                    qzn ← qzn + w01 * dq1z
+                    # donor (dr0 + 1, dc0)
+                    let f64 kx2 ← nx[[dr1, dc0]]
+                    let f64 ky2 ← ny[[dr1, dc0]]
+                    let f64 kz2 ← nz[[dr1, dc0]]
+                    mut f64 dh2 ← 0.0
+                    mut f64 dq2x ← 0.0
+                    mut f64 dq2y ← 0.0
+                    mut f64 dq2z ← 0.0
+
+                    dh2 ← base_h[[dr1, dc0]]
+                    dq2x ← base_qx[[dr1, dc0]]
+                    dq2y ← base_qy[[dr1, dc0]]
+                    dq2z ← base_qz[[dr1, dc0]]
+
+                    if dh2 ≽ h_dry {
+                        let f64 th ← (om_ex * kx2 + om_ey * ky2 + om_ez * kz2) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← ky2 * dq2z - kz2 * dq2y
+                        let f64 cry ← kz2 * dq2x - kx2 * dq2z
+                        let f64 crz ← kx2 * dq2y - ky2 * dq2x
+                        dq2x ← dq2x * cth - crx * sth
+                        dq2y ← dq2y * cth - cry * sth
+                        dq2z ← dq2z * cth - crz * sth
+                    }
+
+                    let f64 dd2 ← dq2x * kx2 + dq2y * ky2 + dq2z * kz2
+                    dq2x ← dq2x - dd2 * kx2
+                    dq2y ← dq2y - dd2 * ky2
+                    dq2z ← dq2z - dd2 * kz2
+
+                    if dh2 ≺ 0.0 {
+                        dh2 ← 0.0
+                    }
+
+                    if dh2 ≺ h_dry {
+                        dq2x ← 0.0
+                        dq2y ← 0.0
+                        dq2z ← 0.0
+                    }
+
+                    hn ← hn + w10 * dh2
+                    qxn ← qxn + w10 * dq2x
+                    qyn ← qyn + w10 * dq2y
+                    qzn ← qzn + w10 * dq2z
+                    # donor (dr0 + 1, dc0 + 1)
+                    let f64 kx3 ← nx[[dr1, dc1]]
+                    let f64 ky3 ← ny[[dr1, dc1]]
+                    let f64 kz3 ← nz[[dr1, dc1]]
+                    mut f64 dh3 ← 0.0
+                    mut f64 dq3x ← 0.0
+                    mut f64 dq3y ← 0.0
+                    mut f64 dq3z ← 0.0
+
+                    dh3 ← base_h[[dr1, dc1]]
+                    dq3x ← base_qx[[dr1, dc1]]
+                    dq3y ← base_qy[[dr1, dc1]]
+                    dq3z ← base_qz[[dr1, dc1]]
+
+                    if dh3 ≽ h_dry {
+                        let f64 th ← (om_ex * kx3 + om_ey * ky3 + om_ez * kz3) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← ky3 * dq3z - kz3 * dq3y
+                        let f64 cry ← kz3 * dq3x - kx3 * dq3z
+                        let f64 crz ← kx3 * dq3y - ky3 * dq3x
+                        dq3x ← dq3x * cth - crx * sth
+                        dq3y ← dq3y * cth - cry * sth
+                        dq3z ← dq3z * cth - crz * sth
+                    }
+
+                    let f64 dd3 ← dq3x * kx3 + dq3y * ky3 + dq3z * kz3
+                    dq3x ← dq3x - dd3 * kx3
+                    dq3y ← dq3y - dd3 * ky3
+                    dq3z ← dq3z - dd3 * kz3
+
+                    if dh3 ≺ 0.0 {
+                        dh3 ← 0.0
+                    }
+
+                    if dh3 ≺ h_dry {
+                        dq3x ← 0.0
+                        dq3y ← 0.0
+                        dq3z ← 0.0
+                    }
+
+                    hn ← hn + w11 * dh3
+                    qxn ← qxn + w11 * dq3x
+                    qyn ← qyn + w11 * dq3y
+                    qzn ← qzn + w11 * dq3z
+                    out_h[[i, j]] ← hn
+                    out_qx[[i, j]] ← qxn
+                    out_qy[[i, j]] ← qyn
+                    out_qz[[i, j]] ← qzn
+                }
+                else {
+                    if fr ≽ 0 and fr ≺ R and fc ≽ 0 and fc ≺ C {
+                        let f64 cnx ← nx[[fr, fc]]
+                        let f64 cny ← ny[[fr, fc]]
+                        let f64 cnz ← nz[[fr, fc]]
+                        mut f64 hn ← 0.0
+                        mut f64 qxn ← 0.0
+                        mut f64 qyn ← 0.0
+                        mut f64 qzn ← 0.0
+
+                        hn ← base_h[[fr, fc]]
+                        qxn ← base_qx[[fr, fc]]
+                        qyn ← base_qy[[fr, fc]]
+                        qzn ← base_qz[[fr, fc]]
+
+                        # Strang rotation mode: the exact half turn of the base state,
+                        # half the full Coriolis turn 2 (Omega . n) dt, about the cell
+                        # centre (Omega at the step end for mode 3, the step start for
+                        # mode 2; stage modes skip this entirely).
+                        if hn ≽ h_dry {
+                            let f64 th ← (om_ex * cnx + om_ey * cny + om_ez * cnz) * dt
+                            let f64 cth ← th.cos()
+                            let f64 sth ← th.sin()
+                            let f64 crx ← cny * qzn - cnz * qyn
+                            let f64 cry ← cnz * qxn - cnx * qzn
+                            let f64 crz ← cnx * qyn - cny * qxn
+                            qxn ← qxn * cth - crx * sth
+                            qyn ← qyn * cth - cry * sth
+                            qzn ← qzn * cth - crz * sth
+                        }
+
+                        # Remove the radial part of q, then clip dry cells.
+                        let f64 dd ← qxn * cnx + qyn * cny + qzn * cnz
+                        qxn ← qxn - dd * cnx
+                        qyn ← qyn - dd * cny
+                        qzn ← qzn - dd * cnz
+
+                        if hn ≺ 0.0 {
+                            hn ← 0.0
+                        }
+
+                        if hn ≺ h_dry {
+                            qxn ← 0.0
+                            qyn ← 0.0
+                            qzn ← 0.0
+                        }
+
+                        out_h[[i, j]] ← hn
+                        out_qx[[i, j]] ← qxn
+                        out_qy[[i, j]] ← qyn
+                        out_qz[[i, j]] ← qzn
+                    }
+                }
+            }
+
+        }
+        else {
+            let f64 dt ← clock[CLK_DT]
+            let f64 h_dry ← prm[PRM_H_DRY]
+            let f64 om_ex ← clock[CLK_OM_END_0]
+            let f64 om_ey ← clock[CLK_OM_END_1]
+            let f64 om_ez ← clock[CLK_OM_END_2]
+
+            # The plain-read cell: the donor block corner, which the setup sets
+            # to the lane's own coordinate for interior and corner lanes.
+            let i32 dr0 ← dr_r0[[i, j]]
+            let i32 dc0 ← dr_c0[[i, j]]
+            let i32 dr1 ← dr_r1[[i, j]]
+            let i32 dc1 ← dr_c1[[i, j]]
+
+            if kind[[i, j]] ≡ 2 {
+                # Corner ghosts copy their input: the stage's cur, or the base
+                # when this call is a Strang rotation of it.
+                let f64 hx ← base_h[[i, j]]
+                let f64 px ← base_qx[[i, j]]
+                let f64 py ← base_qy[[i, j]]
+                let f64 pz ← base_qz[[i, j]]
+                out_h[[i, j]] ← hx
+                out_qx[[i, j]] ← px
+                out_qy[[i, j]] ← py
+                out_qz[[i, j]] ← pz
+            }
+            else {
+                # Only ghost lanes read the donors (interior and corner lanes'
+                # inert table values would run off the tensor), and only when
+                # every donor is wet. The fallback target is the FIRST WET donor
+                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
+                # every fill of a ghost -- h, q, the reconstruction bed -- takes
+                # the same branch against the same wetness or the ghost surface
+                # tilts, and a dry fallback renders wet ground across the seam
+                # dry and half-closes the face.
+                mut f64 interp ← 0.0
+                mut i32 fr ← dr0
+                mut i32 fc ← dc0
+
+                if kind[[i, j]] ≡ 1 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 hd00 ← base_h[[dr0, dc0]]
+                    let f64 hd01 ← base_h[[dr0, dc1]]
+                    let f64 hd10 ← base_h[[dr1, dc0]]
+                    let f64 hd11 ← base_h[[dr1, dc1]]
+                    interp ← hd00 ≽ h_dry and hd01 ≽ h_dry and hd10 ≽ h_dry and hd11 ≽ h_dry ✓ 1.0 ✗ 0.0
+
+                    if hd00 ≺ h_dry {
+                        if hd01 ≽ h_dry {
+                            fc ← dc1
+                        }
+                        else {
+                            if hd10 ≽ h_dry {
+                                fr ← dr1
+                            }
+                            else {
+                                if hd11 ≽ h_dry {
+                                    fr ← dr1
+                                    fc ← dc1
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
+                    let f64 wx ← wtx[[i, j]]
+                    let f64 wy ← wty[[i, j]]
+                    # The interpolated fill: the same update run for each donor
+                    # (its own rhs, area, centre and Euler force; each donor's
+                    # rotation is about its own centre), combined with the
+                    # separable weights.
+                    let f64 w00 ← (1.0 - wx) * (1.0 - wy)
+                    let f64 w01 ← wx * (1.0 - wy)
+                    let f64 w10 ← (1.0 - wx) * wy
+                    let f64 w11 ← wx * wy
+                    mut f64 hn ← 0.0
+                    mut f64 qxn ← 0.0
+                    mut f64 qyn ← 0.0
+                    mut f64 qzn ← 0.0
+                    # donor (dr0, dc0)
+                    let f64 cx ← nx[[dr0, dc0]]
+                    let f64 cy ← ny[[dr0, dc0]]
+                    let f64 cz ← nz[[dr0, dc0]]
+                    mut f64 dhn ← 0.0
+                    mut f64 dqx ← 0.0
+                    mut f64 dqy ← 0.0
+                    mut f64 dqz ← 0.0
+
+                    dhn ← base_h[[dr0, dc0]]
+                    dqx ← base_qx[[dr0, dc0]]
+                    dqy ← base_qy[[dr0, dc0]]
+                    dqz ← base_qz[[dr0, dc0]]
+
+                    if dhn ≽ h_dry {
+                        let f64 th ← (om_ex * cx + om_ey * cy + om_ez * cz) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← cy * dqz - cz * dqy
+                        let f64 cry ← cz * dqx - cx * dqz
+                        let f64 crz ← cx * dqy - cy * dqx
+                        dqx ← dqx * cth - crx * sth
+                        dqy ← dqy * cth - cry * sth
+                        dqz ← dqz * cth - crz * sth
+                    }
+
+                    let f64 dd0 ← dqx * cx + dqy * cy + dqz * cz
+                    dqx ← dqx - dd0 * cx
+                    dqy ← dqy - dd0 * cy
+                    dqz ← dqz - dd0 * cz
+
+                    if dhn ≺ 0.0 {
+                        dhn ← 0.0
+                    }
+
+                    if dhn ≺ h_dry {
+                        dqx ← 0.0
+                        dqy ← 0.0
+                        dqz ← 0.0
+                    }
+
+                    hn ← hn + w00 * dhn
+                    qxn ← qxn + w00 * dqx
+                    qyn ← qyn + w00 * dqy
+                    qzn ← qzn + w00 * dqz
+                    # donor (dr0, dc0 + 1)
+                    let f64 kx1 ← nx[[dr0, dc1]]
+                    let f64 ky1 ← ny[[dr0, dc1]]
+                    let f64 kz1 ← nz[[dr0, dc1]]
+                    mut f64 dh1 ← 0.0
+                    mut f64 dq1x ← 0.0
+                    mut f64 dq1y ← 0.0
+                    mut f64 dq1z ← 0.0
+
+                    dh1 ← base_h[[dr0, dc1]]
+                    dq1x ← base_qx[[dr0, dc1]]
+                    dq1y ← base_qy[[dr0, dc1]]
+                    dq1z ← base_qz[[dr0, dc1]]
+
+                    if dh1 ≽ h_dry {
+                        let f64 th ← (om_ex * kx1 + om_ey * ky1 + om_ez * kz1) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← ky1 * dq1z - kz1 * dq1y
+                        let f64 cry ← kz1 * dq1x - kx1 * dq1z
+                        let f64 crz ← kx1 * dq1y - ky1 * dq1x
+                        dq1x ← dq1x * cth - crx * sth
+                        dq1y ← dq1y * cth - cry * sth
+                        dq1z ← dq1z * cth - crz * sth
+                    }
+
+                    let f64 dd1 ← dq1x * kx1 + dq1y * ky1 + dq1z * kz1
+                    dq1x ← dq1x - dd1 * kx1
+                    dq1y ← dq1y - dd1 * ky1
+                    dq1z ← dq1z - dd1 * kz1
+
+                    if dh1 ≺ 0.0 {
+                        dh1 ← 0.0
+                    }
+
+                    if dh1 ≺ h_dry {
+                        dq1x ← 0.0
+                        dq1y ← 0.0
+                        dq1z ← 0.0
+                    }
+
+                    hn ← hn + w01 * dh1
+                    qxn ← qxn + w01 * dq1x
+                    qyn ← qyn + w01 * dq1y
+                    qzn ← qzn + w01 * dq1z
+                    # donor (dr0 + 1, dc0)
+                    let f64 kx2 ← nx[[dr1, dc0]]
+                    let f64 ky2 ← ny[[dr1, dc0]]
+                    let f64 kz2 ← nz[[dr1, dc0]]
+                    mut f64 dh2 ← 0.0
+                    mut f64 dq2x ← 0.0
+                    mut f64 dq2y ← 0.0
+                    mut f64 dq2z ← 0.0
+
+                    dh2 ← base_h[[dr1, dc0]]
+                    dq2x ← base_qx[[dr1, dc0]]
+                    dq2y ← base_qy[[dr1, dc0]]
+                    dq2z ← base_qz[[dr1, dc0]]
+
+                    if dh2 ≽ h_dry {
+                        let f64 th ← (om_ex * kx2 + om_ey * ky2 + om_ez * kz2) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← ky2 * dq2z - kz2 * dq2y
+                        let f64 cry ← kz2 * dq2x - kx2 * dq2z
+                        let f64 crz ← kx2 * dq2y - ky2 * dq2x
+                        dq2x ← dq2x * cth - crx * sth
+                        dq2y ← dq2y * cth - cry * sth
+                        dq2z ← dq2z * cth - crz * sth
+                    }
+
+                    let f64 dd2 ← dq2x * kx2 + dq2y * ky2 + dq2z * kz2
+                    dq2x ← dq2x - dd2 * kx2
+                    dq2y ← dq2y - dd2 * ky2
+                    dq2z ← dq2z - dd2 * kz2
+
+                    if dh2 ≺ 0.0 {
+                        dh2 ← 0.0
+                    }
+
+                    if dh2 ≺ h_dry {
+                        dq2x ← 0.0
+                        dq2y ← 0.0
+                        dq2z ← 0.0
+                    }
+
+                    hn ← hn + w10 * dh2
+                    qxn ← qxn + w10 * dq2x
+                    qyn ← qyn + w10 * dq2y
+                    qzn ← qzn + w10 * dq2z
+                    # donor (dr0 + 1, dc0 + 1)
+                    let f64 kx3 ← nx[[dr1, dc1]]
+                    let f64 ky3 ← ny[[dr1, dc1]]
+                    let f64 kz3 ← nz[[dr1, dc1]]
+                    mut f64 dh3 ← 0.0
+                    mut f64 dq3x ← 0.0
+                    mut f64 dq3y ← 0.0
+                    mut f64 dq3z ← 0.0
+
+                    dh3 ← base_h[[dr1, dc1]]
+                    dq3x ← base_qx[[dr1, dc1]]
+                    dq3y ← base_qy[[dr1, dc1]]
+                    dq3z ← base_qz[[dr1, dc1]]
+
+                    if dh3 ≽ h_dry {
+                        let f64 th ← (om_ex * kx3 + om_ey * ky3 + om_ez * kz3) * dt
+                        let f64 cth ← th.cos()
+                        let f64 sth ← th.sin()
+                        let f64 crx ← ky3 * dq3z - kz3 * dq3y
+                        let f64 cry ← kz3 * dq3x - kx3 * dq3z
+                        let f64 crz ← kx3 * dq3y - ky3 * dq3x
+                        dq3x ← dq3x * cth - crx * sth
+                        dq3y ← dq3y * cth - cry * sth
+                        dq3z ← dq3z * cth - crz * sth
+                    }
+
+                    let f64 dd3 ← dq3x * kx3 + dq3y * ky3 + dq3z * kz3
+                    dq3x ← dq3x - dd3 * kx3
+                    dq3y ← dq3y - dd3 * ky3
+                    dq3z ← dq3z - dd3 * kz3
+
+                    if dh3 ≺ 0.0 {
+                        dh3 ← 0.0
+                    }
+
+                    if dh3 ≺ h_dry {
+                        dq3x ← 0.0
+                        dq3y ← 0.0
+                        dq3z ← 0.0
+                    }
+
+                    hn ← hn + w11 * dh3
+                    qxn ← qxn + w11 * dq3x
+                    qyn ← qyn + w11 * dq3y
+                    qzn ← qzn + w11 * dq3z
+                    out_h[[i, j]] ← hn
+                    out_qx[[i, j]] ← qxn
+                    out_qy[[i, j]] ← qyn
+                    out_qz[[i, j]] ← qzn
+                }
+                else {
+                    if fr ≽ 0 and fr ≺ R and fc ≽ 0 and fc ≺ C {
+                        let f64 cnx ← nx[[fr, fc]]
+                        let f64 cny ← ny[[fr, fc]]
+                        let f64 cnz ← nz[[fr, fc]]
+                        mut f64 hn ← 0.0
+                        mut f64 qxn ← 0.0
+                        mut f64 qyn ← 0.0
+                        mut f64 qzn ← 0.0
+
+                        hn ← base_h[[fr, fc]]
+                        qxn ← base_qx[[fr, fc]]
+                        qyn ← base_qy[[fr, fc]]
+                        qzn ← base_qz[[fr, fc]]
+
+                        # Strang rotation mode: the exact half turn of the base state,
+                        # half the full Coriolis turn 2 (Omega . n) dt, about the cell
+                        # centre (Omega at the step end for mode 3, the step start for
+                        # mode 2; stage modes skip this entirely).
+                        if hn ≽ h_dry {
+                            let f64 th ← (om_ex * cnx + om_ey * cny + om_ez * cnz) * dt
+                            let f64 cth ← th.cos()
+                            let f64 sth ← th.sin()
+                            let f64 crx ← cny * qzn - cnz * qyn
+                            let f64 cry ← cnz * qxn - cnx * qzn
+                            let f64 crz ← cnx * qyn - cny * qxn
+                            qxn ← qxn * cth - crx * sth
+                            qyn ← qyn * cth - cry * sth
+                            qzn ← qzn * cth - crz * sth
+                        }
+
+                        # Remove the radial part of q, then clip dry cells.
+                        let f64 dd ← qxn * cnx + qyn * cny + qzn * cnz
+                        qxn ← qxn - dd * cnx
+                        qyn ← qyn - dd * cny
+                        qzn ← qzn - dd * cnz
+
+                        if hn ≺ 0.0 {
+                            hn ← 0.0
+                        }
+
+                        if hn ≺ h_dry {
+                            qxn ← 0.0
+                            qyn ← 0.0
+                            qzn ← 0.0
+                        }
+
+                        out_h[[i, j]] ← hn
+                        out_qx[[i, j]] ← qxn
+                        out_qy[[i, j]] ← qyn
+                        out_qz[[i, j]] ← qzn
+                    }
+                }
+            }
+
         }
     }
 }
@@ -1498,7 +2437,7 @@ kernel potential<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock,
     let tensor<f64, [R, C]> bsw ← bed_static.shift([0, -1]).edge<clamp>()
     let tensor<f64, [R, C]> bss ← bed_static.shift([-1, 0]).edge<clamp>()
 
-    for from bed at [i, j] thread lane let old {
+    for from bed at [i, j] thread lane let ? {
         let i32 sr ← src_row[[i, j]]
         let i32 sc ← src_col[[i, j]]
         mut f64 dh ← 0.0
@@ -1751,8 +2690,9 @@ kernel seam_pair_ok<size R, size C>(f64 own_axis, f64 r, f64 c, i32 code, i32 mr
 #              scores 2
 @ public
 kernel check_tables<size R, size C>(tensor<f64, [32]> prm, tensor<i32, [R, C]> src_row, tensor<i32, [R, C]> src_col, tensor<i32, [R, C]> kind, tensor<i32, [R, C]> mx_row, tensor<i32, [R, C]> mx_col, tensor<i32, [R, C]> mx_code, tensor<i32, [R, C]> my_row, tensor<i32, [R, C]> my_col, tensor<i32, [R, C]> my_code, tensor<f64, [R, C]> nx, tensor<f64, [R, C]> ny, tensor<f64, [R, C]> nz, tensor<f64, [R, C]> area, tensor<f64, [R, C]> x_len, tensor<f64, [R, C]> y_len, mut tensor<f64, [R, C]> ghost_ok, mut tensor<f64, [R, C]> mirror_ok) → void {
-    for from ghost_ok at [i, j] thread lane let old {
-        let f64 p ← prm[PRM_P]
+    # Panel pitch is positive; the bound also makes integer division portable.
+    let i32 p ← (prm[PRM_P] ↦ i32 via floor ⊥ 0).maximum(1)
+    for from ghost_ok at [i, j] thread lane let ? {
         let f64 r ← i ↦ f64
         mut f64 g_ok ← 0.0
 
@@ -1761,9 +2701,8 @@ kernel check_tables<size R, size C>(tensor<f64, [32]> prm, tensor<i32, [R, C]> s
             let i32 sc ← src_col[[i, j]]
 
             if sr ≽ 0 and sr ≺ R and sc ≽ 0 and sc ≺ C {
-                let f64 own_face ← r / p - r / p % 1.0
-                let f64 srf ← sr ↦ f64
-                let f64 src_face ← srf / p - srf / p % 1.0
+                let i32 own_face ← i / p
+                let i32 src_face ← sr / p
                 let f64 d ← centre_angle(nx[[i, j]], ny[[i, j]], nz[[i, j]], nx[[sr, sc]], ny[[sr, sc]], nz[[sr, sc]])
 
                 if kind[[sr, sc]] ≡ 0 and area[[sr, sc]] ≻ 0.0 and src_face ≢ own_face and d ≺ 1.5 * prm[PRM_DELTA] {
