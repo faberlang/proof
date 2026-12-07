@@ -408,17 +408,17 @@ The per-addition cost `(time at depth k − time at depth 0) / k` is 3.0, 3.5, 1
 
 ## 2026-12-07, Apple M5 Max, AC power: `faber 1.32.0` integer operand ladder (`clif-jit`)
 
-Command: `faber perf bench --library-home "$RADIX_LIB" --targets clif-jit --threads 1 --case int-operand-mod/main.fab,int-operand-var/main.fab,int-operand-const/main.fab,int-operand-counter/main.fab,int-operand-times/main.fab,int-operand-u64/main.fab --warmup 1 --reps 5 --max-load 30`, using the full prebuilt `faber 1.32.0` build (`a88e327b97a0e995`) on macOS 27.2.1, 18 CPUs, AC power (`lowpowermode 0`). The 1-minute load average was about 21.5 at the start and 20.2 at the end; the raised load limit and shared host make these measurements indicative rather than a controlled comparison.
+Command: `faber perf bench --targets clif-jit --threads 1 --case int-operand-mod/main.fab,int-operand-var/main.fab,int-operand-const/main.fab,int-operand-counter/main.fab,int-operand-times/main.fab,int-operand-u64/main.fab --warmup 1 --reps 5 --max-load 50`, using the full prebuilt `faber 1.32.0` build (`a88e327b97a0e995`) on macOS 27.2.1, 18 CPUs, AC power (`lowpowermode 0`). The 1-minute load average was about 21.3 at the start and 18.2 at the end; the raised load limit, concurrent checks, and shared host make these measurements indicative rather than a controlled comparison.
 
 Times are median whole-process wall time in milliseconds, including compile, JIT-link and run, over five runs after one warm-up.
 
 | Case | `clif-jit` (ms) |
 | --- | ---: |
-| `int-operand-mod` | 192.1 |
-| `int-operand-var` | 236.5 |
-| `int-operand-const` | 195.1 |
-| `int-operand-counter` | 200.0 |
-| `int-operand-times` | 201.9 |
-| `int-operand-u64` | 11158.1 |
+| `int-operand-mod` | 245.4 |
+| `int-operand-var` | 375.5 |
+| `int-operand-const` | 251.1 |
+| `int-operand-counter` | 241.7 |
+| `int-operand-times` | 260.9 |
+| `int-operand-u64` | 10907.0 |
 
 Compare each case with the control within a target; the `u64` case also updates `u` with two extra statements. The tested operation is deliberately separate from the remainder: folding them into one expression measures a different probe.
