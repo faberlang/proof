@@ -273,14 +273,16 @@ admitted work; each needs an operator decision before it starts.
 ## Running
 
 ```bash
+LIBRARY_HOME=/path/to/gradus-parent # absolute path to the parent directory of a compatible gradus checkout
 cargo build --release -p faber
-PATH=/opt/homebrew/bin:$PATH scripta/corpus-ramp --suite training --library-home <dir> --json /tmp/training-ramp.json
-scripta/corpus-ramp --suite training --library-home <dir> --case gemm-layer-expr --repeat 3
+PATH=/opt/homebrew/bin:$PATH scripta/corpus-ramp --suite training --library-home "$LIBRARY_HOME" --json /tmp/training-ramp.json
+scripta/corpus-ramp --suite training --library-home "$LIBRARY_HOME" --case gemm-layer-expr --repeat 3
 PATH=/opt/homebrew/bin:$PATH scripta/training-ceiling --compare /tmp/training-ramp.json
 ```
 
-Pass `--library-home <dir>` pointing to the parent directory of a compatible
-`gradus` checkout so migrated training cases resolve `gradus:*` imports.
+Set `LIBRARY_HOME` to the absolute path of the parent directory containing a
+compatible `gradus` checkout so migrated training cases resolve `gradus:*`
+imports.
 
 `scripta/corpus-ramp` automatically skips non-ramp suite members (reject
 oracles with `diagnostics` and fixed regression cases with empty `[case].args`),
@@ -298,13 +300,15 @@ The same cases are an ordinary corpus suite for correctness at their small
 header `args`:
 
 ```bash
-target/release/faber corpus training --target clif-jit --library-home <dir>
-target/release/faber corpus training --target clif-jit --device metal --library-home <dir>
+LIBRARY_HOME=/path/to/gradus-parent # absolute path to the parent directory of a compatible gradus checkout
+target/release/faber corpus training --target clif-jit --library-home "$LIBRARY_HOME"
+target/release/faber corpus training --target clif-jit --device metal --library-home "$LIBRARY_HOME"
 ```
 
-Where `--library-home <dir>` points to the parent directory of a compatible
-`gradus` checkout (minimum commit listed in Rules above). Both commands check
-all 58 cases (`56 passed, 2 refused (1 designed, 1 never), failed: 0`).
+Where `LIBRARY_HOME` is the absolute path to the parent directory of a
+compatible `gradus` checkout (minimum commit listed in Rules above). Both
+commands check all 58 cases (`56 passed, 2 refused (1 designed, 1 never),
+failed: 0`).
 
 ## The production ceiling
 
