@@ -1,4 +1,4 @@
-// CPU-only regression tests for simulations/fusion-containment/scale/reference/cli_args.hpp
+// CPU-only regression tests for simulations/fusion-containment/reference/cli_args.hpp
 // Compile & run without a GPU:
 //   c++ -std=c++17 -Wall -Wextra cli_args_test.cpp -o /tmp/cli_args_test && /tmp/cli_args_test
 
@@ -17,7 +17,7 @@ int main() {
     FusionScaleArgs parsed;
     std::string err;
 
-    // Defaults match simulations/fusion-containment/scale/src/main.fab (with partitions=1).
+    // Defaults match simulations/fusion-containment/src/main.fab (with partitions=1).
     assert(run_parse({"fs"}, parsed, err));
     assert(parsed.particles == 65536);
     assert(parsed.steps == 250);

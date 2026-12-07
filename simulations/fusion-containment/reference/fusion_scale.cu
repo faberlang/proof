@@ -1,4 +1,4 @@
-// Exact multi-GPU CUDA C++ reference port of simulations/fusion-containment/scale/src/main.fab
+// Exact multi-GPU CUDA C++ reference port of simulations/fusion-containment/src/main.fab
 // Compile with:
 //   nvcc -O3 -arch=sm_120 fusion_scale.cu -o fusion_scale_f32
 //   nvcc -O3 --use_fast_math -arch=sm_120 fusion_scale.cu -o fusion_scale_f32_fast

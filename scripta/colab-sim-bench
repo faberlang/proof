@@ -79,10 +79,10 @@ SWEET_SPOT_SPECS: tuple[SweetSpotSpec, ...] = (
     ),
     SweetSpotSpec(
         sim="fusion-containment",
-        target="simulations/fusion-containment/src/magna.fab",
+        target="simulations/fusion-containment",
         unit_name="kparticle",
-        lo=PointSpec("64k", 65.536, ("65536", "1", "0")),
-        hi=PointSpec("1M", 1048.576, ("1048576", "1", "0")),
+        lo=PointSpec("64k", 65.536, ("65536", "256", "2", "1", "150", "0")),
+        hi=PointSpec("1M", 1048.576, ("1048576", "256", "2", "1", "150", "0")),
         relaxed_capable=True,
     ),
     SweetSpotSpec(
@@ -870,6 +870,11 @@ def compare_receipts(prev: dict, curr: dict, *, regression_pct: float | None = N
         p_ent = prev_ss.get(sim, {})
         c_ent = curr_ss.get(sim, {})
         unit = c_ent.get("unit") or p_ent.get("unit") or "unit"
+        p_target = p_ent.get("target")
+        c_target = c_ent.get("target")
+        incomparable_reason = None
+        if p_target and c_target and p_target != c_target:
+            incomparable_reason = f"target changed ({p_target} -> {c_target})"
         for mode in ("default", "safe"):
             pm = p_ent.get(mode)
             cm = c_ent.get(mode)
@@ -883,7 +888,13 @@ def compare_receipts(prev: dict, curr: dict, *, regression_pct: float | None = N
             c_ln = cm.get("hi", {}).get("stats", {}).get("launches")
             pct = None
             speedup = None
-            if isinstance(p_gpu, (int, float)) and isinstance(c_gpu, (int, float)) and p_gpu > 0 and c_gpu > 0:
+            if (
+                incomparable_reason is None
+                and isinstance(p_gpu, (int, float))
+                and isinstance(c_gpu, (int, float))
+                and p_gpu > 0
+                and c_gpu > 0
+            ):
                 pct = round(((c_gpu - p_gpu) / p_gpu) * 100.0, 2)
                 speedup = round(p_gpu / c_gpu, 3)
                 if regression_pct is not None and pct > regression_pct:
@@ -895,6 +906,10 @@ def compare_receipts(prev: dict, curr: dict, *, regression_pct: float | None = N
                     "sim": sim,
                     "mode": mode,
                     "unit": unit,
+                    "comparable": incomparable_reason is None,
+                    "incomparable_reason": incomparable_reason,
+                    "prev_target": p_target,
+                    "curr_target": c_target,
                     "prev_gpu_slope": p_gpu,
                     "curr_gpu_slope": c_gpu,
                     "gpu_delta_pct": pct,
@@ -969,8 +984,12 @@ def render_markdown(receipt: dict, comparison: dict | None = None) -> str:
             u = d["unit"]
             pg = f"{d['prev_gpu_slope']:.5f} ms/{u}" if isinstance(d["prev_gpu_slope"], (int, float)) else "—"
             cg = f"{d['curr_gpu_slope']:.5f} ms/{u}" if isinstance(d["curr_gpu_slope"], (int, float)) else "—"
-            pct = f"{d['gpu_delta_pct']:+.1f}%" if isinstance(d["gpu_delta_pct"], (int, float)) else "—"
-            sp = f"{d['gpu_speedup']:.2f}x" if isinstance(d["gpu_speedup"], (int, float)) else "—"
+            if d.get("comparable") is False:
+                pct = f"incomparable ({d.get('incomparable_reason') or 'target changed'})"
+                sp = "—"
+            else:
+                pct = f"{d['gpu_delta_pct']:+.1f}%" if isinstance(d["gpu_delta_pct"], (int, float)) else "—"
+                sp = f"{d['gpu_speedup']:.2f}x" if isinstance(d["gpu_speedup"], (int, float)) else "—"
             ln = f"{d['prev_hi_launches']} -> {d['curr_hi_launches']}"
             lines.append(f"| `{d['sim']}` | `{d['mode']}` | {pg} | {cg} | {pct} | {sp} | {ln} |")
         lines.append("")
