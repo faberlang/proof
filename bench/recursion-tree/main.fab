@@ -4,6 +4,10 @@ category = "recursion"
 summary = "A binary tree of class nodes with optional children (Node ∪ none): built and walked recursively, allocation plus recursion."
 work = "100 trees of 32,767 nodes built and walked"
 
+# Keep wide-integer slowdowns out of the full-work CLIF-JIT check.
+[case.targets.clif-jit]
+timeout_secs = 5
+
 +++ faber
 class Node {
     let int key
@@ -14,13 +18,26 @@ class Node {
 fn build(int depth, int key) → Node ∪ none {
     if depth ≡ 0 then return null
 
-    return Node { key = key, left = build(depth - 1, key * 2 % 1000003), right = build(depth - 1, key * 3 % 1000003) }
+    # Keys are below 1,000,003. Stage the products at machine width
+    # so wide integer work does not dominate allocation and recursion.
+    let int child_depth ← depth - 1
+    let int left_seed ← key * 2
+    let int left_key ← left_seed % 1000003
+    let Node ∪ none left ← build(child_depth, left_key)
+    let int right_seed ← key * 3
+    let int right_key ← right_seed % 1000003
+    let Node ∪ none right ← build(child_depth, right_key)
+    return Node { key = key, left = left, right = right }
 }
 
 fn walk(Node ∪ none node) → int {
     if node ≡ null then return 0
 
-    return node.key + walk(node.left) + walk(node.right)
+    let int key ← node.key
+    let int left ← walk(node.left)
+    let int subtotal ← key + left
+    let int right ← walk(node.right)
+    return subtotal + right
 }
 
 main {

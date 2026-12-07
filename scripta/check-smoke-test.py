@@ -10,12 +10,22 @@ import unittest
 
 
 SMOKE = Path(__file__).resolve().with_name("check-smoke")
-HEAT = "workload-heat2d/main.fab"
-LIFE = "workload-life/main.fab"
+GUARDS = {
+    "workload-heat2d/main.fab": 8,
+    "workload-life/main.fab": 8,
+    "async-await-chain/main.fab": 5,
+    "closure-pipeline/main.fab": 5,
+    "genus-particles/main.fab": 5,
+    "recursion-tree/main.fab": 5,
+}
 
 
 def case(case_id, status="pass", **fields):
     return dict(type="case", case=case_id, status=status, **fields)
+
+
+def passed_guards_except(excluded=None):
+    return [case(name) for name in GUARDS if name != excluded]
 
 
 class SmokeRegressionTest(unittest.TestCase):
@@ -39,24 +49,25 @@ esac
                                   text=True, timeout=15)
 
     def test_passing_guards_leave_unrelated_case_handling_unchanged(self):
-        result = self.smoke(case(HEAT), case(LIFE), case("another-case/main.fab", "fail"))
+        result = self.smoke(*passed_guards_except(), case("another-case/main.fab", "fail"))
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_each_reported_timeout_fails_smoke(self):
-        reason = "timeout: clif-jit did not finish within 8s"
-        for failed, passed in [(HEAT, LIFE), (LIFE, HEAT)]:
-            with self.subTest(case=failed):
-                result = self.smoke(case(passed), case(failed, "fail", reason=reason))
+        for name, timeout in GUARDS.items():
+            with self.subTest(case=name):
+                reason = f"timeout: clif-jit did not finish within {timeout}s"
+                result = self.smoke(*passed_guards_except(name), case(name, "fail", reason=reason))
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(f"regression case: {failed}", result.stderr)
+                self.assertIn(f"regression case: {name}", result.stderr)
                 self.assertNotIn("h264-conversation-smoke", result.stdout)
 
     def test_missing_or_duplicate_guard_result_fails_smoke(self):
-        for rows in [(case(HEAT),), (case(HEAT), case(LIFE), case(LIFE))]:
-            with self.subTest(rows=rows):
-                result = self.smoke(*rows)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn(f"regression case: {LIFE}", result.stderr)
+        for name in GUARDS:
+            for rows in [[], [case(name), case(name)]]:
+                with self.subTest(case=name, count=len(rows)):
+                    result = self.smoke(*passed_guards_except(name), *rows)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(f"regression case: {name}", result.stderr)
 
 
 if __name__ == "__main__":

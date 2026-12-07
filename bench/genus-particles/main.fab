@@ -4,6 +4,10 @@ category = "genus"
 summary = "Class (genus) objects with mut fields updated in a loop through method calls: 1,000 particles stepped 18,000 times."
 work = "18,000,000 method-call updates"
 
+# Keep wide-integer slowdowns out of the full-work CLIF-JIT check.
+[case.targets.clif-jit]
+timeout_secs = 5
+
 +++ faber
 class Particle {
     mut int x
@@ -11,17 +15,23 @@ class Particle {
     mut int hits
 
     fn step(int limit) → void {
-        self.x ← self.x + self.v
+        # Positions are clamped to [0, limit] and |v| ≤ 20.
+        # Load typed locals so this measures methods, not wide arithmetic.
+        let int x ← self.x
+        let int v ← self.v
+        self.x ← x + v
 
         if self.x ≻ limit {
             self.x ← limit
-            self.v ← 0 - self.v
-            self.hits ← self.hits + 1
+            self.v ← 0 - v
+            let int hits ← self.hits
+            self.hits ← hits + 1
         }
         elif self.x ≺ 0 {
             self.x ← 0
-            self.v ← 0 - self.v
-            self.hits ← self.hits + 1
+            self.v ← 0 - v
+            let int hits ← self.hits
+            self.hits ← hits + 1
         }
     }
 }
