@@ -140,34 +140,34 @@ run on a device is `blocked`; see the findings. Bytes and FLOPs are at
 
 | Case pair | Step | Unit | Floor | Status (2026-11-28) |
 | --- | --- | --- | --- | --- |
-| [`gemm-layer-expr`](gemm-layer-expr/main.fab) / [`-lane`](gemm-layer-lane/main.fab) | one layer's seven projections forward over `T` tokens: q, o [960→960], k, v [960→320], gate, up [960→2560], down [2560→960] | one layer, 5.03 GFLOP | compute | passes (`clif-jit` + Metal) |
-| [`gemm-layer-reduce`](gemm-layer-reduce/main.fab) | the same seven projections as lane kernels whose dot product is `reduce via sum from 0 ‥ K let k { … }` (a third form beside `-expr` and `-lane`) | one layer, 5.03 GFLOP | compute | passes (`clif-jit` + Metal) |
-| [`gemm-layer-backward-ad`](gemm-layer-backward-ad/main.fab) / [`-hand`](gemm-layer-backward-hand/main.fab) | both gradients of the same seven projections: `dX = dY · Wᵀ` and `dW = Xᵀ · dY` | one layer, 10.07 GFLOP | compute | passes (`clif-jit` + Metal) |
-| [`sgd-layer-expr`](sgd-layer-expr/main.fab) / [`-lane`](sgd-layer-lane/main.fab) | `p' = p − lr · g` over one layer's 9.83 M weights | one layer, 118 MB | bandwidth | passes (`clif-jit` + Metal) |
-| [`adamw-layer-expr`](adamw-layer-expr/main.fab) / [`-lane`](adamw-layer-lane/main.fab) | AdamW over one layer's weights: read p, g, m, v; write p, m, v | one layer, 275 MB | bandwidth | passes (`clif-jit` + Metal) |
-| [`grad-clip-expr`](grad-clip-expr/main.fab) / [`-lane`](grad-clip-lane/main.fab) | global L2 norm over one layer's gradients, then scale them when the norm passes a limit | one layer, about 118 MB, two dependent phases | bandwidth plus launch latency | passes (`clif-jit` + Metal) |
-| [`cross-entropy-ad`](cross-entropy-ad/main.fab) / [`-hand`](cross-entropy-hand/main.fab) | softmax, loss and logit gradient for `T` rows of 49,152 logits | one loss, about 100 MB | bandwidth | `-hand` passes (`clif-jit` + Metal); `-ad` checks + unit-tests pass, device refused on CPU & Metal (`#3086`) |
+| [`gemm-layer-expr`](clean-room/gemm-layer-expr/main.fab) / [`-lane`](clean-room/gemm-layer-lane/main.fab) | one layer's seven projections forward over `T` tokens: q, o [960→960], k, v [960→320], gate, up [960→2560], down [2560→960] | one layer, 5.03 GFLOP | compute | passes (`clif-jit` + Metal) |
+| [`gemm-layer-reduce`](clean-room/gemm-layer-reduce/main.fab) | the same seven projections as lane kernels whose dot product is `reduce via sum from 0 ‥ K let k { … }` (a third form beside `-expr` and `-lane`) | one layer, 5.03 GFLOP | compute | passes (`clif-jit` + Metal) |
+| [`gemm-layer-backward-ad`](clean-room/gemm-layer-backward-ad/main.fab) / [`-hand`](clean-room/gemm-layer-backward-hand/main.fab) | both gradients of the same seven projections: `dX = dY · Wᵀ` and `dW = Xᵀ · dY` | one layer, 10.07 GFLOP | compute | passes (`clif-jit` + Metal) |
+| [`sgd-layer-expr`](clean-room/sgd-layer-expr/main.fab) / [`-lane`](sgd-layer-lane/main.fab) | `p' = p − lr · g` over one layer's 9.83 M weights | one layer, 118 MB | bandwidth | passes (`clif-jit` + Metal) |
+| [`adamw-layer-expr`](clean-room/adamw-layer-expr/main.fab) / [`-lane`](adamw-layer-lane/main.fab) | AdamW over one layer's weights: read p, g, m, v; write p, m, v | one layer, 275 MB | bandwidth | passes (`clif-jit` + Metal) |
+| [`grad-clip-expr`](clean-room/grad-clip-expr/main.fab) / [`-lane`](grad-clip-lane/main.fab) | global L2 norm over one layer's gradients, then scale them when the norm passes a limit | one layer, about 118 MB, two dependent phases | bandwidth plus launch latency | passes (`clif-jit` + Metal) |
+| [`cross-entropy-ad`](clean-room/cross-entropy-ad/main.fab) / [`-hand`](cross-entropy-hand/main.fab) | softmax, loss and logit gradient for `T` rows of 49,152 logits | one loss, about 100 MB | bandwidth | `-hand` passes (`clif-jit` + Metal); `-ad` checks + unit-tests pass, device refused on CPU & Metal (`#3086`) |
 
 ### Phase 2: layer pieces
 
 | Case pair | Step | Unit | Floor | Status (2026-11-28) |
 | --- | --- | --- | --- | --- |
-| [`softmax-wide-expr`](softmax-wide-expr/main.fab) / [`-lane`](softmax-wide-lane/main.fab) | forward row softmax at [256, 49152], the vocabulary width (added to measure a suspected row-body defect) | one softmax, 100.7 MB | bandwidth | passes (`clif-jit` + Metal) |
-| [`softmax-backward-ad`](softmax-backward-ad/main.fab) / [`-hand`](softmax-backward-hand/main.fab) | causal attention softmax backward, 15 heads of `T × T` rows: `dx = y ⊙ (dy − sum(dy ⊙ y))` | one layer's softmax | bandwidth | passes (`clif-jit` + Metal) |
-| [`rmsnorm-backward-ad`](rmsnorm-backward-ad/main.fab) / [`-hand`](rmsnorm-backward-hand/main.fab) | `dx` per row and `dγ` summed over `T` rows (a column reduction) | one norm | bandwidth | passes (`clif-jit` + Metal) |
-| [`swiglu-backward-ad`](swiglu-backward-ad/main.fab) / [`-hand`](swiglu-backward-hand/main.fab) | gate and up gradients over `T × 2560` | one layer's activation | bandwidth | passes (`clif-jit` + Metal) |
-| [`rope-backward-ad`](rope-backward-ad/main.fab) / [`-hand`](rope-backward-hand/main.fab) | the inverse rotation on q and k gradients | one layer's q and k | bandwidth | passes (`clif-jit` + Metal; `-ad` through a permutation product, see findings) |
-| [`embedding-backward-ad`](embedding-backward-ad/main.fab) / [`-hand`](embedding-backward-hand/main.fab) | add `T` gradient rows into the [49152, 960] table by token id, with repeated ids | one batch, 190.7 MB (zeroing the table dominates) | bandwidth | passes (`clif-jit` + Metal; `-ad` through a one-hot product) |
-| [`attention-forward-expr`](attention-forward-expr/main.fab) / [`-lane`](attention-forward-lane/main.fab) | causal grouped-query attention forward over `T` tokens: `S = Q·Kᵀ/8`, causal mask, row softmax, `O = P·V`, 15 query heads over 5 KV heads of width 64 | one layer's attention, 126.3 MFLOP (causal half), 2.6 MB compulsory | compute plus bandwidth | passes (`clif-jit` + Metal) |
-| [`attention-backward-ad`](attention-backward-ad/main.fab) / [`-hand`](attention-backward-hand/main.fab) | causal grouped-query attention backward: dQ, dK, dV from Q, K, V and dO, 15 query heads over 5 KV heads | one layer's attention, 315.8 MFLOP (5 causal products), 4.3 MB compulsory | compute plus bandwidth | passes (`clif-jit` + Metal) |
+| [`softmax-wide-expr`](clean-room/softmax-wide-expr/main.fab) / [`-lane`](clean-room/softmax-wide-lane/main.fab) | forward row softmax at [256, 49152], the vocabulary width (added to measure a suspected row-body defect) | one softmax, 100.7 MB | bandwidth | passes (`clif-jit` + Metal) |
+| [`softmax-backward-ad`](clean-room/softmax-backward-ad/main.fab) / [`-hand`](softmax-backward-hand/main.fab) | causal attention softmax backward, 15 heads of `T × T` rows: `dx = y ⊙ (dy − sum(dy ⊙ y))` | one layer's softmax | bandwidth | passes (`clif-jit` + Metal) |
+| [`rmsnorm-backward-ad`](clean-room/rmsnorm-backward-ad/main.fab) / [`-hand`](rmsnorm-backward-hand/main.fab) | `dx` per row and `dγ` summed over `T` rows (a column reduction) | one norm | bandwidth | passes (`clif-jit` + Metal) |
+| [`swiglu-backward-ad`](clean-room/swiglu-backward-ad/main.fab) / [`-hand`](swiglu-backward-hand/main.fab) | gate and up gradients over `T × 2560` | one layer's activation | bandwidth | passes (`clif-jit` + Metal) |
+| [`rope-backward-ad`](clean-room/rope-backward-ad/main.fab) / [`-hand`](rope-backward-hand/main.fab) | the inverse rotation on q and k gradients | one layer's q and k | bandwidth | passes (`clif-jit` + Metal; `-ad` through a permutation product, see findings) |
+| [`embedding-backward-ad`](clean-room/embedding-backward-ad/main.fab) / [`-hand`](embedding-backward-hand/main.fab) | add `T` gradient rows into the [49152, 960] table by token id, with repeated ids | one batch, 190.7 MB (zeroing the table dominates) | bandwidth | passes (`clif-jit` + Metal; `-ad` through a one-hot product) |
+| [`attention-forward-expr`](clean-room/attention-forward-expr/main.fab) / [`-lane`](attention-forward-lane/main.fab) | causal grouped-query attention forward over `T` tokens: `S = Q·Kᵀ/8`, causal mask, row softmax, `O = P·V`, 15 query heads over 5 KV heads of width 64 | one layer's attention, 126.3 MFLOP (causal half), 2.6 MB compulsory | compute plus bandwidth | passes (`clif-jit` + Metal) |
+| [`attention-backward-ad`](clean-room/attention-backward-ad/main.fab) / [`-hand`](attention-backward-hand/main.fab) | causal grouped-query attention backward: dQ, dK, dV from Q, K, V and dO, 15 query heads over 5 KV heads | one layer's attention, 315.8 MFLOP (5 causal products), 4.3 MB compulsory | compute plus bandwidth | passes (`clif-jit` + Metal) |
 
 ### Mixed precision
 
 | Case / pair | Step | Unit | Floor | Status (2026-11-28) |
 | --- | --- | --- | --- | --- |
-| [`gemm-layer-bf16-expr`](gemm-layer-bf16-expr/main.fab) / [`-lane`](gemm-layer-bf16-lane/main.fab) | the seven projections with X, W and Y in bf16 (two per u32 word) and f32 accumulation; `-expr` unpacks, runs `⇇ ·`, packs, `-lane` is one fused lane kernel | one layer, 5.03 GFLOP, 28.3 MB of bf16 | compute | passes (`clif-jit` + Metal; 32-bit `b32`/`u32` bit-packed form) |
-| [`adamw-layer-mixed-expr`](adamw-layer-mixed-expr/main.fab) / [`-lane`](adamw-layer-mixed-lane/main.fab) | AdamW with f32 master p, m, v and a bf16 gradient: writes f32 p', m', v' and a bf16 copy of p' | one layer, 275 MB | bandwidth | passes (`clif-jit` + Metal; 32-bit `b32`/`u32` bit-packed form) |
-| [`bf16-native-gemm`](bf16-native-gemm/main.fab) | native `tensor<bf16>` forward GEMM (`bf16 × bf16 → bf16` via `⇇ ·`) over one layer's seven projections | one layer, 5.03 GFLOP, 28.3 MB of bf16 | compute | passes (`clif-jit` + Metal) |
+| [`gemm-layer-bf16-expr`](clean-room/gemm-layer-bf16-expr/main.fab) / [`-lane`](clean-room/gemm-layer-bf16-lane/main.fab) | the seven projections with X, W and Y in bf16 (two per u32 word) and f32 accumulation; `-expr` unpacks, runs `⇇ ·`, packs, `-lane` is one fused lane kernel | one layer, 5.03 GFLOP, 28.3 MB of bf16 | compute | passes (`clif-jit` + Metal; 32-bit `b32`/`u32` bit-packed form) |
+| [`adamw-layer-mixed-expr`](clean-room/adamw-layer-mixed-expr/main.fab) / [`-lane`](clean-room/adamw-layer-mixed-lane/main.fab) | AdamW with f32 master p, m, v and a bf16 gradient: writes f32 p', m', v' and a bf16 copy of p' | one layer, 275 MB | bandwidth | passes (`clif-jit` + Metal; 32-bit `b32`/`u32` bit-packed form) |
+| [`bf16-native-gemm`](clean-room/bf16-native-gemm/main.fab) | native `tensor<bf16>` forward GEMM (`bf16 × bf16 → bf16` via `⇇ ·`) over one layer's seven projections | one layer, 5.03 GFLOP, 28.3 MB of bf16 | compute | passes (`clif-jit` + Metal) |
 | [`bf16-native-adamw`](bf16-native-adamw/main.fab) | native mixed-precision AdamW with f32 master p, m, v, native `tensor<bf16>` gradient, and native `tensor<bf16>` updated weight copy | one layer, 275 MB | bandwidth | passes (`clif-jit` + Metal) |
 
 Real training stores weights and activations in bf16 and keeps f32 master
@@ -192,15 +192,15 @@ differences on the host; raise the constants as the composite path scales up.
 
 | Case pair | Step | Unit | Floor | Status (2026-11-28) |
 | --- | --- | --- | --- | --- |
-| [`chunked-ce-distill-ad`](chunked-ce-distill-ad/main.fab) / [`-hand`](chunked-ce-distill-hand/main.fab) | token-chunked masked CE + KL distillation loss and `(dH, dW_lm_head)` without materializing full `[T, V]` logits (`T = 64` in 4 chunks of 16, `D = 32, V = 512`) | one chunked loss + backward | compute plus bandwidth | passes (`clif-jit` + Metal) |
-| [`lora-frozen-base-ad`](lora-frozen-base-ad/main.fab) / [`-hand`](lora-frozen-base-hand/main.fab) | frozen-base LoRA backward over `[256, 960] × [960, 2560]` with rank-16 adapters (zero `dW_base` work in `-hand`) | one LoRA backward, 1.324 GFLOP, 14.9 MB | compute | passes (`clif-jit` + Metal) |
+| [`chunked-ce-distill-ad`](clean-room/chunked-ce-distill-ad/main.fab) / [`-hand`](chunked-ce-distill-hand/main.fab) | token-chunked masked CE + KL distillation loss and `(dH, dW_lm_head)` without materializing full `[T, V]` logits (`T = 64` in 4 chunks of 16, `D = 32, V = 512`) | one chunked loss + backward | compute plus bandwidth | passes (`clif-jit` + Metal) |
+| [`lora-frozen-base-ad`](clean-room/lora-frozen-base-ad/main.fab) / [`-hand`](lora-frozen-base-hand/main.fab) | frozen-base LoRA backward over `[256, 960] × [960, 2560]` with rank-16 adapters (zero `dW_base` work in `-hand`) | one LoRA backward, 1.324 GFLOP, 14.9 MB | compute | passes (`clif-jit` + Metal) |
 | [`lora-train-step-ad`](lora-train-step-ad/main.fab) / [`-hand`](lora-train-step-hand/main.fab) | end-to-end 2-layer frozen-base LoRA SFT step across 2 asymmetric prompt-masked microbatches (`6 + 4 = 10` valid tokens, `T = 16, D = 64, F = 160, R = 8, V = 128`, 10,752 trainable params), valid-token-weighted grad accumulation, L2 clip, adapter-only AdamW | one 2-microbatch LoRA SFT step, 9.60 MFLOP | compute | passes (`clif-jit` + Metal) |
-| [`qat-ste-linear-ad`](qat-ste-linear-ad/main.fab) / [`-hand`](qat-ste-linear-hand/main.fab) | QAT linear backward with group-16 symmetric 4-bit clipped STE over `[256, 960] × [960, 2560]` | one QAT/STE backward, 2.519 GFLOP, 24.2 MB | compute | passes (`clif-jit` + Metal) |
-| [`moe-routed-backward-ad`](moe-routed-backward-ad/main.fab) / [`-hand`](moe-routed-backward-hand/main.fab) | sigmoid-gated top-2 routed MoE forward + backward with loss-free load-balancing bias update (`T = 128, D = 256, E = 16, F = 256`) | one MoE backward, 305.1 MFLOP, 25.6 MB | compute plus bandwidth | passes (`clif-jit` + Metal) |
-| [`mhc-residual-backward-ad`](mhc-residual-backward-ad/main.fab) / [`-hand`](mhc-residual-backward-hand/main.fab) | 4-stream Manifold-Constrained Hyper-Connections residual mixing backward with 8 unrolled Sinkhorn-Knopp iterations over `[256, 4, 512]` | one mHC backward, 6.29 MB | bandwidth | passes (`clif-jit` + Metal) |
-| [`muon-layer-expr`](muon-layer-expr/main.fab) / [`-lane`](muon-layer-lane/main.fab) | hybrid optimizer step over a scaled layer: Muon (5-step Newton-Schulz orthogonalization) for 7 2D projections + AdamW for 2 1D norms | one hybrid layer update, 58.3 MFLOP, 741 KB | compute plus launch latency | passes (`clif-jit` + Metal) |
-| [`looped-layer-backward-ad`](looped-layer-backward-ad/main.fab) / [`-hand`](looped-layer-backward-hand/main.fab) | 3-pass shared-weight looped core with depthwise AttnRes and cross-pass tanh controller, accumulating shared `dW` across all 3 passes (`[16, 32]`) | one 3-pass looped backward, 1.85 MFLOP | compute plus launch latency | passes (`clif-jit` + Metal) |
-| [`record-step-device-ad`](record-step-device-ad/main.fab) / [`-hand`](record-step-device-hand/main.fab) | device-resident 2-layer MLP forward, backward and AdamW (`[16, 32] → [16, 64] → [16, 32]`) using record-shaped AD and flattened class parameter bundles | one 2-layer MLP step | launch latency | passes (`clif-jit` + Metal) |
+| [`qat-ste-linear-ad`](clean-room/qat-ste-linear-ad/main.fab) / [`-hand`](qat-ste-linear-hand/main.fab) | QAT linear backward with group-16 symmetric 4-bit clipped STE over `[256, 960] × [960, 2560]` | one QAT/STE backward, 2.519 GFLOP, 24.2 MB | compute | passes (`clif-jit` + Metal) |
+| [`moe-routed-backward-ad`](clean-room/moe-routed-backward-ad/main.fab) / [`-hand`](moe-routed-backward-hand/main.fab) | sigmoid-gated top-2 routed MoE forward + backward with loss-free load-balancing bias update (`T = 128, D = 256, E = 16, F = 256`) | one MoE backward, 305.1 MFLOP, 25.6 MB | compute plus bandwidth | passes (`clif-jit` + Metal) |
+| [`mhc-residual-backward-ad`](clean-room/mhc-residual-backward-ad/main.fab) / [`-hand`](mhc-residual-backward-hand/main.fab) | 4-stream Manifold-Constrained Hyper-Connections residual mixing backward with 8 unrolled Sinkhorn-Knopp iterations over `[256, 4, 512]` | one mHC backward, 6.29 MB | bandwidth | passes (`clif-jit` + Metal) |
+| [`muon-layer-expr`](clean-room/muon-layer-expr/main.fab) / [`-lane`](muon-layer-lane/main.fab) | hybrid optimizer step over a scaled layer: Muon (5-step Newton-Schulz orthogonalization) for 7 2D projections + AdamW for 2 1D norms | one hybrid layer update, 58.3 MFLOP, 741 KB | compute plus launch latency | passes (`clif-jit` + Metal) |
+| [`looped-layer-backward-ad`](clean-room/looped-layer-backward-ad/main.fab) / [`-hand`](looped-layer-backward-hand/main.fab) | 3-pass shared-weight looped core with depthwise AttnRes and cross-pass tanh controller, accumulating shared `dW` across all 3 passes (`[16, 32]`) | one 3-pass looped backward, 1.85 MFLOP | compute plus launch latency | passes (`clif-jit` + Metal) |
+| [`record-step-device-ad`](clean-room/record-step-device-ad/main.fab) / [`-hand`](clean-room/record-step-device-hand/main.fab) | device-resident 2-layer MLP forward, backward and AdamW (`[16, 32] → [16, 64] → [16, 32]`) using record-shaped AD and flattened class parameter bundles | one 2-layer MLP step | launch latency | passes (`clif-jit` + Metal) |
 
 ### Compiler regressions and AD contracts (non-ramp)
 
@@ -208,15 +208,15 @@ These three cases live in `training/` for `faber corpus` coverage and
 are skipped automatically by `scripta/corpus-ramp` (they either take no `n`
 argument or carry a `diagnostics` reject oracle):
 
-- [`gelu-loss-primal`](gelu-loss-primal/main.fab): checks that a scalar GELU
+- [`gelu-loss-primal`](clean-room/gelu-loss-primal/main.fab): checks that a scalar GELU
   loss with a generated backward companion still runs its primal on `clif-jit`
   and Metal; the companion is deliberately not called (passes on `clif-jit` +
   Metal).
-- [`record-gradient-ad`](record-gradient-ad/main.fab): checks a record-shaped
+- [`record-gradient-ad`](clean-room/record-gradient-ad/main.fab): checks a record-shaped
   backward companion over a nested tensor record, a tensor and an integer step
   on the host/CPU route (passes on `clif-jit`; host-side `fn`, so also passes
   under `--device metal`).
-- [`record-gradient-sparse-ad`](record-gradient-sparse-ad/main.fab): designed
+- [`record-gradient-sparse-ad`](clean-room/record-gradient-sparse-ad/main.fab): designed
   reject (`PKG001:record_gradient_sparse_unsettled`) for a sparse leaf inside a
   record gradient parameter.
 

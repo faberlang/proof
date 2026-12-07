@@ -1,0 +1,526 @@
++++ toml
+locale = "en"
+category = "residual"
+summary = "Four-stream Manifold-Constrained Hyper-Connections (mHC) residual mixing backward with 8 unrolled Sinkhorn-Knopp Birkhoff-polytope iterations over [256, 4, 512], from the compiler's generated backward companion under @ radix lane air."
+work = "N 4-stream mHC residual backwards via compiler AD over 4 x 131072 with 8 Sinkhorn-Knopp iterations"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: 4-stream mHC (Manifold-Constrained Hyper-Connections) residual
+# mixing backward with Sinkhorn-Knopp Birkhoff-polytope projection, from AD.
+#
+#   faber run --device metal training/clean-room/mhc-residual-backward-ad/main.fab -- <n>
+#
+# The twin of mhc-residual-backward-hand: same S = 4 streams, T = 256 tokens,
+# D = 512 hidden width (524,288 f32 elements), same 8 Sinkhorn-Knopp iterations,
+# same closed-form inputs, same host f64 analytic oracle, and same stdout.
+#
+# Forward written once under `@ radix { lane = "air" }` with
+# `@ radix backward "mhc_backward"`:
+#
+#   mhc_backward(h, m_raw, h_pre_diag, h_post_diag, ones, nil(), dy)
+#     → (dH, dM_raw, dH_pre_diag, dH_post_diag, dOnes)
+#
+# Three compiler/AIR constraints shape how the forward is written compared to
+# the rank-3 hand twin:
+#   1. No broadcast division with `sum(axis n)` (`SEM011:glyph_hadamard_shapes_mismatch`):
+#      `p0 ⊘ p0.sum(axis 1).reshape([4, 1])` is refused because `⊘` requires
+#      identical operand shapes (and `reshape` returns a borrowed view,
+#      `SEM057:tensor_view_escape`). Each Sinkhorn row/column normalization is
+#      expressed as exact same-shape arithmetic via a [4, 4] all-ones matrix:
+#        row norm: q_k = p_k ⊘ (p_k ⋅ ones)
+#        col norm: p_{k+1} = q_k ⊘ (ones ⋅ q_k)
+#   2. Rank-2 matmul only (`SEM010:matmul_argument_rank_must_be_two`):
+#      `M ⋅ H` over `H: [256, 4, 512]` is refused; the (T, D) plane is flattened
+#      to `H: [4, 131072]` (index `[s, t * 512 + d]`) so `M ⋅ H` is a [4, 4] ⋅
+#      [4, 131072] rank-2 product.
+#   3. KIR rejects `m == 1` and `k == 1` products (`E_DEVICE_UNSUPPORTED`:
+#      "cannot launch through KIR: a rank-one outer update"):
+#      writing `h_pre: [1, 4]` and `h_post: [4, 1]` compiles in AIR but refuses
+#      on both CPU and Metal because `h_post ⋅ fu` (`[4, 1] ⋅ [1, 131072]`) and
+#      the VJP `h_pre⊺ ⋅ du` have `k == 1`. Lifting `h_pre` and `h_post` to
+#      [4, 4] diagonal matrices (`u = (ones ⋅ h_pre_diag) ⋅ h`, `branch =
+#      h_post_diag ⋅ u.silu()`) keeps every product `[4, 4] ⋅ [4, N]` and yields
+#      exact `dH`, exact `dM_raw`, and exact `dH_pre[s]` / `dH_post[s]` on the
+#      diagonals `[s, s]` of `dH_pre_diag` and `dH_post_diag`, at the cost of
+#      computing `silu` 4x (replicated across the 4 rows of `u`) plus computing
+#      unused off-diagonal and `dOnes` gradients.
+#
+# `bytes_per_unit` stays 6,291,648 (the compulsory traffic of the hand twin) so
+# both twins print identical stdout and report useful GB/s.
+
+const size T = 256
+
+const size S = 4
+
+const size D = 512
+
+@ radix { lane = "air" }
+@ radix backward "mhc_backward"
+@ public
+kernel mhc_forward(tensor<f32, [4, 131072]> h, tensor<f32, [4, 4]> m_raw, tensor<f32, [4, 4]> h_pre_diag, tensor<f32, [4, 4]> h_post_diag, tensor<f32, [4, 4]> ones) → tensor<f32, [4, 131072]> {
+    let _ p0 ← m_raw.exp()
+    let _ r0 ← p0 ⊘ (p0 ⋅ ones)
+    let _ p1 ← r0 ⊘ (ones ⋅ r0)
+    let _ r1 ← p1 ⊘ (p1 ⋅ ones)
+    let _ p2 ← r1 ⊘ (ones ⋅ r1)
+    let _ r2 ← p2 ⊘ (p2 ⋅ ones)
+    let _ p3 ← r2 ⊘ (ones ⋅ r2)
+    let _ r3 ← p3 ⊘ (p3 ⋅ ones)
+    let _ p4 ← r3 ⊘ (ones ⋅ r3)
+    let _ r4 ← p4 ⊘ (p4 ⋅ ones)
+    let _ p5 ← r4 ⊘ (ones ⋅ r4)
+    let _ r5 ← p5 ⊘ (p5 ⋅ ones)
+    let _ p6 ← r5 ⊘ (ones ⋅ r5)
+    let _ r6 ← p6 ⊘ (p6 ⋅ ones)
+    let _ p7 ← r6 ⊘ (ones ⋅ r6)
+    let _ r7 ← p7 ⊘ (p7 ⋅ ones)
+    let _ m ← r7 ⊘ (ones ⋅ r7)
+    let _ u ← ones ⋅ h_pre_diag ⋅ h
+    let _ fu ← u.silu()
+    return m ⋅ h + h_post_diag ⋅ fu
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+kernel fill_h_2d(mut tensor<f32, [4, 131072]> h) → void {
+    for from h at [s, td] thread lane let old {
+        let i32 si ← s ↦ i32
+        let i32 tdi ← td ↦ i32
+        let i32 ti ← tdi / 512
+        let i32 di ← tdi % 512
+        h[[s, td]] ← ((ti * 7 + si * 13 + di * 3) % 11 ↦ f32) * 0.2 - 1.0
+    }
+}
+
+@ public
+kernel fill_dy_2d(mut tensor<f32, [4, 131072]> dy) → void {
+    for from dy at [s, td] thread lane let old {
+        let i32 si ← s ↦ i32
+        let i32 tdi ← td ↦ i32
+        let i32 ti ← tdi / 512
+        let i32 di ← tdi % 512
+        dy[[s, td]] ← ((ti * 5 + si * 11 + di * 7 + 1) % 9 ↦ f32) * 0.125 - 0.5
+    }
+}
+
+@ public
+kernel fill_mraw(mut tensor<f32, [4, 4]> m) → void {
+    for from m at [r, c] thread lane let old {
+        let i32 ri ← r ↦ i32
+        let i32 ci ← c ↦ i32
+        m[[r, c]] ← ((ri * 5 + ci * 3 + 2) % 9 ↦ f32) * 0.25 - 1.0
+    }
+}
+
+@ public
+kernel fill_diag(mut tensor<f32, [4, 4]> d, f32 base, f32 step) → void {
+    for from d at [r, c] thread lane let old {
+        if r ≡ c {
+            d[[r, c]] ← base + (r ↦ f32) * step
+        }
+        else {
+            d[[r, c]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel fill_ones(mut tensor<f32, [4, 4]> o) → void {
+    for from o at [r, c] thread lane let old {
+        o[[r, c]] ← 1.0
+    }
+}
+
+fn hval(int t, int s, int d) → f64 {
+    return ((t * 7 + s * 13 + d * 3) % 11 ↦ f64) * 0.2 - 1.0
+}
+
+fn dyval(int t, int s, int d) → f64 {
+    return ((t * 5 + s * 11 + d * 7 + 1) % 9 ↦ f64) * 0.125 - 0.5
+}
+
+fn mraw_val(int r, int c) → f64 {
+    return ((r * 5 + c * 3 + 2) % 9 ↦ f64) * 0.25 - 1.0
+}
+
+fn hpre_val(int s) → f64 {
+    return 0.2 + (s ↦ f64) * 0.05
+}
+
+fn hpost_val(int s) → f64 {
+    return 0.4 + (s ↦ f64) * 0.1
+}
+
+@ public
+fn sinkhorn_f64_forward(list<f64> m_raw) → list<f64> {
+    mut list<f64> p ← []
+
+    for exclusive 16 let idx {
+        p.append(m_raw[idx].exp())
+    }
+
+    for exclusive 8 let it {
+        for exclusive 4 let i {
+            mut f64 rs ← 0.0
+
+            for exclusive 4 let c {
+                rs ← rs + p[i * 4 + c]
+            }
+
+            for exclusive 4 let j {
+                p[i * 4 + j] ← p[i * 4 + j] / rs
+            }
+        }
+
+        for exclusive 4 let j {
+            mut f64 cs ← 0.0
+
+            for exclusive 4 let r {
+                cs ← cs + p[r * 4 + j]
+            }
+
+            for exclusive 4 let i {
+                p[i * 4 + j] ← p[i * 4 + j] / cs
+            }
+        }
+    }
+
+    return p
+}
+
+fn sinkhorn_f64_row_norm(list<f64> p_in) → list<f64> {
+    mut list<f64> r ← []
+
+    for exclusive 4 let i {
+        mut f64 rs ← 0.0
+
+        for exclusive 4 let c {
+            rs ← rs + p_in[i * 4 + c]
+        }
+
+        for exclusive 4 let j {
+            r.append(p_in[i * 4 + j] / rs)
+        }
+    }
+
+    return r
+}
+
+fn sinkhorn_f64_col_norm(list<f64> r_in) → list<f64> {
+    mut list<f64> c_sums ← [0.0, 0.0, 0.0, 0.0]
+
+    for exclusive 4 let j {
+        mut f64 cs ← 0.0
+
+        for exclusive 4 let row {
+            cs ← cs + r_in[row * 4 + j]
+        }
+
+        c_sums[j] ← cs
+    }
+
+    mut list<f64> p_out ← []
+
+    for exclusive 4 let i {
+        for exclusive 4 let j {
+            p_out.append(r_in[i * 4 + j] / c_sums[j])
+        }
+    }
+
+    return p_out
+}
+
+fn sinkhorn_f64_step_bwd(list<f64> p_in, list<f64> r_mid, list<f64> p_out, list<f64> dp_out) → list<f64> {
+    mut list<f64> dr ← []
+
+    for exclusive 16 let idx {
+        dr.append(0.0)
+    }
+
+    for exclusive 4 let j {
+        mut f64 cs ← 0.0
+        mut f64 dot ← 0.0
+
+        for exclusive 4 let row {
+            cs ← cs + r_mid[row * 4 + j]
+            dot ← dot + dp_out[row * 4 + j] * p_out[row * 4 + j]
+        }
+
+        for exclusive 4 let i {
+            dr[i * 4 + j] ← (dp_out[i * 4 + j] - dot) / cs
+        }
+    }
+
+    mut list<f64> dp_in ← []
+
+    for exclusive 16 let idx {
+        dp_in.append(0.0)
+    }
+
+    for exclusive 4 let i {
+        mut f64 rs ← 0.0
+        mut f64 dot ← 0.0
+
+        for exclusive 4 let c {
+            rs ← rs + p_in[i * 4 + c]
+            dot ← dot + dr[i * 4 + c] * r_mid[i * 4 + c]
+        }
+
+        for exclusive 4 let j {
+            dp_in[i * 4 + j] ← (dr[i * 4 + j] - dot) / rs
+        }
+    }
+
+    return dp_in
+}
+
+@ public
+fn sinkhorn_f64_backward(list<f64> m_raw, list<f64> dm_in) → list<f64> {
+    mut list<f64> p0 ← []
+
+    for exclusive 16 let idx {
+        p0.append(m_raw[idx].exp())
+    }
+
+    let list<f64> r0 ← sinkhorn_f64_row_norm(p0)
+    let list<f64> p1 ← sinkhorn_f64_col_norm(r0)
+    let list<f64> r1 ← sinkhorn_f64_row_norm(p1)
+    let list<f64> p2 ← sinkhorn_f64_col_norm(r1)
+    let list<f64> r2 ← sinkhorn_f64_row_norm(p2)
+    let list<f64> p3 ← sinkhorn_f64_col_norm(r2)
+    let list<f64> r3 ← sinkhorn_f64_row_norm(p3)
+    let list<f64> p4 ← sinkhorn_f64_col_norm(r3)
+    let list<f64> r4 ← sinkhorn_f64_row_norm(p4)
+    let list<f64> p5 ← sinkhorn_f64_col_norm(r4)
+    let list<f64> r5 ← sinkhorn_f64_row_norm(p5)
+    let list<f64> p6 ← sinkhorn_f64_col_norm(r5)
+    let list<f64> r6 ← sinkhorn_f64_row_norm(p6)
+    let list<f64> p7 ← sinkhorn_f64_col_norm(r6)
+    let list<f64> r7 ← sinkhorn_f64_row_norm(p7)
+    let list<f64> p8 ← sinkhorn_f64_col_norm(r7)
+    let list<f64> g7 ← sinkhorn_f64_step_bwd(p7, r7, p8, dm_in)
+    let list<f64> g6 ← sinkhorn_f64_step_bwd(p6, r6, p7, g7)
+    let list<f64> g5 ← sinkhorn_f64_step_bwd(p5, r5, p6, g6)
+    let list<f64> g4 ← sinkhorn_f64_step_bwd(p4, r4, p5, g5)
+    let list<f64> g3 ← sinkhorn_f64_step_bwd(p3, r3, p4, g4)
+    let list<f64> g2 ← sinkhorn_f64_step_bwd(p2, r2, p3, g3)
+    let list<f64> g1 ← sinkhorn_f64_step_bwd(p1, r1, p2, g2)
+    let list<f64> g0 ← sinkhorn_f64_step_bwd(p0, r0, p1, g1)
+    mut list<f64> out ← []
+
+    for exclusive 16 let idx {
+        out.append(g0[idx] * p0[idx])
+    }
+
+    return out
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + rel * want.abs() then return 1
+
+    return 0
+}
+
+@ cli { name = "mhc-residual-backward-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [4, 131072]> h ← empty
+    mut tensor<f32, [4, 131072]> dy ← empty
+    mut tensor<f32, [4, 4]> m_raw ← empty
+    mut tensor<f32, [4, 4]> h_pre_diag ← empty
+    mut tensor<f32, [4, 4]> h_post_diag ← empty
+    mut tensor<f32, [4, 4]> ones ← empty
+    fill_h_2d(mut h)
+    fill_dy_2d(mut dy)
+    fill_mraw(mut m_raw)
+    fill_diag(mut h_pre_diag, 0.2, 0.05)
+    fill_diag(mut h_post_diag, 0.4, 0.1)
+    fill_ones(mut ones)
+    mut tensor<f32, [4, 131072]> dh ← empty
+    mut tensor<f32, [4, 4]> dm_raw ← empty
+    mut tensor<f32, [4, 4]> dh_pre_diag ← empty
+    mut tensor<f32, [4, 4]> dh_post_diag ← empty
+
+    for exclusive n let step {
+        let _ grads ← mhc_backward(h, m_raw, h_pre_diag, h_post_diag, ones, nil(), dy)
+        dh ← grads[0]
+        dm_raw ← grads[1]
+        dh_pre_diag ← grads[2]
+        dh_post_diag ← grads[3]
+    }
+
+    let list<f32> dh_flat ← dh.flatten()
+    let list<f32> dm_raw_flat ← dm_raw.flatten()
+    let list<f32> dh_pre_flat ← dh_pre_diag.flatten()
+    let list<f32> dh_post_flat ← dh_post_diag.flatten()
+    mut list<f64> m_raw_ref ← []
+
+    for exclusive 4 let r {
+        for exclusive 4 let c {
+            m_raw_ref.append(mraw_val(r, c))
+        }
+    }
+
+    let list<f64> m_ref ← sinkhorn_f64_forward(m_raw_ref)
+    mut list<f64> dm_ref ← []
+
+    for exclusive 16 let idx {
+        dm_ref.append(0.0)
+    }
+
+    mut list<f64> dh_pre_ref ← [0.0, 0.0, 0.0, 0.0]
+    mut list<f64> dh_post_ref ← [0.0, 0.0, 0.0, 0.0]
+    mut int bad_dh ← 0
+
+    for exclusive 256 let t {
+        for exclusive 512 let d {
+            mut f64 u ← 0.0
+            mut f64 dy_branch ← 0.0
+
+            for exclusive 4 let i {
+                let f64 hv ← hval(t, i, d)
+                let f64 gv ← dyval(t, i, d)
+                u ← u + hpre_val(i) * hv
+                dy_branch ← dy_branch + gv * hpost_val(i)
+            }
+
+            let f64 sig ← 1.0 / (1.0 + (-u).exp())
+            let f64 fu ← u * sig
+            let f64 dsilu ← sig * (1.0 + u * (1.0 - sig))
+            let f64 du ← dy_branch * dsilu
+
+            for exclusive 4 let j {
+                let f64 hj ← hval(t, j, d)
+                let f64 gj ← dyval(t, j, d)
+                dh_pre_ref[j] ← dh_pre_ref[j] + du * hj
+                dh_post_ref[j] ← dh_post_ref[j] + gj * fu
+                mut f64 mix_grad ← 0.0
+
+                for exclusive 4 let i {
+                    let f64 gi ← dyval(t, i, d)
+                    mix_grad ← mix_grad + m_ref[i * 4 + j] * gi
+                    dm_ref[i * 4 + j] ← dm_ref[i * 4 + j] + gi * hj
+                }
+
+                let f64 want_dh ← mix_grad + hpre_val(j) * du
+                let int off ← j * 131072 + t * 512 + d
+                bad_dh ← bad_dh + outside(dh_flat[off] ↦ f64, want_dh, 0.00001, 0.0001)
+            }
+        }
+    }
+
+    let list<f64> dm_raw_ref ← sinkhorn_f64_backward(m_raw_ref, dm_ref)
+    mut int bad_dm_raw ← 0
+
+    for exclusive 16 let idx {
+        bad_dm_raw ← bad_dm_raw + outside(dm_raw_flat[idx] ↦ f64, dm_raw_ref[idx], 0.001, 0.0002)
+    }
+
+    mut int bad_dh_pre ← 0
+    mut int bad_dh_post ← 0
+
+    for exclusive 4 let s {
+        bad_dh_pre ← bad_dh_pre + outside(dh_pre_flat[s * 4 + s] ↦ f64, dh_pre_ref[s], 0.001, 0.0002)
+        bad_dh_post ← bad_dh_post + outside(dh_post_flat[s * 4 + s] ↦ f64, dh_post_ref[s], 0.001, 0.0002)
+    }
+
+    print "unit mhc-residual-backward"
+    print "bytes_per_unit 6291648"
+    print "dh_outside_tolerance §"(bad_dh)
+    print "dm_raw_outside_tolerance §"(bad_dm_raw)
+    print "dh_pre_outside_tolerance §"(bad_dh_pre)
+    print "dh_post_outside_tolerance §"(bad_dh_post)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.00001, 0.0001) ≡ 1
+    assert outside(∞, 1.0, 0.00001, 0.0001) ≡ 1
+    assert outside(-∞, 1.0, 0.00001, 0.0001) ≡ 1
+    assert outside(1.0, nan, 0.00001, 0.0001) ≡ 1
+    assert outside(1.0, 1.0, 0.00001, 0.0001) ≡ 0
+    assert outside(1.0, 0.0, 0.00001, 0.0001) ≡ 1
+}
+
+test "sinkhorn f64 oracle is doubly stochastic and matches central finite differences" {
+    mut list<f64> m_raw ← []
+    mut list<f64> dm ← []
+
+    for exclusive 4 let r {
+        for exclusive 4 let c {
+            m_raw.append(((r * 5 + c * 3 + 2) % 9 ↦ f64) * 0.25 - 1.0)
+            dm.append(((r * 5 + c * 3 + 1) % 7 ↦ f64) * 0.2 - 0.6)
+        }
+    }
+
+    let list<f64> m ← sinkhorn_f64_forward(m_raw)
+
+    for exclusive 4 let i {
+        mut f64 rsum ← 0.0
+        mut f64 csum ← 0.0
+
+        for exclusive 4 let j {
+            rsum ← rsum + m[i * 4 + j]
+            csum ← csum + m[j * 4 + i]
+        }
+
+        assert (rsum - 1.0).abs() ≺ 0.000001
+        assert (csum - 1.0).abs() ≺ 0.000001
+    }
+
+    let list<f64> grad ← sinkhorn_f64_backward(m_raw, dm)
+    mut f64 max_abs_grad ← 0.0
+
+    for exclusive 16 let idx {
+        let f64 ag ← grad[idx].abs()
+
+        if ag ≻ max_abs_grad {
+            max_abs_grad ← ag
+        }
+    }
+
+    assert max_abs_grad ≻ 0.05
+    let f64 eps ← 0.00001
+
+    for exclusive 16 let idx {
+        mut list<f64> plus ← copy m_raw
+        mut list<f64> minus ← copy m_raw
+        plus[idx] ← plus[idx] + eps
+        minus[idx] ← minus[idx] - eps
+        let list<f64> mp ← sinkhorn_f64_forward(plus)
+        let list<f64> mm ← sinkhorn_f64_forward(minus)
+        mut f64 lp ← 0.0
+        mut f64 lm ← 0.0
+
+        for exclusive 16 let k {
+            lp ← lp + mp[k] * dm[k]
+            lm ← lm + mm[k] * dm[k]
+        }
+
+        let f64 fd ← (lp - lm) / (2.0 * eps)
+        assert (grad[idx] - fd).abs() ≺ 0.000001
+    }
+}
+
++++ text stdout
+unit mhc-residual-backward
+bytes_per_unit 6291648
+dh_outside_tolerance 0
+dm_raw_outside_tolerance 0
+dh_pre_outside_tolerance 0
+dh_post_outside_tolerance 0

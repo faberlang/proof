@@ -1,0 +1,174 @@
++++ toml
+locale = "en"
+category = "activation"
+summary = "SwiGLU backward over 256 tokens of the 2560-wide feed-forward, as the compiler's generated backward companion of h = silu(g) times u with a tensor upstream gradient, checked against a host f64 recompute."
+work = "N SwiGLU backwards of [256, 2560]; reads g, u, dh and writes dg, du (13.1 MB)"
+
+[case]
+args = ["2"]
+
++++ faber
+# Training rung: the SwiGLU activation's backward, from AD.
+#
+#   faber run --device metal training/clean-room/swiglu-backward-ad/main.fab -- <n>
+#
+# The twin of swiglu-backward-hand, same shape, inputs, tolerance and output.
+# The forward is `g.silu() ⊙ u` under `@ radix { lane = "air" }` with
+# `@ radix backward "swiglu_backward"`; it returns a tensor, so the companion
+# takes the upstream gradient dh as a tensor and no scalar loss is needed:
+#
+#   swiglu_backward(g, u, nil(), dh) → (dg, du)
+#
+# One unit is that call. The companion replays the forward and returns both
+# gradients: the gradient tuple covers every tensor parameter.
+#
+# STATUS (2026-11-09, release build with the void-residual/tuple host fix):
+#   - the stdout below is the case's self-check verdict (the program recomputes
+#     the result on the host in f64); checked at the full shape, n = 2 on
+#     2026-11-09. The MIR interpreter is not run to check it.
+#   - `faber run --device metal` stops one layer below the host:
+#       error: kernel call is missing a tensor argument for a read resource
+#     with no code or span. It is not specific to SwiGLU: any companion whose
+#     forward is purely element-wise gives the same (probed at [4, 4]:
+#     `g + u`, `g ⊙ u`, `(g ⊙ g).sum()`, `g.silu().sum()`, each with a tensor or
+#     scalar seed), while a forward holding a product (`(g ⋅ u).mean()`) runs.
+#   - The corpus clif-jit lane (CPU device) shows this case as `fail`, not
+#     expected-fail: the program compiles there and then stops at run time with
+#     ENGINE002.refused "refusing to run kernel `swiglu` on the interpreted lane
+#     engine: kernel body runtime call", exit 70, where
+#     the product-based -ad cases are refused at compile time (exit 65).
+#   - The companion yields two gradients from one call (dg, du). The hand twin
+#     writes both from one lane kernel in one launch; whether the generated
+#     companion can launch both on Metal is not reachable until the error above
+#     is fixed.
+#
+# SmolLM2-360M's feed-forward activation over T = 256 tokens of F = 2560
+# channels. The forward is h = silu(g) * u with silu(g) = g * sigmoid(g). Given
+# the saved inputs g and u and the upstream gradient dh, one unit computes
+#
+#   s  = sigmoid(g) = 1 / (1 + exp(-g))
+#   dg = dh * u * s * (1 + g * (1 - s))      (d silu / dg = s * (1 + g * (1 - s)))
+#   du = dh * g * s
+#
+# (the hand twin writes both gradients from one lane kernel in one launch).
+#
+# Inputs are closed-form patterns: g = ((7t + 3c) mod 13) / 2 - 3 (range
+# [-3, 3]), u = ((5t + 11c) mod 7) / 4 - 3/4, dh = ((3t + 5c) mod 9) / 8 - 1/2.
+#
+# Oracle: sigmoid is inexact, so after the timed units the host recomputes dg and
+# du in f64 for every element (both tensors are flattened to lists first: a host
+# read of a device tensor costs ~0.2 us per element) and prints how many fall
+# outside abs <= 1e-6 + 1e-4 * abs(ref). Why this tolerance: the entries are
+# about 0.01 to 0.4, f32 rounding of ~8 operations through one exponential is
+# a few 1e-8, and dg crosses zero near g = -1.28 where 1 + g (1 - s) cancels, so
+# a pure relative test is too tight there; a wrong term (a missing factor,
+# s instead of 1 - s) moves entries by 1e-2 or more and is counted. The formula
+# was cross-checked against MLX autograd on the same inputs.
+
+const size T = 256
+
+const size F = 2560
+
+@ public
+kernel fill_gate(mut tensor<f32, [256, 2560]> g) → void {
+    for from g at [t, c] thread lane let old {
+        g[[t, c]] ← ((t * 7 + c * 3) % 13 ↦ f32) * 0.5 - 3.0
+    }
+}
+
+@ public
+kernel fill_up(mut tensor<f32, [256, 2560]> u) → void {
+    for from u at [t, c] thread lane let old {
+        u[[t, c]] ← ((t * 5 + c * 11) % 7 ↦ f32) * 0.25 - 0.75
+    }
+}
+
+@ public
+kernel fill_dh(mut tensor<f32, [256, 2560]> dh) → void {
+    for from dh at [t, c] thread lane let old {
+        dh[[t, c]] ← ((t * 3 + c * 5) % 9 ↦ f32) * 0.125 - 0.5
+    }
+}
+
+@ radix { lane = "air" }
+@ radix backward "swiglu_backward"
+@ public
+kernel swiglu(tensor<f32, [256, 2560]> g, tensor<f32, [256, 2560]> u) → tensor<f32, [256, 2560]> {
+    return g.silu() ⊙ u
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+fn outside(f64 got, f64 want) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ 0.000001 + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+@ cli { name = "swiglu-backward-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [256, 2560]> g ← empty
+    mut tensor<f32, [256, 2560]> u ← empty
+    mut tensor<f32, [256, 2560]> dh ← empty
+    mut tensor<f32, [256, 2560]> dg ← empty
+    mut tensor<f32, [256, 2560]> du ← empty
+    fill_gate(mut g)
+    fill_up(mut u)
+    fill_dh(mut dh)
+
+    for exclusive n let step {
+        let _ grads ← swiglu_backward(g, u, nil(), dh)
+        let [a, b] ← grads
+        dg ← a
+        du ← b
+    }
+
+    let list<f32> dg_rows ← dg.flatten()
+    let list<f32> du_rows ← du.flatten()
+    mut int bad_dg ← 0
+    mut int bad_du ← 0
+
+    for exclusive 256 let t {
+        for exclusive 2560 let c {
+            let f64 x ← ((t * 7 + c * 3) % 13 ↦ f64) * 0.5 - 3.0
+            let f64 uu ← ((t * 5 + c * 11) % 7 ↦ f64) * 0.25 - 0.75
+            let f64 d ← ((t * 3 + c * 5) % 9 ↦ f64) * 0.125 - 0.5
+            let f64 s ← 1.0 / (1.0 + (-x).exp())
+            bad_dg ← bad_dg + outside(dg_rows[t * 2560 + c] ↦ f64, d * uu * s * (1.0 + x * (1.0 - s)))
+            bad_du ← bad_du + outside(du_rows[t * 2560 + c] ↦ f64, d * x * s)
+        }
+    }
+
+    print "unit swiglu-backward"
+    print "bytes_per_unit 13107200"
+    print "dg_outside_tolerance §"(bad_dg)
+    print "du_outside_tolerance §"(bad_du)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0) ≡ 1
+    assert outside(∞, 1.0) ≡ 1
+    assert outside(-∞, 1.0) ≡ 1
+    assert outside(1.0, nan) ≡ 1
+    assert outside(1.0, 1.0) ≡ 0
+    assert outside(1.0, 0.0) ≡ 1
+}
+
++++ text stdout
+unit swiglu-backward
+bytes_per_unit 13107200
+dg_outside_tolerance 0
+du_outside_tolerance 0

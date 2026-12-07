@@ -1,0 +1,729 @@
++++ toml
+locale = "en"
+category = "moe"
+summary = "Sigmoid-gated top-2 routed Mixture-of-Experts forward + backward with DeepSeek-V3/Inkling loss-free load-balancing bias update over T = 128, D = 256, E = 16, F = 256, using compiler AD companions for router-weight and per-expert SwiGLU gradients."
+work = "N routed MoE backwards via compiler AD (128 tokens, 16 experts, top-2, SwiGLU F = 256)"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: sigmoid-gated top-k routed MoE backward with loss-free
+# load-balancing bias update, from compiler AD.
+#
+#   faber run --device metal training/clean-room/moe-routed-backward-ad/main.fab -- <n>
+#
+# The twin of moe-routed-backward-hand: same T = 128, D = 256, E = 16,
+# top_k = 2, F = 256, same closed-form inputs, same non-gradient loss-free
+# bias update, same host f64 oracle, and identical stdout.
+#
+# Every differentiable gradient (`dX`, `dW_router`, `dW_gate`, `dW_up`,
+# `dW_down`) is produced by two `@ radix { lane = "air" }` backward companions:
+#   1. `router_backward(x, w_router, mask, ones_te, ones_e, nil(), dw_dense)`
+#      differentiates `ms ⊘ (ms ⋅ ones_e)` where `s = exp(r) ⊘ (1 + exp(r))`
+#      and `ms = s ⊙ mask`, producing exact `(dX_router, dW_router)` with zero
+#      gradient on all unselected `(t, e)` slots (and bias detached outside AD).
+#   2. `expert_backward(x, wg_e, wu_e, wd_e, nil(), do_e)`
+#      differentiates `((x ⋅ wg_e).silu() ⊙ (x ⋅ wu_e)) ⋅ wd_e` for each expert
+#      `e`, given masked upstream `do_e[t, d] = w_dense[t, e] * dy[t, d]`,
+#      producing exact `(dX_e, dW_gate_e, dW_up_e, dW_down_e)` — including exact
+#      0.0 gradients for unselected experts where `do_e` is identically zero.
+#
+# Compiler and AIR gaps exposed by routed MoE backward:
+#   1. `TensorScatterAdd` has no device kernel plan on CPU or Metal/CUDA:
+#      differentiating `table.gather(ids)` generates `TensorScatterAdd`, which
+#      refuses both `--device cpu` and `--device metal` with:
+#        "device program constructor: kernel decomposition failed: collection op
+#         TensorScatterAdd has no kernel plan (no recipe and not an elementwise
+#         transform)"
+#      This blocks scatter-add routing backward from `gather(ids)` on device.
+#   2. No dynamic top-k / index-detachment op in AIR:
+#      selection (`argtop2(sigmoid(r) + bias)`) and the non-gradient loss-free
+#      bias update run in a device lane kernel that produces the detached binary
+#      mask `mask: [128, 16]` passed into `router_forward`.
+#   3. No grouped/ragged routed GEMM or rank-3 batched matmul in AIR:
+#      AIR requires static rank-2 shapes (`SEM010:matmul_argument_rank_must_be_two`),
+#      so expert AD loops over all E = 16 experts at full width T = 128 (`E / K
+#      = 8x` dense FLOPs vs the routed hand twin).
+#   4. No zero-copy leading-axis tensor slice `w[e]` (radix#2704):
+#      a small lane kernel copies expert `e`'s `[256, 256]` weights in and its
+#      gradients back out of the `[16, 256, 256]` parameter tensors.
+#   5. `sigmoid()` is outside v1 AIR (`SEM059:method_call`) and unary tensor
+#      negation `-r` in AIR fails CLIF (`ENGINE001: neg operand is not numeric`):
+#      router sigmoid is written algebraically as `er ⊘ (ones_te + er)` where
+#      `er = r.exp()` (safe here because `|r| < 1.1`).
+#   6. No broadcast division with `sum(axis 1)` (`SEM011:glyph_hadamard_shapes_mismatch`):
+#      normalization across experts uses `ms ⊘ (ms ⋅ ones_e)`.
+#
+# `bytes_per_unit` and `flops_per_unit` report the useful routed work (identical
+# to moe-routed-backward-hand) so both twins share one oracle and compare on
+# equal footing.
+
+const size T = 128
+
+const size D = 256
+
+const size E = 16
+
+const size K = 2
+
+const size F = 256
+
+@ radix { lane = "air" }
+@ radix backward "router_backward"
+@ public
+kernel router_forward(tensor<f32, [128, 256]> x, tensor<f32, [256, 16]> wr, tensor<f32, [128, 16]> mask, tensor<f32, [128, 16]> ones_te, tensor<f32, [16, 16]> ones_e) → tensor<f32, [128, 16]> {
+    let _ r ← x ⋅ wr
+    let _ er ← r.exp()
+    let _ s ← er ⊘ (ones_te + er)
+    let _ ms ← s ⊙ mask
+    return ms ⊘ (ms ⋅ ones_e)
+}
+
+@ radix { lane = "air" }
+@ radix backward "expert_backward"
+@ public
+kernel expert_forward(tensor<f32, [128, 256]> x, tensor<f32, [256, 256]> wg, tensor<f32, [256, 256]> wu, tensor<f32, [256, 256]> wd) → tensor<f32, [128, 256]> {
+    let _ g ← x ⋅ wg
+    let _ u ← x ⋅ wu
+    let _ h ← g.silu() ⊙ u
+    return h ⋅ wd
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+kernel fill_x(mut tensor<f32, [128, 256]> x) → void {
+    for from x at [t, d] thread lane let old {
+        let i32 ti ← t ↦ i32
+        let i32 di ← d ↦ i32
+        let f32 base ← (((ti * 7 + di * 3 + 1) % 11 - 5) ↦ f32) * 0.02
+        let i32 g ← di / 16
+
+        if g ≡ ti % 14 {
+            x[[t, d]] ← base + 0.22
+        }
+        elif g ≡ (ti * 3 + 5) % 14 {
+            x[[t, d]] ← base + 0.16
+        }
+        else {
+            x[[t, d]] ← base
+        }
+    }
+}
+
+@ public
+kernel fill_w_router(mut tensor<f32, [256, 16]> wr) → void {
+    for from wr at [d, e] thread lane let old {
+        let i32 di ← d ↦ i32
+        let i32 ei ← e ↦ i32
+        let f32 base ← (((di * 5 + ei * 11 + 3) % 13 - 6) ↦ f32) * 0.015
+
+        if di / 16 ≡ ei {
+            wr[[d, e]] ← base + 0.4
+        }
+        else {
+            wr[[d, e]] ← base
+        }
+    }
+}
+
+@ public
+kernel fill_bias(mut tensor<f32, [16]> bias) → void {
+    for from bias at [e] thread lane let old {
+        let i32 ei ← e ↦ i32
+
+        if ei ≽ 14 {
+            bias[[e]] ← -0.35
+        }
+        else {
+            bias[[e]] ← (((ei * 5 + 2) % 7 - 3) ↦ f32) * 0.045
+        }
+    }
+}
+
+@ public
+kernel fill_w_gate(mut tensor<f32, [16, 256, 256]> wg) → void {
+    for from wg at [e, d, f] thread lane let old {
+        let i32 ei ← e ↦ i32
+        let i32 di ← d ↦ i32
+        let i32 fi ← f ↦ i32
+        wg[[e, d, f]] ← (((ei * 17 + di * 7 + fi * 3 + 1) % 11 - 5) ↦ f32) * 0.02
+    }
+}
+
+@ public
+kernel fill_w_up(mut tensor<f32, [16, 256, 256]> wu) → void {
+    for from wu at [e, d, f] thread lane let old {
+        let i32 ei ← e ↦ i32
+        let i32 di ← d ↦ i32
+        let i32 fi ← f ↦ i32
+        wu[[e, d, f]] ← (((ei * 13 + di * 5 + fi * 11 + 2) % 9 - 4) ↦ f32) * 0.02
+    }
+}
+
+@ public
+kernel fill_w_down(mut tensor<f32, [16, 256, 256]> wd) → void {
+    for from wd at [e, f, d] thread lane let old {
+        let i32 ei ← e ↦ i32
+        let i32 fi ← f ↦ i32
+        let i32 di ← d ↦ i32
+        wd[[e, f, d]] ← (((ei * 19 + fi * 3 + di * 7 + 3) % 13 - 6) ↦ f32) * 0.015
+    }
+}
+
+@ public
+kernel fill_dy(mut tensor<f32, [128, 256]> dy) → void {
+    for from dy at [t, d] thread lane let old {
+        let i32 ti ← t ↦ i32
+        let i32 di ← d ↦ i32
+        dy[[t, d]] ← (((ti * 5 + di * 11 + 2) % 9 - 4) ↦ f32) * 0.05
+    }
+}
+
+@ public
+kernel fill_ones_te(mut tensor<f32, [128, 16]> o) → void {
+    for from o at [t, e] thread lane let old {
+        o[[t, e]] ← 1.0
+    }
+}
+
+@ public
+kernel fill_ones_e(mut tensor<f32, [16, 16]> o) → void {
+    for from o at [r, c] thread lane let old {
+        o[[r, c]] ← 1.0
+    }
+}
+
+@ public
+kernel zero_dx(mut tensor<f32, [128, 256]> dx) → void {
+    for from dx at [t, d] thread lane let old {
+        dx[[t, d]] ← 0.0
+    }
+}
+
+@ public
+kernel zero_dw_dense(mut tensor<f32, [128, 16]> dw) → void {
+    for from dw at [t, e] thread lane let old {
+        dw[[t, e]] ← 0.0
+    }
+}
+
+@ public
+kernel router_select_mask(tensor<f32, [128, 256]> x, tensor<f32, [256, 16]> wr, tensor<f32, [16]> bias, mut tensor<f32, [128, 16]> mask) → void {
+    for from mask at [t, e] thread lane let old {
+        mut i32 b0 ← -1
+        mut i32 b1 ← -1
+        mut f32 v0 ← -1000000.0
+        mut f32 v1 ← -1000000.0
+
+        for exclusive 16 let j {
+            mut f32 r ← 0.0
+
+            for exclusive 256 let d {
+                r ← r + x[[t, d]] * wr[[d, j]]
+            }
+
+            let f32 sig ← 1.0 / (1.0 + (-r).exp())
+            let f32 sel ← sig + bias[[j]]
+            let i32 ji ← j ↦ i32
+
+            if sel ≻ v0 {
+                v1 ← v0
+                b1 ← b0
+                v0 ← sel
+                b0 ← ji
+            }
+            elif sel ≻ v1 {
+                v1 ← sel
+                b1 ← ji
+            }
+        }
+
+        let i32 ei ← e ↦ i32
+
+        if ei ≡ b0 or ei ≡ b1 {
+            mask[[t, e]] ← 1.0
+        }
+        else {
+            mask[[t, e]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel update_bias_from_mask(tensor<f32, [128, 16]> mask, tensor<f32, [16]> bias, mut tensor<f32, [16]> bias_next) → void {
+    for from bias_next at [e] thread lane let old {
+        mut i32 c ← 0
+
+        for exclusive 128 let t {
+            if mask[[t, e]] ≻ 0.5 {
+                c ← c + 1
+            }
+        }
+
+        if c ≺ 16 {
+            bias_next[[e]] ← bias[[e]] + 0.001
+        }
+        elif c ≻ 16 {
+            bias_next[[e]] ← bias[[e]] - 0.001
+        }
+        else {
+            bias_next[[e]] ← bias[[e]]
+        }
+    }
+}
+
+@ public
+kernel extract_expert_weights(tensor<f32, [16, 256, 256]> wg, tensor<f32, [16, 256, 256]> wu, tensor<f32, [16, 256, 256]> wd, i32 e_id, mut tensor<f32, [256, 256]> wg_e, mut tensor<f32, [256, 256]> wu_e, mut tensor<f32, [256, 256]> wd_e) → void {
+    for from wg_e at [r, c] thread lane let old {
+        mut f32 vg ← 0.0
+        mut f32 vu ← 0.0
+        mut f32 vd ← 0.0
+
+        for exclusive 16 let e {
+            if (e ↦ i32) ≡ e_id {
+                vg ← wg[[e, r, c]]
+                vu ← wu[[e, r, c]]
+                vd ← wd[[e, r, c]]
+            }
+        }
+
+        wg_e[[r, c]] ← vg
+        wu_e[[r, c]] ← vu
+        wd_e[[r, c]] ← vd
+    }
+}
+
+@ public
+kernel scale_upstream_for_expert(tensor<f32, [128, 256]> dy, tensor<f32, [128, 16]> w_dense, i32 e_id, mut tensor<f32, [128, 256]> do_e) → void {
+    for from do_e at [t, d] thread lane let old {
+        mut f32 w ← 0.0
+
+        for exclusive 16 let e {
+            if (e ↦ i32) ≡ e_id {
+                w ← w_dense[[t, e]]
+            }
+        }
+
+        do_e[[t, d]] ← dy[[t, d]] * w
+    }
+}
+
+@ public
+kernel write_dw_col(tensor<f32, [128, 256]> o_e, tensor<f32, [128, 256]> dy, i32 e_id, mut tensor<f32, [128, 16]> dw_dense) → void {
+    for from dw_dense at [t, e] thread lane let old {
+        if (e ↦ i32) ≡ e_id {
+            mut f32 acc ← 0.0
+
+            for exclusive 256 let d {
+                acc ← acc + dy[[t, d]] * o_e[[t, d]]
+            }
+
+            dw_dense[[t, e]] ← acc
+        }
+        else {
+            dw_dense[[t, e]] ← old
+        }
+    }
+}
+
+@ public
+kernel accum_dx(tensor<f32, [128, 256]> addend, mut tensor<f32, [128, 256]> dx) → void {
+    for from dx at [t, d] thread lane let old {
+        dx[[t, d]] ← old + addend[[t, d]]
+    }
+}
+
+@ public
+kernel store_expert_grads(tensor<f32, [256, 256]> dwg_e, tensor<f32, [256, 256]> dwu_e, tensor<f32, [256, 256]> dwd_e, i32 e_id, mut tensor<f32, [16, 256, 256]> dwg, mut tensor<f32, [16, 256, 256]> dwu, mut tensor<f32, [16, 256, 256]> dwd) → void {
+    for from dwg at [e, r, c] thread lane let old {
+        if (e ↦ i32) ≡ e_id {
+            dwg[[e, r, c]] ← dwg_e[[r, c]]
+            dwu[[e, r, c]] ← dwu_e[[r, c]]
+            dwd[[e, r, c]] ← dwd_e[[r, c]]
+        }
+    }
+}
+
+fn xval(int t, int d) → f64 {
+    let f64 base ← (((t * 7 + d * 3 + 1) % 11 - 5) ↦ f64) * 0.02
+    let int g ← d / 16
+    let int p0 ← t % 14
+    let int p1 ← (t * 3 + 5) % 14
+
+    if g ≡ p0 then return base + 0.22
+
+    if g ≡ p1 then return base + 0.16
+
+    return base
+}
+
+fn wrval(int d, int e) → f64 {
+    let f64 base ← (((d * 5 + e * 11 + 3) % 13 - 6) ↦ f64) * 0.015
+
+    if d / 16 ≡ e then return base + 0.4
+
+    return base
+}
+
+fn biasval(int e) → f64 {
+    if e ≽ 14 then return -0.35
+
+    return (((e * 5 + 2) % 7 - 3) ↦ f64) * 0.045
+}
+
+fn wgval(int e, int d, int f) → f64 {
+    return (((e * 17 + d * 7 + f * 3 + 1) % 11 - 5) ↦ f64) * 0.02
+}
+
+fn wuval(int e, int d, int f) → f64 {
+    return (((e * 13 + d * 5 + f * 11 + 2) % 9 - 4) ↦ f64) * 0.02
+}
+
+fn wdval(int e, int f, int d) → f64 {
+    return (((e * 19 + f * 3 + d * 7 + 3) % 13 - 6) ↦ f64) * 0.015
+}
+
+fn dyval(int t, int d) → f64 {
+    return (((t * 5 + d * 11 + 2) % 9 - 4) ↦ f64) * 0.05
+}
+
+@ public
+fn bias_step(f64 b, int count, int target) → f64 {
+    if count ≺ target then return b + 0.001
+
+    if count ≻ target then return b - 0.001
+
+    return b
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + rel * want.abs() then return 1
+
+    return 0
+}
+
+@ cli { name = "moe-routed-backward-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [128, 256]> x ← empty
+    mut tensor<f32, [256, 16]> wr ← empty
+    mut tensor<f32, [16]> bias ← empty
+    mut tensor<f32, [16, 256, 256]> wg ← empty
+    mut tensor<f32, [16, 256, 256]> wu ← empty
+    mut tensor<f32, [16, 256, 256]> wd ← empty
+    mut tensor<f32, [128, 256]> dy ← empty
+    mut tensor<f32, [128, 16]> ones_te ← empty
+    mut tensor<f32, [16, 16]> ones_e ← empty
+    fill_x(mut x)
+    fill_w_router(mut wr)
+    fill_bias(mut bias)
+    fill_w_gate(mut wg)
+    fill_w_up(mut wu)
+    fill_w_down(mut wd)
+    fill_dy(mut dy)
+    fill_ones_te(mut ones_te)
+    fill_ones_e(mut ones_e)
+    mut tensor<f32, [128, 16]> mask ← empty
+    mut tensor<f32, [16]> bias_next ← empty
+    mut tensor<f32, [128, 16]> dw_dense ← empty
+    mut tensor<f32, [256, 256]> wg_e ← empty
+    mut tensor<f32, [256, 256]> wu_e ← empty
+    mut tensor<f32, [256, 256]> wd_e ← empty
+    mut tensor<f32, [128, 256]> do_e ← empty
+    mut tensor<f32, [128, 256]> dx ← empty
+    mut tensor<f32, [256, 16]> dw_router ← empty
+    mut tensor<f32, [16, 256, 256]> dw_gate ← empty
+    mut tensor<f32, [16, 256, 256]> dw_up ← empty
+    mut tensor<f32, [16, 256, 256]> dw_down ← empty
+
+    for exclusive n let step {
+        router_select_mask(x, wr, bias, mut mask)
+        update_bias_from_mask(mask, bias, mut bias_next)
+        let tensor<f32, [128, 16]> w_dense ← router_forward(x, wr, mask, ones_te, ones_e)
+        zero_dx(mut dx)
+        zero_dw_dense(mut dw_dense)
+
+        for exclusive 16 let e {
+            let i32 ei ← e ↦ i32 ⊥ 0
+            extract_expert_weights(wg, wu, wd, ei, mut wg_e, mut wu_e, mut wd_e)
+            let tensor<f32, [128, 256]> o_e ← expert_forward(x, wg_e, wu_e, wd_e)
+            write_dw_col(o_e, dy, ei, mut dw_dense)
+            scale_upstream_for_expert(dy, w_dense, ei, mut do_e)
+            let _ egrads ← expert_backward(x, wg_e, wu_e, wd_e, nil(), do_e)
+            let tensor<f32, [128, 256]> dx_e ← egrads[0]
+            let tensor<f32, [256, 256]> dwg_e ← egrads[1]
+            let tensor<f32, [256, 256]> dwu_e ← egrads[2]
+            let tensor<f32, [256, 256]> dwd_e ← egrads[3]
+            accum_dx(dx_e, mut dx)
+            store_expert_grads(dwg_e, dwu_e, dwd_e, ei, mut dw_gate, mut dw_up, mut dw_down)
+        }
+
+        let _ rgrads ← router_backward(x, wr, mask, ones_te, ones_e, nil(), dw_dense)
+        let tensor<f32, [128, 256]> dx_r ← rgrads[0]
+        dw_router ← rgrads[1]
+        accum_dx(dx_r, mut dx)
+    }
+
+    let list<f32> dx_flat ← dx.flatten()
+    let list<f32> dwr_flat ← dw_router.flatten()
+    let list<f32> dwg_flat ← dw_gate.flatten()
+    let list<f32> dwu_flat ← dw_up.flatten()
+    let list<f32> dwd_flat ← dw_down.flatten()
+    let list<f32> bnext_flat ← bias_next.flatten()
+    mut list<int> ref_counts ← []
+
+    for exclusive 16 let e {
+        ref_counts.append(0)
+    }
+
+    mut list<f64> ref_dx ← []
+
+    for exclusive 32768 let idx {
+        ref_dx.append(0.0)
+    }
+
+    mut list<f64> ref_dwr ← []
+
+    for exclusive 4096 let idx {
+        ref_dwr.append(0.0)
+    }
+
+    mut list<f64> ref_dwg ← []
+    mut list<f64> ref_dwu ← []
+    mut list<f64> ref_dwd ← []
+
+    for exclusive 1048576 let idx {
+        ref_dwg.append(0.0)
+        ref_dwu.append(0.0)
+        ref_dwd.append(0.0)
+    }
+
+    for exclusive 128 let t {
+        mut list<f64> x_row ← []
+        mut list<f64> dy_row ← []
+
+        for exclusive 256 let d {
+            x_row.append(xval(t, d))
+            dy_row.append(dyval(t, d))
+        }
+
+        mut int b0 ← -1
+        mut int b1 ← -1
+        mut f64 v0 ← -1000000.0
+        mut f64 v1 ← -1000000.0
+        mut f64 s0 ← 0.0
+        mut f64 s1 ← 0.0
+
+        for exclusive 16 let e {
+            mut f64 r ← 0.0
+
+            for exclusive 256 let d {
+                r ← r + x_row[d] * wrval(d, e)
+            }
+
+            let f64 sig ← 1.0 / (1.0 + (-r).exp())
+            let f64 sel ← sig + biasval(e)
+
+            if sel ≻ v0 {
+                v1 ← v0
+                b1 ← b0
+                s1 ← s0
+                v0 ← sel
+                b0 ← e
+                s0 ← sig
+            }
+            elif sel ≻ v1 {
+                v1 ← sel
+                b1 ← e
+                s1 ← sig
+            }
+        }
+
+        ref_counts[b0] ← ref_counts[b0] + 1
+        ref_counts[b1] ← ref_counts[b1] + 1
+        let f64 z ← s0 + s1
+        let f64 rw0 ← s0 / z
+        let f64 rw1 ← s1 / z
+        let list<int> sel_e ← [b0, b1]
+        let list<f64> sel_w ← [rw0, rw1]
+        mut list<f64> slot_dw ← [0.0, 0.0]
+
+        for exclusive 2 let k {
+            let int e ← sel_e[k]
+            let f64 wk ← sel_w[k]
+            mut list<f64> g_vec ← []
+            mut list<f64> u_vec ← []
+            mut list<f64> h_vec ← []
+            mut list<f64> dg_vec ← []
+            mut list<f64> du_vec ← []
+
+            for exclusive 256 let f {
+                mut f64 gv ← 0.0
+                mut f64 uv ← 0.0
+
+                for exclusive 256 let d {
+                    gv ← gv + x_row[d] * wgval(e, d, f)
+                    uv ← uv + x_row[d] * wuval(e, d, f)
+                }
+
+                let f64 sig ← 1.0 / (1.0 + (-gv).exp())
+                let f64 hv ← gv * sig * uv
+                g_vec.append(gv)
+                u_vec.append(uv)
+                h_vec.append(hv)
+                mut f64 dh ← 0.0
+
+                for exclusive 256 let d {
+                    dh ← dh + dy_row[d] * wdval(e, f, d)
+                }
+
+                let f64 dh_w ← dh * wk
+                let f64 dgv ← dh_w * uv * sig * (1.0 + gv * (1.0 - sig))
+                let f64 duv ← dh_w * gv * sig
+                dg_vec.append(dgv)
+                du_vec.append(duv)
+                let int wd_row ← (e * 256 + f) * 256
+
+                for exclusive 256 let d {
+                    ref_dwd[wd_row + d] ← ref_dwd[wd_row + d] + hv * (wk * dy_row[d])
+                }
+            }
+
+            mut f64 dwk ← 0.0
+
+            for exclusive 256 let d {
+                mut f64 od ← 0.0
+
+                for exclusive 256 let f {
+                    od ← od + h_vec[f] * wdval(e, f, d)
+                }
+
+                dwk ← dwk + dy_row[d] * od
+                mut f64 dx_acc ← 0.0
+                let int w_row ← (e * 256 + d) * 256
+
+                for exclusive 256 let f {
+                    dx_acc ← dx_acc + dg_vec[f] * wgval(e, d, f) + du_vec[f] * wuval(e, d, f)
+                    ref_dwg[w_row + f] ← ref_dwg[w_row + f] + x_row[d] * dg_vec[f]
+                    ref_dwu[w_row + f] ← ref_dwu[w_row + f] + x_row[d] * du_vec[f]
+                }
+
+                ref_dx[t * 256 + d] ← ref_dx[t * 256 + d] + dx_acc
+            }
+
+            slot_dw[k] ← dwk
+        }
+
+        let f64 dot_w ← slot_dw[0] * rw0 + slot_dw[1] * rw1
+        let f64 dr0 ← (slot_dw[0] - dot_w) / z * s0 * (1.0 - s0)
+        let f64 dr1 ← (slot_dw[1] - dot_w) / z * s1 * (1.0 - s1)
+
+        for exclusive 256 let d {
+            ref_dwr[d * 16 + b0] ← ref_dwr[d * 16 + b0] + x_row[d] * dr0
+            ref_dwr[d * 16 + b1] ← ref_dwr[d * 16 + b1] + x_row[d] * dr1
+            ref_dx[t * 256 + d] ← ref_dx[t * 256 + d] + dr0 * wrval(d, b0) + dr1 * wrval(d, b1)
+        }
+    }
+
+    mut int active_experts ← 0
+    mut int unselected_experts ← 0
+    mut int bad_bias ← 0
+    mut int stray_unselected ← 0
+
+    for exclusive 16 let e {
+        if ref_counts[e] ≻ 0 {
+            active_experts ← active_experts + 1
+        }
+        else {
+            unselected_experts ← unselected_experts + 1
+            let int base ← e * 65536
+
+            for exclusive 65536 let off {
+                if (dwg_flat[base + off] ↦ f64).abs() ≻ 0.0 or (dwu_flat[base + off] ↦ f64).abs() ≻ 0.0 or (dwd_flat[base + off] ↦ f64).abs() ≻ 0.0 {
+                    stray_unselected ← stray_unselected + 1
+                }
+            }
+        }
+
+        let f64 want_b ← bias_step(biasval(e), ref_counts[e], 16)
+        bad_bias ← bad_bias + outside(bnext_flat[e] ↦ f64, want_b, 0.000001, 0.00001)
+    }
+
+    mut int bad_dx ← 0
+
+    for exclusive 32768 let idx {
+        bad_dx ← bad_dx + outside(dx_flat[idx] ↦ f64, ref_dx[idx], 0.00001, 0.0002)
+    }
+
+    mut int bad_dwr ← 0
+
+    for exclusive 4096 let idx {
+        bad_dwr ← bad_dwr + outside(dwr_flat[idx] ↦ f64, ref_dwr[idx], 0.00001, 0.0002)
+    }
+
+    mut int bad_dwg ← 0
+    mut int bad_dwu ← 0
+    mut int bad_dwd ← 0
+
+    for exclusive 1048576 let idx {
+        bad_dwg ← bad_dwg + outside(dwg_flat[idx] ↦ f64, ref_dwg[idx], 0.00001, 0.0002)
+        bad_dwu ← bad_dwu + outside(dwu_flat[idx] ↦ f64, ref_dwu[idx], 0.00001, 0.0002)
+        bad_dwd ← bad_dwd + outside(dwd_flat[idx] ↦ f64, ref_dwd[idx], 0.00001, 0.0002)
+    }
+
+    print "unit moe-routed-backward"
+    print "bytes_per_unit 25591936"
+    print "flops_per_unit 305135616"
+    print "active_experts §"(active_experts)
+    print "unselected_experts §"(unselected_experts)
+    print "unselected_expert_grad_nonzero §"(stray_unselected)
+    print "bias_next_outside_tolerance §"(bad_bias)
+    print "dx_outside_tolerance §"(bad_dx)
+    print "dw_router_outside_tolerance §"(bad_dwr)
+    print "dw_gate_outside_tolerance §"(bad_dwg)
+    print "dw_up_outside_tolerance §"(bad_dwu)
+    print "dw_down_outside_tolerance §"(bad_dwd)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.00001, 0.0002) ≡ 1
+    assert outside(∞, 1.0, 0.00001, 0.0002) ≡ 1
+    assert outside(-∞, 1.0, 0.00001, 0.0002) ≡ 1
+    assert outside(1.0, nan, 0.00001, 0.0002) ≡ 1
+    assert outside(1.0, 1.0, 0.00001, 0.0002) ≡ 0
+    assert outside(1.0, 0.0, 0.00001, 0.0002) ≡ 1
+}
+
+test "loss-free bias update increases underloaded and decreases overloaded experts" {
+    assert (bias_step(0.1, 10, 16) - 0.101).abs() ≺ 0.0000001
+    assert (bias_step(0.1, 20, 16) - 0.099).abs() ≺ 0.0000001
+    assert (bias_step(0.1, 16, 16) - 0.1).abs() ≺ 0.0000001
+}
+
++++ text stdout
+unit moe-routed-backward
+bytes_per_unit 25591936
+flops_per_unit 305135616
+active_experts 14
+unselected_experts 2
+unselected_expert_grad_nonzero 0
+bias_next_outside_tolerance 0
+dx_outside_tolerance 0
+dw_router_outside_tolerance 0
+dw_gate_outside_tolerance 0
+dw_up_outside_tolerance 0
+dw_down_outside_tolerance 0

@@ -1,0 +1,273 @@
++++ toml
+locale = "en"
+category = "gemm"
+summary = "One decoder layer's seven projections forward over T tokens with bf16 operands and results (two bf16 per u32 word): unpack to f32, the `⇇ ⋅` matrix product with f32 accumulation, pack back to bf16, repeated N times."
+work = "N layers of 7 mixed-precision GEMMs over T tokens; 5.03 GFLOP per layer at T = 256; 23 kernel launches"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: one decoder layer's projections forward over T tokens, X, W and Y
+# stored in bf16, products accumulated in f32, with the `⇇ ⋅` glyph doing the product.
+#
+#   faber run --device metal training/clean-room/gemm-layer-bf16-expr/main.fab -- <n>
+#
+# Same shapes as gemm-layer-expr: weights [in, out]: q and o [960, 960], k and v
+# [960, 320], gate and up [960, 2560], down [2560, 960]; X is [T, 960] for the six
+# 960-wide projections and H is [T, 2560] for down. T is 256, fixed in the source.
+# 9.83 M weights, 2 ⋅ T ⋅ 9,830,400 FLOP per layer.
+#
+# STATUS (2026-11-28): passes on both CPU (`clif-jit`) and Metal (`--device metal`).
+# The bit-packing helpers use 32-bit `b32`/`u32` operations (avoiding bare `int`
+# `SEM008:nucleum_int_not_allowed` and 64-bit `wide-integer-carrier` refusals).
+# Native `tensor<bf16>` matmul and lane widening/narrowing now run on CPU and Metal
+# (wide bf16 GEMM staging is tracked in radix#2302 / radix#2303); this case keeps
+# the bit-packed baseline until migrated to native `tensor<bf16>`.
+#
+# Historical finding (2026-11-10): Faber had no usable half-precision tensor on Metal
+# when this case was written, so bf16 values were stored as bit patterns, two per u32
+# word. The 2026-11-10 refusals that forced this layout:
+#   * `tensor<bf16, [T, N]> y ⇇ x ⋅ w` (bf16 × bf16 → bf16) is refused:
+#       MIR-to-Metal unsupported: matmul requires f32 tensors or BF16-left/F32-right tensors
+#     Only a bf16 left operand over an f32 right operand is admitted, and even that
+#     fails: `tbf16[32, 64] x`, `tf32[64] w` into `tf32[32] y` (the corpus's own
+#     glyph-gemv-bf16-proof shape, run rather than checked) stops in the Metal
+#     compiler with `E_METAL_DRIVER: MSL compile failed: ... error: assigning to
+#     'bfloat' from incompatible type 'float'` at `output[out_idx] = acc;`: the
+#     output buffer is declared bfloat although the output tensor is f32.
+#   * A lane kernel cannot narrow to bf16 (`x[[r, c]] ← v ↦ bf16`) or widen from it
+#     (`a[[r, c]] ↦ f32` over a bf16 tensor):
+#       MIR-to-Metal unsupported: lane kernel conversion other than a 32/64-bit
+#       number to f32 or an integer widening
+#   * `tensor<f16, [T, K]>` as a kernel parameter: `kernel device view element f16`
+#     (device program constructor: kernel ABI synthesis failed). f16 is not a way out.
+#   * There is no whole-tensor narrowing or widening: `b ⇇ a ↦ bf16` is
+#     `SEM016 tensor_to_scalar_unsupported` and `SEM010 expression_type_mismatch`.
+#   * A host that creates a `tensor<bf16>` and has a kernel write it is declined by
+#     the clif-jit host half (`device value (tensor)`), which `faber run`
+#     turns into ENGINE001.
+# So X, W and Y are u32 tensors holding bf16 bits: the 16 high bits of the f32, round
+# to nearest even, built and read with the b32 view and integer shifts in kernel
+# helpers (a plain `fn` is not callable from a kernel: `SEM008 nucleum_host_call
+# ... not_a_kernel`). The memory traffic is real bf16 traffic (2 bytes per value);
+# the conversions are Faber source rather than the compiler's bf16 type.
+#
+# Layout: every bf16 tensor is packed along its rows, so one kernel pair serves X, W
+# and Y. A [R, C] tensor is stored as a u32 tensor [R / 2, C]: word (rp, c) holds
+# element [2 rp, c] in its low 16 bits and [2 rp + 1, c] in its high 16 bits. X is
+# x16 [T / 2, K], W is w16 [K / 2, N] and Y is y16 [T / 2, N]. A lane owns one word
+# of the pair kernels below, so it reads or writes only its own coordinate.
+#
+# The product is the language form: each projection is `y ⇇ x ⋅ w` over f32 tensors,
+# the same kernel as gemm-layer-expr. The bf16 operands cannot be handed to `⋅` (the
+# refusals above), so a unit unpacks X and H to f32 buffers (2 launches), and for each
+# projection unpacks its W, runs the product and packs Y back to bf16 (3 launches):
+# 23 launches. This is the unfused "cast, then multiply" form. The extra f32 passes
+# over the 9.83 M weights are what having no bf16 operand in `⋅` costs; the fused
+# twin is gemm-layer-bf16-lane.
+#
+# Floor: compute. Weights are multiples of 1/4 in [-1.25, 1.25], inputs multiples of
+# 1/8 in [-0.75, 0.75]; both are exact in bf16 (at most 4 significant bits). Every
+# result is an integer multiple of 1/32 with |32 y| <= 154, so it is exact in f32
+# under any summation order and exact in bf16 (|32 y| <= 256 needs 8 bits). The
+# results are therefore the same numbers as gemm-layer-lane's, and so are the
+# checksums. The projections read fixed inputs rather than each other's outputs.
+# After the timed units a kernel unpacks each y16 back to f32 and each projection
+# prints its own checksum: every output element times its flat index weight
+# (index % 89 + 1), summed over Y * 32. The oracle is gemm-layer-bf16-expr/reference.py,
+# shared by both twins; it also asserts that every result is exact in bf16.
+#
+# bytes_per_unit counts the bf16 operands once, as gemm-layer-bf16-lane does: W (2
+# bytes per weight, 19,660,800), X or H read for each of the seven projections (6 *
+# 491,520 + 1,310,720) and Y written (4,423,680): 28,344,320 bytes. The unpack and
+# pack passes move more: each weight is read as 2 bytes, written as 4 and read
+# again as 4 by the product, 10 bytes per weight instead of 2.
+
+kernel bf16_bits(f32 x) → b32 {
+    let b32 raw ← x ↦ b32
+    let u32 hi ← (raw ⇒ 16) ↦ u32
+    let u32 lo ← (raw ∧ 65535 ∷ b32) ↦ u32
+    let u32 lsb ← hi ∧ 1
+    let u32 inc ← lo + 32767 + lsb ⇒ 16
+    let u32 rounded ← hi + inc ∧ 65535
+    return rounded ↦ b32
+}
+
+kernel bf16_value(b32 h) → f32 {
+    let b32 bits ← (h ∧ 65535 ∷ b32) ⇐ 16
+    return bits ↦ f32
+}
+
+@ public
+kernel fill_w<size K2, size N>(mut tensor<u32, [K2, N]> w, i32 layer) → void {
+    for from w at [kp, c] thread lane let old {
+        let f32 a ← ((kp * 2 * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+        let f32 b ← (((kp * 2 + 1) * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+        w[[kp, c]] ← (bf16_bits(a) ∨ bf16_bits(b) ⇐ 16) ↦ u32
+    }
+}
+
+@ public
+kernel fill_x<size TH, size K>(mut tensor<u32, [TH, K]> x) → void {
+    for from x at [tp, k] thread lane let old {
+        let f32 a ← ((tp * 2 * 3 + k * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+        let f32 b ← (((tp * 2 + 1) * 3 + k * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+        x[[tp, k]] ← (bf16_bits(a) ∨ bf16_bits(b) ⇐ 16) ↦ u32
+    }
+}
+
+@ public
+kernel gemm<size T, size K, size N>(tensor<f32, [T, K]> x, tensor<f32, [K, N]> w, mut tensor<f32, [T, N]> y) → void {
+    y ⇇ x ⋅ w
+}
+
+@ public
+kernel pack_rows<size R, size RH, size N>(tensor<f32, [R, N]> y, mut tensor<u32, [RH, N]> p) → void {
+    for from p at [tp, c] thread lane let old {
+        let i32 r0 ← tp * 2
+        let i32 r1 ← r0 + 1
+
+        if r0 ≽ 0 and r0 ≺ R and r1 ≽ 0 and r1 ≺ R {
+            let b32 lo ← bf16_bits(y[[r0, c]])
+            let b32 hi ← bf16_bits(y[[r1, c]])
+            p[[tp, c]] ← (lo ∨ hi ⇐ 16) ↦ u32
+        }
+    }
+}
+
+@ public
+kernel unpack_rows<size R, size RH, size N>(tensor<u32, [RH, N]> p, mut tensor<f32, [R, N]> y) → void {
+    for from y at [t, c] thread lane let old {
+        let i32 rh ← t / 2
+
+        if rh ≽ 0 and rh ≺ RH {
+            let b32 word ← p[[rh, c]] ↦ b32
+            y[[t, c]] ← bf16_value(t % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+        }
+    }
+}
+
+fn weigh<size T, size N>(tensor<f32, [T, N]> y) → int {
+    mut int total ← 0
+
+    for exclusive T let t {
+        for exclusive N let c {
+            total ← total + (y[[t, c]] * 32.0 ↦ int via floor ⊥ 0) * ((t * N + c) % 89 + 1)
+        }
+    }
+
+    return total
+}
+
+const size T = 256
+
+const size TH = 128
+
+@ cli { name = "gemm-layer-bf16-expr" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<u32, [480, 960]> wq ← empty
+    mut tensor<u32, [480, 320]> wk ← empty
+    mut tensor<u32, [480, 320]> wv ← empty
+    mut tensor<u32, [480, 960]> wo ← empty
+    mut tensor<u32, [480, 2560]> wg ← empty
+    mut tensor<u32, [480, 2560]> wu ← empty
+    mut tensor<u32, [1280, 960]> wd ← empty
+    fill_w(mut wq, 0)
+    fill_w(mut wk, 1)
+    fill_w(mut wv, 2)
+    fill_w(mut wo, 3)
+    fill_w(mut wg, 4)
+    fill_w(mut wu, 5)
+    fill_w(mut wd, 6)
+    mut tensor<u32, [128, 960]> x ← empty
+    mut tensor<u32, [128, 2560]> h ← empty
+    fill_x(mut x)
+    fill_x(mut h)
+    mut tensor<f32, [960, 960]> wqf ← empty
+    mut tensor<f32, [960, 320]> wkf ← empty
+    mut tensor<f32, [960, 320]> wvf ← empty
+    mut tensor<f32, [960, 960]> wof ← empty
+    mut tensor<f32, [960, 2560]> wgf ← empty
+    mut tensor<f32, [960, 2560]> wuf ← empty
+    mut tensor<f32, [2560, 960]> wdf ← empty
+    mut tensor<f32, [256, 960]> xf ← empty
+    mut tensor<f32, [256, 2560]> hf ← empty
+    mut tensor<f32, [256, 960]> qf ← empty
+    mut tensor<f32, [256, 320]> kf ← empty
+    mut tensor<f32, [256, 320]> vf ← empty
+    mut tensor<f32, [256, 960]> ov ← empty
+    mut tensor<f32, [256, 2560]> gatef ← empty
+    mut tensor<f32, [256, 2560]> upf ← empty
+    mut tensor<f32, [256, 960]> downf ← empty
+    mut tensor<u32, [128, 960]> q ← empty
+    mut tensor<u32, [128, 320]> k ← empty
+    mut tensor<u32, [128, 320]> v ← empty
+    mut tensor<u32, [128, 960]> o ← empty
+    mut tensor<u32, [128, 2560]> gate ← empty
+    mut tensor<u32, [128, 2560]> up ← empty
+    mut tensor<u32, [128, 960]> down ← empty
+
+    do device {
+        for exclusive n let step {
+            unpack_rows(x, mut xf)
+            unpack_rows(h, mut hf)
+            unpack_rows(wq, mut wqf)
+            gemm(xf, wqf, mut qf)
+            pack_rows(qf, mut q)
+            unpack_rows(wk, mut wkf)
+            gemm(xf, wkf, mut kf)
+            pack_rows(kf, mut k)
+            unpack_rows(wv, mut wvf)
+            gemm(xf, wvf, mut vf)
+            pack_rows(vf, mut v)
+            unpack_rows(wo, mut wof)
+            gemm(xf, wof, mut ov)
+            pack_rows(ov, mut o)
+            unpack_rows(wg, mut wgf)
+            gemm(xf, wgf, mut gatef)
+            pack_rows(gatef, mut gate)
+            unpack_rows(wu, mut wuf)
+            gemm(xf, wuf, mut upf)
+            pack_rows(upf, mut up)
+            unpack_rows(wd, mut wdf)
+            gemm(hf, wdf, mut downf)
+            pack_rows(downf, mut down)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    unpack_rows(q, mut qf)
+    unpack_rows(k, mut kf)
+    unpack_rows(v, mut vf)
+    unpack_rows(o, mut ov)
+    unpack_rows(gate, mut gatef)
+    unpack_rows(up, mut upf)
+    unpack_rows(down, mut downf)
+    print "unit layer"
+    print "flops_per_unit 5033164800"
+    print "bytes_per_unit 28344320"
+    print "q §"(weigh(qf))
+    print "k §"(weigh(kf))
+    print "v §"(weigh(vf))
+    print "o §"(weigh(ov))
+    print "gate §"(weigh(gatef))
+    print "up §"(weigh(upf))
+    print "down §"(weigh(downf))
+}
+
++++ text stdout
+unit layer
+flops_per_unit 5033164800
+bytes_per_unit 28344320
+q 69290
+k -98589
+v 101732
+o -6062
+gate -38727
+up -9641
+down -15778

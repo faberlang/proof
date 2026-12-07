@@ -1,0 +1,377 @@
++++ toml
+locale = "en"
+category = "attention"
+summary = "One layer's causal grouped-query attention backward over T = 256 tokens (15 query heads over 5 KV heads of width 64): dQ, dK, dV from the compiler's generated backward companion of causal GQA forward, checked against a host f64 recompute."
+work = "N causal GQA backward companions; 315.8 MFLOP (5 causal products) and 4.3 MB compulsory traffic each at T = 256"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: one layer's causal GQA attention backward over T tokens, from AD.
+#
+#   faber run --device metal training/clean-room/attention-backward-ad/main.fab -- <n>
+#
+# Twin of attention-backward-hand: SmolLM2-360M geometry (15 query heads over
+# 5 KV heads, 3 query heads per KV group, head width 64, T = 256). Same inputs,
+# same host f64 recompute oracle, and identical stdout.
+#
+# Form: each KV group stacks its 3 query heads along the row axis as [768, 64]
+# (row h_in * 256 + t is query t of head 3g + h_in) while K and V are [256, 64]
+# and the shared causal mask M is [768, 256] (0.0 for c <= r % 256, -3.0e38
+# above the diagonal). Under `@ radix { lane = "air" }` with `@ radix backward
+# "attend_group_backward"`, the forward takes transposed K (`kt [64, 256]`):
+#
+#   let _ s ← q ⋅ kt
+#   let _ w ← s * 0.125 + m
+#   let _ p ← w.softmax()
+#   return p ⋅ v
+#
+# Calling `attend_group_backward(q, kt, v, m, nil(), dO)` returns
+# `(dQ, dKT, dV, dM)` where `dKT` and `dV` automatically accumulate across all
+# 3 query heads in the KV group; a lane kernel transposes K to `kt` before the
+# call and `dKT` back to `dK [256, 64]` after. Five KV groups per unit; every
+# unit reads the same inputs and writes separate output buffers.
+#
+# Compiler gap documented (workaround above):
+#   Idiomatic spelling: `let _ s ← q ⋅ k.transpose()` inside `attend_group` so
+#   `attend_group_backward` takes `k [256, 64]` and returns `dK [256, 64]`
+#   directly without external transpose kernels.
+#   Diagnostic (CPU and Metal): `error[PKG001:E_DEVICE_UNSUPPORTED] ... kernel
+#   `k14__15` cannot launch through KIR: lane kernel form not lowered to KIR: a
+#   kernel body that is not one operation (source function `attend_group_backward`)`.
+#   Also, whole-tensor `kt ⇇ k.transpose()` faults on CPU (`strided view`), so
+#   the external transposes use explicit lane kernels that run on both CPU and
+#   Metal.
+#
+# Floor: compute plus bandwidth (same useful counts as attention-backward-hand).
+#   flops_per_unit = 315,801,600 (5 causal products across 15 heads, T = 256).
+#   bytes_per_unit = 4,259,840 (compulsory Q, K, V, dO reads and dQ, dK, dV writes).
+
+const size T = 256
+
+const size R = 768
+
+@ radix { lane = "air" }
+@ radix backward "attend_group_backward"
+@ public
+kernel attend_group(tensor<f32, [768, 64]> q, tensor<f32, [64, 256]> kt, tensor<f32, [256, 64]> v, tensor<f32, [768, 256]> m) → tensor<f32, [768, 64]> {
+    let _ s ← q ⋅ kt
+    let _ w ← s * 0.125 + m
+    let _ p ← w.softmax()
+    return p ⋅ v
+}
+
+@ public
+kernel transpose_2d<size A, size B>(tensor<f32, [A, B]> src, mut tensor<f32, [B, A]> dst) → void {
+    for from dst at [r, c] thread lane let old {
+        dst[[r, c]] ← src[[c, r]]
+    }
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+kernel fill_q(mut tensor<f32, [768, 64]> q, i32 g) → void {
+    for from q at [r, d] thread lane let old {
+        q[[r, d]] ← ((((g * 3 + r / 256) * 5 + r % 256 * 7 + d * 3) % 13 ↦ f32) - 6.0) * 0.25
+    }
+}
+
+@ public
+kernel fill_k(mut tensor<f32, [256, 64]> k, i32 g) → void {
+    for from k at [t, d] thread lane let old {
+        k[[t, d]] ← (((g * 3 + t * 5 + d * 7) % 11 ↦ f32) - 5.0) * 0.25
+    }
+}
+
+@ public
+kernel fill_v(mut tensor<f32, [256, 64]> v, i32 g) → void {
+    for from v at [t, d] thread lane let old {
+        v[[t, d]] ← (((g * 7 + t * 3 + d * 5) % 17 ↦ f32) - 8.0) * 0.0625
+    }
+}
+
+@ public
+kernel fill_do(mut tensor<f32, [768, 64]> gdo, i32 g) → void {
+    for from gdo at [r, d] thread lane let old {
+        gdo[[r, d]] ← ((((g * 3 + r / 256) * 7 + r % 256 * 3 + d * 5) % 11 ↦ f32) - 5.0) * 0.125
+    }
+}
+
+@ public
+kernel fill_mask(mut tensor<f32, [768, 256]> m) → void {
+    for from m at [r, c] thread lane let old {
+        if c ≼ r % 256 {
+            m[[r, c]] ← 0.0
+        }
+        else {
+            m[[r, c]] ← -3.0e38
+        }
+    }
+}
+
+fn q_val(int h, int t, int d) → f64 {
+    return (((h * 5 + t * 7 + d * 3) % 13 ↦ f64) - 6.0) * 0.25
+}
+
+fn k_val(int g, int t, int d) → f64 {
+    return (((g * 3 + t * 5 + d * 7) % 11 ↦ f64) - 5.0) * 0.25
+}
+
+fn v_val(int g, int t, int d) → f64 {
+    return (((g * 7 + t * 3 + d * 5) % 17 ↦ f64) - 8.0) * 0.0625
+}
+
+fn do_val(int h, int t, int d) → f64 {
+    return (((h * 7 + t * 3 + d * 5) % 11 ↦ f64) - 5.0) * 0.125
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ floor + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+fn check_group(int g, tensor<f32, [768, 64]> dq, tensor<f32, [256, 64]> dk, tensor<f32, [256, 64]> dv) → list<int> {
+    let list<f32> dq_flat ← dq.flatten()
+    let list<f32> dk_flat ← dk.flatten()
+    let list<f32> dv_flat ← dv.flatten()
+    mut list<f64> kk ← []
+    mut list<f64> vv ← []
+    mut list<f64> want_dk ← []
+    mut list<f64> want_dv ← []
+
+    for exclusive 256 let t {
+        for exclusive 64 let d {
+            kk.append(k_val(g, t, d))
+            vv.append(v_val(g, t, d))
+            want_dk.append(0.0)
+            want_dv.append(0.0)
+        }
+    }
+
+    mut int bad_dq ← 0
+
+    for exclusive 3 let h_in {
+        let int h ← g * 3 + h_in
+
+        for exclusive 256 let i {
+            mut list<f64> qq ← []
+            mut list<f64> gdo ← []
+
+            for exclusive 64 let d {
+                qq.append(q_val(h, i, d))
+                gdo.append(do_val(h, i, d))
+            }
+
+            mut list<f64> scores ← []
+            mut list<f64> dprobs ← []
+            mut f64 top ← -1.0e300
+
+            for exclusive i + 1 let j {
+                mut f64 sa ← 0.0
+                mut f64 da ← 0.0
+
+                for exclusive 64 let d {
+                    sa ← sa + qq[d] * kk[j * 64 + d]
+                    da ← da + gdo[d] * vv[j * 64 + d]
+                }
+
+                let f64 sv ← sa * 0.125
+                scores.append(sv)
+                dprobs.append(da)
+
+                if sv ≻ top {
+                    top ← sv
+                }
+            }
+
+            mut f64 total ← 0.0
+
+            for exclusive i + 1 let j {
+                let f64 w ← (scores[j] - top).exp()
+                scores[j] ← w
+                total ← total + w
+            }
+
+            mut f64 dot ← 0.0
+
+            for exclusive i + 1 let j {
+                let f64 pv ← scores[j] / total
+                scores[j] ← pv
+                dot ← dot + pv * dprobs[j]
+            }
+
+            mut list<f64> dsv ← []
+
+            for exclusive i + 1 let j {
+                dsv.append(scores[j] * (dprobs[j] - dot))
+            }
+
+            for exclusive 64 let d {
+                mut f64 aq ← 0.0
+
+                for exclusive i + 1 let j {
+                    let f64 dsvj ← dsv[j]
+                    aq ← aq + dsvj * kk[j * 64 + d]
+                    want_dk[j * 64 + d] ← want_dk[j * 64 + d] + dsvj * qq[d] * 0.125
+                    want_dv[j * 64 + d] ← want_dv[j * 64 + d] + scores[j] * gdo[d]
+                }
+
+                let f64 got_q ← dq_flat[(h_in * 256 + i) * 64 + d] ↦ f64
+                bad_dq ← bad_dq + outside(got_q, aq * 0.125, 0.00001)
+            }
+        }
+    }
+
+    mut int bad_dk ← 0
+    mut int bad_dv ← 0
+
+    for exclusive 256 let j {
+        for exclusive 64 let d {
+            let int idx ← j * 64 + d
+            bad_dk ← bad_dk + outside(dk_flat[idx] ↦ f64, want_dk[idx], 0.00005)
+            bad_dv ← bad_dv + outside(dv_flat[idx] ↦ f64, want_dv[idx], 0.00005)
+        }
+    }
+
+    return [bad_dq, bad_dk, bad_dv]
+}
+
+@ cli { name = "attention-backward-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [768, 64]> q0 ← empty
+    mut tensor<f32, [768, 64]> q1 ← empty
+    mut tensor<f32, [768, 64]> q2 ← empty
+    mut tensor<f32, [768, 64]> q3 ← empty
+    mut tensor<f32, [768, 64]> q4 ← empty
+    mut tensor<f32, [256, 64]> k0 ← empty
+    mut tensor<f32, [256, 64]> k1 ← empty
+    mut tensor<f32, [256, 64]> k2 ← empty
+    mut tensor<f32, [256, 64]> k3 ← empty
+    mut tensor<f32, [256, 64]> k4 ← empty
+    mut tensor<f32, [256, 64]> v0 ← empty
+    mut tensor<f32, [256, 64]> v1 ← empty
+    mut tensor<f32, [256, 64]> v2 ← empty
+    mut tensor<f32, [256, 64]> v3 ← empty
+    mut tensor<f32, [256, 64]> v4 ← empty
+    mut tensor<f32, [768, 64]> do0 ← empty
+    mut tensor<f32, [768, 64]> do1 ← empty
+    mut tensor<f32, [768, 64]> do2 ← empty
+    mut tensor<f32, [768, 64]> do3 ← empty
+    mut tensor<f32, [768, 64]> do4 ← empty
+    mut tensor<f32, [768, 256]> m ← empty
+    mut tensor<f32, [64, 256]> kt ← empty
+    mut tensor<f32, [768, 64]> dq0 ← empty
+    mut tensor<f32, [768, 64]> dq1 ← empty
+    mut tensor<f32, [768, 64]> dq2 ← empty
+    mut tensor<f32, [768, 64]> dq3 ← empty
+    mut tensor<f32, [768, 64]> dq4 ← empty
+    mut tensor<f32, [256, 64]> dk0 ← empty
+    mut tensor<f32, [256, 64]> dk1 ← empty
+    mut tensor<f32, [256, 64]> dk2 ← empty
+    mut tensor<f32, [256, 64]> dk3 ← empty
+    mut tensor<f32, [256, 64]> dk4 ← empty
+    mut tensor<f32, [256, 64]> dv0 ← empty
+    mut tensor<f32, [256, 64]> dv1 ← empty
+    mut tensor<f32, [256, 64]> dv2 ← empty
+    mut tensor<f32, [256, 64]> dv3 ← empty
+    mut tensor<f32, [256, 64]> dv4 ← empty
+    fill_q(mut q0, 0)
+    fill_q(mut q1, 1)
+    fill_q(mut q2, 2)
+    fill_q(mut q3, 3)
+    fill_q(mut q4, 4)
+    fill_k(mut k0, 0)
+    fill_k(mut k1, 1)
+    fill_k(mut k2, 2)
+    fill_k(mut k3, 3)
+    fill_k(mut k4, 4)
+    fill_v(mut v0, 0)
+    fill_v(mut v1, 1)
+    fill_v(mut v2, 2)
+    fill_v(mut v3, 3)
+    fill_v(mut v4, 4)
+    fill_do(mut do0, 0)
+    fill_do(mut do1, 1)
+    fill_do(mut do2, 2)
+    fill_do(mut do3, 3)
+    fill_do(mut do4, 4)
+    fill_mask(mut m)
+
+    for exclusive n let step {
+        transpose_2d(k0, mut kt)
+        let _ r0 ← attend_group_backward(q0, kt, v0, m, nil(), do0)
+        let [aq0, akt0, av0, ?] ← r0
+        dq0 ← aq0
+        transpose_2d(akt0, mut dk0)
+        dv0 ← av0
+        transpose_2d(k1, mut kt)
+        let _ r1 ← attend_group_backward(q1, kt, v1, m, nil(), do1)
+        let [aq1, akt1, av1, ?] ← r1
+        dq1 ← aq1
+        transpose_2d(akt1, mut dk1)
+        dv1 ← av1
+        transpose_2d(k2, mut kt)
+        let _ r2 ← attend_group_backward(q2, kt, v2, m, nil(), do2)
+        let [aq2, akt2, av2, ?] ← r2
+        dq2 ← aq2
+        transpose_2d(akt2, mut dk2)
+        dv2 ← av2
+        transpose_2d(k3, mut kt)
+        let _ r3 ← attend_group_backward(q3, kt, v3, m, nil(), do3)
+        let [aq3, akt3, av3, ?] ← r3
+        dq3 ← aq3
+        transpose_2d(akt3, mut dk3)
+        dv3 ← av3
+        transpose_2d(k4, mut kt)
+        let _ r4 ← attend_group_backward(q4, kt, v4, m, nil(), do4)
+        let [aq4, akt4, av4, ?] ← r4
+        dq4 ← aq4
+        transpose_2d(akt4, mut dk4)
+        dv4 ← av4
+    }
+
+    let list<int> b0 ← check_group(0, dq0, dk0, dv0)
+    let list<int> b1 ← check_group(1, dq1, dk1, dv1)
+    let list<int> b2 ← check_group(2, dq2, dk2, dv2)
+    let list<int> b3 ← check_group(3, dq3, dk3, dv3)
+    let list<int> b4 ← check_group(4, dq4, dk4, dv4)
+    print "unit attention-backward"
+    print "bytes_per_unit 4259840"
+    print "flops_per_unit 315801600"
+    print "dq_outside_tolerance §"(b0[0] + b1[0] + b2[0] + b3[0] + b4[0])
+    print "dk_outside_tolerance §"(b0[1] + b1[1] + b2[1] + b3[1] + b4[1])
+    print "dv_outside_tolerance §"(b0[2] + b1[2] + b2[2] + b3[2] + b4[2])
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0, 0.00001) ≡ 1
+    assert outside(∞, 1.0, 0.00001) ≡ 1
+    assert outside(-∞, 1.0, 0.00001) ≡ 1
+    assert outside(1.0, nan, 0.00001) ≡ 1
+    assert outside(1.0, 1.0, 0.00001) ≡ 0
+    assert outside(1.0, 0.0, 0.00001) ≡ 1
+}
+
++++ text stdout
+unit attention-backward
+bytes_per_unit 4259840
+flops_per_unit 315801600
+dq_outside_tolerance 0
+dk_outside_tolerance 0
+dv_outside_tolerance 0

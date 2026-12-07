@@ -1,0 +1,200 @@
++++ toml
+locale = "en"
+category = "gemm"
+summary = "Both gradients of one decoder layer's seven projections over T tokens, dX = dY ⋅ W⊺ and dW = X⊺ ⋅ dY, as hand-written `⇇ ⋅` products over transposed views at SmolLM2-360M shapes, repeated N times."
+work = "N layers of 14 GEMMs over T tokens; 10.07 GFLOP per layer at T = 256"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: one decoder layer's projection gradients, written by hand.
+#
+#   faber run --device metal training/clean-room/gemm-layer-backward-hand/main.fab -- <n>
+#
+# The backward of gemm-layer-expr. Per projection Y[T, out] = X[T, in] ⋅ W[in, out]
+# (weights stored [in, out]) and a fixed upstream gradient dY[T, out]:
+#
+#   dX[T, in]  = dY ⋅ W⊺     (the matrix W against its stored layout)
+#   dW[in, out] = X⊺ ⋅ dY    (the matrix X against its stored layout)
+#
+# Each is one `⇇ ⋅` over a transposed view bound to a local (`let _ wt ← w.transpose()`);
+# the glyph form needs the view bound before the product. q and o [960, 960],
+# k and v [960, 320], gate and up [960, 2560], down [2560, 960]. X is [T, 960]
+# for the six 960-wide projections and H is [T, 2560] for down. T is 256, fixed in
+# the source rather than an operand: the checksums depend on T and the ramp checks
+# every run against this one oracle. 14 products, 4 ⋅ T ⋅ 9,830,400 FLOP per layer.
+#
+# Floor: compute. Weights are multiples of 1/4 in [-1.25, 1.25], X multiples of
+# 1/8 in [-0.75, 0.75], dY multiples of 1/8 in [-0.375, 0.375], so every dX is an
+# exact multiple of 1/32 and every dW an exact multiple of 1/64 in f32 under any
+# summation order. Every unit starts from the same inputs and rewrites the same
+# gradient buffers; a unit never feeds the next. Each gradient prints one checksum:
+# every element times 64 times its flat index weight (index % 89 + 1), summed.
+# Twin: gemm-layer-backward-ad, which gets the same gradients from the compiler's
+# generated backward companion.
+#
+# On Metal and CUDA, dX = dY ⋅ W⊺ is one launch: the product reads W in place, with
+# no transposed copy. dW = X⊺ ⋅ dY (the transposed operand on the left) is two
+# recipes, a transpose launch into a temporary and then the product. On the CPU
+# device both are two recipes, which it runs only as one whole call:
+# the clif-jit corpus lane declines it ("cpu device: parameter 2 has no binding")
+# and reports an expected failure, like qkv-glyph. It is a device route only; time
+# and check it on Metal.
+
+@ public
+kernel fill_w<size K, size N>(mut tensor<f32, [K, N]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_x<size T, size K>(mut tensor<f32, [T, K]> x) → void {
+    for from x at [r, c] thread lane let old {
+        x[[r, c]] ← ((r * 3 + c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel fill_dy<size T, size N>(mut tensor<f32, [T, N]> g, i32 layer) → void {
+    for from g at [r, c] thread lane let old {
+        g[[r, c]] ← ((r * 5 + c * 3 + layer) % 7 ↦ f32) * 0.125 - 0.375
+    }
+}
+
+@ public
+kernel grad_x<size T, size K, size N>(tensor<f32, [T, N]> dy, tensor<f32, [K, N]> w, mut tensor<f32, [T, K]> dx) → void {
+    let _ wt ← w.transpose()
+    dx ⇇ dy ⋅ wt
+}
+
+@ public
+kernel grad_w<size T, size K, size N>(tensor<f32, [T, K]> x, tensor<f32, [T, N]> dy, mut tensor<f32, [K, N]> dw) → void {
+    let _ xt ← x.transpose()
+    dw ⇇ xt ⋅ dy
+}
+
+fn weigh<size R, size C>(tensor<f32, [R, C]> m) → int {
+    let list<f32> values ← m ↦ list<f32>
+    mut int total ← 0
+    mut int at ← 0
+
+    for from values let v {
+        total ← total + (v * 64.0 ↦ int via floor ⊥ 0) * (at % 89 + 1)
+        at ← at + 1
+    }
+
+    return total
+}
+
+const size T = 256
+
+@ cli { name = "gemm-layer-backward-hand" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [960, 960]> wq ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 320]> wk ← tensor<f32, [960, 320]> {}
+    mut tensor<f32, [960, 320]> wv ← tensor<f32, [960, 320]> {}
+    mut tensor<f32, [960, 960]> wo ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 2560]> wg ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> wu ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [2560, 960]> wd ← tensor<f32, [2560, 960]> {}
+    fill_w(mut wq, 0)
+    fill_w(mut wk, 1)
+    fill_w(mut wv, 2)
+    fill_w(mut wo, 3)
+    fill_w(mut wg, 4)
+    fill_w(mut wu, 5)
+    fill_w(mut wd, 6)
+    mut tensor<f32, [256, 960]> x ← empty
+    mut tensor<f32, [256, 2560]> h ← empty
+    fill_x(mut x)
+    fill_x(mut h)
+    mut tensor<f32, [256, 960]> gq ← empty
+    mut tensor<f32, [256, 320]> gk ← empty
+    mut tensor<f32, [256, 320]> gv ← empty
+    mut tensor<f32, [256, 960]> go ← empty
+    mut tensor<f32, [256, 2560]> gg ← empty
+    mut tensor<f32, [256, 2560]> gu ← empty
+    mut tensor<f32, [256, 960]> gd ← empty
+    fill_dy(mut gq, 0)
+    fill_dy(mut gk, 1)
+    fill_dy(mut gv, 2)
+    fill_dy(mut go, 3)
+    fill_dy(mut gg, 4)
+    fill_dy(mut gu, 5)
+    fill_dy(mut gd, 6)
+    mut tensor<f32, [256, 960]> dxq ← empty
+    mut tensor<f32, [256, 960]> dxk ← empty
+    mut tensor<f32, [256, 960]> dxv ← empty
+    mut tensor<f32, [256, 960]> dxo ← empty
+    mut tensor<f32, [256, 960]> dxg ← empty
+    mut tensor<f32, [256, 960]> dxu ← empty
+    mut tensor<f32, [256, 2560]> dxd ← empty
+    mut tensor<f32, [960, 960]> dwq ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 320]> dwk ← tensor<f32, [960, 320]> {}
+    mut tensor<f32, [960, 320]> dwv ← tensor<f32, [960, 320]> {}
+    mut tensor<f32, [960, 960]> dwo ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 2560]> dwg ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> dwu ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [2560, 960]> dwd ← tensor<f32, [2560, 960]> {}
+
+    do device {
+        for exclusive n let step {
+            grad_x(gq, wq, mut dxq)
+            grad_w(x, gq, mut dwq)
+            grad_x(gk, wk, mut dxk)
+            grad_w(x, gk, mut dwk)
+            grad_x(gv, wv, mut dxv)
+            grad_w(x, gv, mut dwv)
+            grad_x(go, wo, mut dxo)
+            grad_w(x, go, mut dwo)
+            grad_x(gg, wg, mut dxg)
+            grad_w(x, gg, mut dwg)
+            grad_x(gu, wu, mut dxu)
+            grad_w(x, gu, mut dwu)
+            grad_x(gd, wd, mut dxd)
+            grad_w(h, gd, mut dwd)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    print "unit layer"
+    print "flops_per_unit 10066329600"
+    print "q_dx §"(weigh(dxq))
+    print "q_dw §"(weigh(dwq))
+    print "k_dx §"(weigh(dxk))
+    print "k_dw §"(weigh(dwk))
+    print "v_dx §"(weigh(dxv))
+    print "v_dw §"(weigh(dwv))
+    print "o_dx §"(weigh(dxo))
+    print "o_dw §"(weigh(dwo))
+    print "gate_dx §"(weigh(dxg))
+    print "gate_dw §"(weigh(dwg))
+    print "up_dx §"(weigh(dxu))
+    print "up_dw §"(weigh(dwu))
+    print "down_dx §"(weigh(dxd))
+    print "down_dw §"(weigh(dwd))
+}
+
++++ text stdout
+unit layer
+flops_per_unit 10066329600
+q_dx 13920
+q_dw -9539
+k_dx 112
+k_dw 2885
+v_dx 40748
+v_dw 28055
+o_dx -2048
+o_dw 13262
+gate_dx -5268
+gate_dw 496
+up_dx 18194
+up_dw 4585
+down_dx 8250
+down_dw -12572

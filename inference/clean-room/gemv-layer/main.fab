@@ -1,0 +1,187 @@
++++ toml
+locale = "en"
+category = "gemv"
+summary = "One decoder layer's seven projections (q, k, v, o, gate, up, down) as `⇇ ⋅` GEMVs at SmolLM2-360M shapes, repeated N times."
+work = "N layers of 7 GEMVs; each layer reads 39.3 MB of weights"
+
+[case]
+args = ["2"]
+
++++ faber
+# Inference rung: one decoder layer's projections, as the `⇇ ⋅` glyph.
+#
+#   faber run --device metal inference/clean-room/gemv-layer/main.fab -- <n>
+#
+# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
+# [2560, 960], down [960, 2560]: 9.8 M f32 weights, 39.3 MB. The seven GEMVs
+# are seven launches. Next to gemv-output-head (one large GEMV), this rung shows
+# what launch count and smaller matrices cost; next to gemv-layer-lane, what
+# the GEMV form costs. 39.3 MB can sit in a large last-level cache, so this
+# rung may beat DRAM bandwidth; gemv-token reads distinct weights per layer.
+#
+# The projections read fixed inputs (x for the six 960-wide ones, h for down)
+# rather than each other's outputs, which keeps every output exact: weights are
+# multiples of 1/4 in [-1.25, 1.25], inputs multiples of 1/8 in [-0.75, 0.75].
+# Each projection prints its own checksum: every output element times its
+# row weight (row % 89 + 1), summed.
+
+@ public
+kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_320x960(mut tensor<f32, [320, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_2560x960(mut tensor<f32, [2560, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_960x2560(mut tensor<f32, [960, 2560]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_input_960(mut tensor<f32, [960]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel fill_input_2560(mut tensor<f32, [2560]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel gemv_960x960(tensor<f32, [960, 960]> w, tensor<f32, [960]> x, mut tensor<f32, [960]> y) → void {
+    y ⇇ w ⋅ x
+}
+
+@ public
+kernel gemv_320x960(tensor<f32, [320, 960]> w, tensor<f32, [960]> x, mut tensor<f32, [320]> y) → void {
+    y ⇇ w ⋅ x
+}
+
+@ public
+kernel gemv_2560x960(tensor<f32, [2560, 960]> w, tensor<f32, [960]> x, mut tensor<f32, [2560]> y) → void {
+    y ⇇ w ⋅ x
+}
+
+@ public
+kernel gemv_960x2560(tensor<f32, [960, 2560]> w, tensor<f32, [2560]> x, mut tensor<f32, [960]> y) → void {
+    y ⇇ w ⋅ x
+}
+
+fn weigh_960(tensor<f32, [960]> y) → int {
+    mut int total ← 0
+
+    for exclusive 960 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+fn weigh_320(tensor<f32, [320]> y) → int {
+    mut int total ← 0
+
+    for exclusive 320 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+fn weigh_2560(tensor<f32, [2560]> y) → int {
+    mut int total ← 0
+
+    for exclusive 2560 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+@ cli { name = "gemv-layer" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [960, 960]> wq ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [320, 960]> wk ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> wv ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [960, 960]> wo ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [2560, 960]> wg ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> wu ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [960, 2560]> wd ← tensor<f32, [960, 2560]> {}
+    fill_960x960(mut wq, 0)
+    fill_320x960(mut wk, 1)
+    fill_320x960(mut wv, 2)
+    fill_960x960(mut wo, 3)
+    fill_2560x960(mut wg, 4)
+    fill_2560x960(mut wu, 5)
+    fill_960x2560(mut wd, 6)
+    mut tensor<f32, [960]> x ← tensor<f32, [960]> {}
+    mut tensor<f32, [2560]> h ← tensor<f32, [2560]> {}
+    fill_input_960(mut x)
+    fill_input_2560(mut h)
+    mut tensor<f32, [960]> q ← tensor<f32, [960]> {}
+    mut tensor<f32, [320]> k ← tensor<f32, [320]> {}
+    mut tensor<f32, [320]> v ← tensor<f32, [320]> {}
+    mut tensor<f32, [960]> o ← tensor<f32, [960]> {}
+    mut tensor<f32, [2560]> gate ← tensor<f32, [2560]> {}
+    mut tensor<f32, [2560]> up ← tensor<f32, [2560]> {}
+    mut tensor<f32, [960]> down ← tensor<f32, [960]> {}
+
+    do device {
+        for exclusive n let step {
+            gemv_960x960(wq, x, mut q)
+            gemv_320x960(wk, x, mut k)
+            gemv_320x960(wv, x, mut v)
+            gemv_960x960(wo, x, mut o)
+            gemv_2560x960(wg, x, mut gate)
+            gemv_2560x960(wu, x, mut up)
+            gemv_960x2560(wd, h, mut down)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    print "unit layer"
+    print "bytes_per_unit 39389440"
+    print "flops_per_unit 19660800"
+    print "q §"(weigh_960(q))
+    print "k §"(weigh_320(k))
+    print "v §"(weigh_320(v))
+    print "o §"(weigh_960(o))
+    print "gate §"(weigh_2560(gate))
+    print "up §"(weigh_2560(up))
+    print "down §"(weigh_960(down))
+}
+
++++ text stdout
+unit layer
+bytes_per_unit 39389440
+flops_per_unit 19660800
+q 1149
+k 57
+v -46
+o -2563
+gate 560
+up 1893
+down -4301

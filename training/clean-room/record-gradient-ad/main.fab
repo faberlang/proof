@@ -1,0 +1,80 @@
++++ toml
+locale = "en"
+category = "training"
+summary = "Record-shaped backward over a nested tensor record, a tensor and an integer step: the generated companion returns the record gradient and forwards the step, checked against the hand-derived VJP."
+work = "One record-gradient companion over a nested tensor record, a tensor and an integer step"
+
+[case]
+args = []
+
++++ faber
+# Training rung: a record-shaped gradient from AD.
+#
+#   faber run --target clif-jit training/clean-room/record-gradient-ad/main.fab
+#
+# The forward is `(model.enc.w ⊙ model.x).mean()` under
+# `@ radix { lane = "air" }` with `@ radix backward "record_step_backward"`.
+# The record parameter carries a nested tensor record (`enc.w`), a tensor
+# (`x`) and an integer (`step`), so its companion slot is the record
+#
+#   record<enc: record<w: tensor<f32, [2, 2]>>, x: tensor<f32, [2, 2]>, step: int>
+#
+# built from the default selection of every floating tensor leaf: both tensor
+# leaves keep their tensor cotangents and `step` forwards its original value.
+# One unit is the companion call
+#
+#   record_step_backward(model, nil(), 1.0) → (grad)
+#
+# For w = [[1, 2], [3, 4]] and x = [[5, 6], [7, 8]] the mean is 17.5 and the
+# hand-derived VJP is dw = x / 4 = [[1.25, 1.5], [1.75, 2.0]]. Its checksum is
+# dw scaled by 1000 and summed: 6500. `grad.step` forwards 7.
+#
+# A Metal or CUDA launch with a record parameter is not shown here: tensor-
+# carrying records run on the host and CPU routes only, and a buffer-per-leaf
+# device ABI is a follow-up.
+
+@ radix { lane = "air" }
+@ radix backward "record_step_backward"
+fn record_step(record<enc: record<w: tensor<f32, [2, 2]>>, x: tensor<f32, [2, 2]>, step: int> model) → f32 {
+    return (model.enc.w ⊙ model.x).mean()
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+fn outside(f64 got, f64 want) → int {
+    if (got - want).abs() ≻ 0.000001 + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+main {
+    let tensor<f32, [2, 2]> w ← [[1.0, 2.0], [3.0, 4.0]] ↦ tensor<f32, [2, 2]>
+    let tensor<f32, [2, 2]> x ← [[5.0, 6.0], [7.0, 8.0]] ↦ tensor<f32, [2, 2]>
+    let record<enc: record<w: tensor<f32, [2, 2]>>, x: tensor<f32, [2, 2]>, step: int> model ← record<enc: record<w: tensor<f32, [2, 2]>>, x: tensor<f32, [2, 2]>, step: int> { enc = record<w: tensor<f32, [2, 2]>> { w = w }, x = x, step = 7 }
+
+    let _ grads ← record_step_backward(model, nil(), 1.0)
+    let [g] ← grads
+    let list<f32> dw ← g.enc.w.flatten()
+    let list<f64> want ← [1.25, 1.5, 1.75, 2.0]
+    mut int bad ← 0
+    mut f64 checksum ← 0.0
+
+    for exclusive 4 let k {
+        checksum ← checksum + (dw[k] ↦ f64)
+        bad ← bad + outside(dw[k] ↦ f64, want[k])
+    }
+
+    print "unit record-gradient"
+    print "grad_enc_w_checksum §"(checksum * 1000.0 ↦ int via half_even ⊥ 0)
+    print "grad_step §"(g.step)
+    print "grad_enc_w_outside_tolerance §"(bad)
+}
+
++++ text stdout
+unit record-gradient
+grad_enc_w_checksum 6500
+grad_step 7
+grad_enc_w_outside_tolerance 0

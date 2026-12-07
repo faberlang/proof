@@ -3,6 +3,7 @@ set -euo pipefail
 
 DEVICE="cpu"
 MODE="edge"
+LIBRARY_HOME=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -14,12 +15,20 @@ while [ "$#" -gt 0 ]; do
       MODE="${2:?missing value for --mode}"
       shift 2
       ;;
+    --library-home)
+      LIBRARY_HOME="${2:?missing value for --library-home}"
+      shift 2
+      ;;
     *)
-      echo "usage: $0 [--device cpu|metal] [--mode edge|nightly]" >&2
+      echo "usage: $0 [--device cpu|metal] [--mode edge|nightly] [--library-home <dir>]" >&2
       exit 64
       ;;
   esac
 done
+
+if [ -z "$LIBRARY_HOME" ] && [ -d "../gradus/src" ]; then
+  LIBRARY_HOME="$(cd .. && pwd)"
+fi
 
 case "$DEVICE" in
   cpu|metal) ;;
@@ -47,7 +56,11 @@ report_suite() {
   local jsonl="/tmp/proof-smoke-${suite}-${dev}-$$.jsonl"
   local err="/tmp/proof-smoke-${suite}-${dev}-$$.err"
   local rc=0
-  "$FABER" corpus "$suite" --target clif-jit --device "$dev" > "$jsonl" 2> "$err" || rc=$?
+  if [ -n "$LIBRARY_HOME" ]; then
+    "$FABER" corpus "$suite" --library-home "$LIBRARY_HOME" --target clif-jit --device "$dev" > "$jsonl" 2> "$err" || rc=$?
+  else
+    "$FABER" corpus "$suite" --target clif-jit --device "$dev" > "$jsonl" 2> "$err" || rc=$?
+  fi
   local summary
   summary=$(tail -n 1 "$err")
   echo "[$suite/$dev] $summary"

@@ -1,0 +1,326 @@
++++ toml
+locale = "en"
+category = "optimizer"
+summary = "One layer's seven AdamW updates (SmolLM2-360M's q, k, v, o, gate, up, down), each as three whole-tensor kernels, repeated N times, checked against a host f64 recompute."
+work = "N layers of 7 AdamW updates; each layer reads 157 MB and writes 118 MB"
+
+[case]
+args = ["2"]
+
++++ faber
+import from "norma:kernel"
+
+# Training rung: the AdamW update over one decoder layer's weights.
+#
+#   faber run --device metal training/clean-room/adamw-layer-expr/main.fab -- <n>
+#
+# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
+# [2560, 960], down [960, 2560]: 9,830,400 f32 weights, kept as seven separate
+# tensors as a real model keeps them. One unit is 21 (three per tensor)
+# kernel launches, counted with `faber run --stats`.
+# Each tensor's update is three kernels of one whole-tensor statement each:
+# `mn ⇇ m * b1 + g * omb1`, `vn ⇇ v * b2 + (g ⊙ g) * omb2` and
+# `pn ⇇ p * decay - ((mn / bc1) ⊘ (√(vn / bc2) + eps)) * lr`:
+# tensor arithmetic over whole tensors, the language form. The compiler chooses
+# the loops, the lanes and the launches. The p'
+# kernel reads m' and v' back from memory, so the real traffic is 40 bytes per
+# weight (m: m, g in, m' out; v: v, g in, v' out; p: p, m', v' in, p' out)
+# against the 28 of bytes_per_unit below, and the GB/s the harness reports is
+# 28/40 of the bytes actually moved.
+#
+# Finding: the three statements cannot share one kernel. A kernel with two
+# `mut` output tensors written by whole-tensor statements is refused on Metal
+# and on the CPU device, even when the statements are independent, with
+#   device operation E_DEVICE_NONE_ADMITTED failed: device program constructor:
+#   kernel 2 decomposition failed: device function body stores to more than one
+#   output parameter in subchain 0 of 1 and cannot decompose (a subchain kernel
+#   has one output parameter)
+# (and, on the clif-jit corpus lane, error[CODEGEN001:clif-policy] with the same
+# reason: shader function `adamw_step` was not admitted to the device: kernel
+# `adamw_step` has no device kernel: ... stores to more than one output parameter
+# in subchain 0 of 1 and cannot decompose). The three-output spelling is
+# adamw-layer-lane's lane kernel, which stores all three in one body.
+#
+# Finding: arithmetic between two scalars inside a whole-tensor statement is
+# refused on Metal. `pn ⇇ p * (1.0 - lr * wd) - ...` (also `p * (lr * wd)`)
+# fails with
+#   device operation E_DEVICE_NONE_ADMITTED failed: kernel k2: statement 1
+#   (Assign { ... Binary { op: Mul, lhs: Place(MirPlace { base: Local(...) ...
+#   MIR-to-Metal unsupported: unassigned kernel place Local(MirLocalId(4))
+# so the host passes decay = 1 - lr wd as one scalar. Scalar-with-tensor
+# operators (`p * decay`, `mn / bc1`) are accepted.
+# The gap between this rung and adamw-layer-lane is the cost of the whole-tensor form
+# alone.
+#
+# Standard AdamW at a fixed step t = 10: beta1 0.9, beta2 0.999, eps 1e-8,
+# weight decay 0.01, lr 0.001, bias corrections bc1 = 1 - 0.9^10 and
+# bc2 = 1 - 0.999^10 (as f64 literals below).
+#   m' = beta1 m + (1 - beta1) g
+#   v' = beta2 v + (1 - beta2) g^2
+#   p' = p decay - lr (m' / bc1) / (sqrt(v' / bc2) + eps), decay = 1 - lr wd = 0.99999
+#
+# The unit is out of place: it reads p, g, m, v and writes p', m', v' to separate
+# buffers, and never changes its inputs, so every unit does the same work and the
+# output is the same for every n. Per unit that is 9,830,400 weights x (4 reads x
+# 4 bytes + 3 writes x 4 bytes) = 275,251,200 bytes. Floor: memory bandwidth.
+#
+# Inputs are closed-form dyadic patterns: p = (a - 5) / 4, a = (7r + 3c + layer)
+# mod 11; g = (b - 6) / 8, b = (5r + 11c + 3 layer) mod 13; m = (d - 2) / 16,
+# d = (3r + 7c + layer) mod 5; v = (e + 1) / 64, e = (11r + c + 2 layer) mod 7
+# (v > 0, so v' > 0).
+#
+# Oracle: AdamW has sqrt and division, so it is inexact and has no integer
+# checksum. After the timed units the host recomputes the elements of p', m' and
+# v' in every eighth row (r mod 8 = 0, all columns; the patterns' periods 11, 13, 5,
+# 7 are coprime to 8, so every residue combination is covered) in f64 from the same patterns and prints how many differ from the device
+# result by more than abs <= kernel.ATOL + kernel.RTOL * abs(ref). Why this tolerance: the
+# values are near 1 (f32 ulp about 1.2e-7) and one update moves p by about 2e-4,
+# so the absolute floor 1e-6 is ~8 ulp and the relative 1e-6 is ~8 ulp, loose
+# enough for the f32 rounding of ~10 operations and for the f32 rounding of the
+# constants (0.9, 0.999, ...), tight enough that a wrong term (it would move p
+# by 1e-5 or more) is counted. No exact or bounded integer checksum: m', v' and p'
+# all involve the inexact constants 0.9 and 0.999. Only every eighth row is checked
+# because the host reads a Metal-resident tensor at about 0.2 us per element, so a
+# full check of three 9.8 M-element sets would cost ~6 s of fixed time per run.
+
+@ public
+kernel fill_param<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_grad<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 5 + c * 11 + layer * 3) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel fill_first<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 3 + c * 7 + layer) % 5 ↦ f32) * 0.0625 - 0.125
+    }
+}
+
+@ public
+kernel fill_second<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← (((r * 11 + c + layer * 2) % 7 + 1) ↦ f32) * 0.015625
+    }
+}
+
+@ public
+kernel adamw_first<size R, size C>(tensor<f32, [R, C]> m, tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> mn, f32 b1, f32 omb1) → void {
+    mn ⇇ m * b1 + g * omb1
+}
+
+@ public
+kernel adamw_second<size R, size C>(tensor<f32, [R, C]> v, tensor<f32, [R, C]> g, mut tensor<f32, [R, C]> vn, f32 b2, f32 omb2) → void {
+    vn ⇇ v * b2 + g ⊙ g * omb2
+}
+
+@ public
+kernel adamw_param<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> mn, tensor<f32, [R, C]> vn, mut tensor<f32, [R, C]> pn, f32 lr, f32 decay, f32 eps, f32 bc1, f32 bc2) → void {
+    pn ⇇ p * decay - mn / bc1 ⊘ (√ (vn / bc2) + eps) * lr
+}
+
+@ public
+fn outside_tolerance(f64 got, f64 want, f64 tolerance) → bool {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return true
+
+    return (got - want).abs() ≻ tolerance
+}
+
+fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<f32, [R, C]> vn, int layer) → list<int> {
+    mut int bad_p ← 0
+    mut int bad_m ← 0
+    mut int bad_v ← 0
+
+    for exclusive R let r {
+        if r % 8 ≡ 0 {
+            for exclusive C let c {
+                let f64 p ← ((r * 7 + c * 3 + layer) % 11 ↦ f64) * 0.25 - 1.25
+                let f64 g ← ((r * 5 + c * 11 + layer * 3) % 13 ↦ f64) * 0.125 - 0.75
+                let f64 m ← ((r * 3 + c * 7 + layer) % 5 ↦ f64) * 0.0625 - 0.125
+                let f64 v ← (((r * 11 + c + layer * 2) % 7 + 1) ↦ f64) * 0.015625
+                let f64 want_m ← 0.9 * m + 0.1 * g
+                let f64 want_v ← 0.999 * v + 0.001 * g * g
+                let f64 want_p ← p * (1.0 - 0.001 * 0.01) - 0.001 * (want_m / 0.6513215599) / ((want_v / 0.00995511979025179).sqrt() + 1.0e-8)
+
+                if outside_tolerance(pn[[r, c]] ↦ f64, want_p, kernel.ATOL + kernel.RTOL * want_p.abs()) {
+                    bad_p ← bad_p + 1
+                }
+
+                if outside_tolerance(mn[[r, c]] ↦ f64, want_m, kernel.ATOL + kernel.RTOL * want_m.abs()) {
+                    bad_m ← bad_m + 1
+                }
+
+                if outside_tolerance(vn[[r, c]] ↦ f64, want_v, kernel.ATOL + kernel.RTOL * want_v.abs()) {
+                    bad_v ← bad_v + 1
+                }
+            }
+        }
+    }
+
+    return [bad_p, bad_m, bad_v]
+}
+
+@ cli { name = "adamw-layer-expr" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    let f32 lr ← 0.001
+    let f32 decay ← 0.99999
+    let f32 b1 ← 0.9
+    let f32 omb1 ← 0.1
+    let f32 b2 ← 0.999
+    let f32 omb2 ← 0.001
+    let f32 eps ← 1.0e-8
+    let f32 bc1 ← 0.6513215599
+    let f32 bc2 ← 0.00995511979025179
+    mut tensor<f32, [960, 960]> p_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> g_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> m_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> v_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> pn_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> mn_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> vn_q ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [320, 960]> p_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> g_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> m_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> v_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> pn_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> mn_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> vn_k ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> p_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> g_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> m_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> v_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> pn_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> mn_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [320, 960]> vn_v ← tensor<f32, [320, 960]> {}
+    mut tensor<f32, [960, 960]> p_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> g_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> m_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> v_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> pn_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> mn_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [960, 960]> vn_o ← tensor<f32, [960, 960]> {}
+    mut tensor<f32, [2560, 960]> p_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> g_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> m_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> v_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> pn_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> mn_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> vn_gate ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> p_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> g_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> m_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> v_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> pn_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> mn_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [2560, 960]> vn_up ← tensor<f32, [2560, 960]> {}
+    mut tensor<f32, [960, 2560]> p_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> g_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> m_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> v_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> pn_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> mn_down ← tensor<f32, [960, 2560]> {}
+    mut tensor<f32, [960, 2560]> vn_down ← tensor<f32, [960, 2560]> {}
+    fill_param(mut p_q, 0)
+    fill_grad(mut g_q, 0)
+    fill_first(mut m_q, 0)
+    fill_second(mut v_q, 0)
+    fill_param(mut p_k, 1)
+    fill_grad(mut g_k, 1)
+    fill_first(mut m_k, 1)
+    fill_second(mut v_k, 1)
+    fill_param(mut p_v, 2)
+    fill_grad(mut g_v, 2)
+    fill_first(mut m_v, 2)
+    fill_second(mut v_v, 2)
+    fill_param(mut p_o, 3)
+    fill_grad(mut g_o, 3)
+    fill_first(mut m_o, 3)
+    fill_second(mut v_o, 3)
+    fill_param(mut p_gate, 4)
+    fill_grad(mut g_gate, 4)
+    fill_first(mut m_gate, 4)
+    fill_second(mut v_gate, 4)
+    fill_param(mut p_up, 5)
+    fill_grad(mut g_up, 5)
+    fill_first(mut m_up, 5)
+    fill_second(mut v_up, 5)
+    fill_param(mut p_down, 6)
+    fill_grad(mut g_down, 6)
+    fill_first(mut m_down, 6)
+    fill_second(mut v_down, 6)
+
+    do device {
+        for exclusive n let step {
+            adamw_first(m_q, g_q, mut mn_q, b1, omb1)
+            adamw_second(v_q, g_q, mut vn_q, b2, omb2)
+            adamw_param(p_q, mn_q, vn_q, mut pn_q, lr, decay, eps, bc1, bc2)
+            adamw_first(m_k, g_k, mut mn_k, b1, omb1)
+            adamw_second(v_k, g_k, mut vn_k, b2, omb2)
+            adamw_param(p_k, mn_k, vn_k, mut pn_k, lr, decay, eps, bc1, bc2)
+            adamw_first(m_v, g_v, mut mn_v, b1, omb1)
+            adamw_second(v_v, g_v, mut vn_v, b2, omb2)
+            adamw_param(p_v, mn_v, vn_v, mut pn_v, lr, decay, eps, bc1, bc2)
+            adamw_first(m_o, g_o, mut mn_o, b1, omb1)
+            adamw_second(v_o, g_o, mut vn_o, b2, omb2)
+            adamw_param(p_o, mn_o, vn_o, mut pn_o, lr, decay, eps, bc1, bc2)
+            adamw_first(m_gate, g_gate, mut mn_gate, b1, omb1)
+            adamw_second(v_gate, g_gate, mut vn_gate, b2, omb2)
+            adamw_param(p_gate, mn_gate, vn_gate, mut pn_gate, lr, decay, eps, bc1, bc2)
+            adamw_first(m_up, g_up, mut mn_up, b1, omb1)
+            adamw_second(v_up, g_up, mut vn_up, b2, omb2)
+            adamw_param(p_up, mn_up, vn_up, mut pn_up, lr, decay, eps, bc1, bc2)
+            adamw_first(m_down, g_down, mut mn_down, b1, omb1)
+            adamw_second(v_down, g_down, mut vn_down, b2, omb2)
+            adamw_param(p_down, mn_down, vn_down, mut pn_down, lr, decay, eps, bc1, bc2)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    print "unit layer"
+    print "bytes_per_unit 275251200"
+    print "launches_per_unit 21"
+    let list<int> bad_q ← check(pn_q, mn_q, vn_q, 0)
+    let list<int> bad_k ← check(pn_k, mn_k, vn_k, 1)
+    let list<int> bad_v ← check(pn_v, mn_v, vn_v, 2)
+    let list<int> bad_o ← check(pn_o, mn_o, vn_o, 3)
+    let list<int> bad_gate ← check(pn_gate, mn_gate, vn_gate, 4)
+    let list<int> bad_up ← check(pn_up, mn_up, vn_up, 5)
+    let list<int> bad_down ← check(pn_down, mn_down, vn_down, 6)
+    print "p_outside_tolerance §"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
+    print "m_outside_tolerance §"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
+    print "v_outside_tolerance §"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside_tolerance(nan, 0.0, 0.000001)
+    assert outside_tolerance(∞, 1.0, 0.000001)
+    assert outside_tolerance(-∞, 1.0, 0.000001)
+    assert outside_tolerance(1.0, nan, 0.000001)
+    assert not outside_tolerance(1.0, 1.0, 0.000001)
+    assert outside_tolerance(1.0, 0.0, 0.000001)
+}
+
++++ text stdout
+unit layer
+bytes_per_unit 275251200
+launches_per_unit 21
+p_outside_tolerance 0
+m_outside_tolerance 0
+v_outside_tolerance 0

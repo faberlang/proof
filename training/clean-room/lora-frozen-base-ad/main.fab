@@ -1,0 +1,294 @@
++++ toml
+locale = "en"
+category = "lora"
+summary = "Frozen-base LoRA backward over 256 tokens of a [960, 2560] projection with rank-16 adapters (scale = 0.25), from the compiler's generated `@ radix backward` companion, verified against an exact f64 host oracle."
+work = "N frozen-base LoRA backwards of [256, 960] x [960, 2560] + rank-16 adapters; 1.324 GFLOP useful work per unit"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: frozen-base LoRA backward, from the compiler's AD.
+#
+#   faber run --device metal training/clean-room/lora-frozen-base-ad/main.fab -- <n>
+#
+# Forcing models: Flint INT4 / Inkling-2-Mini fine-tuning and QLoRA.
+# Twin: lora-frozen-base-hand, same shapes, inputs, oracle, and stdout.
+#
+# Forward pass for one SmolLM2-360M FFN projection ([K, N] = [960, 2560]) over
+# T = 256 tokens with frozen base weight W_base and trainable rank-16 adapters
+# A [960, 16] and B [16, 2560] (56,320 trainable params = 2.29% of W_base's
+# 2,457,600 params; scale = alpha / r = 4 / 16 = 0.25):
+#
+#   Y = X ⋅ W_base + 0.25 * ((X ⋅ A) ⋅ B)
+#
+# Backward needs only (dX, dA, dB):
+#
+#   H  = X ⋅ A                              (recomputed inside the unit)
+#   dH = 0.25 * (dY ⋅ B⊺)
+#   dB = (0.25 * H)⊺ ⋅ dY
+#   dA = X⊺ ⋅ dH
+#   dX = dY ⋅ W_base⊺ + dH ⋅ A⊺
+#
+# COMPILER GAP OBSERVED (selected_params / detach / dead-replay elimination):
+#   `@ radix backward "lora_backward"` accepts only a companion name; passing
+#   extra selection arguments is refused (`SEM018:extra_backward_args`), and
+#   AIR has no `detach` / stop-gradient primitive. The companion therefore
+#   computes gradients for EVERY tensor parameter `(dX, dW_base, dA, dB)`:
+#
+#     lora_backward(x, w_base, a, b, nil(), dy) → (dX, dW_base, dA, dB)
+#
+#   Even though `grads[1]` (`dW_base`) is never read:
+#     1. Dead `dW_base = X⊺ ⋅ dY` computes 1,258,291,200 wasted FLOPs (+95.0%
+#        over the 1,324,081,152 useful FLOPs) and allocates + writes a 9.83 MB
+#        dead gradient tensor (43.6x larger than the 225 KB of dA + dB).
+#     2. Because reverse AD replays the full primal body without saved-forward
+#        ABI or dead-replay pruning, it also replays `X ⋅ W_base` (another
+#        1,258,291,200 wasted FLOPs) and `H ⋅ B` (20,971,520 wasted FLOPs),
+#        neither of which any backward derivative reads.
+#
+# FLOPs & bytes comparison per unit (T = 256, K = 960, N = 2560, R = 16):
+#   - Optimal frozen-base (`-hand`): 1.324 GFLOP (6 matmuls: 1 large + 5 small),
+#     14.87 MB compulsory traffic, 225 KB trainable param gradients (dA + dB).
+#   - Unselected AD (`-ad`):         3.861 GFLOP (9 matmuls: 3 large + 6 small,
+#     2.92x the FLOPs of `-hand`), +9.83 MB dead dW_base buffer (43.6x adapter
+#     gradient memory). Measure launch counts, peak allocation, and device time
+#     against `-hand` via `faber run --device metal --stats <file> -- <n>`.
+#     `flops_per_unit` and `bytes_per_unit` below report the useful work shared
+#     with `-hand` so both twins print identical stdout.
+#
+# Floor: compute. All inputs are small dyadic multiples of 1/4 or 1/8 and
+# scale = 0.25, so every entry of dX, dA, and dB is an exact multiple of 1/2048
+# in f32 under any summation order (max |f32 - f64| == 0). The program prints
+# exact weighted integer checksums over all elements of dX, dA, dB (times 2048)
+# AND verifies 100% of dA, 100% of dB, and 8 evenly-spaced rows of dX directly
+# against a host f64 oracle (0 outside tolerance).
+
+@ radix { lane = "air" }
+@ radix backward "lora_backward"
+@ public
+kernel lora_forward(tensor<f32, [256, 960]> x, tensor<f32, [960, 2560]> w_base, tensor<f32, [960, 16]> a, tensor<f32, [16, 2560]> b) → tensor<f32, [256, 2560]> {
+    let tensor<f32, [256, 16]> h ← x ⋅ a
+    let tensor<f32, [256, 2560]> lora ← h ⋅ b
+    let tensor<f32, [256, 2560]> base ← x ⋅ w_base
+    return base + lora * 0.25
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+kernel fill_x(mut tensor<f32, [256, 960]> x) → void {
+    for from x at [t, k] thread lane let old {
+        x[[t, k]] ← (((t * 3 + k * 5 + 1) % 13 ↦ f32) - 6.0) * 0.125
+    }
+}
+
+@ public
+kernel fill_w_base(mut tensor<f32, [960, 2560]> w) → void {
+    for from w at [k, n] thread lane let old {
+        w[[k, n]] ← (((k * 7 + n * 3 + 2) % 11 ↦ f32) - 5.0) * 0.25
+    }
+}
+
+@ public
+kernel fill_a(mut tensor<f32, [960, 16]> a) → void {
+    for from a at [k, r] thread lane let old {
+        a[[k, r]] ← (((k * 5 + r * 7 + 3) % 9 ↦ f32) - 4.0) * 0.125
+    }
+}
+
+@ public
+kernel fill_b(mut tensor<f32, [16, 2560]> b) → void {
+    for from b at [r, n] thread lane let old {
+        b[[r, n]] ← (((r * 11 + n * 5 + 1) % 9 ↦ f32) - 4.0) * 0.125
+    }
+}
+
+@ public
+kernel fill_dy(mut tensor<f32, [256, 2560]> dy) → void {
+    for from dy at [t, n] thread lane let old {
+        dy[[t, n]] ← (((t * 5 + n * 3 + 4) % 7 ↦ f32) - 3.0) * 0.125
+    }
+}
+
+fn x_f64(int t, int k) → f64 {
+    return (((t * 3 + k * 5 + 1) % 13 ↦ f64) - 6.0) * 0.125
+}
+
+fn w_f64(int k, int n) → f64 {
+    return (((k * 7 + n * 3 + 2) % 11 ↦ f64) - 5.0) * 0.25
+}
+
+fn a_f64(int k, int r) → f64 {
+    return (((k * 5 + r * 7 + 3) % 9 ↦ f64) - 4.0) * 0.125
+}
+
+fn b_f64(int r, int n) → f64 {
+    return (((r * 11 + n * 5 + 1) % 9 ↦ f64) - 4.0) * 0.125
+}
+
+fn dy_f64(int t, int n) → f64 {
+    return (((t * 5 + n * 3 + 4) % 7 ↦ f64) - 3.0) * 0.125
+}
+
+@ public
+fn outside(f64 got, f64 want) → int {
+    let _ got_bits ← (got ↦ b64) ↦ u64
+    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_bits ← (want ↦ b64) ↦ u64
+    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+
+    if (got - want).abs() ≻ 0.000001 + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+fn weigh2048<size R, size C>(tensor<f32, [R, C]> m) → int {
+    let list<f32> values ← m ↦ list<f32>
+    mut int total ← 0
+    mut int at ← 0
+
+    for from values let v {
+        total ← total + (v * 2048.0 ↦ int via floor ⊥ 0) * (at % 89 + 1)
+        at ← at + 1
+    }
+
+    return total
+}
+
+@ cli { name = "lora-frozen-base-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [256, 960]> x ← empty
+    mut tensor<f32, [960, 2560]> w_base ← empty
+    mut tensor<f32, [960, 16]> a ← empty
+    mut tensor<f32, [16, 2560]> b ← empty
+    mut tensor<f32, [256, 2560]> dy ← empty
+    fill_x(mut x)
+    fill_w_base(mut w_base)
+    fill_a(mut a)
+    fill_b(mut b)
+    fill_dy(mut dy)
+    mut tensor<f32, [256, 960]> dx ← empty
+    mut tensor<f32, [960, 16]> da ← empty
+    mut tensor<f32, [16, 2560]> db ← empty
+
+    for exclusive n let step {
+        let _ grads ← lora_backward(x, w_base, a, b, nil(), dy)
+        dx ← grads[0]
+        # grads[1] is the dead [960, 2560] dW_base computed by unselected AD.
+        da ← grads[2]
+        db ← grads[3]
+    }
+
+    # Host f64 oracle: compute H [256, 16] and dH [256, 16], then verify 100%
+    # of dA, 100% of dB, and 8 evenly-spaced rows of dX.
+    mut list<f64> h_ref ← []
+    mut list<f64> dh_ref ← []
+
+    for exclusive 256 let t {
+        for exclusive 16 let r {
+            mut f64 h_acc ← 0.0
+
+            for exclusive 960 let k {
+                h_acc ← h_acc + x_f64(t, k) * a_f64(k, r)
+            }
+
+            h_ref.append(h_acc)
+            mut f64 dh_acc ← 0.0
+
+            for exclusive 2560 let col {
+                dh_acc ← dh_acc + dy_f64(t, col) * b_f64(r, col)
+            }
+
+            dh_ref.append(0.25 * dh_acc)
+        }
+    }
+
+    let list<f32> dx_vals ← dx.flatten()
+    let list<f32> da_vals ← da.flatten()
+    let list<f32> db_vals ← db.flatten()
+    mut int bad_da ← 0
+
+    for exclusive 960 let k {
+        for exclusive 16 let r {
+            mut f64 want ← 0.0
+
+            for exclusive 256 let t {
+                want ← want + x_f64(t, k) * dh_ref[t * 16 + r]
+            }
+
+            bad_da ← bad_da + outside(da_vals[k * 16 + r] ↦ f64, want)
+        }
+    }
+
+    mut int bad_db ← 0
+
+    for exclusive 16 let r {
+        for exclusive 2560 let col {
+            mut f64 want ← 0.0
+
+            for exclusive 256 let t {
+                want ← want + 0.25 * h_ref[t * 16 + r] * dy_f64(t, col)
+            }
+
+            bad_db ← bad_db + outside(db_vals[r * 2560 + col] ↦ f64, want)
+        }
+    }
+
+    mut int bad_dx ← 0
+
+    for exclusive 8 let s {
+        let int t ← s * 32
+
+        for exclusive 960 let k {
+            mut f64 want ← 0.0
+
+            for exclusive 2560 let col {
+                want ← want + dy_f64(t, col) * w_f64(k, col)
+            }
+
+            for exclusive 16 let r {
+                want ← want + dh_ref[t * 16 + r] * a_f64(k, r)
+            }
+
+            bad_dx ← bad_dx + outside(dx_vals[t * 960 + k] ↦ f64, want)
+        }
+    }
+
+    print "unit lora-frozen-base"
+    print "flops_per_unit 1324081152"
+    print "bytes_per_unit 14870528"
+    print "dx_checksum §"(weigh2048(dx))
+    print "da_checksum §"(weigh2048(da))
+    print "db_checksum §"(weigh2048(db))
+    print "dx_sample_outside_tolerance §"(bad_dx)
+    print "da_outside_tolerance §"(bad_da)
+    print "db_outside_tolerance §"(bad_db)
+}
+
++++ faber test
+test "non-finite values fall outside tolerance" {
+    assert outside(nan, 0.0) ≡ 1
+    assert outside(∞, 1.0) ≡ 1
+    assert outside(-∞, 1.0) ≡ 1
+    assert outside(1.0, nan) ≡ 1
+    assert outside(1.0, 1.0) ≡ 0
+    assert outside(1.0, 0.0) ≡ 1
+}
+
++++ text stdout
+unit lora-frozen-base
+flops_per_unit 1324081152
+bytes_per_unit 14870528
+dx_checksum -901675
+da_checksum -125852
+db_checksum -61295
+dx_sample_outside_tolerance 0
+da_outside_tolerance 0
+db_outside_tolerance 0

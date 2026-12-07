@@ -1,0 +1,60 @@
++++ toml
+locale = "en"
+category = "launch"
+summary = "Launch cost: a one-lane kernel copied back and forth between two tensors, so every launch depends on the one before it."
+work = "N dependent one-lane launches"
+
+[case]
+args = ["4"]
+
++++ faber
+# Inference rung: the cost of one kernel launch, with no work in it.
+#
+#   faber run --device metal inference/clean-room/launch-chain/main.fab -- <n>
+#
+# Decode is a chain of small kernels, each reading the one before it: about 21
+# launches per layer and 680 per token for SmolLM2-360M. When the work in each
+# launch is a few microseconds, the launch itself can be the cost. This case
+# measures that floor alone: `n` launches of a one-lane copy, ping-ponging
+# between two tensors so each launch depends on the previous one, as decode's
+# do. The value never changes, so the output is the same for every `n`.
+
+@ public
+kernel pass_on(tensor<f32, [1]> source, mut tensor<f32, [1]> destination) → void {
+    for from source at [i] thread lane let value {
+        destination[[i]] ← value
+    }
+}
+
+@ cli { name = "launch-chain" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [1]> a ← tensor<f32, [1]> {}
+    mut tensor<f32, [1]> b ← tensor<f32, [1]> {}
+    a[[0]] ← 42.0
+    b[[0]] ← 42.0
+
+    do device {
+        for exclusive n let step {
+            if step % 2 ≡ 0 {
+                pass_on(a, mut b)
+            }
+            else {
+                pass_on(b, mut a)
+            }
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    let int left ← a[[0]] ↦ int via floor
+    let int right ← b[[0]] ↦ int via floor
+    print "unit launch"
+    print "values §"(left * 1000 + right)
+}
+
++++ text stdout
+unit launch
+values 42042

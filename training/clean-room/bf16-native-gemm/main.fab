@@ -1,0 +1,160 @@
++++ toml
+locale = "en"
+category = "gemm"
+summary = "Native tensor<bf16> forward GEMM (bf16 x bf16 -> bf16 via `⇇ ⋅`) over a decoder layer's seven projections, retiring the u32 bit-pack workaround."
+work = "N layers of 7 native bf16 GEMMs over T tokens; 5.03 GFLOP per layer at T = 256"
+
+[case]
+args = ["1"]
+
++++ faber
+# Training rung: native tensor<bf16> forward GEMM over one decoder layer's seven projections.
+#
+#   faber run --device metal training/clean-room/bf16-native-gemm/main.fab -- <n>
+#
+# Retires the u32 bit-pack workaround in gemm-layer-bf16-expr: X, W, and Y are
+# native `tensor<bf16, [...]>` tensors and each projection is one `y ⇇ x ⋅ w`
+# launch (7 launches per layer instead of 23). Same SmolLM2-360M shapes and
+# exact dyadic inputs/checksums as gemm-layer-bf16-expr/reference.py (every
+# product is an exact multiple of 1/32 representable in bf16).
+#
+# Runs and matches exact checksums on both `--device cpu` (clif-jit) and
+# `--device metal`. Performance note: KIR wide (W4) staging for bf16 operands
+# remains tracked in issues 2302 / 2303 / 2238 (currently uses scalar W1 staging).
+
+@ public
+kernel fill_w<size K, size N>(mut tensor<bf16, [K, N]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← (((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25) ↦ bf16
+    }
+}
+
+@ public
+kernel fill_x<size T, size K>(mut tensor<bf16, [T, K]> x) → void {
+    for from x at [r, c] thread lane let old {
+        x[[r, c]] ← (((r * 3 + c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75) ↦ bf16
+    }
+}
+
+@ public
+kernel gemm_bf16<size T, size K, size N>(tensor<bf16, [T, K]> x, tensor<bf16, [K, N]> w, mut tensor<bf16, [T, N]> y) → void {
+    y ⇇ x ⋅ w
+}
+
+@ public
+kernel widen_bf16<size T, size N>(tensor<bf16, [T, N]> src, mut tensor<f32, [T, N]> dst) → void {
+    for from dst at [t, c] thread lane let old {
+        dst[[t, c]] ← src[[t, c]] ↦ f32
+    }
+}
+
+fn weigh<size T, size N>(tensor<f32, [T, N]> y) → int {
+    let list<f32> vals ← y.flatten()
+    mut int total ← 0
+    mut int idx ← 0
+
+    for from vals let v {
+        total ← total + (v * 32.0 ↦ int via floor ⊥ 0) * (idx % 89 + 1)
+        idx ← idx + 1
+    }
+
+    return total
+}
+
+@ public
+fn outside(f64 got, f64 want) → int {
+    if (got - want).abs() ≻ 0.0001 + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+const size T = 256
+
+@ cli { name = "bf16-native-gemm" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<bf16, [960, 960]> wq ← empty
+    mut tensor<bf16, [960, 320]> wk ← empty
+    mut tensor<bf16, [960, 320]> wv ← empty
+    mut tensor<bf16, [960, 960]> wo ← empty
+    mut tensor<bf16, [960, 2560]> wg ← empty
+    mut tensor<bf16, [960, 2560]> wu ← empty
+    mut tensor<bf16, [2560, 960]> wd ← empty
+    fill_w(mut wq, 0)
+    fill_w(mut wk, 1)
+    fill_w(mut wv, 2)
+    fill_w(mut wo, 3)
+    fill_w(mut wg, 4)
+    fill_w(mut wu, 5)
+    fill_w(mut wd, 6)
+    mut tensor<bf16, [256, 960]> x ← empty
+    mut tensor<bf16, [256, 2560]> h ← empty
+    fill_x(mut x)
+    fill_x(mut h)
+    mut tensor<bf16, [256, 960]> q ← empty
+    mut tensor<bf16, [256, 320]> k ← empty
+    mut tensor<bf16, [256, 320]> v ← empty
+    mut tensor<bf16, [256, 960]> o ← empty
+    mut tensor<bf16, [256, 2560]> gate ← empty
+    mut tensor<bf16, [256, 2560]> up ← empty
+    mut tensor<bf16, [256, 960]> down ← empty
+
+    do device {
+        for exclusive n let step {
+            gemm_bf16(x, wq, mut q)
+            gemm_bf16(x, wk, mut k)
+            gemm_bf16(x, wv, mut v)
+            gemm_bf16(x, wo, mut o)
+            gemm_bf16(x, wg, mut gate)
+            gemm_bf16(x, wu, mut up)
+            gemm_bf16(h, wd, mut down)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    mut tensor<f32, [256, 960]> qf ← empty
+    mut tensor<f32, [256, 320]> kf ← empty
+    mut tensor<f32, [256, 320]> vf ← empty
+    mut tensor<f32, [256, 960]> ov ← empty
+    mut tensor<f32, [256, 2560]> gatef ← empty
+    mut tensor<f32, [256, 2560]> upf ← empty
+    mut tensor<f32, [256, 960]> downf ← empty
+    widen_bf16(q, mut qf)
+    widen_bf16(k, mut kf)
+    widen_bf16(v, mut vf)
+    widen_bf16(o, mut ov)
+    widen_bf16(gate, mut gatef)
+    widen_bf16(up, mut upf)
+    widen_bf16(down, mut downf)
+    print "unit layer"
+    print "flops_per_unit 5033164800"
+    print "bytes_per_unit 28344320"
+    print "q §"(weigh(qf))
+    print "k §"(weigh(kf))
+    print "v §"(weigh(vf))
+    print "o §"(weigh(ov))
+    print "gate §"(weigh(gatef))
+    print "up §"(weigh(upf))
+    print "down §"(weigh(downf))
+}
+
++++ faber test
+test "outside tolerance helper rejects mismatch" {
+    assert outside(1.0, 1.0) ≡ 0
+    assert outside(1.0, 0.0) ≡ 1
+}
+
++++ text stdout
+unit layer
+flops_per_unit 5033164800
+bytes_per_unit 28344320
+q 69290
+k -98589
+v 101732
+o -6062
+gate -38727
+up -9641
+down -15778

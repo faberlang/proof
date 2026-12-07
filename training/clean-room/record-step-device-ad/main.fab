@@ -1,0 +1,360 @@
++++ toml
+locale = "en"
+category = "training"
+summary = "Record-shaped AD backward over a nested 2-layer MLP record paired with flattened class-bundled device AdamW kernels on CPU and Metal."
+work = "N full 2-layer MLP forward + record-shaped AD backward + device AdamW steps at [16, 32] -> [16, 64] -> [16, 32]"
+
+[case]
+args = ["1"]
+
++++ faber
+import from "norma:kernel"
+
+# Training rung: 2-layer MLP training step with record-shaped AD backward
+# (`@ radix backward`) over a nested record parameter, paired with flattened
+# `class`-bundled device AdamW kernels.
+#
+#   faber run --device metal training/clean-room/record-step-device-ad/main.fab -- <n>
+#
+# The twin of record-step-device-hand: same 2-layer MLP
+#   z1   = x ⋅ w1                  [16, 32] ⋅ [32, 64] -> [16, 64]
+#   h    = z1 ⊙ z1                 [16, 64]
+#   y    = h ⋅ w2                  [16, 64] ⋅ [64, 32] -> [16, 32]
+#   loss = mean((y - target)^2)    scalar
+# differentiated via `@ radix { lane = "air" }` / `@ radix backward` over the
+# nested record parameter
+#   record<weights: record<w1, w2>, x, target, step: i32>
+# forwarding `step` unchanged and feeding the generated `g.weights.w1` /
+# `g.weights.w2` cotangents directly into device-resident AdamW kernels using
+# flattened `class` bundles (issue 2682: `MlpAdamState`, `AdamCfg`, `MlpAdamOut`).
+#
+# Findings observed against origin/main:
+#   1. Device-resident record-shaped AD (issue 403): changing `fn mlp_loss` below to
+#      `kernel mlp_loss` fails on both `--device cpu` and `--device metal` with
+#      `training_record_gradient_slot_not_yet` ("device program record gradient
+#      slot: ... the device constructor allocates one buffer per tensor leaf and
+#      has no record gradient ABI yet"). Keeping `mlp_loss` as a host `fn`
+#      executes the record-shaped backward on the host route and dispatches the
+#      AdamW step on CPU or Metal with identical verified results.
+#   2. AIR activation VJP typing bug: replacing `z1 ⊙ z1` with `z1.relu()` or
+#      `z1.gelu()` causes `clif-jit` to decline with `representation mismatch
+#      Float to Tensor`, because `crates/radix-air/src/reverse_ad/vjp.rs` types
+#      scalar float literals (`relu_epsilon`, GELU constants) with `grad_ty`
+#      (the tensor type) rather than the scalar element type. `z1.tanh()` is
+#      rejected by AIR with `SEM059:method_call`.
+#
+# Every unit starts from the same parameters and writes separate output buffers
+# so stdout is identical for n = 1 and n = 2.
+
+@ public
+class AdamCfg {
+    let f32 lr
+    let f32 decay
+    let f32 b1
+    let f32 omb1
+    let f32 b2
+    let f32 omb2
+    let f32 eps
+    let f32 bc1
+    let f32 bc2
+    let i32 step
+}
+
+@ public
+class MlpAdamState {
+    let tensor<f32, [32, 64]> w1
+    let tensor<f32, [32, 64]> m1
+    let tensor<f32, [32, 64]> v1
+    let tensor<f32, [64, 32]> w2
+    let tensor<f32, [64, 32]> m2
+    let tensor<f32, [64, 32]> v2
+}
+
+@ public
+class MlpAdamOut {
+    mut tensor<f32, [32, 64]> w1
+    mut tensor<f32, [32, 64]> m1
+    mut tensor<f32, [32, 64]> v1
+    mut tensor<f32, [64, 32]> w2
+    mut tensor<f32, [64, 32]> m2
+    mut tensor<f32, [64, 32]> v2
+}
+
+@ radix { lane = "air" }
+@ radix backward "mlp_loss_backward"
+@ public
+fn mlp_loss(record<weights: record<w1: tensor<f32, [32, 64]>, w2: tensor<f32, [64, 32]>>, x: tensor<f32, [16, 32]>, target: tensor<f32, [16, 32]>, step: i32> state) → f32 {
+    let _ z1 ← state.x ⋅ state.weights.w1
+    let _ h ← z1 ⊙ z1
+    let _ y ← h ⋅ state.weights.w2
+    let _ diff ← y - state.target
+    return (diff ⊙ diff).mean()
+}
+
+fn nil() → void {
+    pass
+}
+
+@ public
+kernel fill_w1(mut tensor<f32, [32, 64]> w) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← (((r * 7 + c * 3 + 1) % 11 - 5) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_w2(mut tensor<f32, [64, 32]> w) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← (((r * 5 + c * 7 + 2) % 11 - 5) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_x(mut tensor<f32, [16, 32]> x) → void {
+    for from x at [r, c] thread lane let old {
+        x[[r, c]] ← (((r * 3 + c * 5 + 1) % 13 - 6) ↦ f32) * 0.0625
+    }
+}
+
+@ public
+kernel fill_target(mut tensor<f32, [16, 32]> tg) → void {
+    for from tg at [r, c] thread lane let old {
+        tg[[r, c]] ← (((r * 11 + c * 3 + 2) % 9 - 4) ↦ f32) * 0.125
+    }
+}
+
+@ public
+kernel fill_m<size R, size C>(mut tensor<f32, [R, C]> m, i32 layer) → void {
+    for from m at [r, c] thread lane let old {
+        m[[r, c]] ← (((r * 3 + c * 7 + layer) % 5 - 2) ↦ f32) * 0.03125
+    }
+}
+
+@ public
+kernel fill_v<size R, size C>(mut tensor<f32, [R, C]> v, i32 layer) → void {
+    for from v at [r, c] thread lane let old {
+        v[[r, c]] ← (((r * 11 + c + layer * 2) % 7 + 1) ↦ f32) * 0.015625
+    }
+}
+
+@ public
+kernel adamw_w1(MlpAdamState state, tensor<f32, [32, 64]> dw1, AdamCfg cfg, mut MlpAdamOut out) → void {
+    for from state.w1 at [r, c] thread lane let pv {
+        let f32 gv ← dw1[[r, c]]
+        let f32 next_m ← state.m1[[r, c]] * cfg.b1 + gv * cfg.omb1
+        let f32 next_v ← state.v1[[r, c]] * cfg.b2 + gv * gv * cfg.omb2
+        let f32 next_p ← pv * cfg.decay - cfg.lr * (next_m / cfg.bc1) / (√ (next_v / cfg.bc2) + cfg.eps)
+        out.m1[[r, c]] ← next_m
+        out.v1[[r, c]] ← next_v
+        out.w1[[r, c]] ← next_p
+    }
+}
+
+@ public
+kernel adamw_w2(MlpAdamState state, tensor<f32, [64, 32]> dw2, AdamCfg cfg, mut MlpAdamOut out) → void {
+    for from state.w2 at [r, c] thread lane let pv {
+        let f32 gv ← dw2[[r, c]]
+        let f32 next_m ← state.m2[[r, c]] * cfg.b1 + gv * cfg.omb1
+        let f32 next_v ← state.v2[[r, c]] * cfg.b2 + gv * gv * cfg.omb2
+        let f32 next_p ← pv * cfg.decay - cfg.lr * (next_m / cfg.bc1) / (√ (next_v / cfg.bc2) + cfg.eps)
+        out.m2[[r, c]] ← next_m
+        out.v2[[r, c]] ← next_v
+        out.w2[[r, c]] ← next_p
+    }
+}
+
+@ public
+fn outside(f64 got, f64 want, f64 floor) → int {
+    if not ((got - want).abs() ≼ floor + 0.0001 * want.abs()) then return 1
+
+    return 0
+}
+
+fn w1_ref(int r, int c) → f64 {
+    return (((r * 7 + c * 3 + 1) % 11 - 5) ↦ f64) * 0.0625
+}
+
+fn w2_ref(int r, int c) → f64 {
+    return (((r * 5 + c * 7 + 2) % 11 - 5) ↦ f64) * 0.0625
+}
+
+fn x_ref(int r, int c) → f64 {
+    return (((r * 3 + c * 5 + 1) % 13 - 6) ↦ f64) * 0.0625
+}
+
+fn target_ref(int r, int c) → f64 {
+    return (((r * 11 + c * 3 + 2) % 9 - 4) ↦ f64) * 0.125
+}
+
+fn m_ref(int r, int c, int layer) → f64 {
+    return (((r * 3 + c * 7 + layer) % 5 - 2) ↦ f64) * 0.03125
+}
+
+fn v_ref(int r, int c, int layer) → f64 {
+    return (((r * 11 + c + layer * 2) % 7 + 1) ↦ f64) * 0.015625
+}
+
+@ cli { name = "record-step-device-ad" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut tensor<f32, [32, 64]> w1 ← empty
+    mut tensor<f32, [64, 32]> w2 ← empty
+    mut tensor<f32, [16, 32]> x ← empty
+    mut tensor<f32, [16, 32]> target ← empty
+    mut tensor<f32, [32, 64]> m1 ← empty
+    mut tensor<f32, [32, 64]> v1 ← empty
+    mut tensor<f32, [64, 32]> m2 ← empty
+    mut tensor<f32, [64, 32]> v2 ← empty
+    fill_w1(mut w1)
+    fill_w2(mut w2)
+    fill_x(mut x)
+    fill_target(mut target)
+    fill_m(mut m1, 0)
+    fill_v(mut v1, 0)
+    fill_m(mut m2, 1)
+    fill_v(mut v2, 1)
+    let AdamCfg cfg ← AdamCfg { lr = 0.001, decay = 0.99999, b1 = 0.9, omb1 = 0.1, b2 = 0.999, omb2 = 0.001, eps = 1.0e-8, bc1 = 0.6513215599, bc2 = 0.00995511979025179, step = 10 }
+    let record<weights: record<w1: tensor<f32, [32, 64]>, w2: tensor<f32, [64, 32]>>, x: tensor<f32, [16, 32]>, target: tensor<f32, [16, 32]>, step: i32> state ← record<weights: record<w1: tensor<f32, [32, 64]>, w2: tensor<f32, [64, 32]>>, x: tensor<f32, [16, 32]>, target: tensor<f32, [16, 32]>, step: i32> { weights = record<w1: tensor<f32, [32, 64]>, w2: tensor<f32, [64, 32]>> { w1 = w1, w2 = w2 }, x = x, target = target, step = 10 ∷ i32 }
+    let MlpAdamState opt_state ← MlpAdamState { w1 = w1, m1 = m1, v1 = v1, w2 = w2, m2 = m2, v2 = v2 }
+    let tensor<f32, [32, 64]> w1_out ← empty
+    let tensor<f32, [32, 64]> m1_out ← empty
+    let tensor<f32, [32, 64]> v1_out ← empty
+    let tensor<f32, [64, 32]> w2_out ← empty
+    let tensor<f32, [64, 32]> m2_out ← empty
+    let tensor<f32, [64, 32]> v2_out ← empty
+    mut MlpAdamOut opt_out ← MlpAdamOut { w1 = w1_out, m1 = m1_out, v1 = v1_out, w2 = w2_out, m2 = m2_out, v2 = v2_out }
+    mut f32 got_loss ← 0.0
+    mut tensor<f32, [32, 64]> dw1 ← empty
+    mut tensor<f32, [64, 32]> dw2 ← empty
+    mut i32 fwd_step ← 0 ∷ i32
+
+    for exclusive n let iter {
+        got_loss ← mlp_loss(state)
+        let _ grads ← mlp_loss_backward(state, nil(), 1.0)
+        let [g] ← grads
+        dw1 ← g.weights.w1
+        dw2 ← g.weights.w2
+        fwd_step ← g.step
+        adamw_w1(opt_state, dw1, cfg, mut opt_out)
+        adamw_w2(opt_state, dw2, cfg, mut opt_out)
+    }
+
+    let list<f32> dw1_flat ← dw1.flatten()
+    let list<f32> dw2_flat ← dw2.flatten()
+    let list<f32> w1n_flat ← opt_out.w1.flatten()
+    let list<f32> m1n_flat ← opt_out.m1.flatten()
+    let list<f32> v1n_flat ← opt_out.v1.flatten()
+    let list<f32> w2n_flat ← opt_out.w2.flatten()
+    let list<f32> m2n_flat ← opt_out.m2.flatten()
+    let list<f32> v2n_flat ← opt_out.v2.flatten()
+
+    # Host f64 recompute of forward, backward, and AdamW.
+    mut list<f64> z1_ref ← []
+    mut list<f64> h_ref ← []
+    mut list<f64> dy_ref ← []
+    mut f64 want_loss ← 0.0
+
+    for exclusive 16 let t {
+        for exclusive 64 let h {
+            mut f64 z ← 0.0
+
+            for exclusive 32 let d {
+                z ← z + x_ref(t, d) * w1_ref(d, h)
+            }
+
+            z1_ref.append(z)
+            h_ref.append(z * z)
+        }
+
+        for exclusive 32 let d {
+            mut f64 pred ← 0.0
+
+            for exclusive 64 let h {
+                pred ← pred + h_ref[t * 64 + h] * w2_ref(h, d)
+            }
+
+            let f64 diff ← pred - target_ref(t, d)
+            want_loss ← want_loss + diff * diff
+            dy_ref.append(diff / 256.0)
+        }
+    }
+
+    want_loss ← want_loss / 512.0
+    mut list<f64> dz1_ref ← []
+
+    for exclusive 16 let t {
+        for exclusive 64 let h {
+            mut f64 dh ← 0.0
+
+            for exclusive 32 let d {
+                dh ← dh + dy_ref[t * 32 + d] * w2_ref(h, d)
+            }
+
+            dz1_ref.append(dh * (2.0 * z1_ref[t * 64 + h]))
+        }
+    }
+
+    mut int bad_grad ← 0
+    mut int bad_opt ← 0
+
+    for exclusive 32 let d {
+        for exclusive 64 let h {
+            mut f64 g ← 0.0
+
+            for exclusive 16 let t {
+                g ← g + x_ref(t, d) * dz1_ref[t * 64 + h]
+            }
+
+            let int idx ← d * 64 + h
+            bad_grad ← bad_grad + outside(dw1_flat[idx] ↦ f64, g, 1.0e-5)
+            let f64 m ← 0.9 * m_ref(d, h, 0) + 0.1 * g
+            let f64 v ← 0.999 * v_ref(d, h, 0) + 0.001 * g * g
+            let f64 p ← w1_ref(d, h) * 0.99999 - 0.001 * (m / 0.6513215599) / (√ (v / 0.00995511979025179) + 1.0e-8)
+            bad_opt ← bad_opt + outside(w1n_flat[idx] ↦ f64, p, kernel.ATOL)
+            bad_opt ← bad_opt + outside(m1n_flat[idx] ↦ f64, m, kernel.ATOL)
+            bad_opt ← bad_opt + outside(v1n_flat[idx] ↦ f64, v, kernel.ATOL)
+        }
+    }
+
+    for exclusive 64 let h {
+        for exclusive 32 let d {
+            mut f64 g ← 0.0
+
+            for exclusive 16 let t {
+                g ← g + h_ref[t * 64 + h] * dy_ref[t * 32 + d]
+            }
+
+            let int idx ← h * 32 + d
+            bad_grad ← bad_grad + outside(dw2_flat[idx] ↦ f64, g, 1.0e-5)
+            let f64 m ← 0.9 * m_ref(h, d, 1) + 0.1 * g
+            let f64 v ← 0.999 * v_ref(h, d, 1) + 0.001 * g * g
+            let f64 p ← w2_ref(h, d) * 0.99999 - 0.001 * (m / 0.6513215599) / (√ (v / 0.00995511979025179) + 1.0e-8)
+            bad_opt ← bad_opt + outside(w2n_flat[idx] ↦ f64, p, kernel.ATOL)
+            bad_opt ← bad_opt + outside(m2n_flat[idx] ↦ f64, m, kernel.ATOL)
+            bad_opt ← bad_opt + outside(v2n_flat[idx] ↦ f64, v, kernel.ATOL)
+        }
+    }
+
+    print "unit record-step-device"
+    print "step §"(fwd_step)
+    print "loss_e4 §"((got_loss ↦ f64) * 10000.0 ↦ int via half_even ⊥ 0)
+    print "loss_outside_tolerance §"(outside(got_loss ↦ f64, want_loss, 1.0e-5))
+    print "grad_outside_tolerance §"(bad_grad)
+    print "opt_outside_tolerance §"(bad_opt)
+}
+
++++ faber test
+test "outside tolerance rejects NaN and large errors" {
+    assert outside(nan, 0.0, 1.0e-5) ≡ 1
+    assert outside(1.0, 1.0, 1.0e-5) ≡ 0
+    assert outside(1.0, 2.0, 1.0e-5) ≡ 1
+}
+
++++ text stdout
+unit record-step-device
+step 10
+loss_e4 2468
+loss_outside_tolerance 0
+grad_outside_tolerance 0
+opt_outside_tolerance 0

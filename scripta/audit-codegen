@@ -24,6 +24,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def default_library_home() -> Path | None:
+    candidate = ROOT.parent
+    if (candidate / "gradus" / "src").is_dir():
+        return candidate
+    return None
+
+
 def find_faber(explicit: str | None) -> str:
     if explicit:
         return explicit
@@ -265,6 +272,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Audit emitted MSL and PTX codegen for a Faber file.")
     ap.add_argument("source", type=Path, help="Path to .fab file")
     ap.add_argument("--faber", default=None, help="Path to faber binary")
+    ap.add_argument("--library-home", type=Path, default=default_library_home(), help="Provider parent directory (e.g. parent of gradus/src)")
     ap.add_argument("--cuda-emitter", default=None, help="Path to faber-emit-cuda binary")
     ap.add_argument("--safe", action="store_true", help="Pass --safe to faber emit")
     ap.add_argument("--deterministic", action="store_true", help="Pass --deterministic to faber emit")
@@ -276,6 +284,13 @@ def main() -> int:
     faber = find_faber(args.faber)
     cuda_emitter = find_cuda_emitter(args.cuda_emitter)
     extra_flags: list[str] = []
+    if args.library_home is not None:
+        lib_home = (
+            args.library_home
+            if args.library_home.is_absolute()
+            else (Path.cwd() / args.library_home)
+        ).resolve()
+        extra_flags.extend(["--library-home", str(lib_home)])
     if args.safe:
         extra_flags.append("--safe")
     if args.deterministic:

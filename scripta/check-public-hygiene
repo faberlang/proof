@@ -33,19 +33,59 @@ FORBIDDEN_FILE_RE = re.compile(
 )
 
 ALLOWED_DOCKER_IMAGE_RE = re.compile(r'^\s*"image"\s*:\s*"runpod/pytorch:[^"]+",?\s*$')
+IMPORT_START_RE = re.compile(r"^\s*(?:import|importa)\b")
+IMPORT_FROM_QUOTED_RE = re.compile(r'\b(?:from|ex)\s*(?:=\s*)?"([^"]+)"')
 
 
 def tracked_and_untracked_files() -> list[str]:
     out = subprocess.check_output(
-        ["git", "-C", str(ROOT), "ls-files", "--cached", "--others", "--exclude-standard"],
-        text=True,
+        ["git", "-C", str(ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
     )
-    return [line for line in out.splitlines() if line]
+    return [entry.decode("utf-8", errors="surrogateescape") for entry in out.split(b"\x00") if entry]
+
+
+def find_clean_room_import_leaks(rel: str, text: str) -> list[str]:
+    """Fail closed on any non-Norma, non-local, or unrecognized import declaration in clean-room .fab files."""
+    leaks: list[str] = []
+    lines = text.splitlines()
+    in_faber = not any(line.startswith("+++ ") for line in lines)
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("+++ "):
+            header = line.strip()
+            in_faber = header == "+++ faber" or header.startswith("+++ faber ")
+            i += 1
+            continue
+        if not in_faber:
+            i += 1
+            continue
+        code = line.split("#", 1)[0]
+        if IMPORT_START_RE.match(code):
+            start_lineno = i + 1
+            stmt_parts = [code]
+            brace_depth = code.count("{") - code.count("}")
+            while brace_depth > 0 and i + 1 < len(lines):
+                i += 1
+                next_code = lines[i].split("#", 1)[0]
+                stmt_parts.append(next_code)
+                brace_depth += next_code.count("{") - next_code.count("}")
+            stmt = " ".join(part.strip() for part in stmt_parts if part.strip())
+            matches = IMPORT_FROM_QUOTED_RE.findall(stmt)
+            if len(matches) != 1:
+                leaks.append(f"{rel}:{start_lineno}: unrecognized import form: {stmt[:120]}")
+            else:
+                target = matches[0]
+                if not (target.startswith("norma:") or target.startswith("./")):
+                    leaks.append(f"{rel}:{start_lineno}: {stmt[:120]}")
+        i += 1
+    return leaks
 
 
 def main() -> int:
     hits: list[str] = []
     bad_files: list[str] = []
+    clean_room_leaks: list[str] = []
 
     for rel in tracked_and_untracked_files():
         if FORBIDDEN_FILE_RE.search(rel):
@@ -60,6 +100,9 @@ def main() -> int:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
+        is_clean_room_fab = "/clean-room/" in f"/{rel}" and rel.endswith(".fab")
+        if is_clean_room_fab:
+            clean_room_leaks.extend(find_clean_room_import_leaks(rel, text))
         for lineno, line in enumerate(text.splitlines(), 1):
             if rel.startswith("workload_profiles/") and rel.endswith(".json") and ALLOWED_DOCKER_IMAGE_RE.match(line):
                 continue
@@ -74,7 +117,11 @@ def main() -> int:
         print("ERROR: internal hygiene references found:", file=sys.stderr)
         for h in hits:
             print(f"  {h}", file=sys.stderr)
-    if bad_files or hits:
+    if clean_room_leaks:
+        print("ERROR: external library imports found inside clean-room/ cases:", file=sys.stderr)
+        for leak in clean_room_leaks:
+            print(f"  {leak}", file=sys.stderr)
+    if bad_files or hits or clean_room_leaks:
         return 1
     print("check-public-hygiene: clean")
     return 0

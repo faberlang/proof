@@ -1,0 +1,261 @@
++++ toml
+locale = "en"
+category = "decode"
+summary = "Decode attention's softmax over 15 heads at a fixed context, in the forms a layer can write it; the second operand picks the form."
+work = "N softmaxes of [15, context] scores at position context - 8"
+
+[case]
+args = ["2", "64", "0"]
+
++++ faber
+# Inference rung: the softmax step of decode attention, alone.
+#
+#   faber run --device metal inference/clean-room/softmax-decode/main.fab -- <n> <context> <form>
+#
+# Scores are [15, context] (15 query heads), and the query sits at position
+# `context - 8`, so the last 7 columns of every row are masked out. Each unit is
+# one softmax of the same scores, so the output is the same for every `n`.
+#
+#   0  decode-layer's split form: softmax_part (per-head partial max and sum over
+#      64 strided lanes), softmax_fin (combine), probabilities; 3 launches, the
+#      scores sized by the run-time context (`let size C`)
+#   1  one `.softmax()` over masked scores (columns past the query hold
+#      -3.0e38, so their exp is 0); 1 launch, the scores at a literal shape
+#      [15, 64], [15, 512] or [15, 2048] (the context operand must be one of
+#      those); the same body as the run-time forms
+#   2  the same `.softmax()` over the scores sized by the run-time context; 1
+#      launch, returning a fresh output each unit (`pr ← row_softmax(sc)`)
+#   3  the same, copied into a `mut` output allocated once (`out ⇇ x.softmax()`
+#      in the kernel, `row_softmax_into(sc, mut pr)` at the call); 1 launch, no
+#      fresh output
+#
+# Scores are closed-form dyadic values; the host recomputes the softmax in f64
+# and prints how many of the 15 * context probabilities fall outside the decode
+# tolerance, abs <= 1e-5 + 1e-4 * abs(ref).
+
+@ public
+kernel fill_scores<size C>(mut tensor<f32, [15, C]> fs, i32 fspos) → void {
+    for from fs at [h, c] thread lane let old {
+        if c ≼ fspos {
+            fs[[h, c]] ← ((h * 7 + c * 3) % 11 ↦ f32) * 0.25 - 1.0
+        }
+        else {
+            fs[[h, c]] ← -3.0e38
+        }
+    }
+}
+
+@ public
+kernel softmax_part<size H, size C, size P>(tensor<f32, [H, P]> spdom, tensor<f32, [H, C]> spsc, mut tensor<f32, [H, P]> spmx, mut tensor<f32, [H, P]> spsm, i32 sppos) → void {
+    for from spdom at [h, p] thread lane let e {
+        if sppos ≽ 0 and sppos ≺ C {
+            let i32 end ← sppos + 1
+            mut f32 m ← -3.0e38
+
+            mut f32 acc ← 0.0
+
+            if end ≻ p {
+                let i32 steps ← (end - p + P - 1) / P
+
+                for exclusive steps let step_idx {
+                    let i32 c ← p + step_idx * P
+
+                    if c ≽ 0 and c ≺ C {
+                        let f32 sc ← spsc[[h, c]]
+
+                        if sc ≻ m {
+                            m ← sc
+                        }
+                    }
+                }
+
+                for exclusive steps let step_idx {
+                    let i32 c ← p + step_idx * P
+
+                    if c ≽ 0 and c ≺ C {
+                        acc ← acc + (spsc[[h, c]] - m).exp()
+                    }
+                }
+            }
+
+            spmx[[h, p]] ← m
+            spsm[[h, p]] ← acc
+        }
+    }
+}
+
+@ public
+kernel softmax_fin<size H, size P>(tensor<f32, [H]> sfdom, tensor<f32, [H, P]> sfpm, tensor<f32, [H, P]> sfps, mut tensor<f32, [H]> sfmx, mut tensor<f32, [H]> sfsm) → void {
+    for from sfdom at [h] thread lane let e {
+        mut f32 m ← -3.0e38
+
+        for exclusive P let p {
+            if sfps[[h, p]] ≻ 0.0 and sfpm[[h, p]] ≻ m {
+                m ← sfpm[[h, p]]
+            }
+        }
+
+        mut f32 acc ← 0.0
+
+        for exclusive P let p {
+            if sfps[[h, p]] ≻ 0.0 {
+                acc ← acc + sfps[[h, p]] * (sfpm[[h, p]] - m).exp()
+            }
+        }
+
+        sfmx[[h]] ← m
+        sfsm[[h]] ← acc
+    }
+}
+
+@ public
+kernel probabilities<size H, size C>(tensor<f32, [H, C]> prsc, tensor<f32, [H]> prmx, tensor<f32, [H]> prsm, mut tensor<f32, [H, C]> prp, i32 prpos) → void {
+    for from prsc at [h, c] thread lane let s {
+        if c ≼ prpos {
+            prp[[h, c]] ← (s - prmx[[h]]).exp() / prsm[[h]]
+        }
+        else {
+            prp[[h, c]] ← 0.0
+        }
+    }
+}
+
+@ public
+kernel row_softmax<size H, size C>(tensor<f32, [H, C]> rss) → tensor<f32, [H, C]> {
+    return rss.softmax()
+}
+
+@ public
+kernel row_softmax_into<size H, size C>(tensor<f32, [H, C]> rsi, mut tensor<f32, [H, C]> rso) → void {
+    rso ⇇ rsi.softmax()
+}
+
+fn score(int h, int c) → f64 {
+    return ((h * 7 + c * 3) % 11 ↦ f64) * 0.25 - 1.0
+}
+
+fn outside(f64 got, f64 want) → int {
+    if (got - want).abs() ≻ 0.00001 + 0.0001 * want.abs() then return 1
+
+    return 0
+}
+
+@ cli { name = "softmax-decode" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = context }
+@ operand { type = int, binding = form }
+main args args {
+    let int n ← args.n
+    let int context ← args.context
+    let int form ← args.form
+    let int pos ← context - 8
+    let i32 pos32 ← pos ↦ i32
+    let size C ← context
+    mut tensor<f32, [15, size C]> sc ← tf32[15, size C] {}
+    mut tensor<f32, [15, size C]> pr ← tf32[15, size C] {}
+    let tensor<f32, [15, 64]> sdom ← tf32[15, 64] {}
+    mut tensor<f32, [15, 64]> pm ← tf32[15, 64] {}
+    mut tensor<f32, [15, 64]> ps ← tf32[15, 64] {}
+    let tensor<f32, [15]> hdom ← tf32[15] {}
+    mut tensor<f32, [15]> mx ← tf32[15] {}
+    mut tensor<f32, [15]> sm ← tf32[15] {}
+    mut tensor<f32, [15, 64]> sc64 ← tf32[15, 64] {}
+    mut tensor<f32, [15, 64]> pr64 ← tf32[15, 64] {}
+    mut tensor<f32, [15, 512]> sc512 ← tf32[15, 512] {}
+    mut tensor<f32, [15, 512]> pr512 ← tf32[15, 512] {}
+    mut tensor<f32, [15, 2048]> sc2048 ← tf32[15, 2048] {}
+    mut tensor<f32, [15, 2048]> pr2048 ← tf32[15, 2048] {}
+    fill_scores(mut sc, pos32)
+
+    if form ≡ 1 {
+        if context ≡ 64 {
+            fill_scores(mut sc64, pos32)
+        }
+        elif context ≡ 512 {
+            fill_scores(mut sc512, pos32)
+        }
+        elif context ≡ 2048 {
+            fill_scores(mut sc2048, pos32)
+        }
+    }
+
+    do device {
+        for exclusive n let step {
+            if form ≡ 0 {
+                softmax_part(sdom, sc, mut pm, mut ps, pos32)
+                softmax_fin(hdom, pm, ps, mut mx, mut sm)
+                probabilities(sc, mx, sm, mut pr, pos32)
+            }
+            elif form ≡ 1 {
+                if context ≡ 64 {
+                    pr64 ← row_softmax(sc64)
+                }
+                elif context ≡ 512 {
+                    pr512 ← row_softmax(sc512)
+                }
+                elif context ≡ 2048 {
+                    pr2048 ← row_softmax(sc2048)
+                }
+            }
+            elif form ≡ 2 {
+                pr ← row_softmax(sc)
+            }
+            elif form ≡ 3 {
+                row_softmax_into(sc, mut pr)
+            }
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    mut int bad ← 0
+
+    for exclusive 15 let h {
+        mut f64 m ← score(h, 0)
+
+        for exclusive pos + 1 let c {
+            if score(h, c) ≻ m {
+                m ← score(h, c)
+            }
+        }
+
+        mut f64 total ← 0.0
+
+        for exclusive pos + 1 let c {
+            total ← total + (score(h, c) - m).exp()
+        }
+
+        for exclusive context let c {
+            mut f64 want ← 0.0
+
+            if c ≼ pos {
+                want ← (score(h, c) - m).exp() / total
+            }
+
+            mut f64 got ← 0.0
+
+            if form ≡ 0 or form ≡ 2 or form ≡ 3 {
+                got ← pr[[h, c]] ↦ f64
+            }
+            elif form ≡ 1 and context ≡ 64 {
+                got ← pr64[[h, c]] ↦ f64
+            }
+            elif form ≡ 1 and context ≡ 512 {
+                got ← pr512[[h, c]] ↦ f64
+            }
+            elif form ≡ 1 and context ≡ 2048 {
+                got ← pr2048[[h, c]] ↦ f64
+            }
+
+            bad ← bad + outside(got, want)
+        }
+    }
+
+    print "unit softmax"
+    print "elements_outside_tolerance §"(bad)
+}
+
++++ text stdout
+unit softmax
+elements_outside_tolerance 0

@@ -1,0 +1,96 @@
++++ toml
+locale = "en"
+category = "gemv"
+summary = "q, k and v as ONE `⇇ ⋅` GEMV over the three weight matrices stacked into [1600, 960]: the one-launch cost of the step."
+work = "N q/k/v steps; 6.1 MB of weights each"
+
+[case]
+args = ["2"]
+
++++ faber
+# Inference rung: the q/k/v step as one launch.
+#
+#   faber run --device metal inference/clean-room/qkv-stacked/main.fab -- <n>
+#
+# The q, k and v projections of one SmolLM2-360M layer from one input: q is
+# [960, 960], k and v [320, 960], 6.1 MB of f32 weights. qkv-glyph, qkv-split and
+# qkv-stacked compute the same numbers in three forms and share one oracle
+# (reference.py in qkv-glyph); the gap between them is launch count alone.
+# Weights are small dyadic values, so every output is exact under any summation
+# order; each output prints its row-weighted checksum.
+#
+# The three matrices stacked row-wise into one [1600, 960] tensor (each section
+# filled with its own matrix's pattern), so one glyph GEMV computes q, k and v.
+# This is the cost a one-launch fusion of qkv-glyph should reach.
+
+@ public
+kernel fill_stacked(mut tensor<f32, [1600, 960]> w) → void {
+    for from w at [r, c] thread lane let old {
+        mut i32 row ← r
+
+        if r ≽ 1280 {
+            row ← r - 1280
+        }
+        elif r ≽ 960 {
+            row ← r - 960
+        }
+
+        w[[r, c]] ← ((row * 7 + c * 3) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill1<size K>(mut tensor<f32, [K]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel qkv(tensor<f32, [1600, 960]> w, tensor<f32, [960]> x, mut tensor<f32, [1600]> y) → void {
+    y ⇇ w ⋅ x
+}
+
+fn weigh_section(tensor<f32, [1600]> y, int start, int rows) → int {
+    mut int total ← 0
+
+    for exclusive rows let i {
+        total ← total + (y[[start + i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+@ cli { name = "qkv-stacked" }
+@ operand { type = int, binding = n }
+main args args {
+    mut tensor<f32, [1600, 960]> w ← tf32[1600, 960] {}
+    mut tensor<f32, [960]> x ← tf32[960] {}
+    mut tensor<f32, [1600]> y ← tf32[1600] {}
+    fill_stacked(mut w)
+    fill1(mut x)
+
+    do device {
+        for exclusive args.n let step {
+            qkv(w, x, mut y)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    print "unit qkv"
+    print "bytes_per_unit 6154240"
+    print "flops_per_unit 3072000"
+    print "q §"(weigh_section(y, 0, 960))
+    print "k §"(weigh_section(y, 960, 320))
+    print "v §"(weigh_section(y, 1280, 320))
+}
+
++++ text stdout
+unit qkv
+bytes_per_unit 6154240
+flops_per_unit 3072000
+q 1149
+k 7783
+v 7783

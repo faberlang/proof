@@ -99,6 +99,47 @@ def describe_power(state: dict) -> str:
     return ", ".join(parts)
 
 
+def default_library_home() -> Path | None:
+    """Return sibling workspace root when `../gradus/src` exists alongside this checkout."""
+    candidate = ROOT.parent
+    if (candidate / "gradus" / "src").is_dir():
+        return candidate
+    return None
+
+
+def discover_case_names(suite: Path) -> list[str]:
+    """Discover suite cases directly under `suite/` and under `suite/clean-room/`."""
+    found: set[str] = set()
+    for pattern in ("*/main.fab", "*/faber.toml", "clean-room/*/main.fab", "clean-room/*/faber.toml"):
+        for path in suite.glob(pattern):
+            found.add(path.parent.relative_to(suite).as_posix())
+    return sorted(found)
+
+
+def resolve_case_name(suite: Path, requested: str) -> str:
+    """Resolve either an exact relative case name (`clean-room/launch-chain`) or bare basename (`launch-chain`)."""
+    suite_resolved = suite.resolve()
+    direct = suite / requested
+    if (direct / "main.fab").exists() or (direct / "faber.toml").exists():
+        resolved = direct.resolve()
+        if resolved.is_relative_to(suite_resolved):
+            return resolved.relative_to(suite_resolved).as_posix()
+        return requested
+    nested = suite / "clean-room" / requested
+    if (nested / "main.fab").exists() or (nested / "faber.toml").exists():
+        resolved = nested.resolve()
+        if resolved.is_relative_to(suite_resolved):
+            return resolved.relative_to(suite_resolved).as_posix()
+        return f"clean-room/{requested}"
+    return requested
+
+
+def is_clean_room_case(suite: Path, case: Path) -> bool:
+    """Classify the resolved case path against `<suite>/clean-room`."""
+    clean_room_root = (suite / "clean-room").resolve()
+    return case.resolve().is_relative_to(clean_room_root)
+
+
 def case_header(path: Path) -> Path:
     """The sectioned file holding a case's header and oracle: the case file itself, or a
     package case's `src/main.fab`."""
@@ -185,8 +226,18 @@ def classify_device_refusal(returncode: int, stderr: str) -> DeviceRefused | Non
     return DeviceRefused(diagnostic, f"{diagnostic}: {detail}")
 
 
-def run_once(faber: Path, device: str, case: Path, n: int, fixed: list[str]) -> tuple[float, str]:
-    argv = [str(faber), "run", "--device", device, str(case), "--", str(n), *fixed]
+def run_once(
+    faber: Path,
+    device: str,
+    case: Path,
+    n: int,
+    fixed: list[str],
+    library_home: Path | None = None,
+) -> tuple[float, str]:
+    argv = [str(faber), "run", "--device", device]
+    if library_home is not None:
+        argv.extend(["--library-home", str(library_home)])
+    argv.extend([str(case), "--", str(n), *fixed])
     started = time.perf_counter()
     done = subprocess.run(
         argv, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
@@ -201,11 +252,20 @@ def run_once(faber: Path, device: str, case: Path, n: int, fixed: list[str]) -> 
     return elapsed, done.stdout
 
 
-def timed(faber: Path, device: str, case: Path, n: int, fixed: list[str], oracle: str, repeat: int) -> float:
+def timed(
+    faber: Path,
+    device: str,
+    case: Path,
+    n: int,
+    fixed: list[str],
+    oracle: str,
+    repeat: int,
+    library_home: Path | None = None,
+) -> float:
     """Median wall seconds of `repeat` runs at `n`; every run must print the oracle."""
     samples = []
     for _ in range(repeat):
-        elapsed, stdout = run_once(faber, device, case, n, fixed)
+        elapsed, stdout = run_once(faber, device, case, n, fixed, library_home=library_home)
         if stdout.strip() != oracle.strip():
             raise RuntimeError(f"n={n}: stdout differs from the oracle:\n{stdout}")
         samples.append(elapsed)
@@ -221,12 +281,21 @@ def per_unit_facts(oracle: str) -> dict:
     return facts
 
 
-def ramp(faber: Path, device: str, case: Path, fixed: list[str], limit: float, start: int, repeat: int) -> dict:
+def ramp(
+    faber: Path,
+    device: str,
+    case: Path,
+    fixed: list[str],
+    limit: float,
+    start: int,
+    repeat: int,
+    library_home: Path | None = None,
+) -> dict:
     oracle = case_oracle(case, fixed)
     points = []
     n = start
     for _ in range(MAX_DOUBLINGS):
-        wall = timed(faber, device, case, n, fixed, oracle, repeat)
+        wall = timed(faber, device, case, n, fixed, oracle, repeat, library_home=library_home)
         points.append({"n": n, "wall_s": round(wall, 4)})
         print(f"  n={n:<8d} wall {wall * 1000:9.1f} ms", flush=True)
         if wall > limit and len(points) >= 2:
@@ -272,15 +341,19 @@ def main() -> int:
     parser.add_argument("--peak-gbps", type=float, help="device bandwidth to report percent of")
     parser.add_argument("--peak-gflops", type=float, help="device compute rate to report percent of")
     parser.add_argument("--faber", type=Path, default=Path(os.environ["FABER_BIN"]) if os.environ.get("FABER_BIN") else Path(shutil.which("faber") or "faber"))
+    parser.add_argument("--library-home", type=Path, default=default_library_home(), help="provider parent dir (e.g. parent of gradus/src); omitted automatically for clean-room cases")
     parser.add_argument("--json", type=Path, help="write every point and result here")
     args = parser.parse_args()
 
-    suite = args.suite if args.suite.is_absolute() else (Path.cwd() / args.suite)
+    suite = (args.suite if args.suite.is_absolute() else (Path.cwd() / args.suite)).resolve()
+    library_home = (
+        (args.library_home if args.library_home.is_absolute() else (Path.cwd() / args.library_home)).resolve()
+        if args.library_home is not None
+        else None
+    )
     if not args.faber.exists():
         raise SystemExit(f"corpus-ramp: no faber at {args.faber}; pass --faber <path> or set FABER_BIN")
-    names = args.case or sorted(
-        {p.parent.name for p in suite.glob("*/main.fab")} | {p.parent.name for p in suite.glob("*/faber.toml")}
-    )
+    names = [resolve_case_name(suite, c) for c in args.case] if args.case else discover_case_names(suite)
     if not names:
         raise SystemExit(f"corpus-ramp: no cases under {suite}")
 
@@ -289,6 +362,7 @@ def main() -> int:
     results = {}
     for name in names:
         case = case_path(suite, name)
+        case_lib_home = None if is_clean_room_case(suite, case) else library_home
         skip_reason = case_skip_reason(case)
         if skip_reason is not None:
             results[name] = {"status": "skipped", "reason": skip_reason}
@@ -298,8 +372,11 @@ def main() -> int:
         label = " ".join([name, *fixed])
         print(f"{label} on {args.device}:", flush=True)
         try:
-            results[label] = {"status": "pass", "fixed_args": fixed,
-                              **ramp(args.faber, args.device, case, fixed, args.limit, args.start, args.repeat)}
+            results[label] = {
+                "status": "pass",
+                "fixed_args": fixed,
+                **ramp(args.faber, args.device, case, fixed, args.limit, args.start, args.repeat, library_home=case_lib_home),
+            }
         except DeviceRefused as refusal:
             results[label] = {
                 "status": "refused",

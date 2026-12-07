@@ -1,0 +1,294 @@
++++ toml
+locale = "en"
+category = "gemv"
+summary = "Every GEMV of one SmolLM2-360M decode token: 32 layers of seven projections on distinct weights, then the output head, in Gradus's split-K form (gemv_part over 64 lanes per row, then a partial sum), repeated N times."
+work = "N tokens of 225 split GEMVs (450 launches); each token reads 1.45 GB of weights"
+
+[case]
+args = ["1"]
+
++++ faber
+# Inference rung: every GEMV of one decode token, in current Gradus's split-K form.
+#
+#   faber run --device metal inference/clean-room/gemv-token-split/main.fab -- <n>
+#
+# The same weights, inputs and oracle as gemv-token; the GEMV is Gradus's wide
+# decode form (`gradus:decode_step.gemv_part`, P = 64 lanes per row, lane p
+# summing inputs p, p + 64, ...), then a launch that adds the 64 partials, as
+# in gemv-layer-split. 32 layers of seven projections plus the output head is
+# 450 launches and 1.45 GB of weight reads per token.
+
+# Inputs are fixed (x for the 960-wide projections and the head, h for down)
+# so every output is exact; layer l's projections use seeds 7l .. 7l + 6.
+# Each projection prints the sum over layers of its row-weighted checksums.
+
+@ public
+kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_320x960(mut tensor<f32, [320, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_2560x960(mut tensor<f32, [2560, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_960x2560(mut tensor<f32, [960, 2560]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_49152x960(mut tensor<f32, [49152, 960]> w, i32 layer) → void {
+    for from w at [r, c] thread lane let old {
+        w[[r, c]] ← ((r * 7 + c * 3 + layer) % 11 ↦ f32) * 0.25 - 1.25
+    }
+}
+
+@ public
+kernel fill_input_960(mut tensor<f32, [960]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel fill_input_2560(mut tensor<f32, [2560]> x) → void {
+    for from x at [c] thread lane let old {
+        x[[c]] ← ((c * 5 + 1) % 13 ↦ f32) * 0.125 - 0.75
+    }
+}
+
+@ public
+kernel gemv_part<size N, size P, size K>(tensor<f32, [K]> gpx, tensor<f32, [N, K]> gpw, mut tensor<f32, [N, P]> gpo) → void {
+    for from gpo at [i, p] thread lane let e {
+        mut f32 acc ← 0.0
+
+        if K ≻ p {
+            let i32 steps ← (K - p + P - 1) / P
+
+            for exclusive steps let step_idx {
+                let i32 k ← p + step_idx * P
+
+                if k ≽ 0 and k ≺ K {
+                    acc ← acc + gpw[[i, k]] * gpx[[k]]
+                }
+            }
+        }
+
+        gpo[[i, p]] ← acc
+    }
+}
+
+@ public
+kernel gemv_fin<size N, size P>(tensor<f32, [N, P]> frp, mut tensor<f32, [N]> fro) → void {
+    for from fro at [j] thread lane let e {
+        mut f32 acc ← 0.0
+
+        for exclusive P let q {
+            acc ← acc + frp[[j, q]]
+        }
+
+        fro[[j]] ← acc
+    }
+}
+
+fn weigh_49152(tensor<f32, [49152]> y) → int {
+    mut int total ← 0
+
+    for exclusive 49152 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+fn weigh_960(tensor<f32, [960]> y) → int {
+    mut int total ← 0
+
+    for exclusive 960 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+fn weigh_320(tensor<f32, [320]> y) → int {
+    mut int total ← 0
+
+    for exclusive 320 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+fn weigh_2560(tensor<f32, [2560]> y) → int {
+    mut int total ← 0
+
+    for exclusive 2560 let i {
+        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+    }
+
+    return total
+}
+
+@ cli { name = "gemv-token-split" }
+@ operand { type = int, binding = n }
+main args args {
+    let int n ← args.n
+    mut list<tensor<f32, [960, 960]>> wq ← empty
+    mut list<tensor<f32, [320, 960]>> wk ← empty
+    mut list<tensor<f32, [320, 960]>> wv ← empty
+    mut list<tensor<f32, [960, 960]>> wo ← empty
+    mut list<tensor<f32, [2560, 960]>> wg ← empty
+    mut list<tensor<f32, [2560, 960]>> wu ← empty
+    mut list<tensor<f32, [960, 2560]>> wd ← empty
+    mut list<tensor<f32, [960]>> oq ← empty
+    mut list<tensor<f32, [320]>> ok ← empty
+    mut list<tensor<f32, [320]>> ov ← empty
+    mut list<tensor<f32, [960]>> oo ← empty
+    mut list<tensor<f32, [2560]>> og ← empty
+    mut list<tensor<f32, [2560]>> ou ← empty
+    mut list<tensor<f32, [960]>> od ← empty
+
+    for exclusive 32 let l {
+        let i32 seed ← l * 7 ↦ i32
+        mut tensor<f32, [960, 960]> aq ← tensor<f32, [960, 960]> {}
+        mut tensor<f32, [320, 960]> ak ← tensor<f32, [320, 960]> {}
+        mut tensor<f32, [320, 960]> av ← tensor<f32, [320, 960]> {}
+        mut tensor<f32, [960, 960]> ao ← tensor<f32, [960, 960]> {}
+        mut tensor<f32, [2560, 960]> ag ← tensor<f32, [2560, 960]> {}
+        mut tensor<f32, [2560, 960]> au ← tensor<f32, [2560, 960]> {}
+        mut tensor<f32, [960, 2560]> ad ← tensor<f32, [960, 2560]> {}
+        fill_960x960(mut aq, seed)
+        fill_320x960(mut ak, seed + 1)
+        fill_320x960(mut av, seed + 2)
+        fill_960x960(mut ao, seed + 3)
+        fill_2560x960(mut ag, seed + 4)
+        fill_2560x960(mut au, seed + 5)
+        fill_960x2560(mut ad, seed + 6)
+        wq.append(aq)
+        wk.append(ak)
+        wv.append(av)
+        wo.append(ao)
+        wg.append(ag)
+        wu.append(au)
+        wd.append(ad)
+        let tensor<f32, [960]> yoq ← tensor<f32, [960]> {}
+        oq.append(yoq)
+        let tensor<f32, [320]> yok ← tensor<f32, [320]> {}
+        ok.append(yok)
+        let tensor<f32, [320]> yov ← tensor<f32, [320]> {}
+        ov.append(yov)
+        let tensor<f32, [960]> yoo ← tensor<f32, [960]> {}
+        oo.append(yoo)
+        let tensor<f32, [2560]> yog ← tensor<f32, [2560]> {}
+        og.append(yog)
+        let tensor<f32, [2560]> you ← tensor<f32, [2560]> {}
+        ou.append(you)
+        let tensor<f32, [960]> yod ← tensor<f32, [960]> {}
+        od.append(yod)
+    }
+
+    mut tensor<f32, [49152, 960]> head ← tensor<f32, [49152, 960]> {}
+    fill_49152x960(mut head, 0)
+    mut tensor<f32, [960]> x ← tensor<f32, [960]> {}
+    mut tensor<f32, [2560]> h ← tensor<f32, [2560]> {}
+    fill_input_960(mut x)
+    fill_input_2560(mut h)
+    mut tensor<f32, [49152]> logits ← tensor<f32, [49152]> {}
+    mut tensor<f32, [960, 64]> p960 ← tensor<f32, [960, 64]> {}
+    mut tensor<f32, [320, 64]> p320 ← tensor<f32, [320, 64]> {}
+    mut tensor<f32, [2560, 64]> p2560 ← tensor<f32, [2560, 64]> {}
+    mut tensor<f32, [49152, 64]> phead ← tensor<f32, [49152, 64]> {}
+
+    do device {
+        for exclusive n let step {
+            for exclusive 32 let l {
+                mut tensor<f32, [960]> q ← oq[l]
+                mut tensor<f32, [320]> k ← ok[l]
+                mut tensor<f32, [320]> v ← ov[l]
+                mut tensor<f32, [960]> o ← oo[l]
+                mut tensor<f32, [2560]> gate ← og[l]
+                mut tensor<f32, [2560]> up ← ou[l]
+                mut tensor<f32, [960]> down ← od[l]
+                gemv_part(x, wq[l], mut p960)
+                gemv_fin(p960, mut q)
+                gemv_part(x, wk[l], mut p320)
+                gemv_fin(p320, mut k)
+                gemv_part(x, wv[l], mut p320)
+                gemv_fin(p320, mut v)
+                gemv_part(x, wo[l], mut p960)
+                gemv_fin(p960, mut o)
+                gemv_part(x, wg[l], mut p2560)
+                gemv_fin(p2560, mut gate)
+                gemv_part(x, wu[l], mut p2560)
+                gemv_fin(p2560, mut up)
+                gemv_part(h, wd[l], mut p960)
+                gemv_fin(p960, mut down)
+            }
+
+            gemv_part(x, head, mut phead)
+            gemv_fin(phead, mut logits)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    mut int sq ← 0
+    mut int sk ← 0
+    mut int sv ← 0
+    mut int so ← 0
+    mut int sg ← 0
+    mut int su ← 0
+    mut int sd ← 0
+
+    for exclusive 32 let l {
+        sq ← sq + weigh_960(oq[l])
+        sk ← sk + weigh_320(ok[l])
+        sv ← sv + weigh_320(ov[l])
+        so ← so + weigh_960(oo[l])
+        sg ← sg + weigh_2560(og[l])
+        su ← su + weigh_2560(ou[l])
+        sd ← sd + weigh_960(od[l])
+    }
+
+    print "unit token"
+    print "bytes_per_unit 1449406208"
+    print "flops_per_unit 723517440"
+    print "q §"(sq)
+    print "k §"(sk)
+    print "v §"(sv)
+    print "o §"(so)
+    print "gate §"(sg)
+    print "up §"(su)
+    print "down §"(sd)
+    print "head §"(weigh_49152(logits))
+}
+
++++ text stdout
+unit token
+bytes_per_unit 1449406208
+flops_per_unit 723517440
+q -5392
+k 3204
+v 1239
+o 4931
+gate 411
+up 1476
+down 5157
+head 6266
