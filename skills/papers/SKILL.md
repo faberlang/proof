@@ -25,6 +25,7 @@ Use this skill whenever authoring, updating, building, or reviewing any document
 - **`papers/00-introducing-faber/` (Paper 00):** Permanent **living conceptual overview** of Faber, revised in place (`Rev. 1`, `Rev. 2`, …). Avoids per-commit throughput tables so it stays durable.
 - **`papers/01-*/`, `papers/02-*/`, … (Numbered Companion Reports):** **Pinned point-in-time** subsystem deep dives and empirical evaluations tied to a specific compiler version and date.
 - **`papers/README.md`:** Canonical index of all papers, revisions, and PDF links. Keep it synchronized whenever a paper's revision, version tag, or title changes.
+- **`papers/<paper-dir>/reviews/`:** Public archive of scrubbed critical/adversarial reviews (`YYYY-MM-DD-review-01.md`, `YYYY-MM-DD-review-02.md`, …) preserved for transparency and revision tracking.
 - **Never commit built PDFs or font caches:** PDFs are built from LaTeX sources and published via GitHub Pages.
 
 ---
@@ -88,3 +89,13 @@ Before merging a significant paper revision, perform a skeptical cold read (idea
    - Keep paragraphs focused (avoid 250+ word multi-topic walls of prose).
    - Keep maturity/status tables structured by subsystem with crisp 1–2 line cells rather than semicolon-delimited release-note dumps.
    - Eliminate duplicated paragraphs across sections (e.g., state the open-core manifest once).
+
+---
+
+## 5. Archiving Scrubbed Reviews (`reviews/`)
+
+When independent critical or adversarial reviews are conducted on a paper, archive them under `papers/<paper-dir>/reviews/YYYY-MM-DD-review-NN.md` for public transparency and change tracking:
+
+- **Scrub before committing:** Strip local filesystem paths (`/Users/...`, `file://...`), agent/tool execution logs, private commit SHAs, internal hostnames, and private repository internals. Normalize all file references to repo-relative paths (`papers/...`).
+- **Keep findings honest and intact:** Preserve blocking criticisms, counter-evidence, and edge-case bugs faithfully—do not sanitize away hard technical critiques—and note in the header which commit/revision was reviewed and which PRs addressed the findings.
+- **Verify hygiene:** Run `./scripta/check-public-hygiene` before pushing.
