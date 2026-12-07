@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Regression tests for publication ordering in scripta/build.
+"""Regression tests for verification modes and publication ordering in scripta/build.
 
-The build must verify the freshly compiled candidate PDF inside its temporary
-directory and must leave an already published PDF untouched whenever a gate
-fails or the round-trip verifier cannot run. The XeLaTeX fallback must also
-make the paper directory searchable by BibTeX while keeping its outputs in the
-temporary build directory.
+The default verified build must fail closed without a usable faber compiler or
+pdftotext, the explicitly unverified mode must run without either dependency,
+and the build must verify the freshly compiled candidate PDF inside its
+temporary directory and leave an already published PDF untouched whenever a
+gate fails. The XeLaTeX fallback must also make the paper directory searchable
+by BibTeX while keeping its outputs in the temporary build directory.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ BUILD = Path(__file__).resolve().parent / "build"
 HOST_TOOLS = (
     "bash",
     "cat",
+    "chmod",
     "cp",
     "dirname",
     "grep",
@@ -152,6 +154,17 @@ printf '\\\\begin{thebibliography}{1}\\n\\\\bibitem{iverson1962apl} Kenneth E. I
             "#!/bin/sh\nexit 0\n",
         )
         self.write_script(
+            self.bindir / "faber",
+            """#!/bin/sh
+case "$1" in
+  --version) echo 'faber test 0.0.0'; exit "${FABER_VERSION_RC:-0}" ;;
+  check) exit "${FABER_CHECK_RC:-0}" ;;
+  run) echo '[0.0, 0.8, 0.0, 0.8, 0.79999995, 0.8, 0.0, 0.8, 0.0]'; exit "${FABER_RUN_RC:-0}" ;;
+  *) exit 0 ;;
+esac
+""",
+        )
+        self.write_script(
             self.bindir / "python3",
             f"""#!/bin/sh
 printf '%s\\n' "$@" > "{self.verifier_log}"
@@ -173,7 +186,7 @@ exit "${{HYGIENE_RC:-0}}"
         path.write_text(body, encoding="utf-8")
         path.chmod(0o755)
 
-    def run_build(self, **overrides: str) -> subprocess.CompletedProcess[str]:
+    def run_build(self, *flags: str, **overrides: str) -> subprocess.CompletedProcess[str]:
         # Drop BASH_ENV/ENV so a host shell profile cannot widen the sandboxed PATH.
         env = {
             k: v
@@ -186,11 +199,72 @@ exit "${{HYGIENE_RC:-0}}"
         env["TECTONIC_PDF"] = NEW_PDF
         env.update(overrides)
         return subprocess.run(
-            [shutil.which("bash") or "/bin/bash", str(self.paper / "scripta" / "build"), "--skip-faber"],
+            [shutil.which("bash") or "/bin/bash", str(self.paper / "scripta" / "build"), *flags],
             env=env,
             capture_output=True,
             text=True,
         )
+
+    def test_verified_build_passes_faber_to_the_listing_verifier(self) -> None:
+        result = self.run_build()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Mode: verified", result.stdout)
+        argv = self.verifier_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--faber", argv)
+        self.assertEqual(Path(argv[argv.index("--faber") + 1]), self.bindir / "faber")
+
+    def test_verified_build_refuses_to_run_without_faber(self) -> None:
+        (self.bindir / "faber").unlink()
+
+        result = self.run_build()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("faber", result.stderr)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+        self.assertFalse(self.verifier_log.is_file(), "the build must stop before verification")
+
+    def test_verified_build_refuses_an_unusable_faber(self) -> None:
+        result = self.run_build(FABER_VERSION_RC="1")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not usable", result.stderr)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+
+    def test_verified_build_fails_when_a_compiler_check_fails(self) -> None:
+        result = self.run_build(FABER_CHECK_RC="1")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+        self.assertFalse(self.verifier_log.is_file(), "the build must stop before the listing gate")
+
+    def test_unverified_build_runs_without_verification_dependencies(self) -> None:
+        (self.bindir / "faber").unlink()
+        (self.bindir / "pdftotext").unlink()
+
+        result = self.run_build("--unverified")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Mode: UNVERIFIED", result.stdout)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+        self.assertFalse(self.verifier_log.is_file(), "unverified builds skip listing verification")
+
+    def test_legacy_skip_faber_alias_selects_unverified_mode(self) -> None:
+        (self.bindir / "faber").unlink()
+
+        result = self.run_build("--skip-faber")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Mode: UNVERIFIED", result.stdout)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+
+    def test_unverified_build_extracts_listings_without_compiler_checks(self) -> None:
+        result = self.run_build("--unverified")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self.verifier_log.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("--faber", argv)
+        self.assertTrue(argv[0].endswith("verify-pdf-listings.py"))
 
     def test_publishes_candidate_after_listing_and_hygiene_gates_pass(self) -> None:
         result = self.run_build()
@@ -212,11 +286,15 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertFalse(candidate.exists(), "the candidate should be discarded after publication")
 
     def test_listing_gate_failure_keeps_published_pdf(self) -> None:
-        result = self.run_build(VERIFIER_RC="1")
+        for flags in ((), ("--unverified",), ("--skip-faber",)):
+            with self.subTest(flags=flags):
+                self.verifier_log.unlink(missing_ok=True)
+                result = self.run_build(*flags, VERIFIER_RC="1")
 
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
-        self.assertFalse(self.call_log.is_file(), "hygiene must not run after a failed listing gate")
+                self.assertTrue(self.verifier_log.is_file(), "listing verifier must run")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+                self.assertFalse(self.call_log.is_file(), "hygiene must not run after a failed listing gate")
 
     def test_hygiene_gate_failure_keeps_published_pdf(self) -> None:
         result = self.run_build(HYGIENE_RC="1")
@@ -262,7 +340,7 @@ exec "{real_cp}" "$@"
         }
         env.update(PATH=str(self.bindir), BIBTEX_LOG=str(self.bibtex_log), TECTONIC_PDF=NEW_PDF, PAUSE_COPY="1")
         first = subprocess.Popen(
-            [shutil.which("bash") or "/bin/bash", str(self.paper / "scripta" / "build"), "--skip-faber"],
+            [shutil.which("bash") or "/bin/bash", str(self.paper / "scripta" / "build")],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
