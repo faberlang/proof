@@ -448,6 +448,23 @@ static FrameStep advance_frame(const FlipProfile& fp, double t, double dt, doubl
     return fs;
 }
 
+struct FrameStepper {
+    FlipProfile fp;
+    double t_sim;
+    double theta;
+
+    static FrameStepper init() {
+        return {make_flip_profile(), 0.0, 0.0};
+    }
+
+    FrameStep next_step(double dt) {
+        FrameStep fs = advance_frame(fp, t_sim, dt, theta);
+        t_sim += dt;
+        theta = fs.next_theta;
+        return fs;
+    }
+};
+
 static void bench_rung(int n, int warmup, int steps, int reps) {
     int p = n + 2 * GHOST, rows = 6 * p, cols = p;
     int64_t total = int64_t(rows) * int64_t(cols);
@@ -495,13 +512,10 @@ static void bench_rung(int n, int warmup, int steps, int reps) {
     // CFL-stable dt matching aquaplanet wave speed + time-varying crust-flip forcing matching Faber/PyTorch
     double dx_min = (R_EARTH * (0.5 * PI) / double(n)) / sqrt(2.0);
     double dt = fmin(DT_MAX, CFL * dx_min / sqrt(G * DEPTH));
-    FlipProfile fp = make_flip_profile();
-    double t_sim = 0.0, theta = 0.0;
+    FrameStepper stepper = FrameStepper::init();
 
     auto do_step = [&]() {
-        FrameStep fs = advance_frame(fp, t_sim, dt, theta);
-        t_sim += dt;
-        theta = fs.next_theta;
+        FrameStep fs = stepper.next_step(dt);
 
         potential_kernel<<<grid, 256>>>(rows, cols, bed_s, nx, ny, nz, fs.om_s[0], fs.om_s[1], fs.om_s[2], bed, sx, sy);
         rotate_half_kernel<<<grid, 256>>>(rows, cols, h, qx, qy, qz, nx, ny, nz, interior, fs.om_s[0], fs.om_s[1], fs.om_s[2], dt, th, tqx, tqy, tqz);
@@ -576,26 +590,57 @@ static void bench_rung(int n, int warmup, int steps, int reps) {
 }
 
 static int run_frame_self_test() {
-    FlipProfile fp = make_flip_profile();
-    // Verify dynamic crust-flip forcing over 12h (720 steps x 60s) produces exact half-flip
-    // tilt and nonzero angular acceleration (distinguishing dynamic forcing from fixed spin).
-    double dt = 60.0, t = 0.0, theta = 0.0;
-    double max_al_norm = 0.0, max_om_tilt = 0.0;
-    for (int s = 0; s < 720; ++s) {
-        FrameStep fs = advance_frame(fp, t, dt, theta);
-        t += dt;
-        theta = fs.next_theta;
-        double al_norm = sqrt(fs.al_e[0]*fs.al_e[0] + fs.al_e[1]*fs.al_e[1] + fs.al_e[2]*fs.al_e[2]);
-        double om_xy = sqrt(fs.om_e[0]*fs.om_e[0] + fs.om_e[1]*fs.om_e[1]);
-        if (al_norm > max_al_norm) max_al_norm = al_norm;
-        if (om_xy > max_om_tilt) max_om_tilt = om_xy;
+    // Exercise the exact FrameStepper::next_step(dt) used by bench_rung on consecutive
+    // nonzero-forcing steps 600 (t=36000s) and 601 (t=36060s), comparing all signed omega,
+    // alpha, and theta values against independent Python reference values.
+    struct RefStep {
+        double om_s[3], om_e[3], al_s[3], al_e[3], theta;
+    };
+    const RefStep ref[2] = {
+        {
+            {5.626851958287733e-05, -2.526749874519503e-05, 6.433517083617604e-05},
+            {5.651264450397237e-05, -2.528467189436216e-05, 6.422916572104801e-05},
+            {4.070905905165887e-09, -2.932805003723833e-10, -1.759201410003485e-09},
+            {4.066568786133235e-09, -2.791457442616522e-10, -1.774313879932983e-09},
+            4.932370797069141e-01,
+        },
+        {
+            {5.651264450397237e-05, -2.528467189436216e-05, 6.422916572104801e-05},
+            {5.675650370929675e-05, -2.530099567367163e-05, 6.412225269476189e-05},
+            {4.066568786133235e-09, -2.791457442616522e-10, -1.774313879932983e-09},
+            {4.062048723776216e-09, -2.649682920842317e-10, -1.789465006451966e-09},
+            4.963247571895752e-01,
+        },
+    };
+    FrameStepper stepper = FrameStepper::init();
+    double max_rel_err = 0.0;
+    auto check_val = [&](double got, double want) {
+        double rel = fabs(got - want) / fmax(fabs(want), 1e-30);
+        if (rel > max_rel_err) max_rel_err = rel;
+    };
+    FrameStep fs600{}, fs601{};
+    for (int s = 0; s <= 601; ++s) {
+        FrameStep fs = stepper.next_step(60.0);
+        if (s == 600 || s == 601) {
+            const RefStep& r = ref[s - 600];
+            for (int k = 0; k < 3; ++k) {
+                check_val(fs.om_s[k], r.om_s[k]);
+                check_val(fs.om_e[k], r.om_e[k]);
+                check_val(fs.al_s[k], r.al_s[k]);
+                check_val(fs.al_e[k], r.al_e[k]);
+            }
+            check_val(fs.next_theta, r.theta);
+            if (s == 600) fs600 = fs; else fs601 = fs;
+        }
     }
-    double expected_half_angle = 0.5 * (0.5 * PI - (-13.5) * PI / 180.0);
-    bool ok = (fabs(theta - expected_half_angle) < 1e-3) && (max_al_norm > 1e-9) && (max_om_tilt > 1e-5);
+    bool continuity_ok = (fabs(fs601.om_s[0] - fs600.om_e[0]) == 0.0) && (fs600.om_s[0] != fs600.om_e[0]);
+    bool ok = (max_rel_err < 1e-12) && continuity_ok;
     printf(
-        "JSON: {\"self_test\":\"dynamic_crust_flip\",\"ok\":%s,\"steps\":720,\"dt_s\":60.0,"
-        "\"theta_12h_rad\":%.6f,\"expected_half_rad\":%.6f,\"max_alpha_rad_s2\":%.6e,\"max_omega_xy_rad_s\":%.6e}\n",
-        ok ? "true" : "false", theta, expected_half_angle, max_al_norm, max_om_tilt);
+        "JSON: {\"self_test\":\"dynamic_crust_flip_consecutive\",\"ok\":%s,"
+        "\"checked_steps\":[600,601],\"dt_s\":60.0,\"max_rel_err\":%.3e,\"continuity_ok\":%s,"
+        "\"step600_theta\":%.12f,\"step601_theta\":%.12f}\n",
+        ok ? "true" : "false", max_rel_err, continuity_ok ? "true" : "false",
+        fs600.next_theta, fs601.next_theta);
     return ok ? 0 : 1;
 }
 
