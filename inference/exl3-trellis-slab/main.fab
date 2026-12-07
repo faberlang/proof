@@ -18,13 +18,16 @@ args = ["2", "4096", "2"]
 #   - Exact 4.000 bpw row-wise 16-weight tail-biting EXL3 trellis blocks:
 #       2 u32 words (64 bits) -> 16 overlapping 16-bit trellis states, zero
 #       branching, zero warp divergence, 2 loads per 16 weights
-#   - 1D-flattened owned-slab layout (stride * lane + bounded offset):
+#   - 1D warp-coalesced owned-slab layout (32-row super-tiles, align_rows=32):
 #       dom:      tensor<u8,  [WFlat]>   (shared 1-byte init domain, owned-slab)
-#       w_slab:   tensor<u32, [WFlat]>   (rows * 2048 u32s = 8 KB/row, owned-slab)
-#       partials: tensor<f32, [B]>       (rows * 16 f32s, owned-slab)
+#       w_slab:   tensor<u32, [WFlat]>   (rows * 2048 u32s = 8 KB/row, warp-interleaved)
+#       partials: tensor<f32, [B]>       (rows * 16 f32s, 32-row super-tiles)
 #       y:        tensor<f32, [Out]>     (rows f32s, owned-slab)
-#     Every GPU owns 1/P of w_slab, partials, and y with 0 B of weight traffic
-#     and 0 B of partial-sum traffic between gemv_part and combine.
+#     Each 32-lane warp shares the same Split-K slice `kp = (b / 32) & 15`
+#     (1x uniform L1 broadcast on x_had) and reads 32 consecutive u32 words
+#     (one 128-byte cache line) per load from `w_slab[warp * 4096 + blk * 64 + lid]`.
+#     Every GPU owns 1/P of w_slab, partials, and y with 0 B inter-GPU weight
+#     or partial traffic.
 #   - Scales from (rows=4096, layers=1) = 33.6 MB up to rows=1,048,320
 #     (8.59 GB/layer = 17.18B 4-bit weights = 34.35 GB FP16-eq/layer) across
 #     arbitrary multi-layer banks (e.g., 40 layers = 343.5 GB 4-bit = 1.37 TB
@@ -147,7 +150,7 @@ kernel synth_sign_scale<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, 
 
 kernel had_sign(u32 m, f32 v) → f32 {
     let u32 p ← (m ⊻ m ⇒ 1 ∷ u32 ⊻ m ⇒ 2 ∷ u32 ⊻ m ⇒ 3 ∷ u32) ∧ 1 ∷ u32
-    return p ≡ 0 ∷ u32 ✓ v ✗ -v
+    return when p ≡ 0 ∷ u32 then v else -v
 }
 
 @ public
@@ -197,30 +200,35 @@ kernel fwht128_pass2_norm<size N>(tensor<f32, [N]> tmp, mut tensor<f32, [N]> out
 }
 
 # -------------------------------------------------------------------------
-# 4. Owned-Slab EXL3 K=4 MUL1 16384-Wide Split-K GEMV (Zero Replication)
+# 4. Owned-Slab EXL3 K=4 MUL1 16384-Wide Split-K GEMV (Warp-Coalesced)
 # -------------------------------------------------------------------------
 #
-# K = 16,384, KParts = 16:
-#   - Each lane `b = row * 16 + kp` owns 1,024 weights = 64 tail-biting
-#     16-weight EXL3 blocks = 128 contiguous u32 words (512 bytes) at
-#     `w_slab[b * 128 .. b * 128 + 127]`.
-#   - Every load decomposes as `128 * lane + bounded(j)` (`owned-slab` proven).
-#   - `exl3_slab_combine` reads `partials[row * 16 .. row * 16 + 15]`
-#     (`16 * lane + bounded(kp)`), so partition p owns rows [p*R/P, (p+1)*R/P)
-#     across w_slab, partials, and y with 0 B inter-GPU weight or partial traffic.
+# K = 16,384, KParts = 16, 32-row super-tiles (1 warp = 32 lanes):
+#   - Lane `b = tile * 512 + kp * 32 + lid` (`tile = row / 32`, `lid = row & 31`,
+#     `warp = b / 32 = tile * 16 + kp`, `kp = warp & 15`).
+#   - All 32 lanes in a warp share the exact same `kp`, giving a 1x uniform L1
+#     broadcast on `x_had[k_base + blk * 16 + i]`.
+#   - Each warp owns 4,096 contiguous u32 words (64 blocks x 2 words x 32 lanes)
+#     at `w_slab[warp * 4096 + blk * 64 + lid]` and `+ 32`, so every warp load
+#     reads 32 consecutive u32s (one 128-byte cache line, 100% coalesced).
+#   - Both `w_slab` (`(b / 32) * 4096 + bounded`) and `partials`
+#     (`(n / 32) * 512 + bounded`) are zero-halo warp-tiled owned-slab windows
+#     with `align_rows = 32`.
 
 @ public
 kernel exl3_owned_slab_part<size B, size WFlat>(tensor<u32, [WFlat]> w_slab, tensor<f32, [16384]> x_had, mut tensor<f32, [B]> partials) unsafe → void {
     for from partials at [b] thread lane {
         let i32 bi ← b ↦ i32
-        let i32 kp ← bi ∧ 15
+        let i32 warp ← bi / 32
+        let i32 lid ← bi ∧ 31
+        let i32 kp ← warp ∧ 15
         let i32 k_base ← kp * 1024
-        let i32 w_base ← bi * 128
+        let i32 w_base ← warp * 4096
         mut f32 acc ← 0.0 ∷ f32
 
         for exclusive 64 let blk ↦ i32 {
-            let i32 j0 ← w_base + blk * 2
-            let i32 j1 ← j0 + 1
+            let i32 j0 ← w_base + blk * 64 + lid
+            let i32 j1 ← j0 + 32
             let u32 a ← w_slab[[j0]]
             let u32 c ← w_slab[[j1]]
             let b32 ab ← a ↦ b32
@@ -228,23 +236,6 @@ kernel exl3_owned_slab_part<size B, size WFlat>(tensor<u32, [WFlat]> w_slab, ten
             let u32 m01 ← (cb ⇐ 12 ∨ ab ⇒ 20) ↦ u32
             let u32 m10 ← (ab ⇐ 12 ∨ cb ⇒ 20) ↦ u32
             let i32 kb ← k_base + blk * 16
-            let f32 w0 ← decode_mul1_f16(a ∧ 65535 ∷ u32) ↦ f32
-            let f32 w1 ← decode_mul1_f16(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w2 ← decode_mul1_f16(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w3 ← decode_mul1_f16(a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w4 ← decode_mul1_f16(a ⇒ 16 ∷ u32) ↦ f32
-            let f32 w5 ← decode_mul1_f16(m01 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w6 ← decode_mul1_f16(m01 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w7 ← decode_mul1_f16(m01 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w8 ← decode_mul1_f16(c ∧ 65535 ∷ u32) ↦ f32
-            let f32 w9 ← decode_mul1_f16(c ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w10 ← decode_mul1_f16(c ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w11 ← decode_mul1_f16(c ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w12 ← decode_mul1_f16(c ⇒ 16 ∷ u32) ↦ f32
-            let f32 w13 ← decode_mul1_f16(m10 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w14 ← decode_mul1_f16(m10 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let f32 w15 ← decode_mul1_f16(m10 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32
-            let i32 k0 ← kb
             let i32 k1 ← kb + 1
             let i32 k2 ← kb + 2
             let i32 k3 ← kb + 3
@@ -260,10 +251,22 @@ kernel exl3_owned_slab_part<size B, size WFlat>(tensor<u32, [WFlat]> w_slab, ten
             let i32 k13 ← kb + 13
             let i32 k14 ← kb + 14
             let i32 k15 ← kb + 15
-            acc ← acc + w0 * x_had[[k0]] + w1 * x_had[[k1]] + w2 * x_had[[k2]] + w3 * x_had[[k3]]
-            acc ← acc + w4 * x_had[[k4]] + w5 * x_had[[k5]] + w6 * x_had[[k6]] + w7 * x_had[[k7]]
-            acc ← acc + w8 * x_had[[k8]] + w9 * x_had[[k9]] + w10 * x_had[[k10]] + w11 * x_had[[k11]]
-            acc ← acc + w12 * x_had[[k12]] + w13 * x_had[[k13]] + w14 * x_had[[k14]] + w15 * x_had[[k15]]
+            acc ← acc + (decode_mul1_f16(a ∧ 65535 ∷ u32) ↦ f32) * x_had[[kb]]
+            acc ← acc + (decode_mul1_f16(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k1]]
+            acc ← acc + (decode_mul1_f16(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k2]]
+            acc ← acc + (decode_mul1_f16(a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k3]]
+            acc ← acc + (decode_mul1_f16(a ⇒ 16 ∷ u32) ↦ f32) * x_had[[k4]]
+            acc ← acc + (decode_mul1_f16(m01 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k5]]
+            acc ← acc + (decode_mul1_f16(m01 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k6]]
+            acc ← acc + (decode_mul1_f16(m01 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k7]]
+            acc ← acc + (decode_mul1_f16(c ∧ 65535 ∷ u32) ↦ f32) * x_had[[k8]]
+            acc ← acc + (decode_mul1_f16(c ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k9]]
+            acc ← acc + (decode_mul1_f16(c ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k10]]
+            acc ← acc + (decode_mul1_f16(c ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k11]]
+            acc ← acc + (decode_mul1_f16(c ⇒ 16 ∷ u32) ↦ f32) * x_had[[k12]]
+            acc ← acc + (decode_mul1_f16(m10 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k13]]
+            acc ← acc + (decode_mul1_f16(m10 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k14]]
+            acc ← acc + (decode_mul1_f16(m10 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) ↦ f32) * x_had[[k15]]
         }
 
         partials[[b]] ← acc
@@ -273,11 +276,14 @@ kernel exl3_owned_slab_part<size B, size WFlat>(tensor<u32, [WFlat]> w_slab, ten
 @ public
 kernel exl3_owned_slab_combine<size Out, size B>(tensor<f32, [B]> partials, mut tensor<f32, [Out]> y) unsafe → void {
     for from y at [n] thread lane {
-        let i32 base ← (n ↦ i32) * 16
+        let i32 ni ← n ↦ i32
+        let i32 tile ← ni / 32
+        let i32 r ← ni ∧ 31
+        let i32 base ← tile * 512 + r
         mut f32 sum ← 0.0 ∷ f32
 
         for exclusive 16 let kp ↦ i32 {
-            let i32 idx ← base + kp
+            let i32 idx ← base + kp * 32
             sum ← sum + partials[[idx]]
         }
 
@@ -361,33 +367,40 @@ fn host_fwht_128_block(list<f64> block) → list<f64> {
 
 fn host_row_dot_f64(int row, list<f64> x_had, u32 seed) → f64 {
     mut f64 acc ← 0.0
-    let u32 row_base ← row * 2048 ↦ u32 ⊥ 0 ∷ u32
+    let int tile ← row / 32
+    let int lid ← row % 32
 
-    for exclusive 1024 let blk {
-        let u32 j0 ← (row_base + blk * 2) ↦ u32 ⊥ 0 ∷ u32
-        let u32 a ← host_synth_word(j0, seed)
-        let u32 c ← host_synth_word(j0 + 1 ∷ u32, seed)
-        let b32 ab ← a ↦ b32
-        let b32 cb ← c ↦ b32
-        let u32 m01 ← (cb ⇐ 12 ∨ ab ⇒ 20) ↦ u32
-        let u32 m10 ← (ab ⇐ 12 ∨ cb ⇒ 20) ↦ u32
-        let int kb ← blk * 16
-        acc ← acc + host_mul1_f64(a ∧ 65535 ∷ u32) * x_had[kb]
-        acc ← acc + host_mul1_f64(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 1]
-        acc ← acc + host_mul1_f64(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 2]
-        acc ← acc + host_mul1_f64(a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 3]
-        acc ← acc + host_mul1_f64(a ⇒ 16 ∷ u32) * x_had[kb + 4]
-        acc ← acc + host_mul1_f64(m01 ∧ 65535 ∷ u32) * x_had[kb + 5]
-        acc ← acc + host_mul1_f64(m01 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 6]
-        acc ← acc + host_mul1_f64(m01 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 7]
-        acc ← acc + host_mul1_f64(c ∧ 65535 ∷ u32) * x_had[kb + 8]
-        acc ← acc + host_mul1_f64(c ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 9]
-        acc ← acc + host_mul1_f64(c ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 10]
-        acc ← acc + host_mul1_f64(c ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 11]
-        acc ← acc + host_mul1_f64(c ⇒ 16 ∷ u32) * x_had[kb + 12]
-        acc ← acc + host_mul1_f64(m10 ∧ 65535 ∷ u32) * x_had[kb + 13]
-        acc ← acc + host_mul1_f64(m10 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 14]
-        acc ← acc + host_mul1_f64(m10 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 15]
+    for exclusive 16 let kp {
+        let int warp ← tile * 16 + kp
+        let int warp_base ← warp * 4096
+        let int k_base ← kp * 1024
+
+        for exclusive 64 let blk {
+            let u32 j0 ← (warp_base + blk * 64 + lid) ↦ u32 ⊥ 0 ∷ u32
+            let u32 a ← host_synth_word(j0, seed)
+            let u32 c ← host_synth_word(j0 + 32 ∷ u32, seed)
+            let b32 ab ← a ↦ b32
+            let b32 cb ← c ↦ b32
+            let u32 m01 ← (cb ⇐ 12 ∨ ab ⇒ 20) ↦ u32
+            let u32 m10 ← (ab ⇐ 12 ∨ cb ⇒ 20) ↦ u32
+            let int kb ← k_base + blk * 16
+            acc ← acc + host_mul1_f64(a ∧ 65535 ∷ u32) * x_had[kb]
+            acc ← acc + host_mul1_f64(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 1]
+            acc ← acc + host_mul1_f64(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 2]
+            acc ← acc + host_mul1_f64(a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 3]
+            acc ← acc + host_mul1_f64(a ⇒ 16 ∷ u32) * x_had[kb + 4]
+            acc ← acc + host_mul1_f64(m01 ∧ 65535 ∷ u32) * x_had[kb + 5]
+            acc ← acc + host_mul1_f64(m01 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 6]
+            acc ← acc + host_mul1_f64(m01 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 7]
+            acc ← acc + host_mul1_f64(c ∧ 65535 ∷ u32) * x_had[kb + 8]
+            acc ← acc + host_mul1_f64(c ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 9]
+            acc ← acc + host_mul1_f64(c ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 10]
+            acc ← acc + host_mul1_f64(c ⇒ 12 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 11]
+            acc ← acc + host_mul1_f64(c ⇒ 16 ∷ u32) * x_had[kb + 12]
+            acc ← acc + host_mul1_f64(m10 ∧ 65535 ∷ u32) * x_had[kb + 13]
+            acc ← acc + host_mul1_f64(m10 ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 14]
+            acc ← acc + host_mul1_f64(m10 ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 15]
+        }
     }
 
     return acc
@@ -431,8 +444,8 @@ main args args {
     let int rows ← args.rows
     let int layers ← args.layers
 
-    if rows ≺ 128 or rows % 128 ≢ 0 or rows ≻ 1048320 {
-        console.print("exl3-trellis-slab: rows must be a multiple of 128 in [128, 1048320]")
+    if rows ≺ 256 or rows % 256 ≢ 0 or rows ≻ 1048320 {
+        console.print("exl3-trellis-slab: rows must be a multiple of 256 in [256, 1048320]")
         process.exit_process(2)
     }
 
