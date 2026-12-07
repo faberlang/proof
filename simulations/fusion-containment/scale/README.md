@@ -75,7 +75,7 @@ All results below were measured on the **unchanged [`src/main.fab`](src/main.fab
 **Throughput definitions:**
 - `Exec` is end-to-end device execution time (`device.execution_ns`, including on-device slab initialization, all kernel stages, and final host summary readback).
 - `GPU busy` is summed hardware kernel execution time across active partitions (`device.gpu_busy_ns`).
-- `Sustained Gsteps/s` and `GPU-only Gsteps/s` are **estimated multi-bank step rates** computed as `(bank0_steps × banks) / execution_ns` and `(bank0_steps × banks) / (gpu_busy_ns / partitions)`, respectively (bank 0's exact step count is scaled by `banks` since all banks draw from the same distribution with distinct seeds; exact per-particle step counts are accumulated for bank 0).
+- `Sustained Gsteps/s` and `GPU-only Gsteps/s` are **estimated multi-bank step rates** computed as `(bank0_steps × banks) / execution_ns` and `(bank0_steps × banks) / (gpu_busy_ns / partitions)`, respectively, using bank 0's reported step count (since all banks draw from the same distribution with distinct seeds; block totals are accumulated in the active `Real` precision before host summation, so exact integer step totals hold for the documented `f64` runs and for `f32` runs whose 256-particle block sums stay within `2²⁴`).
 - Multi-GPU saturation is `gpu_busy_ns / (partitions × execution_ns)`.
 
 ### 1. Common Single-Device Ladder Rung (`16.8M × 4`, `67.1M` particles, `3.63 GB`, `S = 256`, `P = 1`, `f32`)
