@@ -10,7 +10,8 @@ args = ["1"]
 +++ faber
 # Training rung: 3-pass shared-weight looped middle core + depthwise AttnRes backward, written by hand.
 #
-#   faber run --device metal training/looped-layer-backward-hand/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/looped-layer-backward-hand/main.fab -- <n>
+#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
 #
 # Twin of looped-layer-backward-ad over the exact same Inkling-2-Mini 3-pass looped core
 # (`PhysicalLayer != Visit`) + depthwise AttnRes architecture:
@@ -40,6 +41,9 @@ args = ["1"]
 # Out-of-place contract & oracle: identical to looped-layer-backward-ad; stdout is identical
 # for n = 1 and n = 2, and all 8 gradient tensors match host f64 BPTT (itself verified against
 # central finite differences in `+++ faber test`).
+
+import from "gradus:looped_bwd" let looped
+import from "gradus:rmsnorm_bwd" let rn
 
 class SharedWeights {
     let tensor<f32, [32]> gamma
@@ -155,255 +159,6 @@ kernel fill_w2(mut tensor<f32, [64, 32]> w2) → void {
     }
 }
 
-# --- Hand-written forward & backward device kernels ---
-
-@ public
-kernel rmsnorm_inv_r(tensor<f32, [16, 32]> x, mut tensor<f32, [16]> inv_r) → void {
-    for from inv_r at [t] thread lane {
-        mut f32 ss ← 0.0
-
-        for exclusive 32 let d {
-            let f32 v ← x[[t, d]]
-            ss ← ss + v * v
-        }
-
-        inv_r[[t]] ← 1.0 / (ss * 0.03125 + 0.00001).sqrt()
-    }
-}
-
-@ public
-kernel rmsnorm_apply(tensor<f32, [16, 32]> x, tensor<f32, [16]> inv_r, tensor<f32, [32]> gamma, mut tensor<f32, [16, 32]> out) → void {
-    for from out at [t, d] thread lane {
-        out[[t, d]] ← x[[t, d]] * inv_r[[t]] * gamma[[d]]
-    }
-}
-
-@ public
-kernel attnres_softmax_lane(tensor<f32, [16, 32]> rn0, tensor<f32, [16, 32]> rn1, tensor<f32, [16, 32]> rn2, tensor<f32, [32, 3]> q, mut tensor<f32, [16, 3]> alpha) → void {
-    for from alpha at [t, c] thread lane {
-        mut f32 s0 ← 0.0
-        mut f32 s1 ← 0.0
-        mut f32 s2 ← 0.0
-
-        for exclusive 32 let d {
-            s0 ← s0 + rn0[[t, d]] * q[[d, 0]]
-            s1 ← s1 + rn1[[t, d]] * q[[d, 1]]
-            s2 ← s2 + rn2[[t, d]] * q[[d, 2]]
-        }
-
-        mut f32 mx ← s0
-
-        if s1 ≻ mx {
-            mx ← s1
-        }
-
-        if s2 ≻ mx {
-            mx ← s2
-        }
-
-        let f32 e0 ← (s0 - mx).exp()
-        let f32 e1 ← (s1 - mx).exp()
-        let f32 e2 ← (s2 - mx).exp()
-        let f32 inv ← 1.0 / (e0 + e1 + e2)
-        mut f32 w ← e0 * inv
-
-        if c ≡ 1 {
-            w ← e1 * inv
-        }
-        elif c ≡ 2 {
-            w ← e2 * inv
-        }
-
-        alpha[[t, c]] ← w
-    }
-}
-
-@ public
-kernel attnres_mix_lane(tensor<f32, [16, 3]> alpha, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> b1, tensor<f32, [16, 32]> b2, mut tensor<f32, [16, 32]> cur) → void {
-    for from cur at [t, d] thread lane {
-        cur[[t, d]] ← alpha[[t, 0]] * b0[[t, d]] + alpha[[t, 1]] * b1[[t, d]] + alpha[[t, 2]] * b2[[t, d]]
-    }
-}
-
-@ public
-kernel ctrl_blend_fwd_lane(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> fz, tensor<f32, [16, 32]> gz, mut tensor<f32, [16, 32]> state) → void {
-    for from state at [t, d] thread lane {
-        let f32 fg ← fz[[t, d]].tanh()
-        let f32 gg ← gz[[t, d]].tanh()
-        state[[t, d]] ← (1.0 - fg) * cur[[t, d]] + gg * msg[[t, d]]
-    }
-}
-
-@ public
-kernel silu_fwd_lane(tensor<f32, [16, 64]> z, mut tensor<f32, [16, 64]> h) → void {
-    for from h at [t, j] thread lane {
-        let f32 v ← z[[t, j]]
-        h[[t, j]] ← v / (1.0 + (-v).exp())
-    }
-}
-
-@ public
-kernel silu_bwd_lane(tensor<f32, [16, 64]> z, tensor<f32, [16, 64]> dh, mut tensor<f32, [16, 64]> dz) → void {
-    for from dz at [t, j] thread lane {
-        let f32 v ← z[[t, j]]
-        let f32 sig ← 1.0 / (1.0 + (-v).exp())
-        dz[[t, j]] ← dh[[t, j]] * sig * (1.0 + v * (1.0 - sig))
-    }
-}
-
-@ public
-kernel rmsnorm_dx_accum(tensor<f32, [16, 32]> x, tensor<f32, [16]> inv_r, tensor<f32, [32]> gamma, tensor<f32, [16, 32]> dy, mut tensor<f32, [16, 32]> dx_acc) → void {
-    for from dx_acc at [t, d] thread lane let prev {
-        mut f32 dot ← 0.0
-
-        for exclusive 32 let j {
-            dot ← dot + dy[[t, j]] * gamma[[j]] * x[[t, j]]
-        }
-
-        let f32 r ← inv_r[[t]]
-        dx_acc[[t, d]] ← prev + dy[[t, d]] * gamma[[d]] * r - x[[t, d]] * r * r * r * dot * 0.03125
-    }
-}
-
-@ public
-kernel rmsnorm_dg_accum(tensor<f32, [16, 32]> x, tensor<f32, [16]> inv_r, tensor<f32, [16, 32]> dy, mut tensor<f32, [32]> dg_acc) → void {
-    for from dg_acc at [d] thread lane let prev {
-        mut f32 acc ← 0.0
-
-        for exclusive 16 let t {
-            acc ← acc + dy[[t, d]] * x[[t, d]] * inv_r[[t]]
-        }
-
-        dg_acc[[d]] ← prev + acc
-    }
-}
-
-@ public
-kernel ctrl_blend_bwd_lane(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> fz, tensor<f32, [16, 32]> gz, tensor<f32, [16, 32]> d_state, mut tensor<f32, [16, 32]> d_cur, mut tensor<f32, [16, 32]> d_msg_acc, mut tensor<f32, [16, 32]> d_fz, mut tensor<f32, [16, 32]> d_gz) → void {
-    for from d_cur at [t, d] thread lane {
-        let f32 ds ← d_state[[t, d]]
-        let f32 fg ← fz[[t, d]].tanh()
-        let f32 gg ← gz[[t, d]].tanh()
-        d_cur[[t, d]] ← ds * (1.0 - fg)
-        d_msg_acc[[t, d]] ← d_msg_acc[[t, d]] + ds * gg
-        d_fz[[t, d]] ← -ds * cur[[t, d]] * (1.0 - fg * fg)
-        d_gz[[t, d]] ← ds * msg[[t, d]] * (1.0 - gg * gg)
-    }
-}
-
-@ public
-kernel attnres_bwd_ds_lane(tensor<f32, [16, 3]> alpha, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> b1, tensor<f32, [16, 32]> b2, tensor<f32, [16, 32]> d_cur, mut tensor<f32, [16, 3]> ds) → void {
-    for from ds at [t, c] thread lane {
-        mut f32 da0 ← 0.0
-        mut f32 da1 ← 0.0
-        mut f32 da2 ← 0.0
-
-        for exclusive 32 let d {
-            let f32 dc ← d_cur[[t, d]]
-            da0 ← da0 + dc * b0[[t, d]]
-            da1 ← da1 + dc * b1[[t, d]]
-            da2 ← da2 + dc * b2[[t, d]]
-        }
-
-        let f32 a0 ← alpha[[t, 0]]
-        let f32 a1 ← alpha[[t, 1]]
-        let f32 a2 ← alpha[[t, 2]]
-        let f32 dot ← a0 * da0 + a1 * da1 + a2 * da2
-        mut f32 out ← a0 * (da0 - dot)
-
-        if c ≡ 1 {
-            out ← a1 * (da1 - dot)
-        }
-        elif c ≡ 2 {
-            out ← a2 * (da2 - dot)
-        }
-
-        ds[[t, c]] ← out
-    }
-}
-
-@ public
-kernel attnres_bwd_inputs_lane(tensor<f32, [16, 3]> alpha, tensor<f32, [16, 3]> ds, tensor<f32, [32, 3]> q, tensor<f32, [16, 32]> d_cur, mut tensor<f32, [16, 32]> d_b0_acc, mut tensor<f32, [16, 32]> d_b1_acc, mut tensor<f32, [16, 32]> d_b2_acc, mut tensor<f32, [16, 32]> d_rn0, mut tensor<f32, [16, 32]> d_rn1, mut tensor<f32, [16, 32]> d_rn2) → void {
-    for from d_rn0 at [t, d] thread lane {
-        let f32 dc ← d_cur[[t, d]]
-        d_b0_acc[[t, d]] ← d_b0_acc[[t, d]] + dc * alpha[[t, 0]]
-        d_b1_acc[[t, d]] ← d_b1_acc[[t, d]] + dc * alpha[[t, 1]]
-        d_b2_acc[[t, d]] ← d_b2_acc[[t, d]] + dc * alpha[[t, 2]]
-        d_rn0[[t, d]] ← ds[[t, 0]] * q[[d, 0]]
-        d_rn1[[t, d]] ← ds[[t, 1]] * q[[d, 1]]
-        d_rn2[[t, d]] ← ds[[t, 2]] * q[[d, 2]]
-    }
-}
-
-@ public
-kernel attnres_dq_accum(tensor<f32, [16, 32]> rn0, tensor<f32, [16, 32]> rn1, tensor<f32, [16, 32]> rn2, tensor<f32, [16, 3]> ds, mut tensor<f32, [32, 3]> dq_acc) → void {
-    for from dq_acc at [d, c] thread lane let prev {
-        mut f32 acc ← 0.0
-
-        for exclusive 16 let t {
-            mut f32 rn ← rn0[[t, d]]
-
-            if c ≡ 1 {
-                rn ← rn1[[t, d]]
-            }
-            elif c ≡ 2 {
-                rn ← rn2[[t, d]]
-            }
-
-            acc ← acc + rn * ds[[t, c]]
-        }
-
-        dq_acc[[d, c]] ← prev + acc
-    }
-}
-
-@ public
-kernel matmul_into<size M, size K, size N>(tensor<f32, [M, K]> a, tensor<f32, [K, N]> b, mut tensor<f32, [M, N]> c) → void {
-    c ⇇ a ⋅ b
-}
-
-@ public
-kernel transpose_into<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [C, R]> dst) → void {
-    for from dst at [r, c] thread lane {
-        dst[[r, c]] ← src[[c, r]]
-    }
-}
-
-@ public
-kernel zero_1d_32(mut tensor<f32, [32]> x) → void {
-    for from x at [i] thread lane {
-        x[[i]] ← 0.0
-    }
-}
-
-@ public
-kernel zero_2d<size R, size C>(mut tensor<f32, [R, C]> x) → void {
-    for from x at [r, c] thread lane {
-        x[[r, c]] ← 0.0
-    }
-}
-
-@ public
-kernel copy_2d<size R, size C>(tensor<f32, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
-    for from dst at [r, c] thread lane {
-        dst[[r, c]] ← src[[r, c]]
-    }
-}
-
-@ public
-kernel add_into_2d<size R, size C>(mut tensor<f32, [R, C]> acc, tensor<f32, [R, C]> delta) → void {
-    for from acc at [r, c] thread lane let v {
-        acc[[r, c]] ← v + delta[[r, c]]
-    }
-}
-
-@ public
-kernel add_two_2d<size R, size C>(tensor<f32, [R, C]> a, tensor<f32, [R, C]> b, mut tensor<f32, [R, C]> out) → void {
-    for from out at [r, c] thread lane {
-        out[[r, c]] ← a[[r, c]] + b[[r, c]]
-    }
-}
-
 # --- Forward & explicit hand BPTT pass drivers ---
 
 fn make_cache() → PassCache {
@@ -456,65 +211,70 @@ fn make_bwd_scratch() → BwdScratch {
 }
 
 fn forward_pass_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, tensor<f32, [16, 32]> bk1, tensor<f32, [16, 32]> msg, SharedWeights w, mut PassCache c) → void {
-    rmsnorm_inv_r(prelude, mut c.inv_r0)
-    rmsnorm_apply(prelude, c.inv_r0, w.gamma, mut c.rn0)
-    rmsnorm_inv_r(bk0, mut c.inv_r1)
-    rmsnorm_apply(bk0, c.inv_r1, w.gamma, mut c.rn1)
-    rmsnorm_inv_r(bk1, mut c.inv_r2)
-    rmsnorm_apply(bk1, c.inv_r2, w.gamma, mut c.rn2)
-    attnres_softmax_lane(c.rn0, c.rn1, c.rn2, w.q_res, mut c.alpha)
-    attnres_mix_lane(c.alpha, prelude, bk0, bk1, mut c.cur)
-    matmul_into(c.cur, w.w_forget, mut c.fz)
-    matmul_into(msg, w.w_gain, mut c.gz)
-    ctrl_blend_fwd_lane(c.cur, msg, c.fz, c.gz, mut c.state)
-    rmsnorm_inv_r(c.state, mut c.inv_rs)
-    rmsnorm_apply(c.state, c.inv_rs, w.gamma, mut c.nh)
-    matmul_into(c.nh, w.w1, mut c.z1)
-    silu_fwd_lane(c.z1, mut c.h)
+    rn.rmsnorm_fwd_rinv(prelude, mut c.inv_r0, 0.00001)
+    rn.rmsnorm_apply(prelude, w.gamma, c.inv_r0, mut c.rn0)
+    rn.rmsnorm_fwd_rinv(bk0, mut c.inv_r1, 0.00001)
+    rn.rmsnorm_apply(bk0, w.gamma, c.inv_r1, mut c.rn1)
+    rn.rmsnorm_fwd_rinv(bk1, mut c.inv_r2, 0.00001)
+    rn.rmsnorm_apply(bk1, w.gamma, c.inv_r2, mut c.rn2)
+    looped.attnres3_softmax(c.rn0, c.rn1, c.rn2, w.q_res, mut c.alpha)
+    looped.attnres3_mix(c.alpha, prelude, bk0, bk1, mut c.cur)
+    looped.matmul_into(c.cur, w.w_forget, mut c.fz)
+    looped.matmul_into(msg, w.w_gain, mut c.gz)
+    looped.ctrl_blend_fwd(c.cur, msg, c.fz, c.gz, mut c.state)
+    rn.rmsnorm_fwd_rinv(c.state, mut c.inv_rs, 0.00001)
+    rn.rmsnorm_apply(c.state, w.gamma, c.inv_rs, mut c.nh)
+    looped.matmul_into(c.nh, w.w1, mut c.z1)
+    looped.silu_fwd_2d(c.z1, mut c.h)
     mut tensor<f32, [16, 32]> delta ← tf32[16, 32] {}
-    matmul_into(c.h, w.w2, mut delta)
-    add_two_2d(c.state, delta, mut c.out)
+    looped.matmul_into(c.h, w.w2, mut delta)
+    looped.add_two_2d(c.state, delta, mut c.out)
 }
 
 fn backward_pass_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, tensor<f32, [16, 32]> bk1, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> d_out, SharedWeights w, PassCache c, mut BwdScratch sc, mut SharedGrads g, mut tensor<f32, [16, 32]> d_prelude_acc, mut tensor<f32, [16, 32]> d_bk0_acc, mut tensor<f32, [16, 32]> d_bk1_acc, mut tensor<f32, [16, 32]> d_msg_acc) → void {
     # 3. Residual + MLP backward (accumulates into shared d_w2, d_w1, d_gamma)
-    matmul_into(d_out, sc.w2_t, mut sc.dh)
-    transpose_into(c.h, mut sc.h_t)
-    matmul_into(sc.h_t, d_out, mut sc.dw2_p)
-    add_into_2d(mut g.d_w2, sc.dw2_p)
-    silu_bwd_lane(c.z1, sc.dh, mut sc.dz1)
-    matmul_into(sc.dz1, sc.w1_t, mut sc.dnh)
-    transpose_into(c.nh, mut sc.nh_t)
-    matmul_into(sc.nh_t, sc.dz1, mut sc.dw1_p)
-    add_into_2d(mut g.d_w1, sc.dw1_p)
-    copy_2d(d_out, mut sc.d_state)
-    rmsnorm_dx_accum(c.state, c.inv_rs, w.gamma, sc.dnh, mut sc.d_state)
-    rmsnorm_dg_accum(c.state, c.inv_rs, sc.dnh, mut g.d_gamma)
+    looped.matmul_into(d_out, sc.w2_t, mut sc.dh)
+    looped.transpose_into(c.h, mut sc.h_t)
+    looped.matmul_into(sc.h_t, d_out, mut sc.dw2_p)
+    looped.add_into_2d(mut g.d_w2, sc.dw2_p)
+    looped.silu_bwd_2d(c.z1, sc.dh, mut sc.dz1)
+    looped.matmul_into(sc.dz1, sc.w1_t, mut sc.dnh)
+    looped.transpose_into(c.nh, mut sc.nh_t)
+    looped.matmul_into(sc.nh_t, sc.dz1, mut sc.dw1_p)
+    looped.add_into_2d(mut g.d_w1, sc.dw1_p)
+    mut tensor<f32, [16]> rn_coef ← tf32[16] {}
+    looped.copy_2d(d_out, mut sc.d_state)
+    rn.rmsnorm_bwd_coef(c.state, sc.dnh, w.gamma, c.inv_rs, mut rn_coef)
+    rn.rmsnorm_bwd_dx_accum(c.state, sc.dnh, w.gamma, c.inv_rs, rn_coef, mut sc.d_state)
+    rn.rmsnorm_bwd_dg_accum(c.state, c.inv_rs, sc.dnh, mut g.d_gamma)
 
     # 2. Cross-pass tanh forget/gain controller backward (accumulates into shared d_w_forget, d_w_gain)
     mut tensor<f32, [16, 32]> d_cur ← tf32[16, 32] {}
-    ctrl_blend_bwd_lane(c.cur, msg, c.fz, c.gz, sc.d_state, mut d_cur, mut d_msg_acc, mut sc.d_fz, mut sc.d_gz)
-    matmul_into(sc.d_fz, sc.wf_t, mut sc.d_cur_wf)
-    add_into_2d(mut d_cur, sc.d_cur_wf)
-    transpose_into(c.cur, mut sc.cur_t)
-    matmul_into(sc.cur_t, sc.d_fz, mut sc.dwf_p)
-    add_into_2d(mut g.d_w_forget, sc.dwf_p)
-    matmul_into(sc.d_gz, sc.wg_t, mut sc.d_msg_wg)
-    add_into_2d(mut d_msg_acc, sc.d_msg_wg)
-    transpose_into(msg, mut sc.msg_t)
-    matmul_into(sc.msg_t, sc.d_gz, mut sc.dwg_p)
-    add_into_2d(mut g.d_w_gain, sc.dwg_p)
+    looped.ctrl_blend_bwd(c.cur, msg, c.fz, c.gz, sc.d_state, mut d_cur, mut d_msg_acc, mut sc.d_fz, mut sc.d_gz)
+    looped.matmul_into(sc.d_fz, sc.wf_t, mut sc.d_cur_wf)
+    looped.add_into_2d(mut d_cur, sc.d_cur_wf)
+    looped.transpose_into(c.cur, mut sc.cur_t)
+    looped.matmul_into(sc.cur_t, sc.d_fz, mut sc.dwf_p)
+    looped.add_into_2d(mut g.d_w_forget, sc.dwf_p)
+    looped.matmul_into(sc.d_gz, sc.wg_t, mut sc.d_msg_wg)
+    looped.add_into_2d(mut d_msg_acc, sc.d_msg_wg)
+    looped.transpose_into(msg, mut sc.msg_t)
+    looped.matmul_into(sc.msg_t, sc.d_gz, mut sc.dwg_p)
+    looped.add_into_2d(mut g.d_w_gain, sc.dwg_p)
 
     # 1. Depthwise AttnRes backward (accumulates into shared d_q_res, d_gamma, and bank grads)
-    attnres_bwd_ds_lane(c.alpha, prelude, bk0, bk1, d_cur, mut sc.ds)
-    attnres_bwd_inputs_lane(c.alpha, sc.ds, w.q_res, d_cur, mut d_prelude_acc, mut d_bk0_acc, mut d_bk1_acc, mut sc.d_rn0, mut sc.d_rn1, mut sc.d_rn2)
-    attnres_dq_accum(c.rn0, c.rn1, c.rn2, sc.ds, mut g.d_q_res)
-    rmsnorm_dx_accum(prelude, c.inv_r0, w.gamma, sc.d_rn0, mut d_prelude_acc)
-    rmsnorm_dg_accum(prelude, c.inv_r0, sc.d_rn0, mut g.d_gamma)
-    rmsnorm_dx_accum(bk0, c.inv_r1, w.gamma, sc.d_rn1, mut d_bk0_acc)
-    rmsnorm_dg_accum(bk0, c.inv_r1, sc.d_rn1, mut g.d_gamma)
-    rmsnorm_dx_accum(bk1, c.inv_r2, w.gamma, sc.d_rn2, mut d_bk1_acc)
-    rmsnorm_dg_accum(bk1, c.inv_r2, sc.d_rn2, mut g.d_gamma)
+    looped.attnres3_bwd_ds(c.alpha, prelude, bk0, bk1, d_cur, mut sc.ds)
+    looped.attnres3_bwd_inputs(c.alpha, sc.ds, w.q_res, d_cur, mut d_prelude_acc, mut d_bk0_acc, mut d_bk1_acc, mut sc.d_rn0, mut sc.d_rn1, mut sc.d_rn2)
+    looped.attnres3_dq_accum(c.rn0, c.rn1, c.rn2, sc.ds, mut g.d_q_res)
+    rn.rmsnorm_bwd_coef(prelude, sc.d_rn0, w.gamma, c.inv_r0, mut rn_coef)
+    rn.rmsnorm_bwd_dx_accum(prelude, sc.d_rn0, w.gamma, c.inv_r0, rn_coef, mut d_prelude_acc)
+    rn.rmsnorm_bwd_dg_accum(prelude, c.inv_r0, sc.d_rn0, mut g.d_gamma)
+    rn.rmsnorm_bwd_coef(bk0, sc.d_rn1, w.gamma, c.inv_r1, mut rn_coef)
+    rn.rmsnorm_bwd_dx_accum(bk0, sc.d_rn1, w.gamma, c.inv_r1, rn_coef, mut d_bk0_acc)
+    rn.rmsnorm_bwd_dg_accum(bk0, c.inv_r1, sc.d_rn1, mut g.d_gamma)
+    rn.rmsnorm_bwd_coef(bk1, sc.d_rn2, w.gamma, c.inv_r2, mut rn_coef)
+    rn.rmsnorm_bwd_dx_accum(bk1, sc.d_rn2, w.gamma, c.inv_r2, rn_coef, mut d_bk1_acc)
+    rn.rmsnorm_bwd_dg_accum(bk1, c.inv_r2, sc.d_rn2, mut g.d_gamma)
 }
 
 fn run_step_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> dy, SharedWeights w, mut PassCache c0, mut PassCache c1, mut PassCache c2, mut BwdScratch sc, mut SharedGrads g, mut tensor<f32, [16, 32]> d_prelude, mut tensor<f32, [16, 32]> d_b0) → void {
@@ -524,20 +284,20 @@ fn run_step_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> b0, tensor
     forward_pass_hand(prelude, c0.out, c1.out, c1.out, w, mut c2)
 
     # Pre-transpose shared weights once across all 3 backward passes
-    transpose_into(w.w2, mut sc.w2_t)
-    transpose_into(w.w1, mut sc.w1_t)
-    transpose_into(w.w_forget, mut sc.wf_t)
-    transpose_into(w.w_gain, mut sc.wg_t)
+    looped.transpose_into(w.w2, mut sc.w2_t)
+    looped.transpose_into(w.w1, mut sc.w1_t)
+    looped.transpose_into(w.w_forget, mut sc.wf_t)
+    looped.transpose_into(w.w_gain, mut sc.wg_t)
 
     # Zero all shared gradient accumulators before BPTT-in-depth
-    zero_1d_32(mut g.d_gamma)
-    zero_2d(mut g.d_q_res)
-    zero_2d(mut g.d_w_forget)
-    zero_2d(mut g.d_w_gain)
-    zero_2d(mut g.d_w1)
-    zero_2d(mut g.d_w2)
-    zero_2d(mut d_prelude)
-    zero_2d(mut d_b0)
+    looped.zero_1d(mut g.d_gamma)
+    looped.zero_2d(mut g.d_q_res)
+    looped.zero_2d(mut g.d_w_forget)
+    looped.zero_2d(mut g.d_w_gain)
+    looped.zero_2d(mut g.d_w1)
+    looped.zero_2d(mut g.d_w2)
+    looped.zero_2d(mut d_prelude)
+    looped.zero_2d(mut d_b0)
     mut tensor<f32, [16, 32]> d_out0 ← tf32[16, 32] {}
     mut tensor<f32, [16, 32]> d_out1 ← tf32[16, 32] {}
     mut tensor<f32, [16, 32]> d_tmp0 ← tf32[16, 32] {}
@@ -545,21 +305,21 @@ fn run_step_hand(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> b0, tensor
 
     # Backward pass 2 -> accumulates into d_prelude, d_out0, d_out1, and SharedGrads
     backward_pass_hand(prelude, c0.out, c1.out, c1.out, dy, w, c2, mut sc, mut g, mut d_prelude, mut d_out0, mut d_out1, mut d_tmp0)
-    add_into_2d(mut d_out1, d_tmp0)
+    looped.add_into_2d(mut d_out1, d_tmp0)
 
     # Backward pass 1 -> accumulates into d_prelude, d_out0, and SharedGrads
-    zero_2d(mut d_tmp0)
-    zero_2d(mut d_tmp1)
+    looped.zero_2d(mut d_tmp0)
+    looped.zero_2d(mut d_tmp1)
     backward_pass_hand(prelude, prelude, c0.out, c0.out, d_out1, w, c1, mut sc, mut g, mut d_prelude, mut d_tmp0, mut d_out0, mut d_tmp1)
-    add_into_2d(mut d_prelude, d_tmp0)
-    add_into_2d(mut d_out0, d_tmp1)
+    looped.add_into_2d(mut d_prelude, d_tmp0)
+    looped.add_into_2d(mut d_out0, d_tmp1)
 
     # Backward pass 0 -> accumulates into d_prelude, d_b0, and SharedGrads
-    zero_2d(mut d_tmp0)
-    zero_2d(mut d_tmp1)
+    looped.zero_2d(mut d_tmp0)
+    looped.zero_2d(mut d_tmp1)
     backward_pass_hand(prelude, b0, prelude, prelude, d_out0, w, c0, mut sc, mut g, mut d_prelude, mut d_b0, mut d_tmp0, mut d_tmp1)
-    add_into_2d(mut d_prelude, d_tmp0)
-    add_into_2d(mut d_prelude, d_tmp1)
+    looped.add_into_2d(mut d_prelude, d_tmp0)
+    looped.add_into_2d(mut d_prelude, d_tmp1)
 }
 
 # --- Independent host f64 analytic BPTT oracle (plus finite-difference self-test) ---
@@ -1110,10 +870,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.0001, 0.001) ≡ 1
+    assert outside(NaN, 0.0, 0.0001, 0.001) ≡ 1
     assert outside(∞, 1.0, 0.0001, 0.001) ≡ 1
     assert outside(-∞, 1.0, 0.0001, 0.001) ≡ 1
-    assert outside(1.0, nan, 0.0001, 0.001) ≡ 1
+    assert outside(1.0, NaN, 0.0001, 0.001) ≡ 1
     assert outside(1.0, 1.0, 0.0001, 0.001) ≡ 0
     assert outside(1.0, 0.0, 0.0001, 0.001) ≡ 1
 }

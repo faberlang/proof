@@ -11,7 +11,8 @@ args = ["1"]
 # Training rung: sigmoid-gated top-k routed MoE backward with loss-free
 # load-balancing bias update, hand-written.
 #
-#   faber run --device metal training/moe-routed-backward-hand/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/moe-routed-backward-hand/main.fab -- <n>
+#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
 #
 # Forcing models: Inkling-2-Mini (128 experts), Flint (256 experts),
 # DeepSeek-V4.1-Flash (552B MoE). Representative scale so both clif-jit and
@@ -82,6 +83,8 @@ args = ["1"]
 # active/unselected expert counts, and exact 0.0 on all unselected expert weights.
 # Tolerance: abs <= 1e-5 + 2e-4 * abs(ref) for gradients (f32 accumulation over
 # 256 channels and up to 34 routed tokens), and abs <= 1e-6 for bias_next.
+
+import from "gradus:moe_bwd" let moe
 
 const size T = 128
 
@@ -179,308 +182,6 @@ kernel fill_dy(mut tensor<f32, [128, 256]> dy) → void {
         let i32 ti ← t ↦ i32
         let i32 di ← d ↦ i32
         dy[[t, d]] ← (((ti * 5 + di * 11 + 2) % 9 - 4) ↦ f32) * 0.05
-    }
-}
-
-@ public
-kernel router_logits(tensor<f32, [128, 256]> x, tensor<f32, [256, 16]> wr, mut tensor<f32, [128, 16]> logits) → void {
-    for from logits at [t, e] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive 256 let d {
-            acc ← acc + x[[t, d]] * wr[[d, e]]
-        }
-
-        logits[[t, e]] ← acc
-    }
-}
-
-@ public
-kernel router_topk(tensor<f32, [128, 16]> logits, tensor<f32, [16]> bias, mut tensor<i32, [128]> idx0, mut tensor<i32, [128]> idx1, mut tensor<f32, [128]> w0, mut tensor<f32, [128]> w1) → void {
-    for from idx0 at [t] thread lane let old {
-        mut i32 b0 ← -1
-        mut i32 b1 ← -1
-        mut f32 v0 ← -1000000.0
-        mut f32 v1 ← -1000000.0
-        mut f32 s0 ← 0.0
-        mut f32 s1 ← 0.0
-
-        for exclusive 16 let e {
-            let f32 sig ← 1.0 / (1.0 + (-logits[[t, e]]).exp())
-            let f32 sel ← sig + bias[[e]]
-            let i32 ei ← e ↦ i32
-
-            if sel ≻ v0 {
-                v1 ← v0
-                b1 ← b0
-                s1 ← s0
-                v0 ← sel
-                b0 ← ei
-                s0 ← sig
-            }
-            elif sel ≻ v1 {
-                v1 ← sel
-                b1 ← ei
-                s1 ← sig
-            }
-        }
-
-        let f32 z ← s0 + s1
-        idx0[[t]] ← b0
-        idx1[[t]] ← b1
-        w0[[t]] ← s0 / z
-        w1[[t]] ← s1 / z
-    }
-}
-
-@ public
-kernel update_bias(tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, tensor<f32, [16]> bias, mut tensor<i32, [16]> counts, mut tensor<f32, [16]> bias_next) → void {
-    for from counts at [e] thread lane let old {
-        let i32 ei ← e ↦ i32
-        mut i32 c ← 0
-
-        for exclusive 128 let t {
-            if idx0[[t]] ≡ ei {
-                c ← c + 1
-            }
-
-            if idx1[[t]] ≡ ei {
-                c ← c + 1
-            }
-        }
-
-        counts[[e]] ← c
-
-        if c ≺ 16 {
-            bias_next[[e]] ← bias[[e]] + 0.001
-        }
-        elif c ≻ 16 {
-            bias_next[[e]] ← bias[[e]] - 0.001
-        }
-        else {
-            bias_next[[e]] ← bias[[e]]
-        }
-    }
-}
-
-@ public
-kernel routed_gate_up(tensor<f32, [128, 256]> x, tensor<f32, [16, 256, 256]> wg, tensor<f32, [16, 256, 256]> wu, tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, mut tensor<f32, [128, 2, 256]> g_act, mut tensor<f32, [128, 2, 256]> u_act) → void {
-    for from g_act at [t, k, f] thread lane let old {
-        let i32 target ← (k ↦ i32) ≡ 0 ✓ idx0[[t]] ✗ idx1[[t]]
-        mut f32 acc_g ← 0.0
-        mut f32 acc_u ← 0.0
-
-        for exclusive 16 let e {
-            if (e ↦ i32) ≡ target {
-                for exclusive 256 let d {
-                    let f32 xv ← x[[t, d]]
-                    acc_g ← acc_g + xv * wg[[e, d, f]]
-                    acc_u ← acc_u + xv * wu[[e, d, f]]
-                }
-            }
-        }
-
-        g_act[[t, k, f]] ← acc_g
-        u_act[[t, k, f]] ← acc_u
-    }
-}
-
-@ public
-kernel routed_down(tensor<f32, [128, 2, 256]> g_act, tensor<f32, [128, 2, 256]> u_act, tensor<f32, [16, 256, 256]> wd, tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, mut tensor<f32, [128, 2, 256]> o_act) → void {
-    for from o_act at [t, k, d] thread lane let old {
-        let i32 target ← (k ↦ i32) ≡ 0 ✓ idx0[[t]] ✗ idx1[[t]]
-        mut f32 acc ← 0.0
-
-        for exclusive 16 let e {
-            if (e ↦ i32) ≡ target {
-                for exclusive 256 let f {
-                    let f32 gv ← g_act[[t, k, f]]
-                    let f32 hv ← gv / (1.0 + (-gv).exp()) * u_act[[t, k, f]]
-                    acc ← acc + hv * wd[[e, f, d]]
-                }
-            }
-        }
-
-        o_act[[t, k, d]] ← acc
-    }
-}
-
-@ public
-kernel routed_dw(tensor<f32, [128, 2, 256]> o_act, tensor<f32, [128, 256]> dy, mut tensor<f32, [128]> dw0, mut tensor<f32, [128]> dw1) → void {
-    for from dw0 at [t] thread lane let old {
-        mut f32 a0 ← 0.0
-        mut f32 a1 ← 0.0
-
-        for exclusive 256 let d {
-            let f32 g ← dy[[t, d]]
-            a0 ← a0 + g * o_act[[t, 0, d]]
-            a1 ← a1 + g * o_act[[t, 1, d]]
-        }
-
-        dw0[[t]] ← a0
-        dw1[[t]] ← a1
-    }
-}
-
-@ public
-kernel router_bwd_dr(tensor<f32, [128, 16]> logits, tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, tensor<f32, [128]> w0, tensor<f32, [128]> w1, tensor<f32, [128]> dw0, tensor<f32, [128]> dw1, mut tensor<f32, [128, 16]> dr) → void {
-    for from dr at [t, e] thread lane let old {
-        let i32 ei ← e ↦ i32
-        let i32 i0 ← idx0[[t]]
-        let i32 i1 ← idx1[[t]]
-
-        if ei ≡ i0 or ei ≡ i1 {
-            mut f32 s0 ← 0.0
-            mut f32 s1 ← 0.0
-
-            for exclusive 16 let j {
-                let i32 ji ← j ↦ i32
-
-                if ji ≡ i0 {
-                    s0 ← 1.0 / (1.0 + (-logits[[t, j]]).exp())
-                }
-
-                if ji ≡ i1 {
-                    s1 ← 1.0 / (1.0 + (-logits[[t, j]]).exp())
-                }
-            }
-
-            let f32 z ← s0 + s1
-            let f32 dot_w ← dw0[[t]] * w0[[t]] + dw1[[t]] * w1[[t]]
-            let f32 dw_sel ← ei ≡ i0 ✓ dw0[[t]] ✗ dw1[[t]]
-            let f32 s_sel ← ei ≡ i0 ✓ s0 ✗ s1
-            let f32 ds ← (dw_sel - dot_w) / z
-            dr[[t, e]] ← ds * s_sel * (1.0 - s_sel)
-        }
-        else {
-            dr[[t, e]] ← 0.0
-        }
-    }
-}
-
-@ public
-kernel router_bwd_dw(tensor<f32, [128, 256]> x, tensor<f32, [128, 16]> dr, mut tensor<f32, [256, 16]> dw_router) → void {
-    for from dw_router at [d, e] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive 128 let t {
-            acc ← acc + x[[t, d]] * dr[[t, e]]
-        }
-
-        dw_router[[d, e]] ← acc
-    }
-}
-
-@ public
-kernel routed_bwd_dg_du(tensor<f32, [128, 2, 256]> g_act, tensor<f32, [128, 2, 256]> u_act, tensor<f32, [16, 256, 256]> wd, tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, tensor<f32, [128]> w0, tensor<f32, [128]> w1, tensor<f32, [128, 256]> dy, mut tensor<f32, [128, 2, 256]> dg_act, mut tensor<f32, [128, 2, 256]> du_act) → void {
-    for from dg_act at [t, k, f] thread lane let old {
-        let i32 ki ← k ↦ i32
-        let i32 target ← ki ≡ 0 ✓ idx0[[t]] ✗ idx1[[t]]
-        let f32 wk ← ki ≡ 0 ✓ w0[[t]] ✗ w1[[t]]
-        mut f32 dh ← 0.0
-
-        for exclusive 16 let e {
-            if (e ↦ i32) ≡ target {
-                for exclusive 256 let d {
-                    dh ← dh + dy[[t, d]] * wd[[e, f, d]]
-                }
-            }
-        }
-
-        dh ← dh * wk
-        let f32 gv ← g_act[[t, k, f]]
-        let f32 uv ← u_act[[t, k, f]]
-        let f32 sig ← 1.0 / (1.0 + (-gv).exp())
-        dg_act[[t, k, f]] ← dh * uv * sig * (1.0 + gv * (1.0 - sig))
-        du_act[[t, k, f]] ← dh * gv * sig
-    }
-}
-
-@ public
-kernel routed_bwd_dx(tensor<f32, [128, 2, 256]> dg_act, tensor<f32, [128, 2, 256]> du_act, tensor<f32, [16, 256, 256]> wg, tensor<f32, [16, 256, 256]> wu, tensor<f32, [128, 16]> dr, tensor<f32, [256, 16]> wr, tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, mut tensor<f32, [128, 256]> dx) → void {
-    for from dx at [t, d] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive 16 let e {
-            acc ← acc + dr[[t, e]] * wr[[d, e]]
-        }
-
-        let i32 i0 ← idx0[[t]]
-        let i32 i1 ← idx1[[t]]
-
-        for exclusive 16 let e {
-            let i32 ei ← e ↦ i32
-
-            if ei ≡ i0 {
-                for exclusive 256 let f {
-                    acc ← acc + dg_act[[t, 0, f]] * wg[[e, d, f]] + du_act[[t, 0, f]] * wu[[e, d, f]]
-                }
-            }
-
-            if ei ≡ i1 {
-                for exclusive 256 let f {
-                    acc ← acc + dg_act[[t, 1, f]] * wg[[e, d, f]] + du_act[[t, 1, f]] * wu[[e, d, f]]
-                }
-            }
-        }
-
-        dx[[t, d]] ← acc
-    }
-}
-
-@ public
-kernel routed_bwd_dw_down(tensor<f32, [128, 2, 256]> g_act, tensor<f32, [128, 2, 256]> u_act, tensor<f32, [128, 256]> dy, tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, tensor<f32, [128]> w0, tensor<f32, [128]> w1, tensor<i32, [16]> counts, mut tensor<f32, [16, 256, 256]> dw_down) → void {
-    for from dw_down at [e, f, d] thread lane let old {
-        mut f32 acc ← 0.0
-
-        if counts[[e]] ≻ 0 {
-            let i32 ei ← e ↦ i32
-
-            for exclusive 128 let t {
-                if idx0[[t]] ≡ ei {
-                    let f32 gv ← g_act[[t, 0, f]]
-                    let f32 hv ← gv / (1.0 + (-gv).exp()) * u_act[[t, 0, f]]
-                    acc ← acc + hv * (w0[[t]] * dy[[t, d]])
-                }
-
-                if idx1[[t]] ≡ ei {
-                    let f32 gv ← g_act[[t, 1, f]]
-                    let f32 hv ← gv / (1.0 + (-gv).exp()) * u_act[[t, 1, f]]
-                    acc ← acc + hv * (w1[[t]] * dy[[t, d]])
-                }
-            }
-        }
-
-        dw_down[[e, f, d]] ← acc
-    }
-}
-
-@ public
-kernel routed_bwd_dw_gate_up(tensor<f32, [128, 256]> x, tensor<f32, [128, 2, 256]> dg_act, tensor<f32, [128, 2, 256]> du_act, tensor<i32, [128]> idx0, tensor<i32, [128]> idx1, tensor<i32, [16]> counts, mut tensor<f32, [16, 256, 256]> dw_gate, mut tensor<f32, [16, 256, 256]> dw_up) → void {
-    for from dw_gate at [e, d, f] thread lane let old {
-        mut f32 acc_g ← 0.0
-        mut f32 acc_u ← 0.0
-
-        if counts[[e]] ≻ 0 {
-            let i32 ei ← e ↦ i32
-
-            for exclusive 128 let t {
-                if idx0[[t]] ≡ ei {
-                    let f32 xv ← x[[t, d]]
-                    acc_g ← acc_g + xv * dg_act[[t, 0, f]]
-                    acc_u ← acc_u + xv * du_act[[t, 0, f]]
-                }
-
-                if idx1[[t]] ≡ ei {
-                    let f32 xv ← x[[t, d]]
-                    acc_g ← acc_g + xv * dg_act[[t, 1, f]]
-                    acc_u ← acc_u + xv * du_act[[t, 1, f]]
-                }
-            }
-        }
-
-        dw_gate[[e, d, f]] ← acc_g
-        dw_up[[e, d, f]] ← acc_u
     }
 }
 
@@ -591,18 +292,18 @@ main args args {
 
     do device {
         for exclusive n let step {
-            router_logits(x, wr, mut logits)
-            router_topk(logits, bias, mut idx0, mut idx1, mut w0, mut w1)
-            update_bias(idx0, idx1, bias, mut counts, mut bias_next)
-            routed_gate_up(x, wg, wu, idx0, idx1, mut g_act, mut u_act)
-            routed_down(g_act, u_act, wd, idx0, idx1, mut o_act)
-            routed_dw(o_act, dy, mut dw0, mut dw1)
-            router_bwd_dr(logits, idx0, idx1, w0, w1, dw0, dw1, mut dr)
-            router_bwd_dw(x, dr, mut dw_router)
-            routed_bwd_dg_du(g_act, u_act, wd, idx0, idx1, w0, w1, dy, mut dg_act, mut du_act)
-            routed_bwd_dx(dg_act, du_act, wg, wu, dr, wr, idx0, idx1, mut dx)
-            routed_bwd_dw_down(g_act, u_act, dy, idx0, idx1, w0, w1, counts, mut dw_down)
-            routed_bwd_dw_gate_up(x, dg_act, du_act, idx0, idx1, counts, mut dw_gate, mut dw_up)
+            moe.router_logits(x, wr, mut logits)
+            moe.router_top2(logits, bias, mut idx0, mut idx1, mut w0, mut w1)
+            moe.update_bias_top2(idx0, idx1, bias, 16, 0.001, mut counts, mut bias_next)
+            moe.routed_gate_up_top2(x, wg, wu, idx0, idx1, mut g_act, mut u_act)
+            moe.routed_down_top2(g_act, u_act, wd, idx0, idx1, mut o_act)
+            moe.routed_dw_top2(o_act, dy, mut dw0, mut dw1)
+            moe.router_bwd_dr_top2(logits, idx0, idx1, w0, w1, dw0, dw1, mut dr)
+            moe.router_bwd_dw(x, dr, mut dw_router)
+            moe.routed_bwd_dg_du_top2(g_act, u_act, wd, idx0, idx1, w0, w1, dy, mut dg_act, mut du_act)
+            moe.routed_bwd_dx_top2(dg_act, du_act, wg, wu, dr, wr, idx0, idx1, mut dx)
+            moe.routed_bwd_dw_down_top2(g_act, u_act, dy, idx0, idx1, w0, w1, counts, mut dw_down)
+            moe.routed_bwd_dw_gate_up_top2(x, dg_act, du_act, idx0, idx1, counts, mut dw_gate, mut dw_up)
         }
     }
     catch err {
@@ -832,10 +533,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.00001, 0.0002) ≡ 1
+    assert outside(NaN, 0.0, 0.00001, 0.0002) ≡ 1
     assert outside(∞, 1.0, 0.00001, 0.0002) ≡ 1
     assert outside(-∞, 1.0, 0.00001, 0.0002) ≡ 1
-    assert outside(1.0, nan, 0.00001, 0.0002) ≡ 1
+    assert outside(1.0, NaN, 0.00001, 0.0002) ≡ 1
     assert outside(1.0, 1.0, 0.00001, 0.0002) ≡ 0
     assert outside(1.0, 0.0, 0.00001, 0.0002) ≡ 1
 }

@@ -11,7 +11,8 @@ args = ["1"]
 # Training rung: 4-stream mHC (Manifold-Constrained Hyper-Connections) residual
 # mixing backward with Sinkhorn-Knopp Birkhoff-polytope projection, hand-written.
 #
-#   faber run --device metal training/mhc-residual-backward-hand/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/mhc-residual-backward-hand/main.fab -- <n>
+#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
 #
 # Forcing model: DeepSeek-V4.1-Flash mHC residual connections (S = 4 parallel
 # streams). Representative scale: T = 256 tokens, S = 4 streams, D = 512 hidden
@@ -65,6 +66,8 @@ args = ["1"]
 #     to the sum of absolute terms (~30,000); tol abs <= 1e-3 + 2e-4 * abs(ref).
 # Every gradient tensor is flattened before host reads.
 
+import from "gradus:mhc_bwd" let mhc
+
 const size T = 256
 
 const size S = 4
@@ -104,167 +107,6 @@ kernel fill_mraw(mut tensor<f32, [4, 4]> m) → void {
 kernel fill_vec(mut tensor<f32, [4]> v, f32 base, f32 step) → void {
     for from v at [s] thread lane let old {
         v[[s]] ← base + (s ↦ f32) * step
-    }
-}
-
-@ public
-kernel sinkhorn_exp(tensor<f32, [4, 4]> m_raw, mut tensor<f32, [4, 4]> p0) → void {
-    for from p0 at [i, j] thread lane let old {
-        p0[[i, j]] ← m_raw[[i, j]].exp()
-    }
-}
-
-@ public
-kernel sinkhorn_row_norm(tensor<f32, [4, 4]> p_in, mut tensor<f32, [4, 4]> r_out) → void {
-    for from r_out at [i, j] thread lane let old {
-        mut f32 rs ← 0.0
-
-        for exclusive 4 let c {
-            rs ← rs + p_in[[i, c]]
-        }
-
-        r_out[[i, j]] ← p_in[[i, j]] / rs
-    }
-}
-
-@ public
-kernel sinkhorn_col_norm(tensor<f32, [4, 4]> r_in, mut tensor<f32, [4, 4]> p_out) → void {
-    for from p_out at [i, j] thread lane let old {
-        mut f32 cs ← 0.0
-
-        for exclusive 4 let r {
-            cs ← cs + r_in[[r, j]]
-        }
-
-        p_out[[i, j]] ← r_in[[i, j]] / cs
-    }
-}
-
-@ public
-kernel sinkhorn_col_bwd(tensor<f32, [4, 4]> r_in, tensor<f32, [4, 4]> p_out, tensor<f32, [4, 4]> dp_out, mut tensor<f32, [4, 4]> dr_out) → void {
-    for from dr_out at [i, j] thread lane let old {
-        mut f32 cs ← 0.0
-        mut f32 dot ← 0.0
-
-        for exclusive 4 let r {
-            cs ← cs + r_in[[r, j]]
-            dot ← dot + dp_out[[r, j]] * p_out[[r, j]]
-        }
-
-        dr_out[[i, j]] ← (dp_out[[i, j]] - dot) / cs
-    }
-}
-
-@ public
-kernel sinkhorn_row_bwd(tensor<f32, [4, 4]> p_in, tensor<f32, [4, 4]> r_out, tensor<f32, [4, 4]> dr_in, mut tensor<f32, [4, 4]> dp_out) → void {
-    for from dp_out at [i, j] thread lane let old {
-        mut f32 rs ← 0.0
-        mut f32 dot ← 0.0
-
-        for exclusive 4 let c {
-            rs ← rs + p_in[[i, c]]
-            dot ← dot + dr_in[[i, c]] * r_out[[i, c]]
-        }
-
-        dp_out[[i, j]] ← (dr_in[[i, j]] - dot) / rs
-    }
-}
-
-@ public
-kernel sinkhorn_exp_bwd(tensor<f32, [4, 4]> p0, tensor<f32, [4, 4]> dp0, mut tensor<f32, [4, 4]> dm_raw) → void {
-    for from dm_raw at [i, j] thread lane let old {
-        dm_raw[[i, j]] ← dp0[[i, j]] * p0[[i, j]]
-    }
-}
-
-@ public
-kernel mhc_bwd_dh(tensor<f32, [256, 4, 512]> h, tensor<f32, [256, 4, 512]> dy, tensor<f32, [4, 4]> m, tensor<f32, [4]> h_pre, tensor<f32, [4]> h_post, mut tensor<f32, [256, 4, 512]> dh) → void {
-    for from dh at [t, j, d] thread lane let old {
-        mut f32 u ← 0.0
-        mut f32 dy_branch ← 0.0
-        mut f32 mix_grad ← 0.0
-
-        for exclusive 4 let i {
-            u ← u + h_pre[[i]] * h[[t, i, d]]
-            let f32 g ← dy[[t, i, d]]
-            dy_branch ← dy_branch + g * h_post[[i]]
-            mix_grad ← mix_grad + m[[i, j]] * g
-        }
-
-        let f32 sig ← 1.0 / (1.0 + (-u).exp())
-        let f32 dsilu ← sig * (1.0 + u * (1.0 - sig))
-        let f32 du ← dy_branch * dsilu
-        dh[[t, j, d]] ← mix_grad + h_pre[[j]] * du
-    }
-}
-
-@ public
-kernel mhc_bwd_part_m(tensor<f32, [256, 4, 512]> h, tensor<f32, [256, 4, 512]> dy, mut tensor<f32, [256, 4, 4]> part_m) → void {
-    for from part_m at [t, i, j] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive 512 let d {
-            acc ← acc + dy[[t, i, d]] * h[[t, j, d]]
-        }
-
-        part_m[[t, i, j]] ← acc
-    }
-}
-
-@ public
-kernel mhc_bwd_part_pre_post(tensor<f32, [256, 4, 512]> h, tensor<f32, [256, 4, 512]> dy, tensor<f32, [4]> h_pre, tensor<f32, [4]> h_post, mut tensor<f32, [256, 4]> part_pre, mut tensor<f32, [256, 4]> part_post) → void {
-    for from part_pre at [t, s] thread lane let old {
-        mut f32 acc_pre ← 0.0
-        mut f32 acc_post ← 0.0
-
-        for exclusive 512 let d {
-            mut f32 u ← 0.0
-            mut f32 dy_branch ← 0.0
-
-            for exclusive 4 let i {
-                u ← u + h_pre[[i]] * h[[t, i, d]]
-                dy_branch ← dy_branch + dy[[t, i, d]] * h_post[[i]]
-            }
-
-            let f32 sig ← 1.0 / (1.0 + (-u).exp())
-            let f32 fu ← u * sig
-            let f32 dsilu ← sig * (1.0 + u * (1.0 - sig))
-            let f32 du ← dy_branch * dsilu
-            acc_pre ← acc_pre + du * h[[t, s, d]]
-            acc_post ← acc_post + dy[[t, s, d]] * fu
-        }
-
-        part_pre[[t, s]] ← acc_pre
-        part_post[[t, s]] ← acc_post
-    }
-}
-
-@ public
-kernel reduce_m(tensor<f32, [256, 4, 4]> part_m, mut tensor<f32, [4, 4]> dm) → void {
-    for from dm at [i, j] thread lane let old {
-        mut f32 acc ← 0.0
-
-        for exclusive 256 let t {
-            acc ← acc + part_m[[t, i, j]]
-        }
-
-        dm[[i, j]] ← acc
-    }
-}
-
-@ public
-kernel reduce_pre_post(tensor<f32, [256, 4]> part_pre, tensor<f32, [256, 4]> part_post, mut tensor<f32, [4]> dh_pre, mut tensor<f32, [4]> dh_post) → void {
-    for from dh_pre at [s] thread lane let old {
-        mut f32 acc_pre ← 0.0
-        mut f32 acc_post ← 0.0
-
-        for exclusive 256 let t {
-            acc_pre ← acc_pre + part_pre[[t, s]]
-            acc_post ← acc_post + part_post[[t, s]]
-        }
-
-        dh_pre[[s]] ← acc_pre
-        dh_post[[s]] ← acc_post
     }
 }
 
@@ -510,45 +352,45 @@ main args args {
 
     do device {
         for exclusive n let step {
-            sinkhorn_exp(m_raw, mut p0)
-            sinkhorn_row_norm(p0, mut r0)
-            sinkhorn_col_norm(r0, mut p1)
-            sinkhorn_row_norm(p1, mut r1)
-            sinkhorn_col_norm(r1, mut p2)
-            sinkhorn_row_norm(p2, mut r2)
-            sinkhorn_col_norm(r2, mut p3)
-            sinkhorn_row_norm(p3, mut r3)
-            sinkhorn_col_norm(r3, mut p4)
-            sinkhorn_row_norm(p4, mut r4)
-            sinkhorn_col_norm(r4, mut p5)
-            sinkhorn_row_norm(p5, mut r5)
-            sinkhorn_col_norm(r5, mut p6)
-            sinkhorn_row_norm(p6, mut r6)
-            sinkhorn_col_norm(r6, mut p7)
-            sinkhorn_row_norm(p7, mut r7)
-            sinkhorn_col_norm(r7, mut p8)
-            mhc_bwd_dh(h, dy, p8, h_pre, h_post, mut dh)
-            mhc_bwd_part_m(h, dy, mut part_m)
-            mhc_bwd_part_pre_post(h, dy, h_pre, h_post, mut part_pre, mut part_post)
-            reduce_m(part_m, mut dm)
-            reduce_pre_post(part_pre, part_post, mut dh_pre, mut dh_post)
-            sinkhorn_col_bwd(r7, p8, dm, mut dr)
-            sinkhorn_row_bwd(p7, r7, dr, mut dp)
-            sinkhorn_col_bwd(r6, p7, dp, mut dr)
-            sinkhorn_row_bwd(p6, r6, dr, mut dp)
-            sinkhorn_col_bwd(r5, p6, dp, mut dr)
-            sinkhorn_row_bwd(p5, r5, dr, mut dp)
-            sinkhorn_col_bwd(r4, p5, dp, mut dr)
-            sinkhorn_row_bwd(p4, r4, dr, mut dp)
-            sinkhorn_col_bwd(r3, p4, dp, mut dr)
-            sinkhorn_row_bwd(p3, r3, dr, mut dp)
-            sinkhorn_col_bwd(r2, p3, dp, mut dr)
-            sinkhorn_row_bwd(p2, r2, dr, mut dp)
-            sinkhorn_col_bwd(r1, p2, dp, mut dr)
-            sinkhorn_row_bwd(p1, r1, dr, mut dp)
-            sinkhorn_col_bwd(r0, p1, dp, mut dr)
-            sinkhorn_row_bwd(p0, r0, dr, mut dp)
-            sinkhorn_exp_bwd(p0, dp, mut dm_raw)
+            mhc.sinkhorn_exp(m_raw, mut p0)
+            mhc.sinkhorn_row_norm(p0, mut r0)
+            mhc.sinkhorn_col_norm(r0, mut p1)
+            mhc.sinkhorn_row_norm(p1, mut r1)
+            mhc.sinkhorn_col_norm(r1, mut p2)
+            mhc.sinkhorn_row_norm(p2, mut r2)
+            mhc.sinkhorn_col_norm(r2, mut p3)
+            mhc.sinkhorn_row_norm(p3, mut r3)
+            mhc.sinkhorn_col_norm(r3, mut p4)
+            mhc.sinkhorn_row_norm(p4, mut r4)
+            mhc.sinkhorn_col_norm(r4, mut p5)
+            mhc.sinkhorn_row_norm(p5, mut r5)
+            mhc.sinkhorn_col_norm(r5, mut p6)
+            mhc.sinkhorn_row_norm(p6, mut r6)
+            mhc.sinkhorn_col_norm(r6, mut p7)
+            mhc.sinkhorn_row_norm(p7, mut r7)
+            mhc.sinkhorn_col_norm(r7, mut p8)
+            mhc.mhc_bwd_dh(h, dy, p8, h_pre, h_post, mut dh)
+            mhc.mhc_bwd_part_m(h, dy, mut part_m)
+            mhc.mhc_bwd_part_pre_post(h, dy, h_pre, h_post, mut part_pre, mut part_post)
+            mhc.mhc_reduce_m(part_m, mut dm)
+            mhc.mhc_reduce_pre_post(part_pre, part_post, mut dh_pre, mut dh_post)
+            mhc.sinkhorn_col_bwd(r7, p8, dm, mut dr)
+            mhc.sinkhorn_row_bwd(p7, r7, dr, mut dp)
+            mhc.sinkhorn_col_bwd(r6, p7, dp, mut dr)
+            mhc.sinkhorn_row_bwd(p6, r6, dr, mut dp)
+            mhc.sinkhorn_col_bwd(r5, p6, dp, mut dr)
+            mhc.sinkhorn_row_bwd(p5, r5, dr, mut dp)
+            mhc.sinkhorn_col_bwd(r4, p5, dp, mut dr)
+            mhc.sinkhorn_row_bwd(p4, r4, dr, mut dp)
+            mhc.sinkhorn_col_bwd(r3, p4, dp, mut dr)
+            mhc.sinkhorn_row_bwd(p3, r3, dr, mut dp)
+            mhc.sinkhorn_col_bwd(r2, p3, dp, mut dr)
+            mhc.sinkhorn_row_bwd(p2, r2, dr, mut dp)
+            mhc.sinkhorn_col_bwd(r1, p2, dp, mut dr)
+            mhc.sinkhorn_row_bwd(p1, r1, dr, mut dp)
+            mhc.sinkhorn_col_bwd(r0, p1, dp, mut dr)
+            mhc.sinkhorn_row_bwd(p0, r0, dr, mut dp)
+            mhc.sinkhorn_exp_bwd(p0, dp, mut dm_raw)
         }
     }
     catch err {
@@ -640,10 +482,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.00001, 0.0001) ≡ 1
+    assert outside(NaN, 0.0, 0.00001, 0.0001) ≡ 1
     assert outside(∞, 1.0, 0.00001, 0.0001) ≡ 1
     assert outside(-∞, 1.0, 0.00001, 0.0001) ≡ 1
-    assert outside(1.0, nan, 0.00001, 0.0001) ≡ 1
+    assert outside(1.0, NaN, 0.00001, 0.0001) ≡ 1
     assert outside(1.0, 1.0, 0.00001, 0.0001) ≡ 0
     assert outside(1.0, 0.0, 0.00001, 0.0001) ≡ 1
 }
