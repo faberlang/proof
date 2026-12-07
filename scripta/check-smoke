@@ -51,6 +51,26 @@ report_suite() {
   local summary
   summary=$(tail -n 1 "$err")
   echo "[$suite/$dev] $summary"
+  if [ "$suite/$dev" = "bench/cpu" ] && [ "$rc" -eq 0 ]; then
+    # Corpus can report a case timeout in JSONL while exiting zero.
+    python3 - "$jsonl" <<'PY' || rc=$?
+import json
+import sys
+
+checks = {f"workload-{name}/main.fab": [] for name in ("heat2d", "life")}
+with open(sys.argv[1], encoding="utf-8") as report:
+    for line in report:
+        row = json.loads(line)
+        case_id = row.get("case")
+        if row.get("type") == "case" and case_id in checks:
+            checks[case_id].append(row.get("status"))
+
+failed = [case_id for case_id, statuses in checks.items() if statuses != ["pass"]]
+for case_id in failed:
+    print(f"[bench/cpu] missing or failed CLIF-JIT regression case: {case_id}", file=sys.stderr)
+sys.exit(bool(failed))
+PY
+  fi
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "- \`$suite\` (\`$dev\`): \`$summary\`" >> "$GITHUB_STEP_SUMMARY"
   fi
