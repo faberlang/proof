@@ -61,17 +61,6 @@ import from "gradus:muon" let muon
 import from "gradus:optimize" let opt
 
 @ public
-class AdamW1D64 {
-    let tensor<f32, [64]> p
-    let tensor<f32, [64]> g
-    let tensor<f32, [64]> m
-    let tensor<f32, [64]> v
-    mut tensor<f32, [64]> pn
-    mut tensor<f32, [64]> mn
-    mut tensor<f32, [64]> vn
-}
-
-@ public
 class AdamWHypers {
     let f32 lr
     let f32 decay
@@ -346,18 +335,6 @@ fn make_muon_scratch<size M, size N>() → muon.MuonScratch<size M, size N> {
     return muon.MuonScratch<size M, size N> { x0 = x0, x1 = x1, xt = xt, a = a, ac = ac, a2 = a2, bmat = bmat, bx = bx, inv_norm = inv_norm }
 }
 
-fn make_adamw_1d(int layer) → AdamW1D64 {
-    mut tensor<f32, [64]> p ← tf32[64] {}
-    mut tensor<f32, [64]> g ← tf32[64] {}
-    mut tensor<f32, [64]> m ← tf32[64] {}
-    mut tensor<f32, [64]> v ← tf32[64] {}
-    let tensor<f32, [64]> pn ← tf32[64] {}
-    let tensor<f32, [64]> mn ← tf32[64] {}
-    let tensor<f32, [64]> vn ← tf32[64] {}
-    fill_1d(mut p, mut g, mut m, mut v, layer ↦ i32 ⊥ 0)
-    return AdamW1D64 { p = p, g = g, m = m, v = v, pn = pn, mn = mn, vn = vn }
-}
-
 @ cli { name = "muon-layer-lane" }
 @ operand { type = int, binding = n }
 main args args {
@@ -384,9 +361,24 @@ main args args {
     mut tensor<f32, [32]> row_ss_32 ← tf32[32] {}
     mut tensor<f32, [128]> row_ss_128 ← tf32[128] {}
 
-    # 1D AdamW parameter group (concrete class passed directly to device kernel)
-    mut AdamW1D64 attn_norm ← make_adamw_1d(0)
-    mut AdamW1D64 mlp_norm ← make_adamw_1d(1)
+    # 1D AdamW parameter group (passed to gradus:optimize adamw_step_1d)
+    mut tensor<f32, [64]> an_p ← tf32[64] {}
+    mut tensor<f32, [64]> an_g ← tf32[64] {}
+    mut tensor<f32, [64]> an_m ← tf32[64] {}
+    mut tensor<f32, [64]> an_v ← tf32[64] {}
+    mut tensor<f32, [64]> an_pn ← tf32[64] {}
+    mut tensor<f32, [64]> an_mn ← tf32[64] {}
+    mut tensor<f32, [64]> an_vn ← tf32[64] {}
+    fill_1d(mut an_p, mut an_g, mut an_m, mut an_v, 0)
+
+    mut tensor<f32, [64]> mn_p ← tf32[64] {}
+    mut tensor<f32, [64]> mn_g ← tf32[64] {}
+    mut tensor<f32, [64]> mn_m ← tf32[64] {}
+    mut tensor<f32, [64]> mn_v ← tf32[64] {}
+    mut tensor<f32, [64]> mn_pn ← tf32[64] {}
+    mut tensor<f32, [64]> mn_mn ← tf32[64] {}
+    mut tensor<f32, [64]> mn_vn ← tf32[64] {}
+    fill_1d(mut mn_p, mut mn_g, mut mn_m, mut mn_v, 1)
 
     for exclusive n {
         muon.muon_step_wide(mut q, mut sc_sq, mut row_ss_64, mhp, 1.0)
@@ -396,8 +388,8 @@ main args args {
         muon.muon_step_tall(mut gate, mut sc_ff, mut row_ss_128, mhp, tall_scale)
         muon.muon_step_tall(mut up, mut sc_ff, mut row_ss_128, mhp, tall_scale)
         muon.muon_step_wide(mut down, mut sc_ff, mut row_ss_64, mhp, 1.0)
-        opt.adamw_step_1d(attn_norm.p, attn_norm.g, attn_norm.m, attn_norm.v, mut attn_norm.pn, mut attn_norm.mn, mut attn_norm.vn, ahp.lr, ahp.decay, ahp.b1, ahp.omb1, ahp.b2, ahp.omb2, ahp.eps, ahp.bc1, ahp.bc2)
-        opt.adamw_step_1d(mlp_norm.p, mlp_norm.g, mlp_norm.m, mlp_norm.v, mut mlp_norm.pn, mut mlp_norm.mn, mut mlp_norm.vn, ahp.lr, ahp.decay, ahp.b1, ahp.omb1, ahp.b2, ahp.omb2, ahp.eps, ahp.bc1, ahp.bc2)
+        opt.adamw_step_1d(an_p, an_g, an_m, an_v, mut an_pn, mut an_mn, mut an_vn, ahp.lr, ahp.decay, ahp.b1, ahp.omb1, ahp.b2, ahp.omb2, ahp.eps, ahp.bc1, ahp.bc2)
+        opt.adamw_step_1d(mn_p, mn_g, mn_m, mn_v, mut mn_pn, mut mn_mn, mut mn_vn, ahp.lr, ahp.decay, ahp.b1, ahp.omb1, ahp.b2, ahp.omb2, ahp.eps, ahp.bc1, ahp.bc2)
     }
 
     let list<int> cq ← check_muon_2d(q.pn.flatten(), q.bn.flatten(), 64, 64, 0, 1.0)
@@ -407,8 +399,8 @@ main args args {
     let list<int> cgate ← check_muon_2d(gate.pn.flatten(), gate.bn.flatten(), 128, 64, 4, tall_scale_f64)
     let list<int> cup ← check_muon_2d(up.pn.flatten(), up.bn.flatten(), 128, 64, 5, tall_scale_f64)
     let list<int> cdown ← check_muon_2d(down.pn.flatten(), down.bn.flatten(), 64, 128, 6, 1.0)
-    let list<int> can ← check_adamw_1d(attn_norm.pn, attn_norm.mn, attn_norm.vn, 0)
-    let list<int> cmn ← check_adamw_1d(mlp_norm.pn, mlp_norm.mn, mlp_norm.vn, 1)
+    let list<int> can ← check_adamw_1d(an_pn, an_mn, an_vn, 0)
+    let list<int> cmn ← check_adamw_1d(mn_pn, mn_mn, mn_vn, 1)
 
     print "unit muon-hybrid-layer"
     print "bytes_per_unit 740864"
