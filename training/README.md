@@ -24,15 +24,17 @@ The inference README's "ramp contract" holds here unchanged:
 - The oracle is the case's `+++ text stdout` section. Exact results come from
   an independent `reference.py`, never from a Faber run.
 - Clean-room rungs live under `training/clean-room/` and import nothing beyond
-  Norma. Non-clean-room training workloads import their device kernels from
-  `gradus:*` via `--library-home <dir>` (minimum compatible `gradus` commit:
-  `02f395aa` for Wave 3 and Wave 4A cases: `attention-forward-lane`,
-  `attention-backward-hand`, `swiglu-backward-hand`, `cross-entropy-hand`,
-  `sgd-layer-lane`, `adamw-layer-lane`, `grad-clip-lane`,
+  Norma. All 25 non-clean-room training workloads import their device kernels
+  from `gradus:*` via `--library-home "$LIBRARY_HOME"` (minimum compatible
+  `gradus` commit: `342f1679` across Waves 3, 4A, and 4B:
+  `attention-forward-lane`, `attention-backward-hand`, `swiglu-backward-hand`,
+  `cross-entropy-hand`, `sgd-layer-lane`, `adamw-layer-lane`, `grad-clip-lane`,
   `lora-frozen-base-hand`, `lora-train-step-hand`, `rmsnorm-backward-hand`,
   `rope-backward-hand`, `softmax-backward-hand`, `embedding-backward-hand`,
   `bf16-native-adamw`, `lora-train-step-ad`, `train-layer-hand`,
-  `train-step-hand`, `train-layer-ad`, and `train-step-ad`).
+  `train-step-hand`, `train-layer-ad`, `train-step-ad`, `muon-layer-lane`,
+  `chunked-ce-distill-hand`, `qat-ste-linear-hand`, `moe-routed-backward-hand`,
+  `mhc-residual-backward-hand`, and `looped-layer-backward-hand`).
 - Weights and inputs come from closed-form patterns or are generated on the
   device. No model files.
 - Cases run with no interpreter fallback: `faber run` refuses any landing on

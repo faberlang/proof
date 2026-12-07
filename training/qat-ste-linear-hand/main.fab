@@ -10,7 +10,8 @@ args = ["1"]
 +++ faber
 # Training rung: QAT / Straight-Through Estimator (STE) linear backward, hand-written.
 #
-#   faber run --device metal training/qat-ste-linear-hand/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/qat-ste-linear-hand/main.fab -- <n>
+#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
 #
 # Forcing models: Inkling NVFP4/MXFP8 QAT and Flint 4-bit lm_head healing.
 # Twin: qat-ste-linear-ad, same shapes, inputs, oracle, and stdout.
@@ -41,7 +42,7 @@ args = ["1"]
 #     `max`, `round`, `clamp`, `detach`, or custom-VJP in `@ radix backward`),
 #     calling `@ radix backward` only on bare `X ⋅ W_q`.
 #   - Compare runtime launch counts and device time between twins via
-#     `faber run --device metal --stats <file> -- <n>`.
+#     `faber run --device metal --stats --library-home "$LIBRARY_HOME" <file> -- <n>`.
 #
 # Floor: compute. Useful backward work: 2,519,040,000 FLOP (two [256, 960, 2560]
 # GEMMs + STE mask, plus ~17.2 M ops for group quantization). Compulsory bytes:
@@ -55,6 +56,8 @@ args = ["1"]
 # multiple of 1/2048 and every dW_master entry an exact multiple of 1/64. The
 # host recomputes scales, W_q, mask, and sampled rows of dX and dW_master in
 # f64 and verifies 0 outside tolerance alongside full-tensor checksums.
+
+import from "gradus:quant/qat" let qat
 
 @ public
 kernel fill_x(mut tensor<f32, [256, 960]> x) → void {
@@ -74,65 +77,6 @@ kernel fill_w_master(mut tensor<f32, [960, 2560]> w) → void {
 kernel fill_dy(mut tensor<f32, [256, 2560]> dy) → void {
     for from dy at [t, n] thread lane let old {
         dy[[t, n]] ← (((t * 5 + n * 3 + 4) % 7 ↦ f32) - 3.0) * 0.125
-    }
-}
-
-@ public
-kernel group_scales(tensor<f32, [960, 2560]> w, mut tensor<f32, [960, 160]> scales) → void {
-    for from scales at [k, g] thread lane let old {
-        let f32 m0 ← w[[k, g * 16 + 0]].abs().maximum(w[[k, g * 16 + 1]].abs()).maximum(w[[k, g * 16 + 2]].abs()).maximum(w[[k, g * 16 + 3]].abs())
-        let f32 m1 ← w[[k, g * 16 + 4]].abs().maximum(w[[k, g * 16 + 5]].abs()).maximum(w[[k, g * 16 + 6]].abs()).maximum(w[[k, g * 16 + 7]].abs())
-        let f32 m2 ← w[[k, g * 16 + 8]].abs().maximum(w[[k, g * 16 + 9]].abs()).maximum(w[[k, g * 16 + 10]].abs()).maximum(w[[k, g * 16 + 11]].abs())
-        let f32 m3 ← w[[k, g * 16 + 12]].abs().maximum(w[[k, g * 16 + 13]].abs()).maximum(w[[k, g * 16 + 14]].abs()).maximum(w[[k, g * 16 + 15]].abs())
-        let f32 amax ← m0.maximum(m1).maximum(m2.maximum(m3))
-        scales[[k, g]] ← amax * 0.125
-    }
-}
-
-@ public
-kernel quant_apply(tensor<f32, [960, 2560]> w, tensor<f32, [960, 160]> scales, mut tensor<f32, [960, 2560]> w_q, mut tensor<f32, [960, 2560]> mask) → void {
-    for from w at [k, n] thread lane let v {
-        let i32 g ← n / 16
-        mut f32 s ← 0.0
-
-        if g ≽ 0 and g ≺ 160 {
-            s ← scales[[k, g]]
-        }
-
-        if s ≻ 0.0 {
-            let f32 q ← (⌊v / s⌉ ↦ f32).maximum(-7.0 ∷ f32).minimum(7.0 ∷ f32)
-            w_q[[k, n]] ← q * s
-
-            if v.abs() ≼ s * 7.0 {
-                mask[[k, n]] ← 1.0
-            }
-            else {
-                mask[[k, n]] ← 0.0
-            }
-        }
-        else {
-            w_q[[k, n]] ← 0.0
-            mask[[k, n]] ← 1.0
-        }
-    }
-}
-
-@ public
-kernel grad_x(tensor<f32, [256, 2560]> dy, tensor<f32, [960, 2560]> w_q, mut tensor<f32, [256, 960]> dx) → void {
-    let _ wt ← w_q.transpose()
-    dx ⇇ dy ⋅ wt
-}
-
-@ public
-kernel grad_w(tensor<f32, [256, 960]> x, tensor<f32, [256, 2560]> dy, mut tensor<f32, [960, 2560]> dw_q) → void {
-    let _ xt ← x.transpose()
-    dw_q ⇇ xt ⋅ dy
-}
-
-@ public
-kernel apply_ste_mask(tensor<f32, [960, 2560]> dw_q, tensor<f32, [960, 2560]> mask, mut tensor<f32, [960, 2560]> dw_master) → void {
-    for from dw_q at [k, n] thread lane let v {
-        dw_master[[k, n]] ← v * mask[[k, n]]
     }
 }
 
@@ -202,11 +146,11 @@ main args args {
 
     do device {
         for exclusive n let step {
-            group_scales(w_master, mut scales)
-            quant_apply(w_master, scales, mut w_q, mut mask)
-            grad_x(dy, w_q, mut dx)
-            grad_w(x, dy, mut dw_q)
-            apply_ste_mask(dw_q, mask, mut dw_master)
+            qat.qat_group16_scales(w_master, mut scales, 0.125)
+            qat.qat_int4_ste_apply(w_master, scales, mut w_q, mut mask)
+            qat.qat_grad_x(dy, w_q, mut dx)
+            qat.qat_grad_w(x, dy, mut dw_q)
+            qat.qat_apply_ste_mask(dw_q, mask, mut dw_master)
         }
     }
     catch err {
@@ -310,7 +254,7 @@ test "symmetric 4-bit quantization clamps and rounds to even" {
     assert quant_level_f64(0.625, 0.25) ≡ 0.5
     assert quant_level_f64(2.5, 0.25) ≡ 1.75
     assert quant_level_f64(-2.5, 0.25) ≡ -1.75
-    assert outside(nan, 0.0) ≡ 1
+    assert outside(NaN, 0.0) ≡ 1
     assert outside(∞, 1.0) ≡ 1
     assert outside(1.0, 1.0) ≡ 0
 }

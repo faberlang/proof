@@ -11,7 +11,8 @@ args = ["1"]
 # Training rung: token-chunked masked cross-entropy + KL distillation loss,
 # hand-written kernels.
 #
-#   faber run --device metal training/chunked-ce-distill-hand/main.fab -- <n>
+#   faber run --device metal --library-home "$LIBRARY_HOME" training/chunked-ce-distill-hand/main.fab -- <n>
+#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
 #
 # Models wide-vocab language-model distillation (Inkling 201k / Flint 150k vocab
 # pattern, scaled to T = 64 tokens in C = 4 chunks of B = 16, hidden D = 32,
@@ -37,6 +38,8 @@ args = ["1"]
 #   - Each chunk reuses one `[B, V]` student-logit buffer, one `[B, V]`
 #     teacher-logit buffer, and one `[B, V]` logit-gradient buffer, keeping peak
 #     logit storage at `B * V` instead of `T * V`.
+
+import from "gradus:distill" let distill
 
 const size T = 64
 
@@ -88,176 +91,6 @@ kernel fill_mask(mut tensor<f32, [64]> m) → void {
     }
 }
 
-@ public
-kernel zero_dw(mut tensor<f32, [32, 512]> dw) → void {
-    for from dw at [d, v] thread lane let old {
-        dw[[d, v]] ← 0.0
-    }
-}
-
-@ public
-kernel zero_dh(mut tensor<f32, [64, 32]> dh) → void {
-    for from dh at [t, d] thread lane let old {
-        dh[[t, d]] ← 0.0
-    }
-}
-
-@ public
-kernel zero_loss(mut tensor<f32, [64]> loss) → void {
-    for from loss at [t] thread lane let old {
-        loss[[t]] ← 0.0
-    }
-}
-
-@ public
-kernel slice_h_chunk(tensor<f32, [64, 32]> h, mut tensor<f32, [16, 32]> hc, i32 chunk_id) → void {
-    for from hc at [b, d] thread lane let old {
-        let i32 row_t ← (chunk_id ∧ 3) * 16 + b
-        hc[[b, d]] ← h[[row_t, d]]
-    }
-}
-
-@ public
-kernel project_chunk(tensor<f32, [16, 32]> hc, tensor<f32, [32, 512]> w, mut tensor<f32, [16, 512]> z) → void {
-    z ⇇ hc ⋅ w
-}
-
-@ public
-kernel chunk_row_stats(tensor<f32, [16, 512]> zs, tensor<f32, [16, 512]> zt, tensor<i32, [64]> tg, tensor<f32, [64]> mask, mut tensor<f32, [16]> lse_s, mut tensor<f32, [16]> lse_st, mut tensor<f32, [16]> lse_tt, mut tensor<f32, [16]> chunk_loss, i32 chunk_id, f32 alpha, f32 inv_tau, f32 inv_valid) → void {
-    for from lse_s at [b] thread lane let old {
-        let i32 row_t ← (chunk_id ∧ 3) * 16 + b
-        let f32 m_val ← mask[[row_t]]
-
-        if m_val ≼ 0.0 {
-            lse_s[[b]] ← 0.0
-            lse_st[[b]] ← 0.0
-            lse_tt[[b]] ← 0.0
-            chunk_loss[[b]] ← 0.0
-        }
-        else {
-            mut f32 ms ← -3.0e38
-            mut f32 mst ← -3.0e38
-            mut f32 mtt ← -3.0e38
-
-            for exclusive 512 let v {
-                let f32 sv ← zs[[b, v]]
-                let f32 stv ← sv * inv_tau
-                let f32 ttv ← zt[[b, v]] * inv_tau
-
-                if sv ≻ ms {
-                    ms ← sv
-                }
-
-                if stv ≻ mst {
-                    mst ← stv
-                }
-
-                if ttv ≻ mtt {
-                    mtt ← ttv
-                }
-            }
-
-            mut f32 ss ← 0.0
-            mut f32 sst ← 0.0
-            mut f32 stt ← 0.0
-
-            for exclusive 512 let v {
-                ss ← ss + (zs[[b, v]] - ms).exp()
-                sst ← sst + (zs[[b, v]] * inv_tau - mst).exp()
-                stt ← stt + (zt[[b, v]] * inv_tau - mtt).exp()
-            }
-
-            let f32 ls ← ms + ss.ln()
-            let f32 lst ← mst + sst.ln()
-            let f32 ltt ← mtt + stt.ln()
-            lse_s[[b]] ← ls
-            lse_st[[b]] ← lst
-            lse_tt[[b]] ← ltt
-            let i32 tv ← tg[[row_t]] ∧ 511
-            let f32 ce ← ls - zs[[b, tv]]
-            mut f32 kl ← 0.0
-
-            for exclusive 512 let v {
-                let f32 log_pt ← zt[[b, v]] * inv_tau - ltt
-                let f32 log_qs ← zs[[b, v]] * inv_tau - lst
-                kl ← kl + log_pt.exp() * (log_pt - log_qs)
-            }
-
-            chunk_loss[[b]] ← (alpha * ce + (1.0 - alpha) * kl) * inv_valid
-        }
-    }
-}
-
-@ public
-kernel scatter_loss_chunk(tensor<f32, [16]> chunk_loss, mut tensor<f32, [64]> row_loss, i32 chunk_id) → void {
-    for from row_loss at [t] thread lane let cur {
-        let i32 offset ← (chunk_id ∧ 3) * 16
-
-        if t ≽ offset and t ≺ offset + 16 {
-            let i32 loc ← t - offset ∧ 15
-            row_loss[[t]] ← chunk_loss[[loc]]
-        }
-        else {
-            row_loss[[t]] ← cur
-        }
-    }
-}
-
-@ public
-kernel chunk_dlogits(tensor<f32, [16, 512]> zs, tensor<f32, [16, 512]> zt, tensor<i32, [64]> tg, tensor<f32, [64]> mask, tensor<f32, [16]> lse_s, tensor<f32, [16]> lse_st, tensor<f32, [16]> lse_tt, mut tensor<f32, [16, 512]> dz, i32 chunk_id, f32 alpha, f32 inv_tau, f32 inv_valid) → void {
-    for from dz at [b, v] thread lane let old {
-        let i32 row_t ← (chunk_id ∧ 3) * 16 + b
-        let f32 m_val ← mask[[row_t]]
-
-        if m_val ≼ 0.0 {
-            dz[[b, v]] ← 0.0
-        }
-        else {
-            let f32 ps ← (zs[[b, v]] - lse_s[[b]]).exp()
-            mut f32 hit ← 0.0
-
-            if v ≅ tg[[row_t]] {
-                hit ← 1.0
-            }
-
-            let f32 qs ← (zs[[b, v]] * inv_tau - lse_st[[b]]).exp()
-            let f32 pt ← (zt[[b, v]] * inv_tau - lse_tt[[b]]).exp()
-            dz[[b, v]] ← (alpha * (ps - hit) + (1.0 - alpha) * inv_tau * (qs - pt)) * inv_valid
-        }
-    }
-}
-
-@ public
-kernel chunk_dh(tensor<f32, [16, 512]> dz, tensor<f32, [32, 512]> w, mut tensor<f32, [16, 32]> dhc) → void {
-    for from dhc at [b, d] thread lane let old {
-        dhc[[b, d]] ← ∑ from 0 ‥ 512 let v ∴ dz[[b, v]] * w[[d, v]]
-    }
-}
-
-@ public
-kernel scatter_dh_chunk(tensor<f32, [16, 32]> dhc, mut tensor<f32, [64, 32]> dh, i32 chunk_id) → void {
-    for from dh at [t, d] thread lane let cur {
-        let i32 offset ← (chunk_id ∧ 3) * 16
-
-        if t ≽ offset and t ≺ offset + 16 {
-            let i32 loc ← t - offset ∧ 15
-            dh[[t, d]] ← dhc[[loc, d]]
-        }
-        else {
-            dh[[t, d]] ← cur
-        }
-    }
-}
-
-@ public
-kernel accum_dw_chunk(tensor<f32, [16, 32]> hc, tensor<f32, [16, 512]> dz, mut tensor<f32, [32, 512]> dw) → void {
-    for from dw at [d, v] thread lane let cur {
-        let f32 delta ← ∑ from 0 ‥ 16 let b ∴ hc[[b, d]] * dz[[b, v]]
-
-        dw[[d, v]] ← cur + delta
-    }
-}
-
 fn hs_ref(int t, int d) → f64 {
     return (((t * 3 + d * 5 + 1) % 13 - 6) ↦ f64) * 0.0625
 }
@@ -304,8 +137,11 @@ main args args {
     mut tensor<f32, [16, 32]> htc ← empty
     mut tensor<f32, [16, 512]> zs ← empty
     mut tensor<f32, [16, 512]> zt ← empty
+    mut tensor<f32, [16]> max_s ← empty
     mut tensor<f32, [16]> lse_s ← empty
+    mut tensor<f32, [16]> max_st ← empty
     mut tensor<f32, [16]> lse_st ← empty
+    mut tensor<f32, [16]> max_tt ← empty
     mut tensor<f32, [16]> lse_tt ← empty
     mut tensor<f32, [16]> chunk_loss ← empty
     mut tensor<f32, [16, 512]> dz ← empty
@@ -316,22 +152,22 @@ main args args {
 
     do device {
         for exclusive n let step {
-            zero_dw(mut dw)
-            zero_dh(mut dh)
-            zero_loss(mut row_loss)
+            distill.zero_2d(mut dw)
+            distill.zero_2d(mut dh)
+            distill.zero_1d(mut row_loss)
 
             for exclusive 4 let chunk {
                 let i32 chunk_id ← chunk ↦ i32
-                slice_h_chunk(hs, mut hsc, chunk_id)
-                slice_h_chunk(ht, mut htc, chunk_id)
-                project_chunk(hsc, ws, mut zs)
-                project_chunk(htc, wt, mut zt)
-                chunk_row_stats(zs, zt, tg, mask, mut lse_s, mut lse_st, mut lse_tt, mut chunk_loss, chunk_id, alpha, inv_tau, inv_valid)
-                scatter_loss_chunk(chunk_loss, mut row_loss, chunk_id)
-                chunk_dlogits(zs, zt, tg, mask, lse_s, lse_st, lse_tt, mut dz, chunk_id, alpha, inv_tau, inv_valid)
-                chunk_dh(dz, ws, mut dhc)
-                scatter_dh_chunk(dhc, mut dh, chunk_id)
-                accum_dw_chunk(hsc, dz, mut dw)
+                distill.slice_rows_2d(hs, mut hsc, chunk_id)
+                distill.slice_rows_2d(ht, mut htc, chunk_id)
+                distill.project_chunk(hsc, ws, mut zs)
+                distill.project_chunk(htc, wt, mut zt)
+                distill.chunk_ce_kl_stats(zs, zt, tg, mask, mut max_s, mut lse_s, mut max_st, mut lse_st, mut max_tt, mut lse_tt, mut chunk_loss, chunk_id, alpha, inv_tau, inv_valid)
+                distill.scatter_rows_1d(chunk_loss, mut row_loss, chunk_id)
+                distill.chunk_ce_kl_dlogits(zs, zt, tg, mask, max_s, lse_s, max_st, lse_st, max_tt, lse_tt, mut dz, chunk_id, alpha, inv_tau, inv_valid)
+                distill.chunk_dh_proj(dz, ws, mut dhc)
+                distill.scatter_rows_2d(dhc, mut dh, chunk_id)
+                distill.accum_dw_chunk(hsc, dz, mut dw)
             }
         }
     }
@@ -466,7 +302,7 @@ main args args {
 
 +++ faber test
 test "outside tolerance rejects NaN and mismatches" {
-    assert outside(nan, 0.0, 1.0e-6) ≡ 1
+    assert outside(NaN, 0.0, 1.0e-6) ≡ 1
     assert outside(1.0, 1.0, 1.0e-6) ≡ 0
     assert outside(1.0, 2.0, 1.0e-6) ≡ 1
 }
