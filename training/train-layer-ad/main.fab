@@ -14,8 +14,11 @@ args = ["1"]
 #
 # Twin of train-layer-hand: identical geometry (T = 16, D = 96, H_q = 6,
 # H_kv = 2, head_dim = 16, F = 256), identical closed-form inputs and weights,
-# identical out-of-place AdamW update, identical host f64 loss and directional
-# finite-difference gradient oracle, and identical stdout.
+# identical out-of-place AdamW update, and identical host f64 loss and directional
+# finite-difference gradient oracle. The directional gradient is checked at
+# tolerance against its f64 reference (4.1483) instead of an exact scaled
+# integer, because legal FMA and reduction-order differences on Metal `f32`
+# flip the rounded `dir_grad_e4` between 41482 and 41483.
 #
 # Form: every differentiable sub-block of the decoder layer is written as a
 # forward kernel under `@ radix { lane = "air" }` with `@ radix backward`, and
@@ -932,8 +935,8 @@ main args args {
     print "unit train-layer"
     print "flops_per_unit 9619968"
     print "loss_e4 §"(dev_loss * 10000.0 ↦ int via half_even ⊥ 0)
-    print "dir_grad_e4 §"(dev_dir * 10000.0 ↦ int via half_even ⊥ 0)
     print "loss_outside_tolerance §"(outside(dev_loss, ref_loss, 0.0001, 0.0001))
+    print "dir_grad_outside_tolerance §"(outside(dev_dir, 4.1483, 0.0001, 0.0005))
     print "fd_grad_outside_tolerance §"(outside(dev_dir, fd_grad, 0.0001, 0.0005))
     print "adamw_outside_tolerance §"(bad_adamw)
 }
@@ -948,11 +951,16 @@ test "non-finite values fall outside tolerance" {
     assert outside(1.0, 0.0, 0.0001, 0.0001) ≡ 1
 }
 
+test "directional gradient oracle tolerance covers the e4 rounding boundary" {
+    assert outside(4.1482, 4.1483, 0.0001, 0.0005) ≡ 0
+    assert outside(4.1483, 4.1483, 0.0001, 0.0005) ≡ 0
+}
+
 +++ text stdout
 unit train-layer
 flops_per_unit 9619968
 loss_e4 18758
-dir_grad_e4 41483
 loss_outside_tolerance 0
+dir_grad_outside_tolerance 0
 fd_grad_outside_tolerance 0
 adamw_outside_tolerance 0
