@@ -27,3 +27,39 @@ are described in `SCIENTIFIC_MODEL.md`.
 The package requires native kernel execution (`--device cpu`, `--device metal`,
 or `--device cuda` on `sm_80+`). `--device cpu` selects Faber's CPU lane
 runtime; it does not replace the lane kernels with a host loop.
+
+## Post-merge comparison verification
+
+Before closing verification, run the complete comparison suite from the
+repository root. It requires an absolute path to an executable Faber binary,
+its Rust target and Rust toolchain, and Python 3 with NumPy installed. Package
+smoke runs alone do not perform these comparisons.
+
+```sh
+export FABER_BIN=/absolute/path/to/faber
+cd simulations/chemical-diffusion/reference
+python3 - <<'PY'
+import os
+import sys
+import unittest
+
+binary = os.environ.get('FABER_BIN', '')
+if not os.path.isabs(binary) or not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+    sys.exit('FABER_BIN must be an absolute path to an executable file')
+import numpy  # Required: the NumPy cross-check must not skip.
+import test_oracle_check
+
+suite = unittest.defaultTestLoader.loadTestsFromModule(test_oracle_check)
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+if not result.wasSuccessful() or result.skipped:
+    sys.exit('Verification failed or skipped tests')
+PY
+```
+
+A successful run has zero failures and zero skips: it builds the retained Rust
+release baseline and checks 10 byte-identical CSVs, 10 complete fields against
+the binary64 oracle, and three independent bench-oracle fixtures. The NumPy
+cross-check compares Python implementations; it is not Faber verification.
+Record the command, working directory, proof revision, Faber identity, Rust and
+Python/NumPy toolchain versions, and complete test output with the verification
+receipt. Any failed build, comparison, or skipped test leaves verification open.
