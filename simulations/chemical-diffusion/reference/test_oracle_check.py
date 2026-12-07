@@ -1,6 +1,7 @@
 """Regression checks for the standalone CSV oracle and the Faber kernels."""
 import csv
 import importlib.util
+import math
 import os
 import subprocess
 import sys
@@ -122,6 +123,39 @@ class OracleCheckTests(unittest.TestCase):
 class NumpyBaselineTests(unittest.TestCase):
     """Cross-check the stdlib oracle against the independent NumPy f64 baseline."""
 
+    def assert_field_agrees(self, field, actual, expected, rows, cols, label):
+        cells = rows * cols
+        self.assertEqual(
+            len(actual), cells,
+            f'{field} {label}: {len(actual)} actual values, expected {cells}')
+        self.assertEqual(
+            len(expected), cells,
+            f'{field} {label}: {len(expected)} expected values, expected {cells}')
+        for i, (a, e) in enumerate(zip(actual, expected)):
+            self.assertTrue(
+                math.isfinite(a),
+                f'{field} cell {i} of {label}: actual {a!r} is not finite')
+            self.assertTrue(
+                math.isfinite(e),
+                f'{field} cell {i} of {label}: expected {e!r} is not finite')
+            if abs(a - e) > 2e-5 + 2e-5 * abs(e):
+                self.fail(f'{field} cell {i} of {label}: {a} != {e}')
+
+    def test_cross_check_rejects_nonfinite_oracle_cells(self):
+        rows, cols = 2, 3
+        expected = [float(i) for i in range(rows * cols)]
+        actual = list(expected)
+        actual[4] = float('nan')
+        with self.assertRaises(AssertionError):
+            self.assert_field_agrees('u', actual, expected, rows, cols, 'fixture')
+
+    def test_cross_check_rejects_truncated_oracle_fields(self):
+        rows, cols = 2, 3
+        expected = [float(i) for i in range(rows * cols)]
+        actual = expected[:-1]
+        with self.assertRaises(AssertionError):
+            self.assert_field_agrees('u', actual, expected, rows, cols, 'fixture')
+
     def test_oracle_agrees_with_numpy_f64_baseline_for_all_cases(self):
         chem_baseline = load_chem_baseline()
         for case in oracle_check.CASES:
@@ -132,14 +166,12 @@ class NumpyBaselineTests(unittest.TestCase):
                         expected_u, expected_v = chem_baseline.simulate_numpy(
                             case, rows, cols, steps, 0.1)
                         u, v = oracle_check.oracle(case, shape, steps, 0.1)
+                        label = f'{case} {shape} {steps} steps'
                         for field, actual, expected in (
                                 ('u', u, expected_u.ravel().tolist()),
                                 ('v', v, expected_v.ravel().tolist())):
-                            for i, (a, e) in enumerate(zip(actual, expected)):
-                                if abs(a - e) > 2e-5 + 2e-5 * abs(e):
-                                    self.fail(
-                                        f'{field} cell {i} of {case} {shape} '
-                                        f'{steps} steps: {a} != {e}')
+                            self.assert_field_agrees(
+                                field, actual, expected, rows, cols, label)
 
 
 @unittest.skipUnless(FABER.is_file() and os.access(FABER, os.X_OK),
