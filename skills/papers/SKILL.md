@@ -96,6 +96,6 @@ Before merging a significant paper revision, perform a skeptical cold read (idea
 
 When independent critical or adversarial reviews are conducted on a paper, archive them under `papers/<paper-dir>/reviews/YYYY-MM-DD-review-NN.md` for public transparency and change tracking:
 
-- **Scrub before committing:** Strip local filesystem paths (`/Users/...`, `file://...`), agent/tool execution logs, private commit SHAs, internal hostnames, and private repository internals. Normalize all file references to repo-relative paths (`papers/...`).
+- **Scrub before committing:** Strip absolute local filesystem paths, `file://` URIs, agent/tool execution logs, private commit SHAs, internal hostnames, and private repository internals. Normalize all file references to repo-relative paths (`papers/...`).
 - **Keep findings honest and intact:** Preserve blocking criticisms, counter-evidence, and edge-case bugs faithfully—do not sanitize away hard technical critiques—and note in the header which commit/revision was reviewed and which PRs addressed the findings.
 - **Verify hygiene:** Run `./scripta/check-public-hygiene` before pushing.
