@@ -10,8 +10,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 #include <cuda_runtime.h>
+#include "cli_args.hpp"
 
 #ifdef USE_F64
 using Real = double;
@@ -513,17 +515,44 @@ static Real* alloc_dev(size_t count) {
     return p;
 }
 
+template <typename KernelFn>
+static bool verify_kernel_launch_limit(const char* name, KernelFn fn, int block_size) {
+    cudaFuncAttributes attr{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(fn)));
+    std::string err;
+    if (!check_kernel_block_limit(name, block_size, attr.maxThreadsPerBlock, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
-    int particles = (argc > 1) ? std::atoi(argv[1]) : 65536;
-    int steps = (argc > 2) ? std::atoi(argv[2]) : 256;
-    int epochs = (argc > 3) ? std::atoi(argv[3]) : 2;
-    int num_banks = (argc > 4) ? std::atoi(argv[4]) : 2;
-    int ripple_bps = (argc > 5) ? std::atoi(argv[5]) : 150;
-    int coll_bps = (argc > 6) ? std::atoi(argv[6]) : 0;
-    int block_size = (argc > 7) ? std::atoi(argv[7]) : 256;
+    FusionScaleArgs cfg;
+    std::string err;
+    if (!parse_fusion_scale_args(argc, argv, cfg, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    int particles = cfg.particles;
+    int steps = cfg.steps;
+    int epochs = cfg.epochs;
+    int num_banks = cfg.num_banks;
+    int ripple_bps = cfg.ripple_bps;
+    int coll_bps = cfg.coll_bps;
+    int block_size = cfg.block_size;
 
     // Warm up CUDA primary context outside execution_ns (matches Faber's admit vs execution_ns)
     CUDA_CHECK(cudaFree(0));
+
+    // Verify requested block_size fits every kernel's device register/thread launch limit before allocating.
+    if (!verify_kernel_launch_limit("init_field_table", init_field_table, block_size) ||
+        !verify_kernel_launch_limit("init_bank_slab", init_bank_slab, block_size) ||
+        !verify_kernel_launch_limit("step_first_epoch", step_first_epoch, block_size) ||
+        !verify_kernel_launch_limit("step_next_epoch", step_next_epoch, block_size) ||
+        !verify_kernel_launch_limit("reduce_blocks", reduce_blocks, block_size)) {
+        return 2;
+    }
 
     auto t_exec_start = std::chrono::steady_clock::now();
 
