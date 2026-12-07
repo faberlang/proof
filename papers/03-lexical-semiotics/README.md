@@ -16,7 +16,7 @@ A verified build:
 1. Runs `faber check --deny-warnings` on every `examples/*.fab` file.
 2. Executes every example and asserts exact verbatim `stdout` (including empty-stdin and piped-stdin runs on Example 04).
 3. Runs `faber test` and `faber corpus -t clif-jit` on `examples/04_multisection_self_contained.fab`.
-4. Runs `scripta/verify-prose-probes.py` to live-verify Table 4 diagnostic triggers and Section 5.1 newline rules against `faber`.
+4. Runs `scripta/verify-prose-probes.py` to live-verify every Table 4 diagnostic trigger and core Section 5.1 probes (`schema` columns, unbraced `@` annotations, guarded `throw`/`panic`, bare `return`, expression `await`, and cross-line postfix `(`, `[`, `.` capture) against `faber`.
 5. Compiles `main.tex` via `tectonic` (or `xelatex` + `bibtex`) and fails on any `Missing character`, undefined citation/reference, or `Overfull \hbox`.
 6. Extracts text from the compiled PDF with `pdftotext` and verifies every embedded `.fab` listing matches source codepoint-verbatim per trimmed line and re-passes `faber check --deny-warnings`.
 7. Runs `../../scripta/check-public-hygiene`.

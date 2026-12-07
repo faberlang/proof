@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Paper 03 Table 4 diagnostic probes and Section 5.1 newline behaviors live."""
+"""Verify Paper 03 Table 4 diagnostic triggers and key Section 5.1 newline/postfix probes live."""
 
 from __future__ import annotations
 
@@ -49,6 +49,7 @@ DIAG_PROBES: list[tuple[str, str, tuple[str, ...], bool]] = [
     ("schema_two_columns_same_line", "schema S { column int a column int b }\nmain { }", ("E1671",), True),
     ("unbraced_annotation_same_line", "@ public fn f() → int { return 1 }\nmain { }", ("E0353",), True),
     ("throw_newline_unreachable", 'fn f() → int ⇥ string { throw "e"\n if true { return 1 }\n return 0 }\nmain { }', ("W0016",), False),
+    ("panic_newline_unreachable", 'fn f() → int { panic "m"\n if true { return 1 }\n return 0 }\nmain { }', ("W0016",), False),
     ("return_newline_void", "fn f() → int { return\n 1 }\nmain { }", ("E1040", "W0016"), True),
     ("await_expr_same_line", "fn f(promise<int> p) async → int { let int x ← 1 + await p\n return x }\nmain { }", ("E1850",), True),
     ("cross_line_call_capture", "fn f() → int { return 1 }\nmain { let int x ← f()\n (1 + 2) }", ("E1314",), True),
@@ -57,6 +58,7 @@ DIAG_PROBES: list[tuple[str, str, tuple[str, ...], bool]] = [
 PASS_PROBES: list[tuple[str, str]] = [
     ("schema_single_col_same_line", "schema S { column int id }\nmain { }"),
     ("guarded_throw_same_line", 'fn f() → int ⇥ string { throw "e" if true\n return 1 }\nmain { let int ? ← f() ⊥ 0 }'),
+    ("guarded_panic_same_line", 'fn f() → int { panic "m" if false\n return 1 }\nmain { let int ? ← f() }'),
     ("ternary_check_ballot", "main { let int ? ← true ✓ 1 ✗ 2 }"),
 ]
 
