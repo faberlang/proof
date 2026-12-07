@@ -375,12 +375,85 @@ static double median_v(std::vector<double> v) {
     return (n & 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
 }
 
+struct FlipProfile {
+    double ax, ay, az;
+    double power, kappa;
+    double duration;
+};
+
+static FlipProfile make_flip_profile() {
+    constexpr double POLE_LAT = -13.5, POLE_LON = 32.0;
+    constexpr double FLIP_DURATION = 24.0 * 3600.0;
+    constexpr double FLIP_CORE = FLIP_DURATION / 3.0;
+    double rad = PI / 180.0;
+    double clat = cos(POLE_LAT * rad);
+    double px = clat * cos(POLE_LON * rad);
+    double py = clat * sin(POLE_LON * rad);
+    double ln = sqrt(px * px + py * py);
+    double ax = py / ln, ay = -px / ln, az = 0.0;
+    double angle = 0.5 * PI - POLE_LAT * rad;
+    double delta = fmin(PI * FLIP_CORE / (2.0 * FLIP_DURATION), 0.5 * PI - 1e-6);
+    double power = fmax(0.5, -log(2.0) / (2.0 * log(cos(delta))));
+    int n_int = 4000;
+    double integral = 0.0;
+    for (int i = 0; i < n_int; ++i) {
+        integral += pow(sin(PI * ((double(i) + 0.5) / double(n_int))), 2.0 * power);
+    }
+    double kappa = angle / (integral * FLIP_DURATION / double(n_int));
+    return {ax, ay, az, power, kappa, FLIP_DURATION};
+}
+
+struct FrameStep {
+    double om_s[3], om_e[3], al_s[3], al_e[3];
+    double next_theta;
+};
+
+static FrameStep advance_frame(const FlipProfile& fp, double t, double dt, double theta) {
+    auto rate = [&](double ts) -> double {
+        if (ts <= 0.0 || ts >= fp.duration) return 0.0;
+        return fp.kappa * pow(sin(PI * ts / fp.duration), 2.0 * fp.power);
+    };
+    auto accel = [&](double ts) -> double {
+        if (ts <= 0.0 || ts >= fp.duration) return 0.0;
+        double x = PI * ts / fp.duration;
+        double p = 2.0 * fp.power;
+        return fp.kappa * p * pow(sin(x), p - 1.0) * cos(x) * PI / fp.duration;
+    };
+    auto spin = [&](double th, double out[3]) {
+        double c = cos(-th), s = sin(-th);
+        // v = (0, 0, 1); cr = axis x v = (ay, -ax, 0); d = axis . v = az (= 0)
+        double cr0 = fp.ay, cr1 = -fp.ax, cr2 = 0.0;
+        double d = fp.az;
+        out[0] = cr0 * s + fp.ax * d * (1.0 - c);
+        out[1] = cr1 * s + fp.ay * d * (1.0 - c);
+        out[2] = c + cr2 * s + fp.az * d * (1.0 - c);
+    };
+    double r0 = rate(t), r1 = rate(t + dt);
+    double th1 = theta + 0.5 * dt * (r0 + r1);
+    double s0[3], s1[3];
+    spin(theta, s0);
+    spin(th1, s1);
+    double a0 = accel(t), a1 = accel(t + dt);
+    double cs0[3] = {s0[1]*fp.az - s0[2]*fp.ay, s0[2]*fp.ax - s0[0]*fp.az, s0[0]*fp.ay - s0[1]*fp.ax};
+    double cs1[3] = {s1[1]*fp.az - s1[2]*fp.ay, s1[2]*fp.ax - s1[0]*fp.az, s1[0]*fp.ay - s1[1]*fp.ax};
+    double axv[3] = {fp.ax, fp.ay, fp.az};
+    FrameStep fs{};
+    fs.next_theta = th1;
+    for (int k = 0; k < 3; ++k) {
+        fs.om_s[k] = s0[k] * OMEGA0 + axv[k] * r0;
+        fs.om_e[k] = s1[k] * OMEGA0 + axv[k] * r1;
+        fs.al_s[k] = axv[k] * a0 + cs0[k] * (r0 * OMEGA0);
+        fs.al_e[k] = axv[k] * a1 + cs1[k] * (r1 * OMEGA0);
+    }
+    return fs;
+}
+
 static void bench_rung(int n, int warmup, int steps, int reps) {
     int p = n + 2 * GHOST, rows = 6 * p, cols = p;
     int64_t total = int64_t(rows) * int64_t(cols);
     size_t fb = size_t(total) * sizeof(double), ib = size_t(total) * sizeof(int);
-    // 37 double planes + 2 int planes = 304 B/cell (clean idiomatic fused CUDA C++ footprint)
-    size_t est_bytes = 37ull * fb + 2ull * ib;
+    // 45 double planes + 2 int planes = 368 B/cell (exact count of allocated device buffers below)
+    size_t est_bytes = 45ull * fb + 2ull * ib;
     size_t free_b = 0, tot_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &tot_b));
     if (est_bytes > size_t(double(free_b) * 0.94)) {
@@ -419,31 +492,36 @@ static void bench_rung(int n, int warmup, int steps, int reps) {
         xnx, xny, xnz, xlen, ynx, yny, ynz, ylen, interior, src_flat, h, qx, qy, qz, bed_s);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    // CFL-stable dt matching aquaplanet wave speed
+    // CFL-stable dt matching aquaplanet wave speed + time-varying crust-flip forcing matching Faber/PyTorch
     double dx_min = (R_EARTH * (0.5 * PI) / double(n)) / sqrt(2.0);
     double dt = fmin(DT_MAX, CFL * dx_min / sqrt(G * DEPTH));
-    double om0 = 0.0, om1 = 0.0, om2 = OMEGA0, al0 = 0.0, al1 = 0.0, al2 = 0.0;
+    FlipProfile fp = make_flip_profile();
+    double t_sim = 0.0, theta = 0.0;
 
     auto do_step = [&]() {
-        potential_kernel<<<grid, 256>>>(rows, cols, bed_s, nx, ny, nz, om0, om1, om2, bed, sx, sy);
-        rotate_half_kernel<<<grid, 256>>>(rows, cols, h, qx, qy, qz, nx, ny, nz, interior, om0, om1, om2, dt, th, tqx, tqy, tqz);
+        FrameStep fs = advance_frame(fp, t_sim, dt, theta);
+        t_sim += dt;
+        theta = fs.next_theta;
+
+        potential_kernel<<<grid, 256>>>(rows, cols, bed_s, nx, ny, nz, fs.om_s[0], fs.om_s[1], fs.om_s[2], bed, sx, sy);
+        rotate_half_kernel<<<grid, 256>>>(rows, cols, h, qx, qy, qz, nx, ny, nz, interior, fs.om_s[0], fs.om_s[1], fs.om_s[2], dt, th, tqx, tqy, tqz);
         ghost_gather_kernel<<<grid, 256>>>(total, src_flat, th, tqx, tqy, tqz, bh, bqx, bqy, bqz);
 
         flux_kernel<1><<<grid, 256>>>(rows, cols, bh, bqx, bqy, bqz, bed, sx, xnx, xny, xnz, xlen, xfm, xfqx, xfqy, xfqz, xpl, xpr);
         flux_kernel<0><<<grid, 256>>>(rows, cols, bh, bqx, bqy, bqz, bed, sy, ynx, yny, ynz, ylen, yfm, yfqx, yfqy, yfqz, ypl, ypr);
         rk_update_kernel<<<grid, 256>>>(rows, cols, bh, bqx, bqy, bqz, bh, bqx, bqy, bqz, bed, nx, ny, nz, area, interior,
             xnx, xny, xnz, xlen, ynx, yny, ynz, ylen, xfm, xfqx, xfqy, xfqz, xpl, xpr, yfm, yfqx, yfqy, yfqz, ypl, ypr,
-            0.0, 1.0, 0, al0, al1, al2, dt, th, tqx, tqy, tqz);
+            0.0, 1.0, 0, fs.al_s[0], fs.al_s[1], fs.al_s[2], dt, th, tqx, tqy, tqz);
         ghost_gather_kernel<<<grid, 256>>>(total, src_flat, th, tqx, tqy, tqz, mh, mqx, mqy, mqz);
 
         flux_kernel<1><<<grid, 256>>>(rows, cols, mh, mqx, mqy, mqz, bed, sx, xnx, xny, xnz, xlen, xfm, xfqx, xfqy, xfqz, xpl, xpr);
         flux_kernel<0><<<grid, 256>>>(rows, cols, mh, mqx, mqy, mqz, bed, sy, ynx, yny, ynz, ylen, yfm, yfqx, yfqy, yfqz, ypl, ypr);
         rk_update_kernel<<<grid, 256>>>(rows, cols, bh, bqx, bqy, bqz, mh, mqx, mqy, mqz, bed, nx, ny, nz, area, interior,
             xnx, xny, xnz, xlen, ynx, yny, ynz, ylen, xfm, xfqx, xfqy, xfqz, xpl, xpr, yfm, yfqx, yfqy, yfqz, ypl, ypr,
-            0.5, 0.5, 1, al0, al1, al2, dt, th, tqx, tqy, tqz);
+            0.5, 0.5, 1, fs.al_e[0], fs.al_e[1], fs.al_e[2], dt, th, tqx, tqy, tqz);
         ghost_gather_kernel<<<grid, 256>>>(total, src_flat, th, tqx, tqy, tqz, mh, mqx, mqy, mqz);
 
-        rotate_half_kernel<<<grid, 256>>>(rows, cols, mh, mqx, mqy, mqz, nx, ny, nz, interior, om0, om1, om2, dt, th, tqx, tqy, tqz);
+        rotate_half_kernel<<<grid, 256>>>(rows, cols, mh, mqx, mqy, mqz, nx, ny, nz, interior, fs.om_e[0], fs.om_e[1], fs.om_e[2], dt, th, tqx, tqy, tqz);
         ghost_gather_kernel<<<grid, 256>>>(total, src_flat, th, tqx, tqy, tqz, h, qx, qy, qz);
     };
 
