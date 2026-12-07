@@ -185,4 +185,47 @@ summary. The two devices print identical lines.
 | `reference/w2_probe.py` | Williamson-2 l2 errors, seam-vs-interior split, convergence |
 | `reference/flood_reference.py` | independent binary64 solver; generates the smoke stdout |
 | `reference/global_reference.py` | independent binary64 reference for the golden |
+| `reference/global_flood_pytorch.py` | PyTorch GPU (`f64`, eager + `torch.compile`) baseline for cross-framework comparison |
+| `runs/2026-12-07/` | verified cross-hardware performance ladder JSON runs (M5 Max, RTX 5070, A100, B300) |
 | `prep/convert.sh` | GDAL mosaic of the 288 ETOPO 2022 15" tiles into one raw f32 grid |
+
+## Measured Performance Ladder (`faber 1.32.0`, 2026-12-07)
+
+All Faber GPU runs conserve global water mass to **`0 ppb`** via on-device CFL reduction (`cells = 6 * (N + 4)^2`, native IEEE binary64). Raw JSON run records live in [`runs/2026-12-07/`](runs/2026-12-07/).
+
+### 1. Cross-Hardware Scaling (`Apple M5 Max` → `RTX 5070` → `A100-80GB` → `B300-288GB`)
+
+| Hardware | Backend | Max Verified Rung | Cells | Peak FP64 State | Steady `ms/step` | Throughput | Mass Error |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| **Pure Python CPU** (`flood_reference.py`) | CPU (1 thread) | `C8` | `864` | `<0.01 GB` | `38.45 ms` | `0.0225 Mcells/s` | `0 ppb` |
+| **Apple M5 Max** (14 CPU threads) | Faber CPU | `C256` | `0.41M` | `0.21 GB` | `151.61 ms` | `2.68 Mcells/s` | `0 ppb` |
+| **NVIDIA RTX 5070** (`12 GB` GDDR7) | Faber CUDA | `C1536` | `14.23M` | `7.23 GB` | `139.61 ms` | `101.93 Mcells/s` | `0 ppb` |
+| **NVIDIA A100-SXM4** (`80 GB`, `9.7 TF` FP64) | Faber CUDA | `C4096` | `100.86M` | `51.24 GB` | `130.21 ms` | **`774.58 Mcells/s`** | `0 ppb` |
+| **NVIDIA B300 SXM6** (`288 GB` HBM3e) | Faber CUDA | **`C8192`** (~1.13 km) | **`403.05M`** | **`204.75 GB`** | `1,802.20 ms` | `223.64 Mcells/s` | `0 ppb` |
+
+*Architecture note:* `global-flood` is FP64-compute-bound. A100's native `1:2` FP64 rate (`9.7 TFLOPS`) delivers `3.46×` higher per-cell throughput than B300's AI-first `sm_103` FP64 rate (`774.6` vs `223.6 Mcells/s`), while B300's `288 GB` HBM3e enables single-card planetary resolution up to **`C8192` (`403.05M` cells, `204.75 GB`)** — `4×` more cells than an 80 GB card can hold.
+
+### 2. Faber vs PyTorch GPU (`reference/global_flood_pytorch.py`)
+
+Note: `reference/global_flood_pytorch.py` uses simplified single-donor ghost gathers and fixed `dt = 60 s` rather than 4-donor bilinear ghost interpolation, symmetric seam-mirror averaging, and on-device CFL reduction — doing slightly less work per step than Faber.
+
+**On `NVIDIA RTX 5070` (`12 GB`, PyTorch `2.10.0+cu128`, [`runs/2026-12-07/rtx5070_baselines.json`](runs/2026-12-07/rtx5070_baselines.json)):**
+
+| Rung | Cells | Faber `1.32.0` (`ms` / `VRAM`) | PyTorch `compile` (`ms` / `VRAM`) | PyTorch Eager (`ms` / `VRAM`) | Faber vs `compile` | Faber vs Eager |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `C64` | `0.03M` | **`0.516 ms`** (`0.02 GB`) | `1.102 ms` (`0.07 GB`) | `20.959 ms` (`0.07 GB`) | **`2.14×`** | **`40.6×`** |
+| `C256` | `0.41M` | **`4.516 ms`** (`0.21 GB`) | `5.723 ms` (`0.27 GB`) | `21.015 ms` (`0.36 GB`) | **`1.27×`** | **`4.65×`** |
+| `C512` | `1.60M` | **`16.408 ms`** (`0.81 GB`) | `23.096 ms` (`0.86 GB`) | `72.104 ms` (`1.43 GB`) | **`1.41×`** | **`4.39×`** |
+| `C1024` | `6.34M` | **`62.931 ms`** (`3.22 GB`) | `94.603 ms` (`3.42 GB`) | `488.177 ms` (`5.66 GB`) | **`1.50×`** | **`7.76×`** |
+| **`C1536`** | `14.23M` | **`139.605 ms`** (`7.23 GB`) | `212.481 ms` (`7.68 GB`) | **OOM** | **`1.52×`** | *Faber fits* |
+
+**On `1× NVIDIA B300 SXM6` (`288 GB` HBM3e, PyTorch `2.8.0+cu128`, [`runs/2026-12-07/b300_1x_baselines.json`](runs/2026-12-07/b300_1x_baselines.json)):**
+
+| Rung | Mean Δx | Cells | Faber `1.32.0` (`ms` / `Mcells/s` / `VRAM`) | PyTorch Eager (`ms` / `VRAM`) | PyTorch `compile` | Faber vs Eager |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `C512` | 18.01 km | `1.60M` | **`7.882 ms`** · `202.7 Mcells/s` · `0.81 GB` | `15.466 ms` (`1.43 GB`) | *Triton `sm_103a` err* | **`1.96×`** |
+| `C1024` | 9.00 km | `6.34M` | **`29.509 ms`** · `214.9 Mcells/s` · `3.22 GB` | `51.990 ms` (`5.66 GB`) | *Triton `sm_103a` err* | **`1.76×`** |
+| `C2048` | 4.50 km | `25.26M` | **`114.744 ms`** · `220.2 Mcells/s` · `12.84 GB` | `203.116 ms` (`22.56 GB`) | *Triton `sm_103a` err* | **`1.77×`** |
+| `C4096` | 2.25 km | `100.86M` | **`453.210 ms`** · `222.6 Mcells/s` · `51.24 GB` | `792.584 ms` (`90.12 GB`) | *Triton `sm_103a` err* | **`1.75×`** |
+| `C6144` | 1.50 km | `226.79M` | **`1,015.712 ms`** · `223.3 Mcells/s` · `115.21 GB` | `1,775.536 ms` (`202.52 GB`) | *Triton `sm_103a` err* | **`1.75×`** |
+| **`C8192`** | **1.13 km** | **`403.05M`** | **`1,802.201 ms`** · **`223.6 Mcells/s`** · **`204.75 GB`** | **OOM** (`>288 GB`) | **OOM** | *Only Faber fits* |
