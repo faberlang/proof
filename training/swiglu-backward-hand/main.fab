@@ -42,6 +42,9 @@ args = ["2"]
 # s instead of 1 - s) moves entries by 1e-2 or more and is counted. The formula
 # was cross-checked against MLX autograd on the same inputs.
 
+import from "gradus:mlp" let mlp
+import from "norma:console"
+
 const size T = 256
 
 const size F = 2560
@@ -64,17 +67,6 @@ kernel fill_up(mut tensor<f32, [256, 2560]> u) → void {
 kernel fill_dh(mut tensor<f32, [256, 2560]> dh) → void {
     for from dh at [t, c] thread lane let old {
         dh[[t, c]] ← ((t * 3 + c * 5) % 9 ↦ f32) * 0.125 - 0.5
-    }
-}
-
-@ public
-kernel swiglu_backward(tensor<f32, [256, 2560]> g, tensor<f32, [256, 2560]> u, tensor<f32, [256, 2560]> dh, mut tensor<f32, [256, 2560]> dg, mut tensor<f32, [256, 2560]> du) → void {
-    for from dg at [t, c] thread lane let old {
-        let f32 x ← g[[t, c]]
-        let f32 s ← 1.0 / (1.0 + (-x).exp())
-        let f32 d ← dh[[t, c]]
-        dg[[t, c]] ← d * u[[t, c]] * s * (1.0 + x * (1.0 - s))
-        du[[t, c]] ← d * x * s
     }
 }
 
@@ -107,7 +99,7 @@ main args args {
 
     do device {
         for exclusive n let step {
-            swiglu_backward(g, u, dh, mut dg, mut du)
+            mlp.swiglu_backward(g, u, dh, mut dg, mut du)
         }
     }
     catch err {
@@ -130,18 +122,18 @@ main args args {
         }
     }
 
-    print "unit swiglu-backward"
-    print "bytes_per_unit 13107200"
-    print "dg_outside_tolerance §"(bad_dg)
-    print "du_outside_tolerance §"(bad_du)
+    console.out ⇇ "unit swiglu-backward\n"
+    console.out ⇇ "bytes_per_unit 13107200\n"
+    console.out ⇇ "dg_outside_tolerance §\n"(bad_dg)
+    console.out ⇇ "du_outside_tolerance §\n"(bad_du)
 }
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0) ≡ 1
+    assert outside(NaN, 0.0) ≡ 1
     assert outside(∞, 1.0) ≡ 1
     assert outside(-∞, 1.0) ≡ 1
-    assert outside(1.0, nan) ≡ 1
+    assert outside(1.0, NaN) ≡ 1
     assert outside(1.0, 1.0) ≡ 0
     assert outside(1.0, 0.0) ≡ 1
 }

@@ -8,6 +8,8 @@ work = "N layers of 7 AdamW updates; each layer reads 157 MB and writes 118 MB"
 args = ["2"]
 
 +++ faber
+import from "gradus:optimize" let opt
+import from "norma:console"
 import from "norma:kernel"
 
 # Training rung: the AdamW update over one decoder layer's weights.
@@ -79,18 +81,6 @@ kernel fill_first<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void
 kernel fill_second<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
         w[[r, c]] ← (((r * 11 + c + layer * 2) % 7 + 1) ↦ f32) * 0.015625
-    }
-}
-
-@ public
-kernel adamw_step<size R, size C>(tensor<f32, [R, C]> p, tensor<f32, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
-    for from pn at [r, c] thread lane let old {
-        let f32 gi ← g[[r, c]]
-        let f32 mi ← m[[r, c]] * b1 + gi * omb1
-        let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
-        mn[[r, c]] ← mi
-        vn[[r, c]] ← vi
-        pn[[r, c]] ← p[[r, c]] * decay - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
     }
 }
 
@@ -233,22 +223,22 @@ main args args {
 
     do device {
         for exclusive n let step {
-            adamw_step(p_q, g_q, m_q, v_q, mut pn_q, mut mn_q, mut vn_q, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_step(p_k, g_k, m_k, v_k, mut pn_k, mut mn_k, mut vn_k, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_step(p_v, g_v, m_v, v_v, mut pn_v, mut mn_v, mut vn_v, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_step(p_o, g_o, m_o, v_o, mut pn_o, mut mn_o, mut vn_o, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_step(p_gate, g_gate, m_gate, v_gate, mut pn_gate, mut mn_gate, mut vn_gate, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_step(p_up, g_up, m_up, v_up, mut pn_up, mut mn_up, mut vn_up, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_step(p_down, g_down, m_down, v_down, mut pn_down, mut mn_down, mut vn_down, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_step_2d(p_q, g_q, m_q, v_q, mut pn_q, mut mn_q, mut vn_q, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_step_2d(p_k, g_k, m_k, v_k, mut pn_k, mut mn_k, mut vn_k, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_step_2d(p_v, g_v, m_v, v_v, mut pn_v, mut mn_v, mut vn_v, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_step_2d(p_o, g_o, m_o, v_o, mut pn_o, mut mn_o, mut vn_o, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_step_2d(p_gate, g_gate, m_gate, v_gate, mut pn_gate, mut mn_gate, mut vn_gate, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_step_2d(p_up, g_up, m_up, v_up, mut pn_up, mut mn_up, mut vn_up, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_step_2d(p_down, g_down, m_down, v_down, mut pn_down, mut mn_down, mut vn_down, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
         }
     }
     catch err {
         panic err
     }
 
-    print "unit layer"
-    print "bytes_per_unit 275251200"
-    print "launches_per_unit 7"
+    console.out ⇇ "unit layer\n"
+    console.out ⇇ "bytes_per_unit 275251200\n"
+    console.out ⇇ "launches_per_unit 7\n"
     let list<int> bad_q ← check(pn_q, mn_q, vn_q, 0)
     let list<int> bad_k ← check(pn_k, mn_k, vn_k, 1)
     let list<int> bad_v ← check(pn_v, mn_v, vn_v, 2)
@@ -256,17 +246,17 @@ main args args {
     let list<int> bad_gate ← check(pn_gate, mn_gate, vn_gate, 4)
     let list<int> bad_up ← check(pn_up, mn_up, vn_up, 5)
     let list<int> bad_down ← check(pn_down, mn_down, vn_down, 6)
-    print "p_outside_tolerance §"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
-    print "m_outside_tolerance §"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
-    print "v_outside_tolerance §"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
+    console.out ⇇ "p_outside_tolerance §\n"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
+    console.out ⇇ "m_outside_tolerance §\n"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
+    console.out ⇇ "v_outside_tolerance §\n"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
 }
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside_tolerance(nan, 0.0, 0.000001)
+    assert outside_tolerance(NaN, 0.0, 0.000001)
     assert outside_tolerance(∞, 1.0, 0.000001)
     assert outside_tolerance(-∞, 1.0, 0.000001)
-    assert outside_tolerance(1.0, nan, 0.000001)
+    assert outside_tolerance(1.0, NaN, 0.000001)
     assert not outside_tolerance(1.0, 1.0, 0.000001)
     assert outside_tolerance(1.0, 0.0, 0.000001)
 }

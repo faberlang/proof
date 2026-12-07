@@ -46,6 +46,9 @@ args = ["2"]
 # Logits are ((t * 7 + v * 3) % 11) / 4 - 1.25, so each row holds 11 distinct
 # values; the target of row t is (t * 977 + 13) % V.
 
+import from "gradus:loss" let loss_mod
+import from "norma:console"
+
 const size T = 256
 
 const size V = 49152
@@ -63,73 +66,6 @@ kernel fill_logits(mut tensor<f32, [256, 49152]> lg) → void {
 kernel fill_targets(mut tensor<i32, [256]> tg) → void {
     for from tg at [t] thread lane let old {
         tg[[t]] ← ((t ↦ i32) * 977 + 13) % 49152
-    }
-}
-
-@ public
-kernel row_part(tensor<f32, [256, 256]> dom, tensor<f32, [256, 49152]> lg, mut tensor<f32, [256, 256]> pmx, mut tensor<f32, [256, 256]> psm) → void {
-    for from dom at [t, p] thread lane let e {
-        mut f32 m ← -3.0e38
-        mut f32 acc ← 0.0
-
-        for exclusive 192 let step_idx {
-            let i32 c ← p + step_idx * 256
-
-            if c ≽ 0 and c ≺ 49152 {
-                let f32 x ← lg[[t, c]]
-
-                if x ≻ m {
-                    acc ← acc * (m - x).exp() + 1.0
-                    m ← x
-                }
-                else {
-                    acc ← acc + (x - m).exp()
-                }
-            }
-        }
-
-        pmx[[t, p]] ← m
-        psm[[t, p]] ← acc
-    }
-}
-
-@ public
-kernel row_fin(tensor<f32, [256]> dom, tensor<f32, [256, 49152]> lg, tensor<i32, [256]> tg, tensor<f32, [256, 256]> pmx, tensor<f32, [256, 256]> psm, mut tensor<f32, [256]> lse, mut tensor<f32, [256]> loss) → void {
-    for from dom at [t] thread lane let e {
-        mut f32 m ← -3.0e38
-
-        for exclusive 256 let p {
-            if pmx[[t, p]] ≻ m {
-                m ← pmx[[t, p]]
-            }
-        }
-
-        mut f32 total ← 0.0
-
-        for exclusive 256 let p {
-            total ← total + psm[[t, p]] * (pmx[[t, p]] - m).exp()
-        }
-
-        let f32 row ← m + total.ln()
-        lse[[t]] ← row
-        let i32 tok ← tg[[t]]
-
-        if tok ≽ 0 and tok ≺ 49152 {
-            loss[[t]] ← row - lg[[t, tok]]
-        }
-    }
-}
-
-@ public
-kernel logit_grad(tensor<f32, [256, 49152]> lg, tensor<i32, [256]> tg, tensor<f32, [256]> lse, mut tensor<f32, [256, 49152]> dl) → void {
-    for from lg at [t, v] thread lane let x {
-        mut f32 hit ← 0.0
-
-        if v ≅ tg[[t]] {
-            hit ← 1.0
-        }
-
-        dl[[t, v]] ← ((x - lse[[t]]).exp() - hit) * 0.00390625
     }
 }
 
@@ -161,7 +97,8 @@ main args args {
     mut tensor<f32, [256, 256]> pmx ← empty
     mut tensor<f32, [256, 256]> psm ← empty
     let tensor<f32, [256]> rdom ← empty
-    mut tensor<f32, [256]> lse ← empty
+    mut tensor<f32, [256]> row_max ← empty
+    mut tensor<f32, [256]> row_lse ← empty
     mut tensor<f32, [256]> loss ← empty
     mut tensor<f32, [256, 49152]> dl ← empty
     fill_logits(mut lg)
@@ -169,9 +106,9 @@ main args args {
 
     do device {
         for exclusive n let step {
-            row_part(pdom, lg, mut pmx, mut psm)
-            row_fin(rdom, lg, tg, pmx, psm, mut lse, mut loss)
-            logit_grad(lg, tg, lse, mut dl)
+            loss_mod.ce_strided_part(pdom, lg, mut pmx, mut psm)
+            loss_mod.ce_strided_fin(rdom, lg, tg, pmx, psm, mut row_max, mut row_lse, mut loss)
+            loss_mod.ce_logit_grad(lg, tg, row_max, row_lse, 0.00390625 ∷ f32, mut dl)
         }
     }
     catch err {
@@ -217,19 +154,19 @@ main args args {
 
     let f64 mean_got ← got_loss / 256.0
     let f64 mean_want ← want_loss / 256.0
-    print "unit cross-entropy"
-    print "bytes_per_unit 100663296"
-    print "loss_e3 §"(mean_got * 1000.0 ↦ int via half_even ⊥ 0)
-    print "loss_outside_tolerance §"(outside(mean_got, mean_want, 0.0001))
-    print "gradient_outside_tolerance §"(bad)
+    console.out ⇇ "unit cross-entropy\n"
+    console.out ⇇ "bytes_per_unit 100663296\n"
+    console.out ⇇ "loss_e3 §\n"(mean_got * 1000.0 ↦ int via half_even ⊥ 0)
+    console.out ⇇ "loss_outside_tolerance §\n"(outside(mean_got, mean_want, 0.0001))
+    console.out ⇇ "gradient_outside_tolerance §\n"(bad)
 }
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0, 0.000000001) ≡ 1
+    assert outside(NaN, 0.0, 0.000000001) ≡ 1
     assert outside(∞, 1.0, 0.000000001) ≡ 1
     assert outside(-∞, 1.0, 0.000000001) ≡ 1
-    assert outside(1.0, nan, 0.000000001) ≡ 1
+    assert outside(1.0, NaN, 0.000000001) ≡ 1
     assert outside(1.0, 1.0, 0.000000001) ≡ 0
     assert outside(1.0, 0.0, 0.000000001) ≡ 1
 }
