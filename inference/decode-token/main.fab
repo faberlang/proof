@@ -8,9 +8,9 @@ work = "N tokens at a fixed context; 1.45 GB of weights each"
 args = ["1", "64", "0"]
 
 +++ faber
-# Inference rung: one complete decode token.
+# Inference rung: one complete decode token, importing `gradus:decode_step`.
 #
-#   faber run --device metal inference/decode-token/main.fab -- <n> <context> <readback>
+#   faber run --device metal --library-home .. inference/decode-token/main.fab -- <n> <context> <readback>
 #
 # decode-layer 32 times, each layer on its own weights and caches (held in lists
 # of tensors, as Inferentia holds them), then the final RMSNorm, the output head
@@ -38,6 +38,9 @@ args = ["1", "64", "0"]
 
 # ---------------------------------------------------------------------------
 # Fills: the closed-form weights, norms, input and cache rows.
+
+import from "norma:console"
+import from "gradus:decode_step" let ds
 
 @ public
 kernel fill_weight<size N, size K>(mut tensor<f32, [N, K]> fw, i32 fwseed) → void {
@@ -74,146 +77,7 @@ kernel fill_values<size C>(mut tensor<f32, [C, 320]> fv, i32 fvseed) → void {
     }
 }
 
-# ---------------------------------------------------------------------------
-# The layer's kernels.
-
-# RMSNorm as the language's row operation, one launch.
-@ public
-kernel rms_norm<size D>(tensor<f32, [D]> rmx, tensor<f32, [D]> rmw, mut tensor<f32, [D]> rmo, f32 rmeps) → void {
-    rmo ⇇ rmx.rms_norm(axis 0, rmeps, rmw)
-}
-
-@ public
-kernel gemv<size N, size K>(tensor<f32, [N, K]> gmw, tensor<f32, [K]> gmx, mut tensor<f32, [N]> gmy) → void {
-    gmy ⇇ gmw ⋅ gmx
-}
-
-@ public
-kernel rope_half<size N>(tensor<f32, [N]> rhx, mut tensor<f32, [N]> rho, i32 rhpos, i32 rhspan, f32 rhlntheta) → void {
-    for from rhx at [j] thread lane let v {
-        if rhspan ≻ 0 and rhspan ≼ 960 {
-            let i32 hf ← rhspan
-            let i32 jj ← j % (2 * hf)
-            let i32 base ← j - jj
-            let i32 p ← jj % hf
-            let f32 freq ← (-(p ↦ f32) / (hf ↦ f32) * rhlntheta).exp()
-            let f32 ang ← (rhpos ↦ f32) * freq
-            let f32 c ← ang.cos()
-            let f32 s ← ang.sin()
-
-            if jj ≺ hf {
-                let i32 partner ← base + jj + hf
-
-                if partner ≽ 0 and partner ≺ N {
-                    rho[[j]] ← v * c - rhx[[partner]] * s
-                }
-            }
-            else {
-                let i32 partner ← base + jj - hf
-
-                if partner ≽ 0 and partner ≺ N {
-                    rho[[j]] ← rhx[[partner]] * s + v * c
-                }
-            }
-        }
-    }
-}
-
-@ public
-kernel kv_write<size C, size K>(tensor<f32, [K]> kwk, tensor<f32, [K]> kwv, mut tensor<f32, [C, K]> kwkc, mut tensor<f32, [C, K]> kwvc, i32 kwpos) → void {
-    for from kwk at [j] thread lane let kval {
-        if kwpos ≽ 0 and kwpos ≺ C {
-            kwkc[[kwpos, j]] ← kval
-            kwvc[[kwpos, j]] ← kwv[[j]]
-        }
-    }
-}
-
-@ public
-kernel scores<size H, size C, size QD, size KVD>(tensor<f32, [QD]> awq, tensor<f32, [C, KVD]> awkc, mut tensor<f32, [H, C]> awsc, i32 awpos, i32 awdh, i32 awgroup, f32 awscale) → void {
-    for from awsc at [h, c] thread lane let e {
-        if c ≼ awpos and awgroup ≻ 0 and awdh ≽ 1 and awdh ≼ 960 {
-            let i32 dh ← awdh
-            let i32 base ← h / awgroup * dh
-            mut f32 acc ← 0.0
-
-            for exclusive dh let k {
-                let i32 qi ← h * dh + k
-                let i32 ki ← base + k
-
-                if qi ≽ 0 and qi ≺ QD and ki ≽ 0 and ki ≺ KVD {
-                    acc ← acc + awq[[qi]] * awkc[[c, ki]]
-                }
-            }
-
-            awsc[[h, c]] ← acc * awscale
-        }
-        else {
-            awsc[[h, c]] ← -3.0e38
-        }
-    }
-}
-
-@ public
-kernel row_softmax<size H, size C>(tensor<f32, [H, C]> rss, mut tensor<f32, [H, C]> rso) → void {
-    rso ⇇ rss.softmax()
-}
-
-@ public
-kernel context_part<size P, size QD, size H, size C, size KVD>(tensor<f32, [P, QD]> cpdom, tensor<f32, [H, C]> cpp, tensor<f32, [C, KVD]> cpvc, mut tensor<f32, [P, QD]> cpo, i32 cppos, i32 cpdh, i32 cpgroup) → void {
-    for from cpdom at [p, j] thread lane let e {
-        if cpgroup ≻ 0 and cpdh ≽ 1 and cpdh ≼ 960 and cppos ≽ 0 and cppos ≺ C {
-            let i32 h ← j / cpdh
-            let i32 d ← j % cpdh
-            let i32 vd ← h / cpgroup * cpdh + d
-            let i32 end ← cppos + 1
-            mut f32 acc ← 0.0
-
-            if h ≽ 0 and h ≺ H and vd ≽ 0 and vd ≺ KVD {
-                if end ≻ p {
-                    let i32 steps ← (end - p + P - 1) / P
-
-                    for exclusive steps let step_idx {
-                        let i32 c ← p + step_idx * P
-
-                        if c ≽ 0 and c ≺ C {
-                            acc ← acc + cpp[[h, c]] * cpvc[[c, vd]]
-                        }
-                    }
-                }
-            }
-
-            cpo[[p, j]] ← acc
-        }
-    }
-}
-
-@ public
-kernel context_fin<size P, size QD>(tensor<f32, [QD]> cfdom, tensor<f32, [P, QD]> cfpart, mut tensor<f32, [QD]> cfo) → void {
-    for from cfdom at [j] thread lane let e {
-        mut f32 acc ← 0.0
-
-        for exclusive P let p {
-            acc ← acc + cfpart[[p, j]]
-        }
-
-        cfo[[j]] ← acc
-    }
-}
-
-@ public
-kernel residual_add<size D>(tensor<f32, [D]> rea, tensor<f32, [D]> reb, mut tensor<f32, [D]> reo) → void {
-    for from rea at [j] thread lane let a {
-        reo[[j]] ← a + reb[[j]]
-    }
-}
-
-@ public
-kernel swiglu<size F>(tensor<f32, [F]> swg, tensor<f32, [F]> swu, mut tensor<f32, [F]> swo) → void {
-    for from swg at [j] thread lane let v {
-        swo[[j]] ← v / (1.0 + (-v).exp()) * swu[[j]]
-    }
-}
+# Layer and head kernels are imported directly from `gradus:decode_step`.
 
 # ---------------------------------------------------------------------------
 # Host reference, in f64, from the same closed forms.
@@ -389,34 +253,27 @@ fn ref_layer(list<f64> h, int pos, int seed) → list<f64> {
     return out
 }
 
-# The device layer: decode-layer's 19 launches, from `hin` to `hout`.
-fn layer_step<size C>(tensor<f32, [960]> hin, mut tensor<f32, [960]> hout, tensor<f32, [960, 960]> wq, tensor<f32, [320, 960]> wk, tensor<f32, [320, 960]> wv, tensor<f32, [960, 960]> wo, tensor<f32, [2560, 960]> wg, tensor<f32, [2560, 960]> wu, tensor<f32, [960, 2560]> wd, tensor<f32, [960]> anorm, tensor<f32, [960]> fnorm, mut tensor<f32, [C, 320]> kc, mut tensor<f32, [C, 320]> vc, mut tensor<f32, [960]> xn, mut tensor<f32, [960]> q, mut tensor<f32, [320]> k, mut tensor<f32, [320]> v, mut tensor<f32, [960]> qr, mut tensor<f32, [320]> kr, mut tensor<f32, [15, C]> sc, mut tensor<f32, [15, C]> pr, tensor<f32, [16, 960]> cdom, mut tensor<f32, [16, 960]> cpart, tensor<f32, [960]> jdom, mut tensor<f32, [960]> ctx, mut tensor<f32, [960]> ao, mut tensor<f32, [960]> h1, mut tensor<f32, [2560]> gate, mut tensor<f32, [2560]> up, mut tensor<f32, [2560]> act, mut tensor<f32, [960]> dn, i32 pos) → void {
-    rms_norm(hin, anorm, mut xn, 0.00001)
-    gemv(wq, xn, mut q)
-    gemv(wk, xn, mut k)
-    gemv(wv, xn, mut v)
-    rope_half(q, mut qr, pos, 32, 11.512925)
-    rope_half(k, mut kr, pos, 32, 11.512925)
-    kv_write(kr, v, mut kc, mut vc, pos)
-    scores(qr, kc, mut sc, pos, 64, 3, 0.125)
-    row_softmax(sc, mut pr)
-    context_part(cdom, pr, vc, mut cpart, pos, 64, 3)
-    context_fin(jdom, cpart, mut ctx)
-    gemv(wo, ctx, mut ao)
-    residual_add(hin, ao, mut h1)
-    rms_norm(h1, fnorm, mut xn, 0.00001)
-    gemv(wg, xn, mut gate)
-    gemv(wu, xn, mut up)
-    swiglu(gate, up, mut act)
-    gemv(wd, act, mut dn)
-    residual_add(h1, dn, mut hout)
-}
-
-@ public
-kernel argmax_token<size V>(tensor<f32, [V]> atx, mut tensor<i32, [1]> atid) → void {
-    atid[0] ← reduce via argmax from atx at [i] thread lane let v {
-        return v
-    } coalesce 0
+# The device layer: decode-layer's 19 launches via `gradus:decode_step`, from `hin` to `hout`.
+fn layer_step<size C>(tensor<f32, [960]> hin, mut tensor<f32, [960]> hout, tensor<f32, [960, 960]> wq, tensor<f32, [320, 960]> wk, tensor<f32, [320, 960]> wv, tensor<f32, [960, 960]> wo, tensor<f32, [2560, 960]> wg, tensor<f32, [2560, 960]> wu, tensor<f32, [960, 2560]> wd, tensor<f32, [960]> anorm, tensor<f32, [960]> fnorm, mut tensor<f32, [C, 320]> kc, mut tensor<f32, [C, 320]> vc, mut tensor<f32, [960]> xn, mut tensor<f32, [960]> q, mut tensor<f32, [320]> k, mut tensor<f32, [320]> v, mut tensor<f32, [960]> qr, mut tensor<f32, [320]> kr, tensor<f32, [15, C]> hcdom, mut tensor<f32, [15, C]> sc, mut tensor<f32, [15, C]> pr, tensor<f32, [16, 960]> cdom, mut tensor<f32, [16, 960]> cpart, tensor<f32, [960]> jdom, mut tensor<f32, [960]> ctx, mut tensor<f32, [960]> ao, mut tensor<f32, [960]> h1, mut tensor<f32, [2560]> gate, mut tensor<f32, [2560]> up, mut tensor<f32, [2560]> act, mut tensor<f32, [960]> dn, i32 pos) → void {
+    ds.rmsnorm(hin, anorm, mut xn, 0.00001)
+    ds.gemv(wq, xn, mut q)
+    ds.gemv(wk, xn, mut k)
+    ds.gemv(wv, xn, mut v)
+    ds.rope_half(q, mut qr, pos, 32, 11.512925)
+    ds.rope_half(k, mut kr, pos, 32, 11.512925)
+    ds.kv_write_kv(kr, v, mut kc, mut vc, pos)
+    ds.attn_scores(hcdom, qr, kc, mut sc, pos, 3, 64, 0.125)
+    ds.row_softmax(sc, mut pr)
+    ds.context_part(cdom, pr, vc, mut cpart, pos, 3, 64)
+    ds.context_fin(jdom, cpart, mut ctx)
+    ds.gemv(wo, ctx, mut ao)
+    ds.residual_add(hin, ao, mut h1)
+    ds.rmsnorm(h1, fnorm, mut xn, 0.00001)
+    ds.gemv(wg, xn, mut gate)
+    ds.gemv(wu, xn, mut up)
+    ds.swiglu(gate, up, mut act)
+    ds.gemv(wd, act, mut dn)
+    ds.residual_add(h1, dn, mut hout)
 }
 
 @ cli { name = "decode-token" }
@@ -493,6 +350,7 @@ main args args {
     mut tensor<f32, [320]> v ← tf32[320] {}
     mut tensor<f32, [960]> qr ← tf32[960] {}
     mut tensor<f32, [320]> kr ← tf32[320] {}
+    let tensor<f32, [15, size C]> hcdom ← tf32[15, size C] {}
     mut tensor<f32, [15, size C]> sc ← tf32[15, size C] {}
     mut tensor<f32, [15, size C]> pr ← tf32[15, size C] {}
     let tensor<f32, [16, 960]> cdom ← tf32[16, 960] {}
@@ -519,19 +377,19 @@ main args args {
                 mut tensor<f32, [size C, 320]> vc ← vcs[l]
 
                 if l ≡ 0 {
-                    layer_step(hin, mut ha, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
+                    layer_step(hin, mut ha, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, hcdom, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
                 }
                 elif l % 2 ≡ 1 {
-                    layer_step(ha, mut hb, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
+                    layer_step(ha, mut hb, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, hcdom, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
                 }
                 else {
-                    layer_step(hb, mut ha, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
+                    layer_step(hb, mut ha, wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l], an[l], fnl[l], mut kc, mut vc, mut xn, mut q, mut k, mut v, mut qr, mut kr, hcdom, mut sc, mut pr, cdom, mut cpart, jdom, mut ctx, mut ao, mut h1, mut gate, mut up, mut act, mut dn, pos)
                 }
             }
 
-            rms_norm(hb, onorm, mut xn, 0.00001)
-            gemv(head, xn, mut logits)
-            argmax_token(logits, mut ids)
+            ds.rmsnorm(hb, onorm, mut xn, 0.00001)
+            ds.gemv(head, xn, mut logits)
+            ds.argmax_token(logits, mut ids)
         }
         catch err {
             panic err
@@ -593,12 +451,12 @@ main args args {
     }
 
     let int chosen ← ids[[0]] ↦ int
-    print "unit token"
-    print "bytes_per_unit 1447034880"
-    print "launches_per_unit 611"
-    print "last_layer_outside_tolerance §"(bad_layer)
-    print "head_rows_outside_tolerance §"(bad_head)
-    print "argmax_agrees §"(chosen ≡ best)
+    console.out ⇇ "unit token\n"
+    console.out ⇇ "bytes_per_unit 1447034880\n"
+    console.out ⇇ "launches_per_unit 611\n"
+    console.out ⇇ "last_layer_outside_tolerance §\n"(bad_layer)
+    console.out ⇇ "head_rows_outside_tolerance §\n"(bad_head)
+    console.out ⇇ "argmax_agrees §\n"(chosen ≡ best)
 }
 
 +++ text stdout
