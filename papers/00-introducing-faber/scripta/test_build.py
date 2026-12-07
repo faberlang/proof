@@ -224,11 +224,15 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertFalse(candidate.exists(), "the candidate should be discarded after publication")
 
     def test_listing_gate_failure_keeps_published_pdf(self) -> None:
-        result = self.run_build(VERIFIER_RC="1")
+        for flags in ((), ("--unverified",), ("--skip-faber",)):
+            with self.subTest(flags=flags):
+                self.verifier_log.unlink(missing_ok=True)
+                result = self.run_build(*flags, VERIFIER_RC="1")
 
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
-        self.assertFalse(self.call_log.is_file(), "hygiene must not run after a failed listing gate")
+                self.assertTrue(self.verifier_log.is_file(), "listing verifier must run")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+                self.assertFalse(self.call_log.is_file(), "hygiene must not run after a failed listing gate")
 
     def test_hygiene_gate_failure_keeps_published_pdf(self) -> None:
         result = self.run_build(HYGIENE_RC="1")
