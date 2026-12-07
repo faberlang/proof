@@ -1,8 +1,11 @@
-// Exact CUDA C++ reference port of simulations/fusion-containment/scale/src/main.fab
+// Exact multi-GPU CUDA C++ reference port of simulations/fusion-containment/scale/src/main.fab
 // Compile with:
 //   nvcc -O3 -arch=sm_120 fusion_scale.cu -o fusion_scale_f32
 //   nvcc -O3 --use_fast_math -arch=sm_120 fusion_scale.cu -o fusion_scale_f32_fast
 //   nvcc -O3 -DUSE_F64 -arch=sm_120 fusion_scale.cu -o fusion_scale_f64
+//
+// CLI:
+//   ./fusion_scale_f32 [particles [steps [epochs [banks [ripple_bps [coll_bps [block_size [partitions]]]]]]]]
 
 #include <chrono>
 #include <cmath>
@@ -81,12 +84,12 @@ __global__ void init_field_table(
     tab_prz[idx] = dr_dz * (static_cast<Real>(0.3125) * r * z);
 }
 
-__global__ void init_bank_slab(Real* __restrict__ slab, int s_len, int seed) {
+__global__ void init_bank_slab(Real* __restrict__ slab, int s_len_local, int p_offset, int seed) {
     int ii = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ii >= s_len) return;
+    if (ii >= s_len_local) return;
     const Real tau = static_cast<Real>(6.283185307179586);
     const Real u0 = static_cast<Real>(0.40);
-    int p = ii >> 3;
+    int p = p_offset + (ii >> 3);
     int c = ii & 7;
     uint32_t pu = static_cast<uint32_t>(p);
     uint32_t su = static_cast<uint32_t>(seed);
@@ -249,9 +252,9 @@ __global__ void step_first_epoch(
     Real* __restrict__ ux_out, Real* __restrict__ uy_out, Real* __restrict__ uz_out,
     Real* __restrict__ wall_out, Real* __restrict__ done_out,
     Real* __restrict__ edrift_out, Real* __restrict__ pdrift_out,
-    int n, int steps, Real ripple_amp, Real coll_amp, int bank_seed) {
+    int n_local, int p_offset, int steps, Real ripple_amp, Real coll_amp, int bank_seed) {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= n) return;
+    if (p >= n_local) return;
     const Real half_dt = static_cast<Real>(0.02);
     const Real inv_c2 = static_cast<Real>(0.011814744801512288);
     const Real coll_drag = static_cast<Real>(1.0) - coll_amp * static_cast<Real>(0.02);
@@ -273,7 +276,7 @@ __global__ void step_first_epoch(
     Real max_e = static_cast<Real>(0.0);
     Real max_pphi = static_cast<Real>(0.0);
     int step = 0;
-    uint32_t pu = static_cast<uint32_t>(p);
+    uint32_t pu = static_cast<uint32_t>(p_offset + p);
     uint32_t su = static_cast<uint32_t>(bank_seed);
 
     while (step < steps && wall <= static_cast<Real>(0.0)) {
@@ -365,9 +368,9 @@ __global__ void step_next_epoch(
     Real* __restrict__ ux_out, Real* __restrict__ uy_out, Real* __restrict__ uz_out,
     Real* __restrict__ wall_out, Real* __restrict__ done_out,
     Real* __restrict__ edrift_out, Real* __restrict__ pdrift_out,
-    int n, int steps, Real ripple_amp, Real coll_amp, int bank_seed, int step_offset) {
+    int n_local, int p_offset, int steps, Real ripple_amp, Real coll_amp, int bank_seed, int step_offset) {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= n) return;
+    if (p >= n_local) return;
     const Real half_dt = static_cast<Real>(0.02);
     const Real inv_c2 = static_cast<Real>(0.011814744801512288);
     const Real coll_drag = static_cast<Real>(1.0) - coll_amp * static_cast<Real>(0.02);
@@ -387,7 +390,7 @@ __global__ void step_next_epoch(
     Real u2_start = ux * ux + uy * uy + uz * uz;
     Real hd_cur = half_dt / std::sqrt(static_cast<Real>(1.0) + u2_start * inv_c2);
     int step = 0;
-    uint32_t pu = static_cast<uint32_t>(p);
+    uint32_t pu = static_cast<uint32_t>(p_offset + p);
     uint32_t su = static_cast<uint32_t>(bank_seed);
 
     while (step < steps && wall <= static_cast<Real>(0.0)) {
@@ -476,9 +479,9 @@ __global__ void reduce_blocks(
     Real* __restrict__ blk_fw, Real* __restrict__ blk_fd,
     Real* __restrict__ blk_lx, Real* __restrict__ blk_ly, Real* __restrict__ blk_lz,
     Real* __restrict__ blk_lw, Real* __restrict__ blk_ld,
-    int num_blocks) {
+    int num_blocks_local) {
     int b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= num_blocks) return;
+    if (b >= num_blocks_local) return;
     int base = b * 256;
     Real m0 = 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0, s_steps = 0, me = 0, mp = 0;
     for (int k = 0; k < 256; ++k) {
@@ -507,6 +510,38 @@ __global__ void reduce_blocks(
 struct TimedStage {
     cudaEvent_t start, stop;
     int kind; // 0=tab, 1=init, 2=first, 3=next, 4=red
+};
+
+struct DevicePartition {
+    int dev_id = 0;
+    int b_start = 0;
+    int b_end = 0;
+    int b_local = 0;
+    int p_offset = 0;
+    int n_local = 0;
+    size_t s_len_local = 0;
+    cudaStream_t stream = nullptr;
+
+    Real *tab_psi = nullptr, *tab_pr = nullptr, *tab_pz = nullptr, *tab_prz = nullptr;
+    std::vector<Real*> banks;
+    Real *px_a = nullptr, *py_a = nullptr, *pz_a = nullptr;
+    Real *ux_a = nullptr, *uy_a = nullptr, *uz_a = nullptr;
+    Real *w_a = nullptr, *d_a = nullptr, *e_a = nullptr, *p_a = nullptr;
+    Real *px_b = nullptr, *py_b = nullptr, *pz_b = nullptr;
+    Real *ux_b = nullptr, *uy_b = nullptr, *uz_b = nullptr;
+    Real *w_b = nullptr, *d_b = nullptr, *e_b = nullptr, *p_b = nullptr;
+    Real* f_blk[18]{};
+    Real* l_blk[18]{};
+    std::vector<TimedStage> stages;
+
+    TimedStage& push_stage(int kind) {
+        TimedStage st{};
+        CUDA_CHECK(cudaEventCreate(&st.start));
+        CUDA_CHECK(cudaEventCreate(&st.stop));
+        st.kind = kind;
+        stages.push_back(st);
+        return stages.back();
+    }
 };
 
 static Real* alloc_dev(size_t count) {
@@ -541,142 +576,192 @@ int main(int argc, char** argv) {
     int ripple_bps = cfg.ripple_bps;
     int coll_bps = cfg.coll_bps;
     int block_size = cfg.block_size;
+    int partitions = cfg.partitions;
 
-    // Warm up CUDA primary context outside execution_ns (matches Faber's admit vs execution_ns)
-    CUDA_CHECK(cudaFree(0));
-
-    // Verify requested block_size fits every kernel's device register/thread launch limit before allocating.
-    if (!verify_kernel_launch_limit("init_field_table", init_field_table, block_size) ||
-        !verify_kernel_launch_limit("init_bank_slab", init_bank_slab, block_size) ||
-        !verify_kernel_launch_limit("step_first_epoch", step_first_epoch, block_size) ||
-        !verify_kernel_launch_limit("step_next_epoch", step_next_epoch, block_size) ||
-        !verify_kernel_launch_limit("reduce_blocks", reduce_blocks, block_size)) {
+    int device_count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&device_count));
+    if (!check_device_partition_count(partitions, device_count, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
         return 2;
+    }
+
+    int num_blocks = particles / 256;
+    std::vector<DevicePartition> parts(partitions);
+
+    // Warm up primary CUDA contexts and validate launch limits on every selected GPU
+    // outside execution_ns (matches Faber's admit vs execution_ns split).
+    for (int d = 0; d < partitions; ++d) {
+        auto& pt = parts[d];
+        pt.dev_id = d;
+        partition_block_range(num_blocks, partitions, d, pt.b_start, pt.b_end);
+        pt.b_local = pt.b_end - pt.b_start;
+        pt.p_offset = pt.b_start * 256;
+        pt.n_local = pt.b_local * 256;
+        pt.s_len_local = static_cast<size_t>(pt.n_local) * 8;
+
+        CUDA_CHECK(cudaSetDevice(d));
+        CUDA_CHECK(cudaFree(0));
+        if (!verify_kernel_launch_limit("init_field_table", init_field_table, block_size) ||
+            !verify_kernel_launch_limit("init_bank_slab", init_bank_slab, block_size) ||
+            !verify_kernel_launch_limit("step_first_epoch", step_first_epoch, block_size) ||
+            !verify_kernel_launch_limit("step_next_epoch", step_next_epoch, block_size) ||
+            !verify_kernel_launch_limit("reduce_blocks", reduce_blocks, block_size)) {
+            return 2;
+        }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&pt.stream, cudaStreamNonBlocking));
     }
 
     auto t_exec_start = std::chrono::steady_clock::now();
 
     Real ripple_r = static_cast<Real>(static_cast<double>(ripple_bps) * 0.0001);
     Real coll_r = static_cast<Real>(static_cast<double>(coll_bps) * 0.0001);
-    size_t n_u = static_cast<size_t>(particles);
-    size_t s_len = n_u * 8;
-    int num_blocks = particles / 256;
-    size_t b_u = static_cast<size_t>(num_blocks);
 
-    Real* tab_psi = alloc_dev(TABLE_LEN);
-    Real* tab_pr = alloc_dev(TABLE_LEN);
-    Real* tab_pz = alloc_dev(TABLE_LEN);
-    Real* tab_prz = alloc_dev(TABLE_LEN);
+    // Allocate sharded slabs per GPU (1/P of banks, ping-pong state, and block summaries).
+    for (int d = 0; d < partitions; ++d) {
+        auto& pt = parts[d];
+        CUDA_CHECK(cudaSetDevice(d));
+        size_t n_u = static_cast<size_t>(pt.n_local);
+        size_t b_u = static_cast<size_t>(pt.b_local);
 
-    std::vector<Real*> banks(num_banks);
-    for (int k = 0; k < num_banks; ++k) banks[k] = alloc_dev(s_len);
+        pt.tab_psi = alloc_dev(TABLE_LEN);
+        pt.tab_pr = alloc_dev(TABLE_LEN);
+        pt.tab_pz = alloc_dev(TABLE_LEN);
+        pt.tab_prz = alloc_dev(TABLE_LEN);
 
-    Real *px_a = alloc_dev(n_u), *py_a = alloc_dev(n_u), *pz_a = alloc_dev(n_u);
-    Real *ux_a = alloc_dev(n_u), *uy_a = alloc_dev(n_u), *uz_a = alloc_dev(n_u);
-    Real *w_a = alloc_dev(n_u), *d_a = alloc_dev(n_u), *e_a = alloc_dev(n_u), *p_a = alloc_dev(n_u);
+        pt.banks.resize(num_banks);
+        for (int k = 0; k < num_banks; ++k) pt.banks[k] = alloc_dev(pt.s_len_local);
 
-    Real *px_b = alloc_dev(n_u), *py_b = alloc_dev(n_u), *pz_b = alloc_dev(n_u);
-    Real *ux_b = alloc_dev(n_u), *uy_b = alloc_dev(n_u), *uz_b = alloc_dev(n_u);
-    Real *w_b = alloc_dev(n_u), *d_b = alloc_dev(n_u), *e_b = alloc_dev(n_u), *p_b = alloc_dev(n_u);
+        pt.px_a = alloc_dev(n_u); pt.py_a = alloc_dev(n_u); pt.pz_a = alloc_dev(n_u);
+        pt.ux_a = alloc_dev(n_u); pt.uy_a = alloc_dev(n_u); pt.uz_a = alloc_dev(n_u);
+        pt.w_a = alloc_dev(n_u); pt.d_a = alloc_dev(n_u); pt.e_a = alloc_dev(n_u); pt.p_a = alloc_dev(n_u);
 
-    Real *f_blk[18], *l_blk[18];
-    for (int i = 0; i < 18; ++i) {
-        f_blk[i] = alloc_dev(b_u);
-        l_blk[i] = alloc_dev(b_u);
+        pt.px_b = alloc_dev(n_u); pt.py_b = alloc_dev(n_u); pt.pz_b = alloc_dev(n_u);
+        pt.ux_b = alloc_dev(n_u); pt.uy_b = alloc_dev(n_u); pt.uz_b = alloc_dev(n_u);
+        pt.w_b = alloc_dev(n_u); pt.d_b = alloc_dev(n_u); pt.e_b = alloc_dev(n_u); pt.p_b = alloc_dev(n_u);
+
+        for (int i = 0; i < 18; ++i) {
+            pt.f_blk[i] = alloc_dev(b_u);
+            pt.l_blk[i] = alloc_dev(b_u);
+        }
     }
 
-    std::vector<TimedStage> stages;
-    auto push_stage = [&](int kind) -> TimedStage& {
-        TimedStage st;
-        CUDA_CHECK(cudaEventCreate(&st.start));
-        CUDA_CHECK(cudaEventCreate(&st.stop));
-        st.kind = kind;
-        stages.push_back(st);
-        return stages.back();
-    };
+    // Allocate pinned host buffers for asynchronous bank-0 summary gather.
+    Real* h_f[8]{};
+    for (int i = 0; i < 8; ++i) {
+        CUDA_CHECK(cudaMallocHost(&h_f[i], static_cast<size_t>(num_blocks) * sizeof(Real)));
+    }
 
     auto t_compute_start = std::chrono::steady_clock::now();
 
-    // 1. Field table
-    {
-        auto& st = push_stage(0);
-        CUDA_CHECK(cudaEventRecord(st.start));
-        init_field_table<<<(TABLE_LEN + block_size - 1) / block_size, block_size>>>(tab_psi, tab_pr, tab_pz, tab_prz);
-        CUDA_CHECK(cudaEventRecord(st.stop));
+    // 1. Build 65x65 field table on every GPU.
+    for (int d = 0; d < partitions; ++d) {
+        auto& pt = parts[d];
+        CUDA_CHECK(cudaSetDevice(d));
+        auto& st = pt.push_stage(0);
+        CUDA_CHECK(cudaEventRecord(st.start, pt.stream));
+        init_field_table<<<(TABLE_LEN + block_size - 1) / block_size, block_size, 0, pt.stream>>>(
+            pt.tab_psi, pt.tab_pr, pt.tab_pz, pt.tab_prz);
+        CUDA_CHECK(cudaEventRecord(st.stop, pt.stream));
     }
 
-    // 2. Bank slabs
-    int grid_s = static_cast<int>((s_len + block_size - 1) / block_size);
+    // 2. Initialize owned-slab particle banks across all GPUs in lockstep per bank.
     for (int k = 0; k < num_banks; ++k) {
         int bseed = 107 + k * 13;
-        auto& st = push_stage(1);
-        CUDA_CHECK(cudaEventRecord(st.start));
-        init_bank_slab<<<grid_s, block_size>>>(banks[k], static_cast<int>(s_len), bseed);
-        CUDA_CHECK(cudaEventRecord(st.stop));
+        for (int d = 0; d < partitions; ++d) {
+            auto& pt = parts[d];
+            CUDA_CHECK(cudaSetDevice(d));
+            int grid_s = static_cast<int>((pt.s_len_local + block_size - 1) / block_size);
+            auto& st = pt.push_stage(1);
+            CUDA_CHECK(cudaEventRecord(st.start, pt.stream));
+            init_bank_slab<<<grid_s, block_size, 0, pt.stream>>>(
+                pt.banks[k], static_cast<int>(pt.s_len_local), pt.p_offset, bseed);
+            CUDA_CHECK(cudaEventRecord(st.stop, pt.stream));
+        }
     }
 
-    // 3. Multi-epoch integration + block reduction
-    int grid_n = (particles + block_size - 1) / block_size;
-    int grid_b = (num_blocks + block_size - 1) / block_size;
+    // 3. Multi-epoch Boris integration + block reduction across all GPUs in lockstep per bank.
     int extra_epochs = epochs - 1;
     int odd_final = epochs % 2;
 
     for (int k = 0; k < num_banks; ++k) {
         int bseed = 107 + k * 13;
-        {
-            auto& st = push_stage(2);
-            CUDA_CHECK(cudaEventRecord(st.start));
-            step_first_epoch<<<grid_n, block_size>>>(
-                banks[k], tab_psi, tab_pr, tab_pz, tab_prz,
-                px_a, py_a, pz_a, ux_a, uy_a, uz_a, w_a, d_a, e_a, p_a,
-                particles, steps, ripple_r, coll_r, bseed);
-            CUDA_CHECK(cudaEventRecord(st.stop));
-        }
-        for (int ep = 0; ep < extra_epochs; ++ep) {
-            int off = (ep + 1) * steps;
-            auto& st = push_stage(3);
-            CUDA_CHECK(cudaEventRecord(st.start));
-            if (ep % 2 == 0) {
-                step_next_epoch<<<grid_n, block_size>>>(
-                    banks[k], tab_psi, tab_pr, tab_pz, tab_prz,
-                    px_a, py_a, pz_a, ux_a, uy_a, uz_a, w_a, d_a, e_a, p_a,
-                    px_b, py_b, pz_b, ux_b, uy_b, uz_b, w_b, d_b, e_b, p_b,
-                    particles, steps, ripple_r, coll_r, bseed, off);
-            } else {
-                step_next_epoch<<<grid_n, block_size>>>(
-                    banks[k], tab_psi, tab_pr, tab_pz, tab_prz,
-                    px_b, py_b, pz_b, ux_b, uy_b, uz_b, w_b, d_b, e_b, p_b,
-                    px_a, py_a, pz_a, ux_a, uy_a, uz_a, w_a, d_a, e_a, p_a,
-                    particles, steps, ripple_r, coll_r, bseed, off);
+        for (int d = 0; d < partitions; ++d) {
+            auto& pt = parts[d];
+            CUDA_CHECK(cudaSetDevice(d));
+            int grid_n = (pt.n_local + block_size - 1) / block_size;
+            int grid_b = (pt.b_local + block_size - 1) / block_size;
+
+            {
+                auto& st = pt.push_stage(2);
+                CUDA_CHECK(cudaEventRecord(st.start, pt.stream));
+                step_first_epoch<<<grid_n, block_size, 0, pt.stream>>>(
+                    pt.banks[k], pt.tab_psi, pt.tab_pr, pt.tab_pz, pt.tab_prz,
+                    pt.px_a, pt.py_a, pt.pz_a, pt.ux_a, pt.uy_a, pt.uz_a,
+                    pt.w_a, pt.d_a, pt.e_a, pt.p_a,
+                    pt.n_local, pt.p_offset, steps, ripple_r, coll_r, bseed);
+                CUDA_CHECK(cudaEventRecord(st.stop, pt.stream));
             }
-            CUDA_CHECK(cudaEventRecord(st.stop));
+            for (int ep = 0; ep < extra_epochs; ++ep) {
+                int off = (ep + 1) * steps;
+                auto& st = pt.push_stage(3);
+                CUDA_CHECK(cudaEventRecord(st.start, pt.stream));
+                if (ep % 2 == 0) {
+                    step_next_epoch<<<grid_n, block_size, 0, pt.stream>>>(
+                        pt.banks[k], pt.tab_psi, pt.tab_pr, pt.tab_pz, pt.tab_prz,
+                        pt.px_a, pt.py_a, pt.pz_a, pt.ux_a, pt.uy_a, pt.uz_a,
+                        pt.w_a, pt.d_a, pt.e_a, pt.p_a,
+                        pt.px_b, pt.py_b, pt.pz_b, pt.ux_b, pt.uy_b, pt.uz_b,
+                        pt.w_b, pt.d_b, pt.e_b, pt.p_b,
+                        pt.n_local, pt.p_offset, steps, ripple_r, coll_r, bseed, off);
+                } else {
+                    step_next_epoch<<<grid_n, block_size, 0, pt.stream>>>(
+                        pt.banks[k], pt.tab_psi, pt.tab_pr, pt.tab_pz, pt.tab_prz,
+                        pt.px_b, pt.py_b, pt.pz_b, pt.ux_b, pt.uy_b, pt.uz_b,
+                        pt.w_b, pt.d_b, pt.e_b, pt.p_b,
+                        pt.px_a, pt.py_a, pt.pz_a, pt.ux_a, pt.uy_a, pt.uz_a,
+                        pt.w_a, pt.d_a, pt.e_a, pt.p_a,
+                        pt.n_local, pt.p_offset, steps, ripple_r, coll_r, bseed, off);
+                }
+                CUDA_CHECK(cudaEventRecord(st.stop, pt.stream));
+            }
+            Real** dst = (k == 0) ? pt.f_blk : pt.l_blk;
+            auto& st = pt.push_stage(4);
+            CUDA_CHECK(cudaEventRecord(st.start, pt.stream));
+            if (odd_final == 1) {
+                reduce_blocks<<<grid_b, block_size, 0, pt.stream>>>(
+                    pt.px_a, pt.py_a, pt.pz_a, pt.w_a, pt.d_a, pt.e_a, pt.p_a,
+                    dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
+                    dst[8], dst[9], dst[10], dst[11], dst[12], dst[13], dst[14], dst[15], dst[16], dst[17],
+                    pt.b_local);
+            } else {
+                reduce_blocks<<<grid_b, block_size, 0, pt.stream>>>(
+                    pt.px_b, pt.py_b, pt.pz_b, pt.w_b, pt.d_b, pt.e_b, pt.p_b,
+                    dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
+                    dst[8], dst[9], dst[10], dst[11], dst[12], dst[13], dst[14], dst[15], dst[16], dst[17],
+                    pt.b_local);
+            }
+            CUDA_CHECK(cudaEventRecord(st.stop, pt.stream));
         }
-        Real** dst = (k == 0) ? f_blk : l_blk;
-        auto& st = push_stage(4);
-        CUDA_CHECK(cudaEventRecord(st.start));
-        if (odd_final == 1) {
-            reduce_blocks<<<grid_b, block_size>>>(
-                px_a, py_a, pz_a, w_a, d_a, e_a, p_a,
-                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
-                dst[8], dst[9], dst[10], dst[11], dst[12], dst[13], dst[14], dst[15], dst[16], dst[17],
-                num_blocks);
-        } else {
-            reduce_blocks<<<grid_b, block_size>>>(
-                px_b, py_b, pz_b, w_b, d_b, e_b, p_b,
-                dst[0], dst[1], dst[2], dst[3], dst[4], dst[5], dst[6], dst[7],
-                dst[8], dst[9], dst[10], dst[11], dst[12], dst[13], dst[14], dst[15], dst[16], dst[17],
-                num_blocks);
-        }
-        CUDA_CHECK(cudaEventRecord(st.stop));
     }
 
-    // Read back bank 0 block summaries
-    std::vector<Real> h_f[8];
-    for (int i = 0; i < 8; ++i) {
-        h_f[i].resize(b_u);
-        CUDA_CHECK(cudaMemcpy(h_f[i].data(), f_blk[i], b_u * sizeof(Real), cudaMemcpyDeviceToHost));
+    // Gather bank 0 block summaries from all partitions into pinned host memory
+    // so cudaMemcpyAsync stays genuinely asynchronous across streams.
+    for (int d = 0; d < partitions; ++d) {
+        auto& pt = parts[d];
+        CUDA_CHECK(cudaSetDevice(d));
+        for (int i = 0; i < 8; ++i) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                h_f[i] + pt.b_start,
+                pt.f_blk[i],
+                static_cast<size_t>(pt.b_local) * sizeof(Real),
+                cudaMemcpyDeviceToHost,
+                pt.stream));
+        }
     }
-    CUDA_CHECK(cudaDeviceSynchronize());
+    for (int d = 0; d < partitions; ++d) {
+        CUDA_CHECK(cudaSetDevice(d));
+        CUDA_CHECK(cudaStreamSynchronize(parts[d].stream));
+    }
 
     auto t_compute_end = std::chrono::steady_clock::now();
 
@@ -693,45 +778,57 @@ int main(int argc, char** argv) {
     }
 
     auto t_exec_end = std::chrono::steady_clock::now();
+    for (int i = 0; i < 8; ++i) CUDA_CHECK(cudaFreeHost(h_f[i]));
 
     double stage_ms[5] = {0, 0, 0, 0, 0};
     double gpu_busy_ms = 0.0;
-    for (auto& st : stages) {
-        float ms = 0.0f;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, st.start, st.stop));
-        stage_ms[st.kind] += ms;
-        gpu_busy_ms += ms;
-        CUDA_CHECK(cudaEventDestroy(st.start));
-        CUDA_CHECK(cudaEventDestroy(st.stop));
+    for (int d = 0; d < partitions; ++d) {
+        auto& pt = parts[d];
+        CUDA_CHECK(cudaSetDevice(d));
+        for (auto& st : pt.stages) {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, st.start, st.stop));
+            stage_ms[st.kind] += ms;
+            gpu_busy_ms += ms;
+            CUDA_CHECK(cudaEventDestroy(st.start));
+            CUDA_CHECK(cudaEventDestroy(st.stop));
+        }
     }
 
-    double exec_ms = std::chrono::duration<double, std::milli>(t_exec_end - t_exec_start).count();
+    double alloc_ms = std::chrono::duration<double, std::milli>(t_compute_start - t_exec_start).count();
     double compute_ms = std::chrono::duration<double, std::milli>(t_compute_end - t_compute_start).count();
+    double exec_ms = std::chrono::duration<double, std::milli>(t_exec_end - t_exec_start).count();
     double tot_steps = static_cast<double>(sum_steps) * static_cast<double>(num_banks);
-    double gsteps_gpu = tot_steps / (gpu_busy_ms * 1e-3) / 1e9;
+    double gsteps_gpu = tot_steps / ((gpu_busy_ms / partitions) * 1e-3) / 1e9;
     double gsteps_exec = tot_steps / (exec_ms * 1e-3) / 1e9;
+    double sat_pct = 100.0 * gpu_busy_ms / (static_cast<double>(partitions) * exec_ms);
 
-    std::printf("nvcc_ref,precision,%s,particles,%d,banks,%d,epochs,%d,steps,%d,block,%d\n",
-                PREC_LABEL, particles, num_banks, epochs, steps, block_size);
+    std::printf("nvcc_ref,precision,%s,partitions,%d,particles,%d,banks,%d,epochs,%d,steps,%d,block,%d\n",
+                PREC_LABEL, partitions, particles, num_banks, epochs, steps, block_size);
     std::printf("nvcc_ref,bank0_census,%lld,%lld,%lld,%lld,%lld,bank0_steps,%lld\n",
                 (long long)sum_m[0], (long long)sum_m[1], (long long)sum_m[2],
                 (long long)sum_m[3], (long long)sum_m[4], (long long)sum_steps);
     std::printf("nvcc_ref,conservation,max_e_drift,%.17g,max_pphi_drift,%.17g\n",
                 max_e_drift, max_pphi_drift);
-    std::printf("nvcc_ref,timing,gpu_busy_ms,%.3f,compute_ms,%.3f,exec_ms,%.3f,gsteps_gpu,%.3f,gsteps_exec,%.3f\n",
-                gpu_busy_ms, compute_ms, exec_ms, gsteps_gpu, gsteps_exec);
+    std::printf("nvcc_ref,timing,gpu_busy_ms,%.3f,alloc_ms,%.3f,compute_ms,%.3f,exec_ms,%.3f,sat_pct,%.2f,gsteps_gpu,%.3f,gsteps_exec,%.3f\n",
+                gpu_busy_ms, alloc_ms, compute_ms, exec_ms, sat_pct, gsteps_gpu, gsteps_exec);
     std::printf("nvcc_ref,stages_ms,tab,%.3f,init,%.3f,first,%.3f,next,%.3f,reduce,%.3f\n",
                 stage_ms[0], stage_ms[1], stage_ms[2], stage_ms[3], stage_ms[4]);
 
-    for (auto* p : banks) CUDA_CHECK(cudaFree(p));
-    CUDA_CHECK(cudaFree(tab_psi)); CUDA_CHECK(cudaFree(tab_pr));
-    CUDA_CHECK(cudaFree(tab_pz)); CUDA_CHECK(cudaFree(tab_prz));
-    CUDA_CHECK(cudaFree(px_a)); CUDA_CHECK(cudaFree(py_a)); CUDA_CHECK(cudaFree(pz_a));
-    CUDA_CHECK(cudaFree(ux_a)); CUDA_CHECK(cudaFree(uy_a)); CUDA_CHECK(cudaFree(uz_a));
-    CUDA_CHECK(cudaFree(w_a)); CUDA_CHECK(cudaFree(d_a)); CUDA_CHECK(cudaFree(e_a)); CUDA_CHECK(cudaFree(p_a));
-    CUDA_CHECK(cudaFree(px_b)); CUDA_CHECK(cudaFree(py_b)); CUDA_CHECK(cudaFree(pz_b));
-    CUDA_CHECK(cudaFree(ux_b)); CUDA_CHECK(cudaFree(uy_b)); CUDA_CHECK(cudaFree(uz_b));
-    CUDA_CHECK(cudaFree(w_b)); CUDA_CHECK(cudaFree(d_b)); CUDA_CHECK(cudaFree(e_b)); CUDA_CHECK(cudaFree(p_b));
-    for (int i = 0; i < 18; ++i) { CUDA_CHECK(cudaFree(f_blk[i])); CUDA_CHECK(cudaFree(l_blk[i])); }
+    for (int d = 0; d < partitions; ++d) {
+        auto& pt = parts[d];
+        CUDA_CHECK(cudaSetDevice(d));
+        for (auto* p : pt.banks) CUDA_CHECK(cudaFree(p));
+        CUDA_CHECK(cudaFree(pt.tab_psi)); CUDA_CHECK(cudaFree(pt.tab_pr));
+        CUDA_CHECK(cudaFree(pt.tab_pz)); CUDA_CHECK(cudaFree(pt.tab_prz));
+        CUDA_CHECK(cudaFree(pt.px_a)); CUDA_CHECK(cudaFree(pt.py_a)); CUDA_CHECK(cudaFree(pt.pz_a));
+        CUDA_CHECK(cudaFree(pt.ux_a)); CUDA_CHECK(cudaFree(pt.uy_a)); CUDA_CHECK(cudaFree(pt.uz_a));
+        CUDA_CHECK(cudaFree(pt.w_a)); CUDA_CHECK(cudaFree(pt.d_a)); CUDA_CHECK(cudaFree(pt.e_a)); CUDA_CHECK(cudaFree(pt.p_a));
+        CUDA_CHECK(cudaFree(pt.px_b)); CUDA_CHECK(cudaFree(pt.py_b)); CUDA_CHECK(cudaFree(pt.pz_b));
+        CUDA_CHECK(cudaFree(pt.ux_b)); CUDA_CHECK(cudaFree(pt.uy_b)); CUDA_CHECK(cudaFree(pt.uz_b));
+        CUDA_CHECK(cudaFree(pt.w_b)); CUDA_CHECK(cudaFree(pt.d_b)); CUDA_CHECK(cudaFree(pt.e_b)); CUDA_CHECK(cudaFree(pt.p_b));
+        for (int i = 0; i < 18; ++i) { CUDA_CHECK(cudaFree(pt.f_blk[i])); CUDA_CHECK(cudaFree(pt.l_blk[i])); }
+        CUDA_CHECK(cudaStreamDestroy(pt.stream));
+    }
     return 0;
 }
