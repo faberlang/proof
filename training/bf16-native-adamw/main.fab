@@ -8,9 +8,10 @@ work = "N layers of 7 native mixed-precision AdamW updates; 275 MB per layer"
 args = ["1"]
 
 +++ faber
+import from "gradus:optimize" let opt
 import from "norma:kernel"
 
-# Training rung: native mixed-precision AdamW over one decoder layer's seven weight tensors.
+# Training rung: native mixed-precision AdamW over one decoder layer's seven weight tensors (imported from `gradus:optimize`).
 #
 #   faber run --device metal training/bf16-native-adamw/main.fab -- <n>
 #
@@ -50,27 +51,6 @@ kernel fill_first<size R, size C>(mut tensor<f32, [R, C]> m, i32 layer) → void
 kernel fill_second<size R, size C>(mut tensor<f32, [R, C]> v, i32 layer) → void {
     for from v at [r, c] thread lane let old {
         v[[r, c]] ← (((r * 11 + c + layer * 2) % 7 + 1) ↦ f32) * 0.015625
-    }
-}
-
-@ public
-kernel adamw_mixed_bf16<size R, size C>(tensor<f32, [R, C]> p, tensor<bf16, [R, C]> g, tensor<f32, [R, C]> m, tensor<f32, [R, C]> v, mut tensor<f32, [R, C]> pn, mut tensor<f32, [R, C]> mn, mut tensor<f32, [R, C]> vn, mut tensor<bf16, [R, C]> ph, f32 lr, f32 decay, f32 b1, f32 omb1, f32 b2, f32 omb2, f32 eps, f32 bc1, f32 bc2) → void {
-    for from p at [r, c] thread lane let pv {
-        let f32 gv ← g[[r, c]] ↦ f32
-        let f32 next_m ← m[[r, c]] * b1 + gv * omb1
-        let f32 next_v ← v[[r, c]] * b2 + gv * gv * omb2
-        let f32 next_p ← pv * decay - lr * (next_m / bc1) / (√ (next_v / bc2) + eps)
-        mn[[r, c]] ← next_m
-        vn[[r, c]] ← next_v
-        pn[[r, c]] ← next_p
-        ph[[r, c]] ← next_p ↦ bf16
-    }
-}
-
-@ public
-kernel widen_bf16<size R, size C>(tensor<bf16, [R, C]> src, mut tensor<f32, [R, C]> dst) → void {
-    for from dst at [r, c] thread lane let old {
-        dst[[r, c]] ← src[[r, c]] ↦ f32
     }
 }
 
@@ -228,26 +208,26 @@ main args args {
 
     do device {
         for exclusive n let step {
-            adamw_mixed_bf16(p_q, g_q, m_q, v_q, mut pn_q, mut mn_q, mut vn_q, mut ph_q, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_mixed_bf16(p_k, g_k, m_k, v_k, mut pn_k, mut mn_k, mut vn_k, mut ph_k, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_mixed_bf16(p_v, g_v, m_v, v_v, mut pn_v, mut mn_v, mut vn_v, mut ph_v, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_mixed_bf16(p_o, g_o, m_o, v_o, mut pn_o, mut mn_o, mut vn_o, mut ph_o, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_mixed_bf16(p_gate, g_gate, m_gate, v_gate, mut pn_gate, mut mn_gate, mut vn_gate, mut ph_gate, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_mixed_bf16(p_up, g_up, m_up, v_up, mut pn_up, mut mn_up, mut vn_up, mut ph_up, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
-            adamw_mixed_bf16(p_down, g_down, m_down, v_down, mut pn_down, mut mn_down, mut vn_down, mut ph_down, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_mixed_bf16_2d(p_q, g_q, m_q, v_q, mut pn_q, mut mn_q, mut vn_q, mut ph_q, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_mixed_bf16_2d(p_k, g_k, m_k, v_k, mut pn_k, mut mn_k, mut vn_k, mut ph_k, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_mixed_bf16_2d(p_v, g_v, m_v, v_v, mut pn_v, mut mn_v, mut vn_v, mut ph_v, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_mixed_bf16_2d(p_o, g_o, m_o, v_o, mut pn_o, mut mn_o, mut vn_o, mut ph_o, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_mixed_bf16_2d(p_gate, g_gate, m_gate, v_gate, mut pn_gate, mut mn_gate, mut vn_gate, mut ph_gate, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_mixed_bf16_2d(p_up, g_up, m_up, v_up, mut pn_up, mut mn_up, mut vn_up, mut ph_up, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
+            opt.adamw_mixed_bf16_2d(p_down, g_down, m_down, v_down, mut pn_down, mut mn_down, mut vn_down, mut ph_down, lr, decay, b1, omb1, b2, omb2, eps, bc1, bc2)
         }
     }
     catch err {
         panic err
     }
 
-    widen_bf16(ph_q, mut pf_q)
-    widen_bf16(ph_k, mut pf_k)
-    widen_bf16(ph_v, mut pf_v)
-    widen_bf16(ph_o, mut pf_o)
-    widen_bf16(ph_gate, mut pf_gate)
-    widen_bf16(ph_up, mut pf_up)
-    widen_bf16(ph_down, mut pf_down)
+    opt.widen_bf16_2d(ph_q, mut pf_q)
+    opt.widen_bf16_2d(ph_k, mut pf_k)
+    opt.widen_bf16_2d(ph_v, mut pf_v)
+    opt.widen_bf16_2d(ph_o, mut pf_o)
+    opt.widen_bf16_2d(ph_gate, mut pf_gate)
+    opt.widen_bf16_2d(ph_up, mut pf_up)
+    opt.widen_bf16_2d(ph_down, mut pf_down)
     print "unit layer"
     print "bytes_per_unit 275251200"
     print "launches_per_unit 7"
@@ -266,7 +246,7 @@ main args args {
 
 +++ faber test
 test "NaN results fall outside tolerance" {
-    assert outside_tolerance(nan, 0.0, 1.0e-6)
+    assert outside_tolerance(NaN, 0.0, 1.0e-6)
     assert not outside_tolerance(1.0, 1.0, 1.0e-6)
     assert outside_tolerance(1.0, 0.0, 1.0e-6)
 }

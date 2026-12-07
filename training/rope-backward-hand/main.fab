@@ -8,9 +8,10 @@ work = "N RoPE backwards of q [256, 960] and k [256, 320]; 2.6 MB of gradients r
 args = ["2"]
 
 +++ faber
+import from "gradus:rope_bwd" let rope_k
 import from "norma:kernel" let kernel
 
-# Training rung: RoPE's backward on one layer's q and k gradients, hand-written.
+# Training rung: RoPE's backward on one layer's q and k gradients (imported from `gradus:rope_bwd`).
 #
 #   faber run --device metal training/rope-backward-hand/main.fab -- <n>
 #
@@ -96,29 +97,6 @@ kernel fill_dk(mut tensor<f32, [256, 320]> d) → void {
 }
 
 @ public
-kernel rope_backward<size C>(tensor<f32, [256, C]> d, tensor<f32, [256, 32]> cs, tensor<f32, [256, 32]> sn, mut tensor<f32, [256, C]> dx) → void {
-    for from dx at [t, c] thread lane let old {
-        let i32 j ← c % 64
-        let i32 p ← j % 32
-
-        if j ≺ 32 {
-            let i32 partner ← c + 32
-
-            if partner ≽ 0 and partner ≺ C {
-                dx[[t, c]] ← d[[t, c]] * cs[[t, p]] + d[[t, partner]] * sn[[t, p]]
-            }
-        }
-        else {
-            let i32 partner ← c - 32
-
-            if partner ≽ 0 and partner ≺ C {
-                dx[[t, c]] ← d[[t, c]] * cs[[t, p]] - d[[t, partner]] * sn[[t, p]]
-            }
-        }
-    }
-}
-
-@ public
 fn outside(f64 got, f64 want) → int {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
@@ -182,8 +160,8 @@ main args args {
 
     do device {
         for exclusive n let step {
-            rope_backward(dq, cs, sn, mut gq)
-            rope_backward(dk, cs, sn, mut gk)
+            rope_k.rope_backward_2d(dq, cs, sn, mut gq)
+            rope_k.rope_backward_2d(dk, cs, sn, mut gk)
         }
     }
     catch err {
@@ -200,10 +178,10 @@ main args args {
 
 +++ faber test
 test "non-finite values fall outside tolerance" {
-    assert outside(nan, 0.0) ≡ 1
+    assert outside(NaN, 0.0) ≡ 1
     assert outside(∞, 1.0) ≡ 1
     assert outside(-∞, 1.0) ≡ 1
-    assert outside(1.0, nan) ≡ 1
+    assert outside(1.0, NaN) ≡ 1
     assert outside(1.0, 1.0) ≡ 0
     assert outside(1.0, 0.0) ≡ 1
 }
