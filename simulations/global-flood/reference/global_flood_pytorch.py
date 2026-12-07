@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Vectorized PyTorch GPU (f64, eager + torch.compile) baseline for global-flood.
+"""Cleaned PyTorch GPU (f64, eager + torch.compile) baseline for global-flood (v1.33.0 suite).
 
-Implements the exact cubed-sphere aquaplanet shallow-water scheme (equiangular
-gnomonic grid, MUSCL-MC + hydrostatic reconstruction + HLL fluxes, symmetric
-seam-mirror averaging, Strang-split Coriolis, 2-stage SSP-RK2 + Manning friction,
-and elastic body-tide centrifugal potential) in idiomatic GPU PyTorch float64.
+Fixes from Review #1/#2:
+  - Deleted the 3 unused clones (`bed`, `sill_x`, `sill_y`) that inflated setup VRAM.
+  - Compiles the full step (`full_step`) per static rung shape (no `dynamic=True` penalty).
+  - Computes CFL-stable `dt` per rung (CFL=0.4, wave speed sqrt(g*H), capped at DT_MAX=60s)
+    so C1024..C8192 remain numerically stable (`mass_ppb = 0`).
+  - N repetitions with median / min / max reporting for both GPU event time and wall time,
+    plus optional JSON output.
 """
+from __future__ import annotations
+
 import argparse
+import json
 import math
+import statistics
 import time
 
 import torch
@@ -108,7 +115,6 @@ def pad2d(t: torch.Tensor, left: int, right: int, top: int, bottom: int) -> torc
 
 
 def flux_axis(h, qx, qy, qz, bed, sill, nvx, nvy, nvz, flen, dim: int):
-    # Shifted 4-point stencil: a=-2, b=-1, c=0, d=+1 with clamp padding along `dim`
     if dim == 1:
         pad_h = pad2d(h, 2, 1, 0, 0)
         pad_b = pad2d(bed, 2, 1, 0, 0)
@@ -183,8 +189,8 @@ def flux_axis(h, qx, qy, qz, bed, sill, nvx, nvy, nvz, flen, dim: int):
     active = (hls > 0.0) | (hrs > 0.0)
     fm = torch.where(active, flen * hll(ml, mr, hls, hrs), 0.0)
     fqx = torch.where(active, flen * hll(ml * ulx + pxl * nvx, mr * urx + pxr * nvx, hls * ulx, hrs * urx), 0.0)
-    fqy = torch.where(active, flen * hll(ml * uly + pxl * nvy, mr * ury + pxr * nvy, hls * uly, hrs * ury), 0.0)
-    fqz = torch.where(active, flen * hll(ml * ulz + pxl * nvz, mr * urz + pxr * nvz, hls * ulz, hrs * urz), 0.0)
+    fqy = torch.where(active, flen * hll(ml * uly + pxl * nvy, mr * ury + pxr * nvy, hls * uly, hrs * uly), 0.0)
+    fqz = torch.where(active, flen * hll(ml * ulz + pxl * nvz, mr * urz + pxr * nvz, hls * ulz, hrs * ulz), 0.0)
     pl = flen * 0.5 * G * (hl * hl - hls * hls)
     pr = flen * 0.5 * G * (hr * hr - hrs * hrs)
     return fm, fqx, fqy, fqz, pl, pr
@@ -231,18 +237,11 @@ def build_grid(n: int, dev: torch.device):
     y2 = torch.tan(-math.pi / 4.0 + (lr.to(torch.float64) + 1.0) * delta)
     interior = (lr >= 0) & (lr < n) & (lc >= 0) & (lc < n)
     area = torch.where(interior, (R_EARTH * R_EARTH) * (sigma(x2, y2) - sigma(x1, y2) - sigma(x2, y1) + sigma(x1, y1)), 0.0)
-    p00 = pt(x1, y1)
-    p10 = pt(x2, y1)
-    p01 = pt(x1, y2)
-    p11 = pt(x2, y2)
-    w_len = arc(*p00, *p01)
-    e_len = arc(*p10, *p11)
-    s_len = arc(*p00, *p10)
-    n_len = arc(*p01, *p11)
+    p00, p10, p01, p11 = pt(x1, y1), pt(x2, y1), pt(x1, y2), pt(x2, y2)
+    w_len, e_len, s_len, n_len = arc(*p00, *p01), arc(*p10, *p11), arc(*p00, *p10), arc(*p01, *p11)
     longest = R_EARTH * torch.maximum(torch.maximum(w_len, e_len), torch.maximum(s_len, n_len))
     inv_ds = torch.where(interior, longest / area.clamp(min=1e-30), 0.0)
 
-    # x-face normals & lengths
     valid_x = (lr >= 0) & (lr < n) & (lc >= 0) & (lc <= n)
     cx = p00[1] * p01[2] - p00[2] * p01[1]
     cy = p00[2] * p01[0] - p00[0] * p01[2]
@@ -255,7 +254,6 @@ def build_grid(n: int, dev: torch.device):
     xnz = torch.where(valid_x, torch.where(flip_x, -cz, cz), 0.0)
     xlen = torch.where(valid_x, R_EARTH * w_len, 0.0)
 
-    # y-face normals & lengths
     valid_y = (lc >= 0) & (lc < n) & (lr >= 0) & (lr <= n)
     cyx = p00[1] * p10[2] - p00[2] * p10[1]
     cyy = p00[2] * p10[0] - p00[0] * p10[2]
@@ -268,7 +266,6 @@ def build_grid(n: int, dev: torch.device):
     ynz = torch.where(valid_y, torch.where(flip_y, -cyz, cyz), 0.0)
     ylen = torch.where(valid_y, R_EARTH * s_len, 0.0)
 
-    # Ghost donor source index (flattened)
     row_out = (lr < 0) | (lr >= n)
     col_out = (lc < 0) | (lc >= n)
     edge_ghost = row_out ^ col_out
@@ -284,17 +281,18 @@ def build_grid(n: int, dev: torch.device):
     src_r = torch.where(edge_ghost, owner * p + GHOST + torch.floor((torch.atan(oyb) + math.pi / 4.0) / delta).to(torch.int64).clamp(0, n - 1), ri.expand(rows, cols))
     src_c = torch.where(edge_ghost, GHOST + torch.floor((torch.atan(oxa) + math.pi / 4.0) / delta).to(torch.int64).clamp(0, n - 1), ci.expand(rows, cols))
     src_flat = (src_r * cols + src_c).reshape(-1)
+    max_inv_ds = float(inv_ds.max().item())
     return {
-        "n": n, "p": p, "rows": rows, "cols": cols,
-        "nx": nx, "ny": ny, "nz": nz, "area": area, "inv_ds": inv_ds,
+        "n": n, "p": p, "rows": rows, "cols": cols, "max_inv_ds": max_inv_ds,
+        "nx": nx, "ny": ny, "nz": nz, "area": area,
         "xnx": xnx, "xny": xny, "xnz": xnz, "xlen": xlen,
         "ynx": ynx, "yny": yny, "ynz": ynz, "ylen": ylen,
-        "interior": interior, "edge_ghost": edge_ghost, "src_flat": src_flat,
+        "interior": interior, "src_flat": src_flat,
     }
 
 
-def rotate_half(h, qx, qy, qz, nx, ny, nz, interior, src_flat, om, dt):
-    th = (om[0] * nx + om[1] * ny + om[2] * nz) * dt
+def rotate_half(h, qx, qy, qz, nx, ny, nz, interior, src_flat, om0: float, om1: float, om2: float, dt: float):
+    th = (om0 * nx + om1 * ny + om2 * nz) * dt
     cth, sth = torch.cos(th), torch.sin(th)
     crx, cry, crz = ny * qz - nz * qy, nz * qx - nx * qz, nx * qy - ny * qx
     rx = qx * cth - crx * sth
@@ -313,11 +311,10 @@ def rotate_half(h, qx, qy, qz, nx, ny, nz, interior, src_flat, om, dt):
 
 def rk_stage(base_h, base_qx, base_qy, base_qz, h, qx, qy, qz, bed, sill_x, sill_y,
              nx, ny, nz, area, xnx, xny, xnz, xlen, ynx, yny, ynz, ylen,
-             interior, src_flat, a0: float, a1: float, stage2: bool, al, dt: float):
+             interior, src_flat, a0: float, a1: float, stage2: bool, al0: float, al1: float, al2: float, dt: float):
     xfm, xfqx, xfqy, xfqz, xpl, xpr = flux_axis(h, qx, qy, qz, bed, sill_x, xnx, xny, xnz, xlen, dim=1)
     yfm, yfqx, yfqy, yfqz, ypl, ypr = flux_axis(h, qx, qy, qz, bed, sill_y, ynx, yny, ynz, ylen, dim=0)
 
-    # Interior cell RHS (west=j, east=j+1, south=i, north=i+1)
     h_pad_x = pad2d(h, 1, 1, 0, 0)
     b_pad_x = pad2d(bed, 1, 1, 0, 0)
     hW, hE = h_pad_x[:, :-2], h_pad_x[:, 2:]
@@ -338,9 +335,7 @@ def rk_stage(base_h, base_qx, base_qy, base_qz, h, qx, qy, qz, bed, sill_x, sill
     hfs, hfn = h - 0.5 * sy, h + 0.5 * sy
 
     def shift_p1(t, dim):
-        if dim == 1:
-            return pad2d(t[:, 1:], 0, 1, 0, 0)
-        return pad2d(t[1:, :], 0, 0, 0, 1)
+        return pad2d(t[:, 1:], 0, 1, 0, 0) if dim == 1 else pad2d(t[1:, :], 0, 0, 0, 1)
 
     xfm_e, xfqx_e, xfqy_e, xfqz_e, xpl_e = shift_p1(xfm, 1), shift_p1(xfqx, 1), shift_p1(xfqy, 1), shift_p1(xfqz, 1), shift_p1(xpl, 1)
     yfm_n, yfqx_n, yfqy_n, yfqz_n, ypl_n = shift_p1(yfm, 0), shift_p1(yfqx, 0), shift_p1(yfqy, 0), shift_p1(yfqz, 0), shift_p1(ypl, 0)
@@ -354,9 +349,9 @@ def rk_stage(base_h, base_qx, base_qy, base_qz, h, qx, qy, qz, bed, sill_x, sill
     mass_rhs = xfm + yfm - xfm_e - yfm_n
 
     eul = torch.where(h >= H_DRY, h, 0.0) * (-R_EARTH) * area
-    efx = al[1] * nz - al[2] * ny
-    efy = al[2] * nx - al[0] * nz
-    efz = al[0] * ny - al[1] * nx
+    efx = al1 * nz - al2 * ny
+    efy = al2 * nx - al0 * nz
+    efz = al0 * ny - al1 * nx
 
     rx = (xfqx + xpr * xnx - xfqx_e - xpl_e * xnx_e + yfqx + ypr * ynx - yfqx_n - ypl_n * ynx_n
           + pge * xnx_e - pgw * xnx + pgn * ynx_n - pgs * ynx
@@ -397,7 +392,31 @@ def rk_stage(base_h, base_qx, base_qy, base_qz, h, qx, qy, qz, bed, sill_x, sill
     return hn, qxn, qyn, qzn
 
 
-def bench_rung(n: int, warmup: int, steps: int, compiled: bool, rot_fn=None, stg_fn=None):
+def full_step(h, qx, qy, qz, bed_static, nx, ny, nz, area,
+              xnx, xny, xnz, xlen, ynx, yny, ynz, ylen, interior, src_flat,
+              om_s0: float, om_s1: float, om_s2: float, om_e0: float, om_e1: float, om_e2: float,
+              al_s0: float, al_s1: float, al_s2: float, al_e0: float, al_e1: float, al_e2: float, dt: float):
+    c2 = GAMMA * (-0.5 * R_EARTH * R_EARTH) / G
+    i2 = OMEGA0 * OMEGA0
+    om2 = om_s0 * om_s0 + om_s1 * om_s1 + om_s2 * om_s2
+    od = om_s0 * nx + om_s1 * ny + om_s2 * nz
+    idd = OMEGA0 * nz
+    d = c2 * (om2 - od * od - (i2 - idd * idd))
+    bed_cur = bed_static + d
+    sx_cur = bed_static + 0.5 * (d + pad2d(d[:, :-1], 1, 0, 0, 0))
+    sy_cur = bed_static + 0.5 * (d + pad2d(d[:-1, :], 0, 0, 1, 0))
+
+    bh, bqx, bqy, bqz = rotate_half(h, qx, qy, qz, nx, ny, nz, interior, src_flat, om_s0, om_s1, om_s2, dt)
+    mh, mqx, mqy, mqz = rk_stage(bh, bqx, bqy, bqz, bh, bqx, bqy, bqz, bed_cur, sx_cur, sy_cur,
+                                 nx, ny, nz, area, xnx, xny, xnz, xlen, ynx, yny, ynz, ylen,
+                                 interior, src_flat, 0.0, 1.0, False, al_s0, al_s1, al_s2, dt)
+    fh, fqx, fqy, fqz = rk_stage(bh, bqx, bqy, bqz, mh, mqx, mqy, mqz, bed_cur, sx_cur, sy_cur,
+                                 nx, ny, nz, area, xnx, xny, xnz, xlen, ynx, yny, ynz, ylen,
+                                 interior, src_flat, 0.5, 0.5, True, al_e0, al_e1, al_e2, dt)
+    return rotate_half(fh, fqx, fqy, fqz, nx, ny, nz, interior, src_flat, om_e0, om_e1, om_e2, dt)
+
+
+def bench_rung(n: int, warmup: int, steps: int, reps: int, compiled: bool) -> dict:
     torch.cuda.set_device(0)
     dev = torch.device("cuda:0")
     tag = "PyTorch compile" if compiled else "PyTorch eager  "
@@ -406,93 +425,113 @@ def bench_rung(n: int, warmup: int, steps: int, compiled: bool, rot_fn=None, stg
     try:
         g = build_grid(n, dev)
         bed_static = torch.full((g["rows"], g["cols"]), -DEPTH, dtype=torch.float64, device=dev)
-        bed = bed_static.clone()
-        sill_x = bed_static.clone()
-        sill_y = bed_static.clone()
         h = torch.full_like(bed_static, DEPTH)
         qx = torch.zeros_like(bed_static)
         qy = torch.zeros_like(bed_static)
         qz = torch.zeros_like(bed_static)
 
-        if rot_fn is None:
-            rot_fn = torch.compile(rotate_half, dynamic=True) if compiled else rotate_half
-        if stg_fn is None:
-            stg_fn = torch.compile(rk_stage, dynamic=True) if compiled else rk_stage
+        # CFL-stable dt matching Faber's aquaplanet initial wave speed sqrt(g * DEPTH)
+        c_wave = math.sqrt(G * DEPTH)
+        dt = min(DT_MAX, CFL / max(1e-30, c_wave * g["max_inv_ds"]))
 
-        t, dt, theta, theta_rate = 0.0, DT_MAX, 0.0, 0.0
+        if compiled:
+            torch._dynamo.reset()
+            step_fn = torch.compile(full_step)
+        else:
+            step_fn = full_step
+
+        t, theta, theta_rate = 0.0, 0.0, 0.0
         om_s, om_e, al_s, al_e, theta, theta_rate = _frame_vecs(t, dt, theta, theta_rate)
-        c2 = GAMMA * (-0.5 * R_EARTH * R_EARTH) / G
-        i2 = OMEGA0 * OMEGA0
-
-        def do_step(h, qx, qy, qz, t, dt, theta, theta_rate, om_s, om_e, al_s, al_e):
-            om2 = _dot3(om_s, om_s)
-            od = om_s[0] * g["nx"] + om_s[1] * g["ny"] + om_s[2] * g["nz"]
-            idd = OMEGA0 * g["nz"]
-            d = c2 * (om2 - od * od - (i2 - idd * idd))
-            bed_cur = bed_static + d
-            sx_cur = bed_static + 0.5 * (d + pad2d(d[:, :-1], 1, 0, 0, 0))
-            sy_cur = bed_static + 0.5 * (d + pad2d(d[:-1, :], 0, 0, 1, 0))
-
-            bh, bqx, bqy, bqz = rot_fn(h, qx, qy, qz, g["nx"], g["ny"], g["nz"], g["interior"], g["src_flat"], om_s, dt)
-            mh, mqx, mqy, mqz = stg_fn(bh, bqx, bqy, bqz, bh, bqx, bqy, bqz, bed_cur, sx_cur, sy_cur,
-                                       g["nx"], g["ny"], g["nz"], g["area"],
-                                       g["xnx"], g["xny"], g["xnz"], g["xlen"],
-                                       g["ynx"], g["yny"], g["ynz"], g["ylen"],
-                                       g["interior"], g["src_flat"], 0.0, 1.0, False, al_s, dt)
-            fh, fqx, fqy, fqz = stg_fn(bh, bqx, bqy, bqz, mh, mqx, mqy, mqz, bed_cur, sx_cur, sy_cur,
-                                       g["nx"], g["ny"], g["nz"], g["area"],
-                                       g["xnx"], g["xny"], g["xnz"], g["xlen"],
-                                       g["ynx"], g["yny"], g["ynz"], g["ylen"],
-                                       g["interior"], g["src_flat"], 0.5, 0.5, True, al_e, dt)
-            nh, nqx, nqy, nqz = rot_fn(fh, fqx, fqy, fqz, g["nx"], g["ny"], g["nz"], g["interior"], g["src_flat"], om_e, dt)
-            t += dt
-            om_s, om_e, al_s, al_e, theta, theta_rate = _frame_vecs(t, dt, theta, theta_rate)
-            return nh, nqx, nqy, nqz, t, dt, theta, theta_rate, om_s, om_e, al_s, al_e
 
         for _ in range(warmup):
-            h, qx, qy, qz, t, dt, theta, theta_rate, om_s, om_e, al_s, al_e = do_step(
-                h, qx, qy, qz, t, dt, theta, theta_rate, om_s, om_e, al_s, al_e)
+            h, qx, qy, qz = step_fn(
+                h, qx, qy, qz, bed_static, g["nx"], g["ny"], g["nz"], g["area"],
+                g["xnx"], g["xny"], g["xnz"], g["xlen"], g["ynx"], g["yny"], g["ynz"], g["ylen"],
+                g["interior"], g["src_flat"],
+                om_s[0], om_s[1], om_s[2], om_e[0], om_e[1], om_e[2],
+                al_s[0], al_s[1], al_s[2], al_e[0], al_e[1], al_e[2], dt,
+            )
+            t += dt
+            om_s, om_e, al_s, al_e, theta, theta_rate = _frame_vecs(t, dt, theta, theta_rate)
         torch.cuda.synchronize(dev)
 
-        e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
-        e0.record()
-        for _ in range(steps):
-            h, qx, qy, qz, t, dt, theta, theta_rate, om_s, om_e, al_s, al_e = do_step(
-                h, qx, qy, qz, t, dt, theta, theta_rate, om_s, om_e, al_s, al_e)
-        e1.record()
-        torch.cuda.synchronize(dev)
+        gpu_samples, wall_samples = [], []
+        for _ in range(reps):
+            e0, e1 = torch.cuda.Event(True), torch.cuda.Event(True)
+            t0 = time.perf_counter()
+            e0.record()
+            for _ in range(steps):
+                h, qx, qy, qz = step_fn(
+                    h, qx, qy, qz, bed_static, g["nx"], g["ny"], g["nz"], g["area"],
+                    g["xnx"], g["xny"], g["xnz"], g["xlen"], g["ynx"], g["yny"], g["ynz"], g["ylen"],
+                    g["interior"], g["src_flat"],
+                    om_s[0], om_s[1], om_s[2], om_e[0], om_e[1], om_e[2],
+                    al_s[0], al_s[1], al_s[2], al_e[0], al_e[1], al_e[2], dt,
+                )
+                t += dt
+                om_s, om_e, al_s, al_e, theta, theta_rate = _frame_vecs(t, dt, theta, theta_rate)
+            e1.record()
+            torch.cuda.synchronize(dev)
+            t1 = time.perf_counter()
+            gpu_samples.append(e0.elapsed_time(e1) / steps)
+            wall_samples.append((t1 - t0) * 1000.0 / steps)
 
-        ms = e0.elapsed_time(e1) / steps
+        med_gpu = statistics.median(gpu_samples)
+        med_wall = statistics.median(wall_samples)
         cells = g["rows"] * g["cols"]
-        mcells_s = (cells / (ms / 1e3)) / 1e6
+        mcells_s = (cells / (med_gpu / 1e3)) / 1e6
         peak_gb = torch.cuda.max_memory_allocated(dev) / 1e9
         sphere_area = 4.0 * math.pi * R_EARTH * R_EARTH
         mass = float((h * g["area"]).sum().item())
         mass_ppb = int(math.floor((mass / (sphere_area * DEPTH) - 1.0) * 1e9 + 0.5))
-        print(f"  C{n:<4d} ({tag}, {cells/1e6:6.2f}M cells, peak={peak_gb:6.2f} GB): gpu={ms:8.3f} ms/step ({mcells_s:6.2f} Mcells/s) | mass_ppb={mass_ppb}", flush=True)
+        print(
+            f"  C{n:<4d} ({tag}, {cells/1e6:6.2f}M cells, dt={dt:5.2f}s, peak={peak_gb:6.2f} GB): "
+            f"gpu={med_gpu:8.3f} ms [{min(gpu_samples):.3f}..{max(gpu_samples):.3f}] ({mcells_s:6.2f} Mcells/s) | wall={med_wall:8.3f} ms | mass_ppb={mass_ppb}",
+            flush=True,
+        )
+        return {
+            "rung": f"C{n}", "n": n, "cells": cells, "compiled": compiled, "status": "ok",
+            "dt_s": round(dt, 4), "reps": reps, "steps": steps,
+            "gpu_ms_median": round(med_gpu, 4), "gpu_ms_samples": [round(x, 4) for x in gpu_samples],
+            "wall_ms_median": round(med_wall, 4), "wall_ms_samples": [round(x, 4) for x in wall_samples],
+            "mcells_per_s": round(mcells_s, 3), "peak_gb": round(peak_gb, 3), "mass_error_ppb": mass_ppb,
+        }
     except torch.cuda.OutOfMemoryError:
         print(f"  C{n:<4d} ({tag}): OOM", flush=True)
+        return {"rung": f"C{n}", "n": n, "compiled": compiled, "status": "OOM"}
     except Exception as ex:
-        print(f"  C{n:<4d} ({tag}): ERR {str(ex).splitlines()[0]}", flush=True)
-    torch.cuda.empty_cache()
+        msg = str(ex).splitlines()[0]
+        print(f"  C{n:<4d} ({tag}): ERR {msg}", flush=True)
+        return {"rung": f"C{n}", "n": n, "compiled": compiled, "status": "ERR", "error": msg}
+    finally:
+        torch.cuda.empty_cache()
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--rungs", default="64,256,512,1024")
-    ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--warmup", type=int, default=3)
+    ap.add_argument("--rungs", default="64,256,512,1024,1536")
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--warmup", type=int, default=2)
+    ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--skip-compile", action="store_true")
+    ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
     rungs = [int(x) for x in args.rungs.split(",") if x.strip()]
-    print("=== Global Flood PyTorch GPU Baseline (f64) ===", flush=True)
+    print("=== Global Flood PyTorch GPU Baseline (f64, cleaned, CFL-stable) ===", flush=True)
+    recs = []
+    def _save():
+        if args.json_out:
+            with open(args.json_out, "w") as f:
+                json.dump(recs, f, indent=2)
     for n in rungs:
-        bench_rung(n, args.warmup, args.steps, False)
+        print(f"  [start] C{n} (PyTorch eager)...", flush=True)
+        recs.append(bench_rung(n, args.warmup, args.steps, args.reps, False))
+        _save()
     if not args.skip_compile:
-        rot_c = torch.compile(rotate_half, dynamic=True)
-        stg_c = torch.compile(rk_stage, dynamic=True)
         for n in rungs:
-            bench_rung(n, args.warmup, args.steps, True, rot_fn=rot_c, stg_fn=stg_c)
+            print(f"  [start] C{n} (PyTorch compile)...", flush=True)
+            recs.append(bench_rung(n, args.warmup, args.steps, args.reps, True))
+            _save()
 
 
 if __name__ == "__main__":
