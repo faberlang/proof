@@ -29,6 +29,11 @@ Cases are grouped by feature: each names a `category`, and `corpus.toml`'s
 | --- | --- | --- | --- |
 | numerics | [integer-collatz](integer-collatz/main.fab) | integer `/`, `%`, branches, a `while` loop | 8.4 M loop steps |
 | numerics | [integer-inf](integer-inf/main.fab) | unbounded `inf` addition and multiplication | 470 K big additions, 14 K big multiplications |
+| numerics | [int-depth-0](int-depth-0/main.fab) | integer assignment with no arithmetic: the expression-depth baseline | 9,006,001 iterations, 0 chained additions |
+| numerics | [int-depth-1](int-depth-1/main.fab) | one chained integer addition per iteration | 9,006,001 iterations, 1 chained addition |
+| numerics | [int-depth-2](int-depth-2/main.fab) | two chained integer additions per iteration | 9,006,001 iterations, 2 chained additions |
+| numerics | [int-depth-3](int-depth-3/main.fab) | three chained integer additions per iteration | 9,006,001 iterations, 3 chained additions |
+| numerics | [int-depth-4](int-depth-4/main.fab) | four chained integer additions per iteration | 9,006,001 iterations, 4 chained additions |
 | numerics | [float-mandelbrot](float-mandelbrot/main.fab) | `f64` multiply-add and compare | 250 K points, up to 200 iterations each |
 | numerics | [float-nbody](float-nbody/main.fab) | `f64` with `√` over lists | 116 K steps of 6 body pairs |
 | numerics | [decimal-ledger](decimal-ledger/main.fab) | `d64` multiply, sums, compares | 450 K ledger lines |
@@ -182,9 +187,10 @@ JSON receipts between revisions, with keep-or-discard verdicts.
   it in a separate plain Python program written from the algorithm, not from
   Faber's emitted Python.
 - Size the work so the `python` target runs it in about 2 s.
-- Run it on every target. Pin a target failure in the header with its reason;
-  never change the program to avoid a target's bug, unless the failing
-  construct is incidental to the feature under test.
+- Run it on every target. Never change the program to avoid a target's bug,
+  unless the failing construct is incidental to the feature under test. A
+  target may refuse a construct by its declared capability name; the report
+  says `refused`. Do not pin per-target outcomes in the header.
 
 ## 2026-11-29, Apple M5 Max, AC power (powermode 2): `faber shell` (`edge 9bf148f61c`) vs. `python` target (`Python 3.15.2`)
 
@@ -377,3 +383,19 @@ Notable findings on `faber 1.28.0`:
 - **`clif-jit` passes 51/51 cases cleanly** with a `2.00×` geomean ratio against the fastest AOT target per case (**11.0× faster** than the `python` target geomean across passing rows), even though `clif-jit` includes cold compilation + JIT linking inside each measurement.
 - **Emitted `python` improved ~1.5×–3.3× on scalar/async loops vs. `1.26.0`:** `bits-xorshift` (`2,865.8 → 793.8 ms`, 3.61× faster), `error-channel` (`2,630.2 → 1,046.0 ms`, 2.51×), `policy-trapping-narrow` (`1,966.6 → 742.5 ms`, 2.65×), `integer-collatz` (`1,362.8 → 728.5 ms`, 1.87×), and `async-await-chain` (`14,903.4 → 9,040.3 ms`, 1.65×).
 - **New / remaining target defects surfaced:** `rust` fails to compile `set-membership` (`rustc E0308` type mismatch on `&((...) as i64)`), `regex-record-scan` mismatches stdout on `swift`, `ts`, and `python`, and `json-roundtrip` still exits 1 at runtime on `python`.
+
+## 2026-12-07, Apple M5 Max, AC power: `faber 1.32.0` integer expression-depth ladder (`clif-jit`)
+
+Command: `faber perf bench --library-home "$RADIX_LIB" --targets clif-jit --threads 1 --case int-depth-0/main.fab,int-depth-1/main.fab,int-depth-2/main.fab,int-depth-3/main.fab,int-depth-4/main.fab --warmup 1 --reps 5 --max-load 20`, run on `proof` `7ed4356` with the full `faber 1.32.0` build (`ff552cbfca8937a4`), host Apple M5 Max (macOS 27.2.1, 18 CPUs), AC power (`lowpowermode 0`), 1-minute load average 15.70 at start and 15.96 at end.
+
+Times are whole-process wall time in milliseconds, including compile, JIT-link and run, as the suite's `clif-jit` column measures it. Each cell is the median of five timed runs after one warm-up.
+
+| Case | `clif-jit` (ms) |
+| --- | ---: |
+| `int-depth-0` | 142.2 |
+| `int-depth-1` | 145.2 |
+| `int-depth-2` | 149.1 |
+| `int-depth-3` | 146.1 |
+| `int-depth-4` | 148.9 |
+
+The per-addition cost `(time at depth k − time at depth 0) / k` is 3.0, 3.5, 1.3 and 1.7 ms at depths 1 to 4.
