@@ -1,0 +1,54 @@
+\section{Cross-Cutting Systems Findings}
+\label{sec:synthesis}
+
+Evaluating four diverse workloads across five hardware tiers and four competing stacks exposes four structural patterns that transcend any single kernel.
+
+\subsection{Day-Zero Architecture Readiness: Direct PTX vs.\ Bundled Toolchains}
+\label{sec:dayzero}
+
+A recurring hidden cost in GPU software ecosystems is \emph{toolchain lag} when new silicon ships. On our 8$\times$~NVIDIA~B300~SXM6 node (Blackwell Ultra, compute capability \code{sm\_103}, driver \code{595.112.07}), the standard cloud container (\code{CUDA 12.8.1} with \code{PyTorch 2.8.0}) exhibited a sharp three-way split:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{PyTorch \code{torch.compile} (Triton):} Failed immediately on both \code{nvlink-stencil} and \code{global-flood} because Triton's bundled \code{ptxas} rejects the target flag \code{--gpu-name=sm\_103a} (\emph{value \code{sm\_103a} not defined for \code{gpu-name}}). Every \code{torch.compile} workload on B300 errored without manual Triton replacement.
+  \item \textbf{\code{nvcc 12.8}:} Rejected \code{-arch=sm\_103} (\code{Unsupported gpu architecture 'sm\_103'}), requiring manual fallback to \code{-arch=sm\_100a} or \code{-arch=compute\_100} so the driver could forward-JIT PTX.
+  \item \textbf{Faber (\code{1.33.0-pre}):} Compiled and ran all four workloads natively on \code{sm\_103} on the first attempt—beating \code{nvcc -O3 -arch=sm\_100a} on both 8$\times$~B300 EXL3 (+1.4\%--2.9\%) and 8$\times$~B300 NVLink Stencil (+1.15\%). Because Faber emits clean virtual PTX directly to the host NVIDIA driver JIT without bundling \code{ptxas} or depending on \code{nvcc}, any driver supporting a new GPU generation automatically unlocks full native SASS generation on day zero.
+\end{itemize}
+
+\subsection{Memory Discipline and OOM Boundaries}
+\label{sec:memory}
+
+Across every VRAM tier tested—12~GB (RTX~5070), 80~GB (A100), and 288~GB (B300)—eager Python execution failed from out-of-memory errors well before the mathematical working set approached hardware capacity:
+\begin{itemize}[leftmargin=*,nosep]
+  \item On \textbf{RTX~5070 (12~GB)}, \code{PyTorch eager} OOMed at 4.30~GB on \code{nvlink-stencil} and 7.23~GB (\code{C1536}) on \code{global-flood}; even \code{torch.compile} OOMed at 8.59~GB on \code{nvlink-stencil}, whereas Faber and \code{nvcc} ran cleanly at 576.2~GB/s.
+  \item On \textbf{1$\times$~A100 (80~GB)}, \code{PyTorch eager} OOMed on the 34.35~GB stencil ($P=1$), requiring 2 GPUs just to fit.
+  \item On \textbf{1$\times$~B300 (288~GB)}, \code{PyTorch eager} inflated \code{global-flood} peak VRAM by \textbf{1.76$\times$} across every rung (202.52 vs.\ 115.21~GB at \code{C6144}) and OOMed at \code{C8192}, while Faber completed \code{C8192} in \textbf{204.75~GB}.
+\end{itemize}
+Faber avoids temporary-buffer blowup through two compiler properties: explicit kernel-level fusion (all intermediate fluxes, limiters, and reconstructions stay in registers rather than materializing full-grid tensors) and owned-slab partitioning (splitting 34.35~GB$\rightarrow$4.30~GB/GPU on Stencil, 1.926~TB$\rightarrow$240.7~GB/GPU on EXL3, and 1.70~TB$\rightarrow$212.5~GB/GPU on Fusion with $1.00\times$ aggregate footprint).
+
+\subsection{Single-Source Portability Without Source Forking}
+\label{sec:portability}
+
+Table~\ref{tab:portability-matrix} contrasts portability and multi-GPU engineering effort across all four workloads. Neither \code{nvcc} nor \code{ExLlamaV3} can execute on Apple Silicon, and scaling either \code{nvcc} or \code{PyTorch} across 2--8 GPUs requires explicit multi-process or multi-stream orchestration (\code{cudaSetDevice}, \code{cudaMemcpyPeerAsync}, \code{torch.distributed} / \code{NCCL} process groups, rank-local row slicing, and careful OOM-safe collective barriers). In Faber, \textbf{zero source lines change} between Apple~M1 Metal, Apple~M5~Max, RTX~5070, 2$\times$~A100, and 8$\times$~B300: scaling from 1 to 8 GPUs is a single CLI flag (\code{--partitions 8}).
+
+\begin{table}[t]
+  \centering
+  \caption{Engineering portability and multi-GPU scaling comparison across the four evaluated workloads. ``Multi-GPU $\Delta$'' counts source lines added or modified to scale from 1 GPU to 8 GPUs.}
+  \label{tab:portability-matrix}
+  \vspace{4pt}
+  \fitwidth{\small
+  \begin{tabular}{@{}llllll@{}}
+    \toprule
+    \textbf{Stack} & \textbf{Apple Silicon} & \textbf{NVIDIA CUDA} & \textbf{Blackwell \code{sm\_103}} & \textbf{Multi-GPU $\Delta$} & \textbf{Runtime Dependencies} \\
+    \midrule
+    \textbf{Faber (\code{1.33.0-pre})} & Metal (\code{f32}) / CPU (\code{f64}) & Direct PTX (1--8 GPUs) & Native day-zero & \textbf{0 lines} (\code{--partitions P}) & Single $\sim$30~MB binary \\
+    \textbf{\code{nvcc -O3} C++} & Not supported & Native (1--8 GPUs) & Manual \code{sm\_100a} & $\sim$90--120 lines/app & CUDA Toolkit + P2P/streams \\
+    \textbf{ExLlamaV3 v1.7.0} & Not supported & Native (EXL3 only) & Native (\code{MUL1} \code{shape=0}) & \code{torch.distributed} NCCL & PyTorch + CUDA ext + NCCL \\
+    \textbf{PyTorch Eager} & MPS (\code{f32} only) & Native (1--8 GPUs) & Native (1.76$\times$ VRAM) & \code{mp.spawn} + NCCL P2P & PyTorch + CUDA + NCCL \\
+    \textbf{PyTorch \code{compile}} & Limited & Triton (A100 / 5070) & \textbf{Fails} (\code{ptxas} \code{sm\_103a}) & \code{mp.spawn} + NCCL P2P & PyTorch + Triton + NCCL \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\subsection{Architectural Precision Lesson: When A100 Beats B300}
+\label{sec:a100-vs-b300}
+
+Comparing the same binary64 \code{global-flood} binary across A100 and B300 highlights an important hardware reality for scientific computing: Blackwell Ultra (\code{sm\_103}) prioritizes AI tensor throughput and HBM3e capacity (288~GB) over native \code{f64} scalar throughput. Consequently, \textbf{1$\times$~A100-SXM4-80GB} executes \code{global-flood} at \textbf{774.6~Mcells/s}—\textbf{3.46$\times$ faster per cell} than 1$\times$~B300 (223.6~Mcells/s)—for grids that fit in 80~GB ($\le$\code{C4096}), whereas B300's 288~GB HBM3e is indispensable once single-card grids cross 80--205~GB (\code{C6144}--\code{C8192}). Having a single-source binary that compiles cleanly across \code{sm\_80}, \code{sm\_120}, and \code{sm\_103} lets scientists choose the optimal silicon per precision regime without rewriting kernels.

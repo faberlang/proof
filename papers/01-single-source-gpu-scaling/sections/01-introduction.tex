@@ -1,0 +1,42 @@
+\section{Introduction}
+\label{sec:intro}
+
+Paper~00~\cite{zepp2026paper00} introduced \textbf{Faber} as a post-keyboard language designed around a single architectural premise: one unambiguous, locally verifiable language unifying native host execution, structured GPU kernels, and compile-time static placement. Conceptual clarity, however, is only half of a systems language's claim. In scientific computing and frontier machine learning, languages succeed or fail on a harder empirical test: whether high-level single-source abstractions survive contact with real multi-terabyte GPU clusters without surrendering either performance or memory capacity to hand-written vendor C++.
+
+Today's GPU software ecosystem enforces a sharp trilemma:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{High-level Python frameworks} (\code{PyTorch}, \code{torch.compile}, \code{Triton}~\cite{ansel2024pytorch2,tillet2019triton}) lower authoring friction, but allocate large temporary buffers under eager execution, depend on bundled compiler binaries that lag newly released GPU architectures, and require explicit \code{torch.distributed} / \code{NCCL} scaffolding for multi-GPU domain decomposition.
+  \item \textbf{Vendor CUDA C++ stacks} (\code{nvcc}, \code{MPI}, \code{NCCL}, explicit \code{cudaMemcpyPeerAsync}) achieve near-hardware-limit performance, but tie every kernel to NVIDIA's ecosystem, scatter multi-GPU indexing and synchronization across hundreds of lines of host boilerplate, and cannot execute on Apple Silicon or host CPUs without maintaining parallel codebases.
+  \item \textbf{Domain-specialized assembly libraries} (such as \code{ExLlamaV3}~\cite{turboderp2025exllamav3} for trellis-quantized LLM inference) extract maximum throughput on their target tensor-core instructions, but restrict tensor shapes, tile divisibility, and deployment hardware to narrow vendor envelopes.
+\end{enumerate}
+
+Faber's compiler lowers one device-neutral \code{.fab} program through four intermediate representations (\code{HIR} $\rightarrow$ \code{AIR} $\rightarrow$ \code{MIR} $\rightarrow$ \code{KIR}) directly to Cranelift native CPU code, Apple Metal Shading Language (MSL), and NVIDIA PTX~\cite{nvidia2025ptx}—emitting PTX straight to the NVIDIA driver JIT with zero \code{nvcc}, zero \code{PyTorch}, and zero external runtime libraries. On multi-GPU systems, a deterministic static placement planner analyzes kernel indexing and clamped-shift footprints to partition eligible tensors into \emph{owned slabs} (\code{Verdict::Slab}) and synthesize direct GPU-to-GPU NVLink halo exchanges automatically from a single CLI flag (\code{--partitions P}).
+
+\paragraph{Research Questions.}
+This report pins an empirical snapshot of \code{faber 1.33.0-pre} collected on December~7, 2026 across four full-scale proof workloads and five hardware tiers—from an 8~GB Apple~M1 desktop through Apple~M5~Max, NVIDIA GeForce~RTX~5070, and 2$\times$~NVIDIA~A100-SXM4-80GB to an 8$\times$~NVIDIA~B300~SXM6 node (2.30~TB aggregate HBM3e, full-mesh \code{NV18} NVLink~5)—to answer four concrete systems questions:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{RQ1 (Instruction-Level Parity):} Can direct \code{.fab}-to-PTX emission match or beat hand-written \code{nvcc -O3} across bit-packed quantized GEMV, \code{f64} PDE stencils, and compute-bound relativistic particle pushers?
+  \item \textbf{RQ2 (Automated Multi-GPU Scaling):} Does static owned-slab placement with compiler-synthesized NVLink halo exchange achieve near-linear 1$\rightarrow$2$\rightarrow$4$\rightarrow$8 GPU scaling without user-written \code{MPI}, \code{NCCL}, or peer-copy code?
+  \item \textbf{RQ3 (Memory Discipline \& Framework Overhead):} How do Faber's throughput and peak VRAM footprint compare against \code{PyTorch eager}, \code{torch.compile}, pure Python, and specialized libraries (\code{ExLlamaV3}) near hardware capacity walls (12~GB, 80~GB, 288~GB, and 2.30~TB)?
+  \item \textbf{RQ4 (Portability \& Honest Boundaries):} What is gained by compiling unchanged source from Apple Silicon Metal/CPU to Blackwell Ultra (\code{sm\_103}), and in which exact regimes does Faber still trail vendor-specialized stacks?
+\end{itemize}
+
+\begin{table}[t]
+  \centering
+  \caption{The four proof workloads evaluated in Paper~01, chosen to span four distinct roofline~\cite{williams2009roofline} and memory-access regimes. Every workload runs unchanged \code{.fab} source across all supported tiers and verifies an exact mathematical or physical oracle on every run.}
+  \label{tab:workloads-overview}
+  \vspace{4pt}
+  \fitwidth{\small
+  \begin{tabular}{@{}llllll@{}}
+    \toprule
+    \textbf{Workload} & \textbf{Roofline Regime} & \textbf{Precision} & \textbf{Max Scale Tested} & \textbf{Baselines Compared} & \textbf{Headline Result (\code{1.33.0-pre})} \\
+    \midrule
+    \textbf{EXL3 Quantization} & Bandwidth + bit-packing & 4-bit / \code{f16} & 3.85T params (1.926~TB) & \code{nvcc -O3}, \code{ExLlamaV3} & 15.11~TB/s real (\textbf{101.4\%} \code{nvcc}) \\
+    \textbf{NVLink Stencil} & Halo-coupled PDE & Native \code{f64} & 2.15B cells (34.35~GB) & \code{nvcc -O3}, PyTorch NCCL & 2.691~ms, \textbf{7.97$\times$} (\textbf{101.15\%} \code{nvcc}) \\
+    \textbf{Global Flood} & Capacity + \code{f64} compute & Native \code{f64} & 403.05M cells (204.75~GB) & PyTorch GPU, Python CPU & \textbf{1.52$\times$} \code{compile}; fits \code{C8192} \\
+    \textbf{Fusion Containment} & Compute-bound PIC & \code{f32} \& \code{f64} & 52.4B (\code{1.70~TB}) / 16.8B (\code{1.12~TB}) & Multi-GPU \code{nvcc -O3} & \textbf{91.8\%--100.2\%} \code{nvcc} (348.7$\times$ M1) \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+Table~\ref{tab:workloads-overview} summarizes the four proof scenarios. To keep the narrative readable while preserving complete auditability, Sections~\ref{sec:exl3}--\ref{sec:fusion} pair focused synthesis tables with vector plots of scaling behavior, while Appendix~\ref{app:tables} provides full-page archival tables covering every measured hardware tier, rung, partition count, and baseline combination.

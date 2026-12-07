@@ -1,0 +1,118 @@
+\section{Workload 1: EXL3 4.000 bpw Trellis Quantized Inference}
+\label{sec:exl3}
+
+\subsection{Algorithmic Structure and Placement}
+
+Quantized large language model decode at batch size $m = 1$ is the canonical memory-bandwidth-bound workload, combining irregular bit unpacking with low arithmetic intensity. We evaluate an exact \textbf{EXL3 / QTIP}~\cite{tseng2024qtip,turboderp2025exllamav3} 4.000~bits-per-weight ($K=4$, \code{MUL1}) trellis-quantized linear projection at frontier hidden width $K = 16{,}384$, implemented in the device-neutral library module \code{gradus:quant/exl3} and invoked unchanged from a single driver (\code{inference/exl3-trellis-slab/main.fab}).
+
+Each projection pass executes three stages:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Kronecker Block-128 FWHT:} A race-free two-pass Walsh-Hadamard transform ($H_8 \otimes H_{16}$ across 128 blocks of 128) pre-transforms the 16,384-element activation vector \code{x\_had} (64~KB in \code{f32}).
+  \item \textbf{Fused On-the-Fly Trellis Dequant + Split-K GEMV:} Each warp processes 32 output rows across 16 Split-K slices (\code{align\_rows = 32}). Packed 4-bit weights (\code{w\_slab}, 8~KB/row) are interleaved across warp lanes so every 32-thread load fetches one contiguous 128-byte cache line. Unpacking extracts 16 overlapping 16-bit trellis states from two \code{u32} words using funnel shifts (\code{shf.r.wrap.b32} on CUDA), decodes each state via \code{vector<u8, [4]>.dot4(ONES\_U8)} (lowering to \code{dp4a.u32.u32} on CUDA and byte-wise integer accumulation on Metal) plus IEEE-754 \code{f16} rounding, and accumulates against vectorized \code{LDG.E.128} activation loads.
+  \item \textbf{Split-K Reduction:} Reduces the 16 partial sums per row into output \code{y}.
+\end{enumerate}
+Under \code{--partitions P}, Faber's static placement planner proves \code{w\_slab}, \code{partials}, and \code{y} as zero-halo \emph{owned slabs} (\code{align\_rows = 32}): each GPU stores $1/P$ of the weights ($1.00\times$ aggregate VRAM) and moves $0$~B/pass of weights or partials across NVLink. Only the 64~KB \code{x\_had} activation vector synchronizes across partitions ($461$--$560$~KB/pass at $P=8$ while streaming up to $1.926$~TB/pass—a $3.4\times 10^6 : 1$ weight-to-interconnect ratio).
+
+\subsection{Results: 420\x{} Scaling and Three-Way Comparison}
+
+Figure~\ref{fig:exl3-scaling} illustrates both the 420$\times$ cross-hardware bandwidth ladder from Apple~M1 to 8$\times$~B300 and the three-way comparison against hand-written multi-GPU \code{nvcc -O3} and official \code{ExLlamaV3 v1.7.0} on 8$\times$~B300. Table~\ref{tab:exl3-synth} summarizes the key synthesis points (complete 40-row hardware and baseline tables appear in Tables~\ref{tab:app-exl3-edge} and~\ref{tab:app-exl3-b300}).
+
+\begin{figure}[t]
+  \centering
+  \begin{minipage}[t]{0.48\linewidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        width=\linewidth, height=5.3cm,
+        ymode=log, log basis y=10,
+        ybar, bar width=13pt,
+        ymin=10, ymax=120000,
+        ylabel={Real Bandwidth (GB/s, log)},
+        ylabel style={font=\footnotesize\sffamily},
+        tick label style={font=\scriptsize\sffamily},
+        symbolic x coords={M1,M5 Max,RTX 5070,1x B300,2x B300,4x B300,8x B300},
+        xtick=data,
+        x tick label style={rotate=32,anchor=east},
+        ymajorgrids=true, grid style={rulecol,dashed},
+        nodes near coords,
+        nodes near coords style={font=\tiny\sffamily,rotate=90,anchor=west,color=ink},
+        point meta=explicit symbolic,
+        title={\footnotesize\sffamily\bfseries (a) Unchanged Source: M1 $\rightarrow$ 8$\times$ B300 (420$\times$)},
+      ]
+      \addplot[fill=fabercol!85,draw=fabercol] coordinates {
+        (M1,36.0) [36]
+        (M5 Max,405.1) [405]
+        (RTX 5070,627.8) [628]
+        (1x B300,1989.1) [1.99T]
+        (2x B300,3959.2) [3.96T]
+        (4x B300,7806.1) [7.81T]
+        (8x B300,15111.9) [15.1T]
+      };
+      \end{axis}
+    \end{tikzpicture}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\linewidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        width=\linewidth, height=5.3cm,
+        xlabel={B300 GPU Count ($P$)},
+        ylabel={Real Bandwidth (TB/s)},
+        xlabel style={font=\footnotesize\sffamily},
+        ylabel style={font=\footnotesize\sffamily},
+        tick label style={font=\scriptsize\sffamily},
+        xtick={1,2,4,8},
+        ymin=0, ymax=20,
+        ymajorgrids=true, grid style={rulecol,dashed},
+        legend style={at={(0.03,0.97)},anchor=north west,font=\scriptsize\sffamily,draw=rulecol,fill=white},
+        title={\footnotesize\sffamily\bfseries (b) 8$\times$ B300 3-Way (1M-row slabs, 68.7B--3.85T)},
+      ]
+      \addplot[color=exlcol,thick,mark=triangle*,mark size=2.2pt] coordinates {
+        (1,2.22) (2,4.33) (4,8.40) (8,17.63)
+      };
+      \addlegendentry{ExLlamaV3 v1.7.0}
+      \addplot[color=fabercol,very thick,mark=*,mark size=2.2pt] coordinates {
+        (1,1.99) (2,3.96) (4,7.80) (8,15.11)
+      };
+      \addlegendentry{Faber \code{1.33.0-pre}}
+      \addplot[color=nvcccol,thick,dashed,mark=square*,mark size=2.0pt] coordinates {
+        (1,1.93) (2,3.85) (4,7.60) (8,14.90)
+      };
+      \addlegendentry{\code{nvcc -O3} (P2P)}
+      \end{axis}
+    \end{tikzpicture}
+  \end{minipage}
+  \caption{EXL3 4.000~bpw trellis quantization ($K=16{,}384$, \code{MUL1}). (a)~Single-source Faber scaling across five hardware tiers (36.0~GB/s on M1 Metal to 15.11~TB/s real / 60.43~TB/s FP16-eq on 8$\times$~B300). (b)~Three-way multi-GPU scaling on 8$\times$~B300: Faber outperforms hand-written \code{nvcc -O3} by +1.4\%--2.9\% at every scale while reaching 85.6\%--93.0\% of CUDA-only tensor-core \code{ExLlamaV3 v1.7.0}.}
+  \label{fig:exl3-scaling}
+\end{figure}
+
+\begin{table}[t]
+  \centering
+  \caption{EXL3 (\code{MUL1}, $K=16{,}384$, $m=1$) synthesis across hardware tiers and baselines (\code{mismatches = 0} on all Faber runs). Real BW measures 4-bit weight bytes streamed per second; FP16-equiv BW is $4\times$ real BW.}
+  \label{tab:exl3-synth}
+  \vspace{4pt}
+  \fitwidth{\small
+  \begin{tabular}{@{}llrrrrrr@{}}
+    \toprule
+    \textbf{Hardware ($P$)} & \textbf{Shape (Params)} & \textbf{Faber Real BW} & \textbf{\code{nvcc -O3}} & \textbf{ExLlamaV3} & \textbf{vs \code{nvcc}} & \textbf{vs ExL3} & \textbf{Notes} \\
+    \midrule
+    Apple M1 (1, Metal) & 65K$\times$1 (1.07B) & 36.0~GB/s & \emph{N/A} & \emph{N/A} & — & — & 52.7\% peak (8~GB) \\
+    Apple M5 Max (1, Metal) & 524K$\times$1 (8.59B) & \textbf{405.1~GB/s} & \emph{N/A} & \emph{N/A} & — & — & \textbf{98.8\%} of 410~GB/s \\
+    RTX 5070 (1, CUDA) & 16K$\times$32 (8.59B) & 582.1~GB/s & 602.6~GB/s & 595.4~GB/s & 96.6\% & 97.8\% & Square LLM shape \\
+    RTX 5070 (1, CUDA) & 1M$\times$1 (17.18B) & \textbf{627.8~GB/s} & 628.4~GB/s & 426.2~GB/s & \textbf{99.9\%} & \textbf{147.3\%} & \code{shape=3} crashes \\
+    1$\times$ B300 (1, CUDA) & 1M$\times$16 (274.8B) & \textbf{1.99~TB/s} & 1.93~TB/s & 2.21~TB/s & \textbf{102.9\%} & 90.0\% & 137.5~GB 4-bit \\
+    2$\times$ B300 (2, CUDA) & 1M$\times$40 (687.0B) & \textbf{3.96~TB/s} & 3.85~TB/s & 4.33~TB/s & \textbf{102.9\%} & 91.4\% & 68~KB/pass NVLink \\
+    4$\times$ B300 (4, CUDA) & 1M$\times$80 (1.37T) & \textbf{7.80~TB/s} & 7.59~TB/s & 8.40~TB/s & \textbf{102.7\%} & 92.8\% & 212~KB/pass NVLink \\
+    8$\times$ B300 (8, CUDA) & 1M$\times$80 (1.37T) & \textbf{15.11~TB/s} & 14.88~TB/s & 17.63~TB/s & \textbf{101.5\%} & 85.7\% & 60.43~TB/s FP16-eq \\
+    8$\times$ B300 (8, CUDA) & 1M$\times$224 (\textbf{3.85T}) & \textbf{15.08~TB/s} & 14.87~TB/s & 17.63~TB/s & \textbf{101.4\%} & 85.6\% & \textbf{1.926~TB} weights \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\subsection{Mechanistic Analysis}
+
+\paragraph{Why Faber Beats Hand-Written \code{nvcc -O3} on B300 (+1.4\%--2.9\%).}
+Disassembly of the \code{sm\_103a} hot loop reveals why direct PTX emission is not merely competitive with \code{nvcc} but slightly faster at every B300 slab size: Faber's \code{owned\_slab\_k16384\_part} kernel compiles to 141 unspanned (144 spanned) SASS instructions using \textbf{32 registers/thread} and zero spills, whereas \code{nvcc 12.8 -O3 -arch=sm\_100a} compiles the identical algorithm to 141 instructions using \textbf{40 registers/thread}. Lower register pressure improves active warp occupancy on Blackwell streaming multiprocessors, letting Faber hide HBM3e latency slightly better than \code{nvcc} from 68.7B all the way to 3.85T live parameters (127.59~ms vs.\ 129.41~ms, 7.84 vs.\ 7.73~tok/s).
+
+\paragraph{Comparing Against Official \code{ExLlamaV3 v1.7.0}.}
+Two regimes emerge cleanly. On \textbf{RTX~5070}, Faber matches \code{ExLlamaV3} within 2.2\% on square $16\text{K}\times 16\text{K}$ layers (582.1 vs.\ 595.4~GB/s) and outperforms it by \textbf{1.11$\times$--1.47$\times$} on wide slabs ($65\text{K}$--$1\text{M}$ rows), where \code{ExLlamaV3}'s auto-selected \code{shape=0} tile under-utilizes the 48-SM GPU (426~GB/s) and forcing \code{shape=3} triggers \code{cudaErrorIllegalAddress} at 1M rows. Conversely, on \textbf{8$\times$~B300}, \code{ExLlamaV3} holds a consistent \textbf{7\%--14\% lead} (17.63 vs.\ 15.11~TB/s on 1M slabs; 2.51~ms vs.\ 3.33~ms on 16K$\times$32) because \code{ExLlamaV3} dispatches vendor-specific Blackwell tensor-core MMA instructions directly from packed trellis tiles, whereas Faber's portable kernel executes standard scalar \code{dp4a} + FMA across both Metal and CUDA. Crucially, on \textbf{Apple Silicon}—where neither \code{nvcc} nor \code{ExLlamaV3} can compile or run—the exact same Faber source hits \textbf{405.1~GB/s} on M5~Max (\textbf{98.8\%} of the 410~GB/s unified-memory hardware ceiling).

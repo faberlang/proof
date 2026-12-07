@@ -1,0 +1,63 @@
+\section{Experimental Methodology and Hardware Testbed}
+\label{sec:methodology}
+
+\subsection{Hardware Tiers}
+\label{sec:hardware}
+
+We evaluate unchanged Faber source across five physical hardware tiers spanning consumer unified-memory desktops, consumer discrete GPUs, datacenter native-\code{f64} GPUs, and an 8-GPU Blackwell Ultra node (Table~\ref{tab:hardware}). Native IEEE binary64 (\code{f64}) workloads (\code{nvlink-stencil} and \code{global-flood}) execute on multi-threaded CPU on Apple Silicon because Apple Metal lacks hardware \code{f64} arithmetic units; \code{f32}/4-bit workloads (\code{exl3-trellis-slab} and \code{fusion-containment}) execute natively on Apple Metal GPUs and scale unchanged onto NVIDIA CUDA.
+
+\begin{table}[t]
+  \centering
+  \caption{Five-tier hardware testbed used across all December~7, 2026 measurements. Peak bandwidths and native \code{f64} ratios reflect published hardware specifications.}
+  \label{tab:hardware}
+  \vspace{4pt}
+  \fitwidth{\small
+  \begin{tabular}{@{}llllll@{}}
+    \toprule
+    \textbf{Tier} & \textbf{Accelerator / CPU} & \textbf{Memory} & \textbf{Peak BW} & \textbf{Interconnect} & \textbf{Arch / Driver} \\
+    \midrule
+    \textbf{Edge Desktop} & Apple M1 (8-core GPU) & 8~GB unified & 68.25~GB/s & On-package & Apple Metal \\
+    \textbf{Workstation (A)} & Apple M5 Max (32-core GPU) & 36~GB unified & 410~GB/s & On-package & Apple Metal \\
+    \textbf{Workstation (B)} & Apple M5 Max (40-core GPU, 18-core CPU) & 128~GB unified & $\sim$546~GB/s & On-package & Metal / CPU (14 thr) \\
+    \textbf{Consumer GPU} & 1$\times$ NVIDIA GeForce RTX 5070 (48 SM) & 12~GB GDDR7 & 672~GB/s & PCIe & \code{sm\_120} (1:64 \code{f64}) \\
+    \textbf{Datacenter \code{f64}} & 2$\times$ NVIDIA A100-SXM4-80GB & 160~GB HBM2e & 2.04~TB/s/GPU & \code{NV12} NVLink & \code{sm\_80} (1:2 \code{f64}), 595.112.13 \\
+    \textbf{Frontier Cluster} & 8$\times$ NVIDIA B300 SXM6 PC & 2.30~TB HBM3e & $\sim$8~TB/s/GPU & \code{NV18} NVLink~5 & \code{sm\_103} (AI-first \code{f64}), 595.112.07 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\subsection{Toolchain Pinning and Version Provenance}
+\label{sec:provenance}
+
+All 2026-12-07 benchmarks were executed on pre-release \code{faber-edge} builds produced after the \code{1.32.0} tag and prior to the \code{1.33.0} release, containing the owned-slab halo promotion planner, spanned PTX code generation, and \code{gradus:quant/exl3} library kernels. Throughout this paper we designate this snapshot series \textbf{\code{faber 1.33.0-pre}}. For strict auditability against the committed JSON receipts, note that the binary's \code{--version} string still reports \code{faber 1.32.0} prior to the \code{1.33.0} version bump; exact Git commit SHAs for every run are pinned below and in Appendix~\ref{app:artifacts}:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{EXL3 Quantization:} Metal runs on commit \code{0cc8ca252f}; RTX~5070 and 8$\times$~B300 CUDA runs on commit \code{2ebf43aac5} importing \code{gradus:quant/exl3}. (The intervening spanned-PTX change did not alter Metal codegen.)
+  \item \textbf{NVLink Stencil \& Global Flood:} M5~Max and RTX~5070 runs on \code{2ebf43aac5}; 2$\times$~A100 and 8$\times$~B300 runs on \code{7397183ca3}. V1 comparison points on 8$\times$~B300 use the preserved \code{2026-12-06} \code{faber 1.31.0} (\code{11d0bc0c580b}) receipts.
+  \item \textbf{Fusion Containment:} RTX~5070 interleaved runs on \code{ecef59f7e3}; 8$\times$~B300 multi-GPU runs on \code{a88e327b97}.
+\end{itemize}
+
+\paragraph{Baseline Toolchains.}
+On RTX~5070, CUDA C++ baselines compile with \code{nvcc 13.4 -O3 -arch=sm\_120} and Python baselines run \code{PyTorch 2.10.0+cu128} and \code{ExLlamaV3 1.7.0+cu128.torch2.10.0}. On cloud datacenter nodes (2$\times$~A100 and 8$\times$~B300), the container provides \code{CUDA 12.8.1} and \code{PyTorch 2.8.0+cu128} (\code{ExLlamaV3 1.7.0+cu128.torch2.8.0}). On B300 (\code{sm\_103}), \code{nvcc 12.8} rejects \code{-arch=sm\_103}, so CUDA C++ baselines compile with \code{-arch=sm\_100a} (or \code{-arch=compute\_100 -code=sm\_100,compute\_100} for Fusion Containment) and JIT/run cleanly on Blackwell Ultra; PyTorch~2.8.0's bundled Triton \code{ptxas} fails on \code{sm\_103a} as analyzed in Section~\ref{sec:dayzero}.
+
+\subsection{Timing Discipline, Metrics, and Verification Oracles}
+\label{sec:timing}
+
+To separate steady-state GPU kernel execution from one-time PTX JIT compilation, host startup, and on-device slab initialization, iterative workloads (\code{exl3-trellis-slab}, \code{nvlink-stencil}, \code{global-flood}) use \textbf{two-point slope timing} across paired \code{faber run --stats-file} invocations ($n_{\text{lo}}$ vs.\ $n_{\text{hi}}$ passes or steps):
+\[
+  t_{\text{loop\_gpu}} = \frac{\sum_{k \in \mathcal{L}} \bigl(T_k(n_{\text{hi}}) - T_k(n_{\text{lo}})\bigr)}{(n_{\text{hi}} - n_{\text{lo}}) \cdot P},
+  \qquad
+  t_{\text{exec}} = \frac{T_{\text{exec}}(n_{\text{hi}}) - T_{\text{exec}}(n_{\text{lo}})}{n_{\text{hi}} - n_{\text{lo}}},
+\]
+where $\mathcal{L}$ is the set of loop kernels whose launch counts scale with $n$, $T_k$ is per-kernel GPU event time (\code{gpu\_us}), $T_{\text{exec}}$ is end-to-end device execution (\code{execution\_ns}), and $P$ is the partition count. Thus $t_{\text{loop\_gpu}}$ is directly comparable to \code{cudaEventElapsedTime} in \code{nvcc}, \code{ExLlamaV3}, and \code{PyTorch}, while $t_{\text{exec}}$ additionally captures host dispatch and multi-GPU synchronization overhead. For \code{fusion-containment}, which executes multi-second fixed-epoch trajectories, we report both summed \code{gpu\_busy\_ns} (directly comparable across matching kernels) and full \code{execution\_ns} alongside multi-GPU saturation $\mathrm{sat} = \text{gpu\_busy\_ns} / (P \cdot \text{execution\_ns})$.
+
+\paragraph{Mandatory Correctness Oracles.}
+Every Faber run in this study verifies an exact mathematical or physical oracle before exiting zero:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{EXL3:} Bit-exact FNV-1a verification of all 65,536 states across all three codebooks (\code{3INST}, \code{MCG}, \code{MUL1}), all 16,384 FWHT-128 activation elements, and 23--46 seam rows in \code{f64} (\code{mismatches = 0}).
+  \item \textbf{NVLink Stencil:} Analytical checkerboard eigenmode $u_T(r,c) = (-1)^{r+c} (0.5)^T$ verified across all 21 cells straddling the 7 inter-GPU seams (\code{mismatches = 0}, \code{max-err = 0.0}).
+  \item \textbf{Global Flood:} Whole-sphere water mass conservation checked on every rung (\code{final-mass-error-ppb = 0}), alongside 20-step cell-by-cell agreement ($4.5 \times 10^{-12}$~m) with the independent \code{f64} Python reference.
+  \item \textbf{Fusion Containment:} Bank-0 population census, energy/canonical-momentum drift gates, and an independent host \code{f64} seam oracle across 16--32 boundary particles (\code{mismatches = 0}).
+\end{itemize}
+
+\paragraph{Baseline Fairness Disclosures.}
+Where a baseline's implementation scope differs slightly from Faber's, we state the difference explicitly rather than silently absorbing it: (i)~on 8$\times$~B300 EXL3, \code{ExLlamaV3} requires $N_{\text{per\_gpu}} \equiv 0 \pmod{256}$, so it runs $1{,}048{,}576$ rows ($+0.024\%$ vs.\ Faber/\code{nvcc}'s $1{,}048{,}320$) and applies both input (\code{suh}) and output (\code{svh}) Hadamard transforms ($\sim 0.005$~ms, $<0.2\%$ on 16K outputs); (ii)~in \code{global\_flood\_pytorch.py}, the PyTorch reference uses simpler single-donor ghost gathers and fixed $\Delta t = 60$~s rather than Faber's 4-donor bilinear interpolation, symmetric seam mirrors, and dynamic CFL reduction, meaning PyTorch performs slightly \emph{less} work per step—making Faber's speedup over PyTorch conservative; (iii)~in \code{fusion\_scale.cu}, \code{nvcc}'s harness omits Faber's on-device zero-clear and host seam oracle, so summed \code{gpu\_busy} across the five matching kernels is the apples-to-apples metric.

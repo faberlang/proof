@@ -1,0 +1,23 @@
+\section{Threats to Validity, Current Limitations, and Future Work}
+\label{sec:limitations}
+
+A credible systems evaluation must report where a compiler falls short as clearly as where it wins. We document five concrete limitations observed in \code{faber 1.33.0-pre} and the methodological boundaries of our study.
+
+\subsection{Current Compiler and Runtime Limitations}
+
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Tensor-Core MMA Headroom on Blackwell EXL3 (7\%--14\% gap vs.\ \code{ExLlamaV3}):} While Faber beats scalar/SIMT \code{nvcc -O3} at every B300 EXL3 scale (101.4\%--102.9\%), official \code{ExLlamaV3 v1.7.0} reaches 17.63~TB/s vs.\ Faber's 15.11~TB/s on 8$\times$~B300 (and 2.51~ms vs.\ 3.33~ms on 16K$\times$32) by issuing hardware-specific Blackwell tensor-core MMA instructions directly over decoded tiles. Exposing structured warp-matrix primitives cleanly inside \code{gradus} without breaking Metal/CPU portability is active work.
+  \item \textbf{Ampere (\code{sm\_80}) Vectorized \code{f64x2} Coalescing on Stencil (90.2\% vs.\ \code{nvcc}, 79.3\% vs.\ Triton):} On bandwidth-bound 2$\times$~A100 \code{nvlink-stencil}, Faber scales 2.00$\times$ across GPUs but lags \code{nvcc} (12.34 vs.\ 11.13~ms) and Triton \code{torch.compile} (9.78~ms) because Faber currently emits scalar 64-bit loads rather than 128-bit \code{f64x2} vectorized loads on \code{sm\_80}.
+  \item \textbf{Double-Precision Transcendental Intrinsic Cost (\code{f64} \code{init} in Fusion):} On 1.12~TB \code{f64} Fusion Containment ($S{=}32$), Faber's Boris pusher reaches 95.6\% of \code{nvcc}, but \code{f64} \code{sin}/\code{cos} inside \code{init} takes 101.5~s vs.\ \code{nvcc}'s 43.3~s (\code{libdevice}), pulling total \code{gpu\_busy} to 87.2\%. Tightening \code{f64} transcendental PTX lowering closes this gap directly.
+  \item \textbf{Indirect 2D Panel-Gather Replication in \code{global-flood}:} Faber's current static placement planner proves 1D affine slab bounds (\code{Verdict::Slab}) for stencils, EXL3 slabs, and particle banks, but falls back to \code{replica} when kernels index via general 2D cross-face gather tables (\code{global-flood}). Supporting multi-GPU cubed-sphere decomposition (6 faces across 6+ GPUs) requires 2D face-partition analysis in the placement planner.
+  \item \textbf{Host Multi-GPU Dispatch Overhead on Short Runs:} On very short 8-GPU passes (e.g., EXL3 34.4~GB at $P{=}8$, \code{loop\_gpu} = 2.29~ms vs.\ \code{exec} = 3.18~ms; NVLink Stencil at $P{=}8$, \code{loop\_gpu} = 2.69~ms vs.\ \code{exec} = 3.03~ms), host-side multi-GPU launch and synchronization overhead adds $\sim$0.3--0.9~ms per pass. CUDA graph capture across loop iterations will amortize this fixed host latency for sub-5~ms 8-GPU steps.
+\end{enumerate}
+
+\subsection{Threats to Validity}
+
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Container Version Skew Across Hardware Tiers:} The consumer RTX~5070 node ran \code{PyTorch 2.10.0+cu128} and \code{nvcc 13.4}, whereas the datacenter A100 and B300 nodes ran the standard cloud image with \code{PyTorch 2.8.0+cu128} and \code{CUDA 12.8.1}. A newer Triton release supporting \code{sm\_103a} will eventually restore \code{torch.compile} on B300; our finding specifically reflects day-zero readiness of bundled containers vs.\ direct driver-JIT PTX.
+  \item \textbf{Projection-Only EXL3 Decode Scope:} Reported EXL3 \code{tok/s} measures quantized linear projection throughput ($m=1$, $K=16{,}384$) excluding attention KV-cache reads, sampling, and tokenization, and evaluates \code{MUL1} weights across synthetic deterministic slabs (verified bit-exact against all three codebooks).
+  \item \textbf{Simplified PyTorch \code{global-flood} Baseline:} As disclosed in \S\ref{sec:timing}, \code{global\_flood\_pytorch.py} uses single-donor ghost copies and fixed $\Delta t = 60$~s rather than 4-donor bilinear ghost interpolation and dynamic CFL reduction. This simplification favors PyTorch in compute per step, making Faber's 1.27$\times$--2.14$\times$ speedup over \code{torch.compile} and 1.75$\times$--40.6$\times$ speedup over eager conservative.
+  \item \textbf{Pre-Release Snapshot Pinning:} All measurements reflect the \code{faber 1.33.0-pre} commits listed in Appendix~\ref{app:artifacts} as of December~7, 2026; subsequent compiler releases may improve or shift absolute timings.
+\end{itemize}
