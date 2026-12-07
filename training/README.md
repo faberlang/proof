@@ -26,7 +26,7 @@ The inference README's "ramp contract" holds here unchanged:
 - Clean-room rungs live under `training/clean-room/` and import nothing beyond
   Norma. Non-clean-room training workloads import their device kernels from
   `gradus:*` via `--library-home <dir>` (minimum compatible `gradus` commit:
-  `cd500958` for Wave 3 cases: `attention-forward-lane`,
+  `02f395aa` for Wave 3 cases: `attention-forward-lane`,
   `attention-backward-hand`, `swiglu-backward-hand`, `cross-entropy-hand`,
   `sgd-layer-lane`, `adamw-layer-lane`, `grad-clip-lane`,
   `lora-frozen-base-hand`, and `lora-train-step-hand`).
@@ -274,10 +274,13 @@ admitted work; each needs an operator decision before it starts.
 
 ```bash
 cargo build --release -p faber
-PATH=/opt/homebrew/bin:$PATH scripta/corpus-ramp --suite training --json /tmp/training-ramp.json
-scripta/corpus-ramp --suite training --case gemm-layer-expr --repeat 3
+PATH=/opt/homebrew/bin:$PATH scripta/corpus-ramp --suite training --library-home <dir> --json /tmp/training-ramp.json
+scripta/corpus-ramp --suite training --library-home <dir> --case gemm-layer-expr --repeat 3
 PATH=/opt/homebrew/bin:$PATH scripta/training-ceiling --compare /tmp/training-ramp.json
 ```
+
+Pass `--library-home <dir>` pointing to the parent directory of a compatible
+`gradus` checkout so migrated training cases resolve `gradus:*` imports.
 
 `scripta/corpus-ramp` automatically skips non-ramp suite members (reject
 oracles with `diagnostics` and fixed regression cases with empty `[case].args`),
@@ -295,12 +298,13 @@ The same cases are an ordinary corpus suite for correctness at their small
 header `args`:
 
 ```bash
-target/release/faber corpus training --target clif-jit
-target/release/faber corpus training --target clif-jit --device metal
+target/release/faber corpus training --target clif-jit --library-home <dir>
+target/release/faber corpus training --target clif-jit --device metal --library-home <dir>
 ```
 
-Both commands check all 58 cases (`56 passed, 2 refused (1 designed, 1 never),
-failed: 0`).
+Where `--library-home <dir>` points to the parent directory of a compatible
+`gradus` checkout (minimum commit listed in Rules above). Both commands check
+all 58 cases (`56 passed, 2 refused (1 designed, 1 never), failed: 0`).
 
 ## The production ceiling
 
