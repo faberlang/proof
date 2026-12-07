@@ -4,17 +4,32 @@ category = "workload"
 summary = "Conway's Game of Life on a 64 by 64 toroidal grid in flat int lists, with a generation function over two alternating buffers and wrapped neighbour indices."
 work = "420 generations of 4,096 cells"
 
-+++ faber
-fn generation(int n, list<int> src, mut list<int> dst) → void {
-    for exclusive n let r {
-        let int up ← (r + n - 1) % n * n
-        let int mid ← r * n
-        let int down ← (r + 1) % n * n
+# Catch wide-integer slowdowns during the full-size CLIF-JIT checksum check.
+[case.targets.clif-jit]
+timeout_secs = 8
 
-        for exclusive n let c {
-            let int left ← (c + n - 1) % n
-            let int right ← (c + 1) % n
-            let int alive ← src[up + left] + src[up + c] + src[up + right] + src[mid + left] + src[mid + right] + src[down + left] + src[down + c] + src[down + right]
++++ faber
+# Grid offsets fit i32 and each cell is 0 or 1; keep the lists and narrow the operands.
+fn generation(i32 n, list<int> src, mut list<int> dst) → void {
+    for exclusive n let row {
+        let i32 r ← row ↦ i32
+        let i32 up ← (r + n - 1) % n * n
+        let i32 mid ← r * n
+        let i32 down ← (r + 1) % n * n
+
+        for exclusive n let column {
+            let i32 c ← column ↦ i32
+            let i32 left ← (c + n - 1) % n
+            let i32 right ← (c + 1) % n
+            let i32 ul ← src[up + left]
+            let i32 uc ← src[up + c]
+            let i32 ur ← src[up + right]
+            let i32 ml ← src[mid + left]
+            let i32 mr ← src[mid + right]
+            let i32 dl ← src[down + left]
+            let i32 dc ← src[down + c]
+            let i32 dr ← src[down + right]
+            let i32 alive ← ul + uc + ur + ml + mr + dl + dc + dr
             let int here ← src[mid + c]
 
             if alive ≡ 3 or alive ≡ 2 and here ≡ 1 {
@@ -28,7 +43,7 @@ fn generation(int n, list<int> src, mut list<int> dst) → void {
 }
 
 main {
-    let int n ← 64
+    let i32 n ← 64
     mut int seed ← 5
     mut list<int> a ← []
     mut list<int> b ← []

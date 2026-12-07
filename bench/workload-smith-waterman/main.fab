@@ -6,9 +6,11 @@ summary = "Smith-Waterman local alignment with affine gaps over generated 20-let
 work = "one 1,650 by 1,650 alignment, 2.7 M cells"
 
 +++ faber
-const int GAP_OPEN = 8
+# For the fixed 1,650-residue input, cell scores are at most 1,650 * 5.
+# Gap scores stay at or above -8 because they can open from a nonnegative cell.
+const i32 GAP_OPEN = 8
 
-const int GAP_EXT = 1
+const i32 GAP_EXT = 1
 
 class Hit {
     let int score
@@ -61,26 +63,32 @@ fn align(list<int> a, list<int> b, list<int> sub) → Hit {
     mut int bj ← 0
 
     for range 1 ‥ a.length() + 1 let i {
-        let int row ← a[i - 1] * 20
-        mut int diag ← 0
-        mut int left ← 0
-        mut int e ← 0
+        let i32 residue ← a[i - 1]
+        let i32 row ← residue * 20
+        mut i32 diag ← 0
+        mut i32 left ← 0
+        mut i32 e ← 0
 
         for range 1 ‥ m + 1 let j {
-            let int up ← h[j]
+            let i32 up ← h[j]
+            let i32 prev_gap ← f[j]
             e ← (left - GAP_OPEN).maximum(e - GAP_EXT)
-            let int fv ← (up - GAP_OPEN).maximum(f[j] - GAP_EXT)
-            f[j] ← fv
-            mut int v ← diag + sub[row + b[j - 1]]
+            let i32 fv ← (up - GAP_OPEN).maximum(prev_gap - GAP_EXT)
+            f[j] ← fv ↦ int
+            let i32 column ← j
+            let int prev_col ← column - 1
+            let i32 col ← b[prev_col]
+            let i32 score ← sub[row + col]
+            mut i32 v ← diag + score
             v ← v.maximum(e)
             v ← v.maximum(fv)
             v ← v.maximum(0)
-            h[j] ← v
+            h[j] ← v ↦ int
             diag ← up
             left ← v
 
             if v ≻ best {
-                best ← v
+                best ← v ↦ int
                 bi ← i
                 bj ← j
             }

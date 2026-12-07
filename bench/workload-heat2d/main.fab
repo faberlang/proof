@@ -5,22 +5,36 @@ origin = "bench-gpu/numba-heat2d"
 summary = "A 2D five-point heat stencil over flat f64 lists with fixed hot edges, a sweep function and two alternating buffers, folded to integer checksums."
 work = "1,200 sweeps of a 64 by 64 grid"
 
-+++ faber
-fn sweep(int n, f64 alpha, list<f64> src, mut list<f64> dst) → void {
-    for range 1 ‥ n - 1 let r {
-        let int row ← r * n
+# Catch wide-integer slowdowns during the full-size CLIF-JIT checksum check.
+[case.targets.clif-jit]
+timeout_secs = 8
 
-        for range 1 ‥ n - 1 let c {
-            let int at ← row + c
-            let f64 u ← src[at]
-            let f64 lap ← src[at - n] + src[at + n] + src[at - 1] + src[at + 1] - 4.0 * u
-            dst[at] ← u + alpha * lap
++++ faber
+# Grid coordinates and offsets fit i32; their arithmetic needs at most i64.
+fn sweep(i32 n, f64 alpha, list<f64> src, mut list<f64> dst) → void {
+    let i32 edge ← n - 1
+
+    for range 1 ‥ edge let r {
+        let i32 grid_row ← r
+        let i32 row ← grid_row * n
+
+        for range 1 ‥ edge let c {
+            let i32 grid_col ← c
+            let i32 at ← row + grid_col
+            let int here ← at ↦ int
+            let int up ← at - n
+            let int down ← at + n
+            let int left ← at - 1
+            let int right ← at + 1
+            let f64 u ← src[here]
+            let f64 lap ← src[up] + src[down] + src[left] + src[right] - 4.0 * u
+            dst[here] ← u + alpha * lap
         }
     }
 }
 
 main {
-    let int n ← 64
+    let i32 n ← 64
     let f64 alpha ← 0.2
     mut list<f64> a ← []
     mut list<f64> b ← []
