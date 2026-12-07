@@ -1,0 +1,51 @@
+\section{Braced Semicolon-Free Syntax and \texorpdfstring{\code{+++}}{+++} Multi-Section Files}
+\label{sec:braces-sections}
+
+Faber eliminates both Python-style significant indentation and C-style mandatory trailing semicolons. Blocks are delimited strictly by braces (\code{\{ ... \}}), so indentation never alters abstract syntax tree structure, while canonical braced statements and declarations require no semicolons and compress safely onto one physical line (for example, \code{fn add(int a, int b) → int \{ return a + b \} main \{ ... \}} compiles cleanly on a single line). The semicolon delimiter (\code{;}) remains available only as an optional explicit separator when placing multiple short statements on one physical line (such as \code{mut int x ← 1; x ← 2}).
+
+\subsection{Where \texorpdfstring{\code{NEWLINE}}{NEWLINE} Matters---and Where It Does Not}
+
+Although the reference specification describes spaces, tabs, and newlines as trivia unless a production explicitly names a newline boundary, accurate specification requires separating three behaviors: named newline rules in the reference grammar, same-line continuation guards in the live parser, and cross-line postfix capture.
+
+In the reference grammar, four constructs explicitly constrain physical line boundaries:
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{Pre-lexed \code{+++} section headers:} Physical line boundaries delimit multi-section headers (\S\ref{sec:multisection}).
+  \item \textbf{Unbraced annotation sugar:} Line-form annotations such as \code{@ public} terminate at a newline (failing with \code{E0353} if chained inline before a declaration), whereas braced annotations \code{@ name \{ ... \}} compress onto one line safely. In \code{faber 1.33.0}, unbraced annotation payloads also restrict arguments to an annotation-token subset and stop at declaration-start lookahead, a documented divergence from the simplified newline rule stated in the language reference.
+  \item \textbf{\code{schema} columns:} A single column on the opening header line (\code{schema S \{ column int id \}}) is legal, whereas placing a \emph{second} \code{column} on the same physical line as the preceding column (or nesting \code{column column ...}) fails closed with \code{E1671}.
+  \item \textbf{Guarded \code{throw} and \code{panic}:} Postfix guards (\code{throw "e" if cond}, \code{panic "m" if cond}) forbid an intervening newline; thus \code{throw "e"\textbackslash n if true \{ ... \}} parses as an unconditional throw followed by an unreachable \code{if} block (\code{W0016}), whereas \code{throw "e" if true} on one line compiles as a guarded throw without an unreachable warning.
+\end{enumerate}
+
+\needspace{3\baselineskip}
+Beyond those four grammar productions, the live parser enforces same-line guards across a broader family of statement tails and prefix heads so semicolon-free statements do not swallow the next line:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Control transfer tails:} Bare \code{return} and \code{yield} followed by a newline parse as void transfers (\code{return\textbackslash n 1} reports \code{E1040} plus unreachable \code{W0016}, rather than silently discarding as in ECMAScript~\cite{ecma262_2024}); likewise, \code{return await}, \code{return thread}, and \code{yield await} require same-line attachment.
+  \item \textbf{Clause and modifier tails:} Postfix conversion \code{via <hint>}, call-trailing \code{via} diagnostics, construction \code{from <src>}, \code{assert cond "msg"} missing-\code{panic} diagnostics, \code{∴} single-expression bodies, selective \code{import} lists, and annotation option lines all enforce same-line checks.
+  \item \textbf{Prefix expression heads:} Prefix math words (\code{sin x}), expression-position \code{await} refusals (\code{E1850}), implied zero-start ranges (\code{exclusive n}, \code{inclusive n}), and statement-head lookahead inspect same-line boundaries.
+\end{itemize}
+
+\paragraph{Honest Trade-Off: Silent Cross-Line Postfix Capture}
+Conversely, because \code{NEWLINE} remains trivia in postfix expression parsing, a newline before \code{(}, \code{[}, or \code{.} does \emph{not} terminate the preceding statement. Verified live on \code{faber 1.33.0}: \code{let int n ← "hi"\textbackslash n .length()} prints \code{2}, \code{let int n ← [10, 20]\textbackslash n [1]} prints \code{20}, and \code{let int x ← f()\textbackslash n (1 + 2)} parses across the newline as a chained call \code{f()(1 + 2)} (\code{E1314}). This mirrors the classic cross-line continuation trade-off shared with Kotlin and ECMAScript (\S\ref{sec:related}).
+
+\subsection{Pre-Lexed \texorpdfstring{\code{+++}}{+++} Multi-Section Files}
+\label{sec:multisection}
+
+To make tests, manifests, and golden outputs self-contained inside one file, Faber splits \code{+++} sections on physical lines \emph{before} running the lexer. A file may contain at most one instance of each section or stream in any order:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \code{+++ toml} — optional manifest header on line 1 (or line 2 immediately after a \code{\#!...} shebang).
+  \item \code{+++ faber} — primary program source section.
+  \item \code{+++ faber test} — co-located test suite (\code{describe} / \code{test}); test-only files execute under \code{faber test} while \code{faber check}, \code{run}, and \code{build} refuse them (\code{E1740}).
+  \item \code{+++ <text|json|jsonl|base64> <stdin|stdout|stderr> [sha256:<64 hex>]} — golden I/O fixture streams checked by \code{faber corpus}.
+  \item \code{+++ sexp <hir|mir|kir> [sha256:<64 hex>]} — portable S-expression snapshots of Faber's high-level (\code{hir}), mid-level (\code{mir}), and kernel (\code{kir}) intermediate representations.
+  \item \textbf{Legacy bare \code{+++ ... +++}:} Supported on line 1 for legacy frontmatter; closing \code{+++ toml} with a bare \code{+++} fails closed with \code{E0464}.
+\end{itemize}
+
+Each section runs to the next marker or end-of-file with no explicit closing tag, stripping at most one immediately preceding blank separator line. Because the pre-lex splitter carries no lexical string state, any line starting with \code{+++} splits the file even inside a multi-line string literal (authors needing a literal \code{+++} line assemble it via a \code{"§"} format hole or string concatenation). For \code{base64} stream sections, a lowercase 64-character \code{sha256:} digest of the decoded bytes is mandatory (\code{E0452} if missing, \code{E0451} on mismatch, \code{E0457} on invalid base64). The splitter defines 19 parse-phase errors (\code{E0451}--\code{E0468}, \code{E1833}) plus two warnings: \code{W0005} for base64 lines wider than 76 characters and \code{W0006} for decoded payloads exceeding 64~KiB (65,536~bytes). On \code{faber 1.33.0}, \code{faber doc} and \code{faber format --stdout} emit \code{W0005} and \code{W0006}, whereas \code{faber check} exits \code{0} without printing them---a documented driver-entry discrepancy in the pinned release.
+
+\begin{listing}[htbp]
+\VerbatimInput[fontsize=\footnotesize,framesep=3pt,baselinestretch=0.90]{examples/04_multisection_self_contained.fab}
+\vspace{-4pt}
+\caption{\code{examples/04\_multisection\_self\_contained.fab}: one self-contained file combining \code{+++ toml}, \code{+++ faber}, \code{+++ faber test}, \code{+++ text stdin}, and \code{+++ json stdout}.}
+\label{lst:multisection}
+\end{listing}
+
+Listing~\ref{lst:multisection} passes \code{faber check --deny-warnings}, outputs \code{\{"sum": 42\}} when piped \code{10\textbackslash n32\textbackslash n} (and \code{\{"sum": 0\}} on empty input or mixed non-numeric/canceling lines such as \code{-15\textbackslash n0\textbackslash nnot\_a\_num\textbackslash n\textbackslash n15}), passes both co-located unit tests (\code{2 passed; 0 failed; 0 blocked; 0 skipped}), and passes \code{faber corpus -t clif-jit} (the Cranelift JIT target: \code{1 case(s): 1 passed}). Altering \code{+++ json stdout} to \code{\{"sum": 99\}} fails closed under \code{faber corpus} with \code{failed: 1 [fail]} and \code{"reason":"stdout mismatch"}.

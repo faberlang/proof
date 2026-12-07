@@ -1,0 +1,56 @@
+\section{Fail-Closed Diagnostics and Honest Ergonomic Trade-Offs}
+\label{sec:diagnostics-tradeoffs}
+
+Pretrained language models and engineers arriving from C, JavaScript, Python, or Rust naturally fall back on ASCII habits. Rather than accepting legacy punctuation silently or failing with generic syntax errors, Faber's front end pairs canonical spellings with fail-closed diagnostics reported across the four diagnostic phases in Figure~\ref{fig:frontend-pipeline}: \emph{Pre-lex}, \emph{Lex}, \emph{Parse}, and \emph{Analysis} (name resolution, echoing, and type checking).
+
+\subsection{Fail-Closed Diagnostics on C-Family Reflexes}
+
+Table~\ref{tab:reflex-diags} records live-verified compiler diagnostics from \code{faber 1.33.0} across common C-family, binding, hole, and echoing reflexes (automatically checked by \code{scripta/verify-prose-probes.py} on every verified build). Notice three subtle interactions surfaced by live verification: (1) \code{\&\&} and \code{||} trigger lexer error \code{E0080} and recover as \code{and}/\code{or} (with \code{||} firing only after an expression so prefix \code{|} byte literals stay intact); (2) \code{!true} and \code{<-} emit \code{E1851} (retired ASCII operator) rather than generic \code{E0397}; and (3) because \code{var} is not globally reserved, untyped \code{var x ← 5} parses as type \code{var} binding \code{x} and fails in Analysis (\code{E0510}), whereas typed \code{var int x ← 5} triggers \code{E0324} directly in Parse.
+
+\begin{table}[htbp]
+\centering
+\caption{Live-verified fail-closed diagnostics on C-family reflexes, hole misuse, and echoing (\code{faber 1.33.0}).}
+\label{tab:reflex-diags}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}lllX@{}}
+\toprule
+\textbf{Minimal Input} & \textbf{Code} & \textbf{Phase} & \textbf{Enforced Rule \& Canonical Form} \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{ASCII Operator \& Literal Reflexes}} \\
+\code{mut int x ← 1; x = 5} & \code{E0397} & Parse & \code{=} is not a statement store; write \code{←} or \code{↤}. \\
+\code{x += 1} & \code{E0397} & Parse & No compound assignment; write \code{x ← x + 1}. \\
+\code{1 == 2}, \code{1 != 2}, \code{1 < 2} & \code{E0381} & Parse & \code{<}/\code{>} are generic brackets; comparisons use \code{≡}, \code{≢}, \code{≺}, \code{≼}, \code{≻}, \code{≽}. \\
+\code{!true}, \code{let int x <- 5} & \code{E1851} & Parse & Retired ASCII negation/arrow; write \code{not} and \code{←}. \\
+\code{true \&\& false}, \code{true || false} & \code{E0080} & Lex & Retired ASCII logic operators; write \code{and} / \code{or}. \\
+\code{fn f(int a) -> int \{...\}} & \code{E0327} & Parse & Return-type arrow is \code{→} (C-style \code{->} is not a return marker). \\
+\code{c ? a : b} / \code{T?} & \code{E0383} / \code{E0428} & Parse & Conditionals use \code{when c then a else b}; optional uses \code{T ∪ none}. \\
+\code{0..5} / \code{//} / \code{/* */} & \code{E0141} / \code{E0082} / \code{E0081} & Lex/Parse & Ranges use \code{‥}/\code{…}; line comments use \code{\#}. \\
+\code{"she said \textbackslash"hi\textbackslash""} & \code{W0055} & Lex & Strings containing quotes use \code{«...»} guillemets. \\
+\addlinespace[3pt]
+\multicolumn{4}{@{}l}{\emph{Bindings, Holes \& Conversions}} \\
+\code{var int x ← 5} / \code{let x ← 5} & \code{E0324} / \code{E0288} & Parse & Type-first bindings require \code{let}/\code{mut}/\code{ref} and a type or \code{\_}. \\
+\code{const int c ← 1} & \code{E0310} & Parse & \code{const} takes \code{=}, not \code{←} (runtime \code{const int c = a} emits \code{E1632} in Analysis). \\
+\code{let int \_ ← 1} / \code{for ... let \_} & \code{E0323} / \code{E0259} & Parse & \code{\_} fills type/shape/policy slots only; name discard requires \code{?}. \\
+\code{let ? x ← 1} / \code{mut int ? ← 1} & \code{E0421} / \code{E0302} & Parse & \code{?} fills name slots only and cannot be \code{mut} or \code{const}. \\
+\code{ref int ? ← x} / \code{let int y ← ?} & \code{E0307} / \code{E0397} & Parse & \code{ref} binds a name; \code{?} binds nothing and cannot be read. \\
+\code{let list<\_> xs ← []} & \code{E1328} & Analysis & Empty list literal requires a concrete element type. \\
+\code{let f64 f ← n} (for \code{int n}) & \code{E0905} + \code{E0900} & Analysis & Cross-family numeric conversion requires \code{↤} or \code{↦}. \\
+\addlinespace[3pt]
+\multicolumn{4}{@{}l}{\emph{Call-Site \& Policy Echoing}} \\
+\code{bump(xs)} / \code{mk<int, 2>(xs)} & \code{E1550} / \code{E1570} & Analysis & Missing call-site \code{mut}/\code{own}/\code{copy} or \code{size} echo marker. \\
+\code{take<\_>(b)} / \code{tag<via \_>(1)} & \code{E0705} / \code{E0706} & Analysis & Policy hole requires \code{via \_} and fails closed if unsolved. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\FloatBarrier
+\subsection{Honest Ergonomic and Tooling Trade-Offs}
+\label{sec:tradeoffs}
+
+Adopting universal mathematical glyphs, positional syntax, and call-site echoing solves structural ambiguity at the cost of genuine day-to-day friction that we state plainly:
+\begin{enumerate}[leftmargin=*,nosep,label=(\arabic*)]
+  \item \textbf{No shipped LSP or editor glyph-input plugin:} Unlike Lean~4~\cite{demoura2021lean4}, Agda~\cite{bove2009agda}, or Julia~\cite{julia_unicode_input}, Faber does not yet ship an official Language Server Protocol (LSP) server or editor backslash-completion plugin. Human quick edits today depend on user-configured snippets or clipboard entry---a genuine adoption hurdle until first-class editor tooling ships.
+  \item \textbf{Front-loaded lexicon cost and call-site verbosity:} Replacing overloaded ASCII punctuation with 79 operator glyphs and six mandatory echoing markers shifts effort upfront: readers must learn distinct arrows (\code{←}, \code{↤}, \code{↞}, \code{⇇}, \code{↢}) and read denser call sites (\code{run<size 2, via \_>(0, mut xs, box, copy [1, 2])}) in exchange for bounded per-diff lookup cost.
+  \item \textbf{Terminal \code{grep}, code diffs, and font coverage:} Searching source trees or reading diffs in minimal terminal fonts risks missing-glyph replacement boxes (tofu) when fonts lack technical Unicode blocks such as \code{U+21C7} (\code{⇇}) or \code{U+2291} (\code{⊏}). Canonical single-spelling operators prevent search fragmentation across ASCII/Unicode aliases, and \code{E0079} catches 17 common operator lookalikes, yet terminal font availability and full UTS~\#39 confusable/bidi checks remain real open work.
+  \item \textbf{LLM subword tokenization and priors:} Byte-pair encoding (BPE) tokenizers allocate more subword tokens to rare Unicode codepoints than to ASCII characters, and pretrained models carry strong C/Python priors. Whether fail-closed diagnostics and local explicitness offset that token overhead is an empirical question outside this report.
+\end{enumerate}

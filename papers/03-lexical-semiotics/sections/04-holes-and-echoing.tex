@@ -1,0 +1,47 @@
+\section{Disjoint Holes (\texorpdfstring{\code{\_}, \code{?}}{\_, ?}) and Call-Site Echoing}
+\label{sec:holes-echoing}
+
+Sign partitioning extends from operators into placeholders and argument boundaries. Rather than reusing one wildcard character for both type inference and unused names, or omitting call-site semantics until an IDE tooltip reveals them, Faber separates inference from discard and requires call sites to echo contract modifiers declared by callees.
+
+\subsection{Disjoint Holes: Inference (\texorpdfstring{\code{\_}}{\_}) vs.\ Name Discard (\texorpdfstring{\code{?}}{?})}
+
+Mainstream languages such as Rust and Go overload \code{\_} across type inference (\code{Vec<\_>}), wildcard patterns (\code{\_} => ...), and discarded bindings (\code{let \_ = expr}), creating visual ambiguity between \emph{eliding a type} and \emph{discarding a value}. Faber partitions the two roles cleanly:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Type, shape, policy, and wildcard hole (\code{\_}):} Marks an inferred type slot (\code{let \_ res ← ...}), inferred capacity or tensor dimension (\code{list<int, [\_]>}, \code{tf32[\_]}), inferred compile-time policy (\code{via \_}), inferred constructor type (\code{\_ \{ field ← e \}}), regex type hole, or catch-all \code{match} arm (\code{case \_}). Placing \code{\_} in a binding or loop name slot, or leaving an empty collection's element type ungrounded, fails closed (Table~\ref{tab:reflex-diags}).
+  \item \textbf{Positional name-discard hole (\code{?}):} Occupies a name slot in local bindings (\code{let int ? ← 99}), await bindings (\code{let int ? ↢ fut}), function parameters (\code{fn run(..., int ?, ...)}), destructuring patterns (\code{let [head, ?] ← [10, 20]}), variant pattern payloads (\code{case Rect let ?, h}), and loop binders (\code{for from seed let ?}). A \code{?} slot evaluates its initializer once, creates no binding, cannot be read, and may repeat any number of times within one scope. Combining \code{?} with a type slot, \code{mut}, \code{const}, or \code{ref} is rejected (Table~\ref{tab:reflex-diags}).
+\end{itemize}
+
+\subsection{Definition-to-Call-Site Echoing}
+
+When reading a standalone diff hunk such as \code{step(xs, seed, 2, Fast)}, a reviewer cannot tell from the call alone whether \code{xs} is mutated in place, whether \code{seed} is borrowed or deep-copied, whether \code{2} is data or an axis index, or whether \code{Fast} is a runtime enum value or a compile-time specialization parameter. Faber resolves this local uncertainty by requiring \textbf{six} parameter and generic modifiers (\code{mut}, \code{copy}, \code{own}, \code{axis}, \code{size}, \code{via}) to be echoed at the call or type-application site---alongside an optional \code{ref} marker on read-only borrows (Table~\ref{tab:echoing}).
+
+\begin{table}[htbp]
+\centering
+\caption{Call-site and generic-site echoing rules enforced by \code{faber 1.33.0}.}
+\label{tab:echoing}
+\footnotesize
+\begin{tabularx}{\linewidth}{@{}lllX@{}}
+\toprule
+\textbf{Marker} & \textbf{Definition Slot} & \textbf{Call / Type Site} & \textbf{Enforcement \& Diagnostic Codes} \\
+\midrule
+\code{mut} & \code{mut list<int> xs} & \code{run(..., mut xs, ...)} & Mandatory echo on every non-spread call argument (\code{E1550} missing, \code{E1549} mismatch, \code{E1551} on read-only); scalar \code{mut} cells also enforce exact type invariance. \\
+\code{copy} / \code{own} & \code{copy list<int> seed}, \code{own list<int> ys} & \code{copy [1, 2]}, \code{own xs} & Mandatory echo for deep copy or ownership transfer (\code{E1550} missing, \code{E1549} mismatch). \\
+\code{ref} & \code{ref list<int> zs} & \code{peek(ref xs)} or \code{peek(xs)} & Optional echo on read-only reference calls; \code{E1551} if a non-read-only marker is passed to a read-only param. \\
+\code{axis} & \code{axis int dim} & \code{pick(t, axis 0)} & Mandatory echo (\code{E1547} missing, \code{E1548} unexpected); bare \code{f(axis)} remains an ordinary identifier. \\
+\code{size} & \code{<size N>} & \code{run<size 2, ...>(...)} & Mandatory echo on explicit natural, shape, or caller size arguments (\code{E1570} missing, \code{E1571} unexpected). \\
+\code{via} & \code{<via P ∈ Mode>} & \code{Box<via Fast>}, \code{<via \_>} & Mandatory echo when forwarding or inferring a policy (\code{E1575} missing when forwarding \code{P}, \code{E1576} unexpected, \code{E0705} for bare \code{<\_>}, \code{E0706} for unsolved \code{<via \_>}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\needspace{3\baselineskip}
+One subtle interaction on \code{via} illustrates how type-first syntax interacts with echoing: writing \code{tag<Fast>(7)} with an unprefixed concrete policy member omits \code{via}, so the parser reads \code{Fast} in type-argument position and reports unknown type name \code{E0779}; by contrast, forwarding an enclosing policy parameter \code{P} without \code{via} (\code{inner<P>(x)}) is recognized directly as a missing policy marker and reports \code{E1575}. On \code{mut} scalar parameters, echoing pairs with exact scalar type invariance (whereas read-only parameters permit safe widening), preventing unsound narrow-back writes into caller storage.
+
+\begin{listing}[htbp]
+\VerbatimInput[fontsize=\footnotesize,framesep=3pt,baselinestretch=0.90]{examples/03_holes_and_echoing.fab}
+\vspace{-4pt}
+\caption{\code{examples/03\_holes\_and\_echoing.fab}: disjoint \code{\_} and \code{?} holes alongside \code{mut}, \code{copy}, \code{ref}, \code{own}, \code{size}, and \code{via} echoing.}
+\label{lst:holes-echoing}
+\end{listing}
+
+Listing~\ref{lst:holes-echoing} checks cleanly and prints \code{6 6 2}: \code{run} appends \code{N=2} twice to \code{xs} (raising length from \code{1} to \code{3}), dispatches \code{via Fast} to \code{3 * 2 = 6}, and \code{peek(ref xs) + eat(own xs)} sums \code{3 + 3 = 6} alongside \code{cap.length() = 2}. Testing \code{run<size 0, via \_>(0, mut xs, box, copy empty\_seed)} with \code{Box<via Safe> \{ v ← -3 \}} and \code{xs = [-5]} routes through \code{case \_} (\code{-3}) and leaves \code{xs} at length \code{1}, printing \code{-3 2}.
