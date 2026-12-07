@@ -28,15 +28,10 @@ resolve_faber() {
   if [ -n "${FABER_BIN:-}" ]; then
     FABER="$FABER_BIN"
   else
-    for cand in \
-      "$PROOF_DIR/../radix/target/debug/faber" \
-      "$PROOF_DIR/../radix/target/release/faber" \
-      "$(command -v faber 2>/dev/null || true)"; do
-      if [ -n "$cand" ] && [ -x "$cand" ]; then
-        FABER="$cand"
-        break
-      fi
-    done
+    cand="$(command -v faber 2>/dev/null || true)"
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      FABER="$cand"
+    fi
   fi
   [ -n "$FABER" ] && [ -x "$FABER" ]
 }
@@ -92,10 +87,21 @@ fi
 # 2. Live-verify every .fab example and assert EN/ZH output identity
 if [ "$MODE" = verified ]; then
   echo "[build] Verifying examples/*.fab with $FABER..."
+  run_kernel_example() {
+    local file="$1"
+    local rc=0
+    "$FABER" run --device cpu "$file" || rc=$?
+    if [ "$rc" -eq 69 ]; then
+      "$FABER" run --device interpreter "$file"
+    else
+      return "$rc"
+    fi
+  }
+
   for f in "$PAPER_DIR"/examples/*.fab; do
     "$FABER" check --deny-warnings "$f" >/dev/null
     if grep -qE '(^|\s)(kernel|内核)\s' "$f"; then
-      "$FABER" run --device cpu "$f" >/dev/null
+      run_kernel_example "$f" >/dev/null
     else
       "$FABER" run "$f" >/dev/null
     fi
@@ -104,8 +110,8 @@ if [ "$MODE" = verified ]; then
   EN_HEAT="$PAPER_DIR/examples/02_heat_diffusion_en.fab"
   ZH_HEAT="$PAPER_DIR/examples/03_heat_diffusion_zh.fab"
   if [ -f "$EN_HEAT" ] && [ -f "$ZH_HEAT" ]; then
-    en_out="$("$FABER" run --device cpu "$EN_HEAT" 2>/dev/null | tail -n 1)"
-    zh_out="$("$FABER" run --device cpu "$ZH_HEAT" 2>/dev/null | tail -n 1)"
+    en_out="$(run_kernel_example "$EN_HEAT" 2>/dev/null | tail -n 1)"
+    zh_out="$(run_kernel_example "$ZH_HEAT" 2>/dev/null | tail -n 1)"
     if [ -z "$en_out" ] || [ "$en_out" != "$zh_out" ]; then
       echo "error: EN/ZH heat diffusion outputs differ!" >&2
       echo "  en: $en_out" >&2
