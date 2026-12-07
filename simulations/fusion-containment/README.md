@@ -1,514 +1,94 @@
-# Fusion containment: one source, CPU or GPU
+# Fusion Containment Simulation
 
-## Scalable Multi-Tier Engine (`scale/`)
+Single-source 3D tokamak alpha-particle containment simulation in Faber, scaling **unchanged** from an 8 GB Apple M1 Mac Mini (Metal) through M5 Max workstations and consumer NVIDIA GPUs to an **8× NVIDIA B300 SXM6** cluster (`2.30 TB` HBM3e, `--device cuda --partitions 8`).
 
-For single-source scaling from an Apple Silicon M1 Mac Mini through M5 Max Laptop/Studio to 1× and 8× NVIDIA B300 SXM6 clusters (`--device cuda --partitions 8`), see [`scale/`](scale/README.md):
+- **Zero source changes across hardware & partition counts:** One `.fab` file ([`scale/src/main.fab`](scale/src/main.fab)) compiles to CPU, Apple Metal, and NVIDIA CUDA (`1..8` GPUs) via one CLI flag (`--partitions P`), with a single-line `type Real = f32` / `f64` precision toggle.
+- **Near-`nvcc` kernel speed at terabyte scale:** Matches hand-written CUDA C++ (`nvcc 13.4 -O3 -arch=sm_120`) at **`100.2%`** (`f32`) and **`94.0%`** (`f64`) on RTX 5070, and sustains **`91.8%–95.1%`** of hand-written multi-GPU `nvcc 12.8 -O3` on **8× NVIDIA B300 SXM6** across **`1.70 TB`** (`f32`, `52.43B` particles, `96.9%` 8-GPU saturation) and **`1.12 TB`** (`f64`, `16.78B` particles, `97.9%` 8-GPU saturation, `3.60 × 10⁻¹⁵` energy drift).
+- **Verified on every run (`mismatches = 0`):** An independent host `f64` oracle checks 32 boundary/seam particles spanning all 8-way GPU partition seams plus population and physical conservation gates with zero multi-GB slab readback.
 
-- **One-line `type Real = f32` / `f64` toggle** at the top of [`scale/src/main.fab`](scale/src/main.fab) (`f32` default runs natively on Apple Metal, CPU, and CUDA; toggling to `f64` switches the full pipeline to IEEE binary64 on CPU and CUDA clusters).
-- **3D tokamak alpha physics:** 65×65 C¹ bicubic Hermite Solov'ev Grad–Shafranov equilibrium built on-device (`0 B` H2D), 18-coil 3D toroidal field ripple (Chebyshev angle multiplication, zero loop trig), relativistic 3.5 MeV Boris push with optional counter-PRNG pitch-angle scattering / slowing-down, and D-shaped diverted first-wall bisection.
-- **100% owned-slab multi-GPU placement:** All particle banks, ping-pong SoA state arrays, and 256-particle hierarchical block reductions verify as `Verdict::Slab` under `faber check --device cuda --partitions 8`, scaling from `~10 MB` smoke runs to `>2.0 TB` aggregate VRAM across 8× B300 with an independent host `f64` seam oracle verifying 32 boundary particles across all 8-way partition seams.
-
-The original Latin solver modules (`src/`) have also been updated for Faber 1.32: `norma:crypto` digest calls (`<via sha256>`), `clif-jit`-compatible `u64` word assembly, `norma:console` output in `magna.fab`, `smoke/src/main.fab`, and `campus_sparc.fab`, fused bilinear field lookup in `orbita.fab`, and `i32` O(1) floor indexing in `fluxus.fab` and `campus_sparc.fab` so all device kernels lower cleanly to both Metal and CUDA PTX.
+Full tables, per-stage breakdowns, roofline notes, and the immutable 24-file `--stats-file` receipt archive live in [`scale/README.md`](scale/README.md).
 
 ---
 
-This package uses a prescribed toroidal magnetic field and Boris integration to
-compare the same particle workload across the multicore CPU device, Metal, and
-CUDA (`sm_80+`). It is an illustrative numerical simulation, not a
-plasma-equilibrium solver or a prediction of a fusion device. It is the
-headline CPU/GPU clustering example: Faber runs the same particle-lane source
-on the CPU worker device, Metal GPU, or CUDA GPU (`fac machina` device-resident
-launch sequence, on-device reductions, and `laxus` tier with `--safe`
-verification). This is one host's CPU or one GPU, not a multi-node/multi-GPU
-claim. The Latin source files and the existing Latin README remain below;
-`src/magna.fab` is the small same-source route example.
+## Headline Performance (`faber 1.32.0`, 2026-12-07)
 
-## Performance versus optimized Python (2026-11-04)
+All results below run the exact same [`scale/src/main.fab`](scale/src/main.fab) (`f32` default; one-line `type Real = f64` toggle for binary64 CUDA runs) with `epochs = 2`, `ripple_bps = 150`, `coll_bps = 0`, and `mismatches = 0`. Multi-bank `Gsteps/s` rates are estimated from `(bank0_steps × banks) / time` (see [`scale/README.md`](scale/README.md) for exact definitions).
 
-The kernel-cost fix and the head-to-head comparison below were measured on
-one host (Apple M5 Max, 6 P-cores + 12 E-cores, macOS, AC power) with a
-release build of this checkout; every run is a fresh process, competitors
-were interleaved, and the full distribution is in the retained receipt
-[`the internal acceptance archive/fusion-containment/receipts/perf-2026-11-04/`](archive/fusion-containment/receipts/perf-2026-11-04/).
-The comparison answers one question: for the identical `magna.fab` workload
-(same field table, seeds, Boris rotation, wall rule, float32 arithmetic and
-output classes), how does Faber's execution compare with what a Python
-practitioner writes — vectorized NumPy, or Numba (`@njit`, float32,
-`prange`, IEEE semantics, `error_model='numpy'`)?
+### Cross-Hardware Scaling Ladder (Zero Source Changes)
 
-**Kernel cost fix, output-identical.** `src/orbita.fab` computed each grid
-cell index with a linear search of up to 31 compared iterations per call,
-twice per particle-step, because kernels previously lacked the f32→i32
-floor conversion. The conversion is now lowered on every route, and the
-kernel uses it directly. Outputs are byte-identical on the 256-particle
-fixture (matching `fixtures/magna-256.expected`) and on 4,096- and
-1,048,576-particle runs; gains: **CPU device 1.80×**, **Metal 1.37×**
-(51.3 ms → 37.5 ms GPU time at 1,048,576 particles), reference 1.18×.
+| Hardware | Backend | Precision | Config (`N × banks`, `S`) | Total Particles | Peak VRAM | Exec (`execution_ns`) | Est. `Gsteps/s` (`exec`) | vs M1 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Apple M1** (`8`-core, `8 GB`) | Metal | `f32` | `16.8M × 4`, `S=256` | `67.1M` | `3.63 GB` | `21.99 s` | `1.33` | `1.0×` |
+| **Apple M5 Max** (`32`-core, `36 GB`) | Metal | `f32` | `33.6M × 8`, `S=256` | `268.4M` | `11.56 GB` | `6.09 s` | `19.14` | `14.4×` |
+| **Apple M5 Max** (`40`-core, `128 GB`) | Metal | `f32` | `33.6M × 8`, `S=256` | `268.4M` | `11.56 GB` | `4.79 s` | `24.34` | `18.3×` |
+| **NVIDIA RTX 5070** (`12 GB`) | CUDA (`P=1`) | `f32` | `33.6M × 6`, `S=256` | `201.3M` | `9.42 GB` | `3.05 s` | `28.66` | `21.5×` |
+| **1× NVIDIA B300 SXM6** (`275 GiB`) | CUDA (`P=1`) | `f32` | `134.2M × 16`, `S=256` | `2.15B` | `80.61 GB` | `15.27 s` | `61.10` | `45.9×` |
+| **2× NVIDIA B300 SXM6** (`550 GiB`) | CUDA (`P=2`) | `f32` | `262.1M × 40`, `S=256` | `10.49B` | `358.76 GB` | `37.58 s` | `121.25` | `91.2×` |
+| **4× NVIDIA B300 SXM6** (`1.10 TiB`) | CUDA (`P=4`) | `f32` | `262.1M × 40`, `S=256` | `10.49B` | `358.76 GB` | `19.53 s` | `233.37` | `175.5×` |
+| **8× NVIDIA B300 SXM6** (`2.20 TiB`) | CUDA (`P=8`) | `f32` | `262.1M × 200`, `S=512` | **`52.43B`** | **`1.70 TB`** | **`91.60 s`** *(96.9% sat)* | **`463.76`** | **`348.7×`** |
+| **8× NVIDIA B300 SXM6** (`2.20 TiB`) | CUDA (`P=8`) | `f64` | `33.6M × 8`, `S=256` | `268.4M` | `22.86 GB` | `8.74 s` *(97.5% sat)* | `13.35` *(3.93× vs `P=2`)* | — |
+| **8× NVIDIA B300 SXM6** (`2.20 TiB`) | CUDA (`P=8`) | `f64` | `262.1M × 64`, `S=32` | **`16.78B`** | **`1.12 TB`** | **`82.03 s`** *(97.9% sat)* | **`12.75`** | — |
 
-**Head-to-head at 1,048,576 particles (≈394.9M particle-steps).** All
-competitors produce identical wall-class counts; see the receipt for every
-sample.
+### Head-to-Head vs Hand-Written CUDA C++ (`nvcc`)
 
-| Competitor | Kernel time (best) | Process wall (best) |
-| --- | ---: | ---: |
-| Faber `--device metal` | **0.036 s** (GPU busy; 0.18 s device execution incl. transfers) | **0.27 s** |
-| Numba, 18 threads (full CPU) | 0.615 s | 1.98 s |
-| Numba, 8 threads | 1.289 s | 3.36 s |
-| Numba, 1 thread | 10.20 s | 20.9 s |
-| NumPy vectorized | 26.3 s | 51.8 s |
-| Faber `--device cpu`, 8 threads (4,096 particles) | 4.9–11.0 s | 5.0–11.0 s |
+Compared against the exact 5-kernel multi-GPU CUDA C++ port in [`scale/reference/fusion_scale.cu`](scale/reference/fusion_scale.cu) (which required ~120 lines of manual `cudaSetDevice`, per-GPU streams, global offsets, and pinned async gather to scale past 1 GPU, vs `0` lines changed in Faber). GPU kernel time (`gpu_busy`) is the 1:1 apples-to-apples comparison across identical kernels:
 
-Kernel-to-kernel, the Metal route is **17× faster than full-pool Numba,
-36× faster than 8-thread Numba, and 727× faster than vectorized NumPy**;
-end-to-end (process wall) it is 7.4×–195× ahead of the Python routes.
-The CPU device route is honestly slower than Numba at matched thread
-counts (≈1,000× at 8 threads): it is an interpreted MIR execution used
-for portability and verification, not the performance path; Metal is.
-A GPU-Python route (for example MLX) would also use the GPU but cannot
-express this algorithm's per-particle early exit without the same masked
-stepping the NumPy vector path uses, which measured 727× slower than the
-Faber Metal kernel here; no MLX comparison is claimed.
+| Hardware & Compiler | Precision & Workload | Faber `gpu_busy` | `nvcc -O3` `gpu_busy` | Faber GPU speed vs `nvcc` | Notes |
+| --- | --- | ---: | ---: | ---: | --- |
+| **RTX 5070** (`nvcc 13.4 -arch=sm_120`, 2-round avg) | `f32` `33.6M × 6` (`P=1`, `9.42 GB`) | `2,881.0 ms` | `2,885.6 ms` *(fast: `2,864.1 ms`)* | **`100.16%`** *(fast: `99.41%`)* | Boris kernels within `0.05%` |
+| **RTX 5070** (`nvcc 13.4 -arch=sm_120`, 2-round avg) | `f64` `4.19M × 2` (`P=1`, `1.25 GB`) | `4,567.2 ms` | `4,292.2 ms` | **`94.0%`** *(95.1% Boris)* | Exact bank-0 match (`1.82B` steps) |
+| **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f32` `262.1M × 40` (`P=2/4/8`, `358.8 GB`) | `72.46–72.52 s` | `68.87–68.95 s` *(fast: `68.49 s`)* | **`95.0%–95.1%`** *(fast: `94.4%`)* | Bit-exact across `P=2, 4, 8` |
+| **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f32` `262.1M × 200`, `S=512` (`P=8`, **`1.70 TB`**) | `710.26 s` | `652.31 s` | **`91.8%`** | Faber faster on `init` (`111.6%`) & `reduce` (`109.8%`) |
+| **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f64` `33.6M × 8` (`P=2/4/8`, `22.86 GB`) | `68.02–68.17 s` | `64.37–64.54 s` | **`94.6%–94.7%`** | Exact bank-0 match (`14.58B` steps) |
+| **8× B300 SXM6** (`nvcc 12.8 -arch=compute_100`) | `f64` `262.1M × 64`, `S=32` (`P=8`, **`1.12 TB`**) | `642.48 s` | `560.31 s` | **`87.2%`** *(**`95.6%`** Boris)* | Exact bank-0 match (`16.35B` steps); gap is `f64` `init` trig |
 
-**Native-compilation CPU routes** (probed 2026-11-04, receipt
-`receipts/perf-2026-11-04/native-cpu-routes/`): the Cranelift `clif`
-target fail-closes on this package — kernels, device values and lane
-reductions are named gaps — so CraneLift cannot run this workload. The
-`llvm-host` route is blocked by an upstream defect (the `faber-host-llvm`
-runtime archive does not compile at this tip: `?` in a non-`Result`
-closure, rustc E0277), recorded as a named incomplete result. The
-compiled-to-Rust target does run: `faber build --target rust` emits a
-cargo project whose release build executes the same workload natively,
-single-threaded — 0.29 s at 4,096 particles (summary identical to the
-device routes) and 74.4 s at 1,048,576 (wall-class counts and energy max
-identical to Metal; total steps diverge 0.105%). The numerical mismatch is
-in the Rust route's `f32` square-root lowering, not an inherent route
-characteristic; see the diagnosis below. That is ~7× slower than serial Numba
-(188 ns vs 26 ns per particle-step; the generated code carries per-access
-guards) but ~17× faster than the interpreted CPU device projected to the
-same workload — a native CPU fallback between the two, not a Numba competitor
-on this kernel-shaped loop.
+*(B300 SXM6 is an AI-first Blackwell Ultra GPU with a ~1:64 native FP64:FP32 hardware ratio, so `12.75–13.35 Gsteps/s` in `f64` saturates ~28–38% of B300's physical FP64 silicon at `97.5%–97.9%` 8-GPU efficiency; see [`scale/README.md`](scale/README.md) for the full roofline notes.)*
 
-**Rust-route precision diagnosis (identified defect; not fixed in this unit).**
-Rebuilding the package with `target/debug/faber build --target rust
-simulations/fusion-containment` emits the Boris loop in
-`target/faber/src/main.rs`. In that output, the `f32` radius and
-field-magnitude calculations contain `((... as f64).sqrt() as f32)` (for
-example, `l_r` and `l_bmag` in the orbit loop). The source's `.sqrt()` calls
-use the Rust emitter's `generate_scalar_math` `f32` arm, which explicitly
-widens the input to `f64`, calls `sqrt`, then narrows to `f32`
-(`crates/radix-hir-rust/src/expr/call/intrinsics.rs`). By contrast, the
-reference's Numba Boris kernel applies `np.sqrt` to `float32` values and keeps
-the result binary32. The ordinary Boris component updates in emitted Rust are
-`f32` expressions in source order (for example,
-`let l_nx: f32 = l_vx + (l_ay * l_tz - l_az * l_ty) * l_s;`); they do not show
-widened intermediates or reordered operands. This identifies the binary64
-square-root intermediate as the Rust/kernel precision mismatch, rather than a
-missing f32 rounding store in the Boris updates or operand reordering. The
-handoff's 0.105% total-step gap is therefore a codegen defect, not a route
-characteristic; changing that lowering belongs to a later unit.
+---
 
-**Where the 7× goes, and the ceiling for proof-driven emission**
-(receipt `receipts/perf-2026-11-04/rust-route-decomposition/`). The
-runtime `Tensor` accessor costs 7.3 ns per element access, of which the
-per-access mutex is ~5.5 ns and the checking layer ~1.8 ns; the hot loop
-additionally spends 18 `exact` i128 round-trips and 3 defensive tensor
-clones per particle-step on facts the compiler can prove (the table is
-never written during the loop, its shape is literal, and its indices are
-clamped into range). A hand-patch of the generated artifact that ONLY
-hoists the table into a one-time flat copy with unchecked interpolation —
-outputs byte-identical at 256/4,096/1,048,576 — runs the same workload in
-**10.6 s (7.0× faster, Numba-serial parity)**. The compiler already owns
-both halves of realizing this generally: the `exact_int_range` interval
-prover (needs min/max-with-literal clamp facts) and the
-`TensorLoopAccess` borrow-hoisting machinery (needs its admission
-generalized to proven read-only tensors, including small pure callees).
-Checks belong exactly where the compiler is unsure; none of this moves a
-trap or changes a result.
+## Quick Start
 
-Two numerical footnotes. Total steps differ from Faber by 131 of
-394,946,100 (3×10⁻⁷ relative): Faber's default kernel tier contracts FMAs
-and Numba does not, so a handful of wall-boundary decisions fall one step
-earlier or later; wall classes, energies and all compared observables are
-unaffected. At 1,048,576 particles exactly one seeded particle starts with
-zero velocity (a CRT coincidence of the three seed congruences), making its
-energy drift 0/0 = NaN; Faber's Metal max-reduction drops the NaN and
-NumPy's `nanmax`-equivalent reports 5.8×10⁻⁶ vs Faber's 5.9×10⁻⁶ — same
-order, FMA-level difference.
+```bash
+# 1. Offline 8-GPU CUDA owned-slab placement check (no GPU required)
+faber check --device cuda --partitions 8 simulations/fusion-containment/scale
 
-Reproduce with
-`the internal acceptance archive/fusion-containment/perf/run_headtohead.py` (Faber
-release binary plus the pinned Numba environment: numba 0.61.2, numpy
-2.2.6, llvmlite 0.44.0 under an ignored `target/` venv) and
-`the internal acceptance archive/fusion-containment/perf/baseline_orbit.py` (also
-self-checks against the 256-particle fixture numbers). These are same-host
-ratios under the measurement rules of `performance/README.md`; they are
-not a general language-performance score.
+# 2. Local Metal or CUDA smoke (default: 65,536 particles × 2 banks, axisymmetric conservation + 32 seam checks)
+faber run --device metal simulations/fusion-containment/scale
+faber run --device cuda  simulations/fusion-containment/scale
 
-## Reference baselines and harnesses (`reference/`)
+# 3. Multi-GPU CUDA scaling (identical source, 1..8 GPUs)
+faber run --device cuda --partitions 8 --stats-file /tmp/fusion_p8.json \
+  simulations/fusion-containment/scale -- 262144000 512 2 200 150 0
 
-The sim tree carries its own Python-family reference under
-[`reference/`](reference/): `orbit_baseline.py` implements the same
-simulation process as `src/{magna,orbita}.fab` twice — a vectorized NumPy
-path (masked stepping over the alive population) and a Numba `@njit` path
-(one lane per particle, `prange`, a `--single` serial mode,
-`error_model='numpy'`) — in binary32 with the Faber kernel's operand order.
-`compare_baseline.py` states and checks the agreement tolerance against any
-Faber transcript (wall-class counts exact, per-sample steps within one,
-totals within 10⁻⁶ relative, positions 5×10⁻⁴ absolute at equal steps,
-energy drift 10⁻⁴ absolute; the documented FMA wall-boundary flips are
-reported, never gated away). `bench_routes.py` times the same workload
-across routes in fresh interleaved processes (warmup discarded, medians with
-p10/p90, environment recorded) and refuses to write its output inside the
-repository: run outcomes and timing tables are report material, never
-commits. The baseline agrees with the fixture transcript at 256 particles
-and with the Metal and rust routes at 1,048,576 inside that tolerance; the
-retained 2026-11-04 receipts above remain the historical record.
+# 4. CPU smoke & checked 256-particle fixture
+faber run --device cpu --threads 4 simulations/fusion-containment/smoke
+faber run --device metal simulations/fusion-containment/smoke
 
-## Published equilibrium field probe
-
-[`src/campus_publicus.fab`](src/campus_publicus.fab) reads the vendored
-SPARCPublic FreeGS GEQDSK through the native `aeqdsk` reader, builds the flux
-derivatives on the host, and evaluates the magnetic field on CPU or Metal.
-[`PUBLISHED_EQUILIBRIUM.md`](PUBLISHED_EQUILIBRIUM.md) records the source,
-coordinate and sign conventions, interpolation method, predeclared parity
-limits, and stored-axis discrepancy. Run
-[`the internal acceptance archive/fusion-containment/run_published_field.py`](archive/fusion-containment/run_published_field.py)
-for hash-bound CPU/Metal probe receipts. These checks compare two
-implementations of the same rounded-node field model; orbit accuracy and
-ASCOT benchmark claims remain future work.
-
-## Route example and fixture
-
-The new [scientific alpha experiment](SCIENTIFIC_MODEL.md) connects native
-reproducible volume sampling, 3.5 MeV alpha normalization, flux-derived magnetic
-field interpolation and resolved wall-impact locations. Its entry is
-`src/experimentum.fab`; the original controls below remain unchanged.
-
-For example, these runs observe the same source IDs for approximately 2.07
-microseconds at two field strengths:
-
-```sh
-target/debug/faber run simulations/fusion-containment/src/experimentum.fab --device metal -- 32 33 50000 10000 5000 0
-target/debug/faber run simulations/fusion-containment/src/experimentum.fab --device metal -- 32 33 50000 1000 500 0
-```
-
-The six operands are particle count, grid size, normalized timestep in
-millionths of the time unit, step count, field scale in millitesla and first
-global particle ID. `--device cpu --threads 4` selects the same calculation on
-CPU workers. These remain idealized, collisionless, axisymmetric experiments;
-their model, units, verification and remaining scientific work are specified
-in the linked model document.
-
-From the repository root, the checked fixture is the argument list in
-[`fixtures/magna-256.args`](fixtures/magna-256.args), with the retained reference
-transcript in [`fixtures/magna-256.expected`](fixtures/magna-256.expected): 256
-particles, one batch, starting at particle ID 0. All routes below run the same
-Faber source and compare against that expected transcript plus the independent
-binary64 oracle.
-
-```sh
-cargo build -p faber
-
-target/debug/faber run --device cpu --threads 4 simulations/fusion-containment/src/magna.fab -- 256 1 0
-target/debug/faber run --device metal simulations/fusion-containment/src/magna.fab -- 256 1 0
-target/debug/faber run --device cuda simulations/fusion-containment/src/magna.fab -- 256 1 0
-# Add `--features interpreter` to the cargo build for `--device interpreter`;
-# pass `--safe` on GPU routes to force default-tier IEEE rounding.
-
-python3 the internal acceptance archive/fusion-containment/smoke_routes.py --require-metal \
-  --output the internal acceptance archive/fusion-containment/receipts/released-1.17.0-route-smoke-2026-10-30
-python3 the internal acceptance archive/fusion-containment/run_partitions.py \
-  --output the internal acceptance archive/fusion-containment/receipts/partition-audit-public-2026-10-30
-```
-
-`--device interpreter` is the plain sequential oracle route (requires building
-with `--features interpreter`). The CPU, Metal, and CUDA (`sm_80+`) device
-routes run from the in-repo `cargo build -p faber` build (use `--release` for
-timed runs) or a matching `faber-edge` release binary. The older instruction
-that device routes "need the released Faber binary" described the October
-pre-reorg state, when the device seam was excluded from the open-source export;
-it is history, not instruction, and the retained route receipt verifies that
-historical installed 1.17.0 executable
-only.
-
-The single timing table below reports end-to-end process wall time, not kernel
-time or a portable performance claim. The first three rows are the retained
-2026-10-30 measurements made with the then-released 1.17.0 executable on the
-256-particle fixture — historical evidence, kept as captured; the current
-in-repo build serves all three routes. The partition-driver rows use the
-in-tree debug executable and the
-same `magna.fab` source with 1,024 particles: they all produced wall-bin counts
-`[142, 387, 334, 13, 148]` and matched the sampled binary64 oracle. The
-partition driver retained stdout, stderr, stats and a hash-bound receipt.
-
-| Route | Threads / partitions | Input | Process wall time (s) | Retained evidence |
-| --- | ---: | --- | ---: | --- |
-| `--device interpreter` | sequential | 256 particles | 2.960 | [release smoke receipt](archive/fusion-containment/receipts/released-1.17.0-route-smoke-2026-10-30/receipt.json) |
-| `--device cpu` | 4 threads | 256 particles | 1.218 | [release smoke receipt](archive/fusion-containment/receipts/released-1.17.0-route-smoke-2026-10-30/receipt.json) |
-| `--device metal` | 1 device | 256 particles | 0.271 | [release smoke receipt](archive/fusion-containment/receipts/released-1.17.0-route-smoke-2026-10-30/receipt.json) |
-| `run_partitions.py`, CPU p1 | 4 threads / 1 partition | 1,024 particles | 5.818 | [partition receipt](archive/fusion-containment/receipts/partition-audit-public-2026-10-30/receipt.json) |
-| `run_partitions.py`, CPU p2 | 4 threads / 2 partitions | 1,024 particles | 5.760 | [partition receipt](archive/fusion-containment/receipts/partition-audit-public-2026-10-30/receipt.json) |
-| `run_partitions.py`, CPU p4 | 4 threads / 4 partitions | 1,024 particles | 5.874 | [partition receipt](archive/fusion-containment/receipts/partition-audit-public-2026-10-30/receipt.json) |
-| `run_partitions.py`, Metal control | 1 device / 1 partition | 1,024 particles | 0.211 | [partition receipt](archive/fusion-containment/receipts/partition-audit-public-2026-10-30/receipt.json) |
-
-`run_partitions.py`'s measured runs and population checks passed, but its overall
-readiness verdict remains **blocked**: the receipt does not establish physical
-multi-GPU execution or the required per-buffer span placement/capacity. CPU
-logical partitions are local CPU execution only. Do not interpret these rows as
-a multi-host or multi-GPU clustering result. The headline demonstration is
-that one Faber source runs on the CPU worker device or Metal GPU, with the same
-population result—not that partitioning increases hardware count.
-
-The primary package sources remain Latin. A converter-generated English-reader
-rendering of the canonical-momentum diagnostic, converted from
-[`src/canonical.fab`](src/canonical.fab), is available at
-[`english/canonical.fab`](english/canonical.fab). It was generated with
-`faber convert --from la --to en --stdout
-simulations/fusion-containment/src/canonical.fab`.
-
-The main package entry `src/main.fab` also converts with:
-`faber convert --from la --to en --stdout
-simulations/fusion-containment/src/main.fab`.
-The converter now retains mutable parameter access markers from imported
-signatures during analysis. This lets `varia` output arguments passed to
-`orbita.integra` match the callee's mutability, as in `faber check` and
-`faber run`, closing the former converter gap without changing Faber syntax.
-The Latin files in `src/` remain the package's primary program.
-
-## Quick route smoke
-
-The smoke package runs the checked 256-particle fixture workload
-(`fixtures/magna-256.args` = `256 1 0`) through the package's own solver
-modules over a manifest template base — `magna.fab`'s launch graph with the
-fixture operands in place of the CLI arguments — and pins the fixture
-transcript as the `+++ text stdout` oracle inside `smoke/src/main.fab`. It is
-the served `sim/fusion-containment` case of the full corpus suite and a cheap
-check of the reference, CPU, and Metal routes; all three print the same
-nine-line transcript byte-identically. Run these from the repository root:
-
-```sh
-target/debug/faber run --device interpreter simulations/fusion-containment/smoke
-target/debug/faber run --device cpu --threads 4 simulations/fusion-containment/smoke
-target/debug/faber run --device metal simulations/fusion-containment/smoke
+# 5. Reproduce the multi-GPU CUDA C++ reference (adjust -arch for your GPU)
+nvcc -O3 -arch=sm_120 simulations/fusion-containment/scale/reference/fusion_scale.cu -o /tmp/fs_f32
+/tmp/fs_f32 33554432 256 2 6 150 0 256 1
 ```
 
 ---
 
-# Orbitae particularum in campo magnetico
+## Physics Scope & Verification Contract
 
-Experimentum primum: programma Latinum, duae unitates, unus nucleus per
-particulam. Campus magneticus in tabula communi 33 × 33 positus est. Nucleus
-campum apud locum particulae per interpolationem bilinearem legit. Motus per
-rotationem Boris computatur; particula ad primum gradum extra murum sistit.
+- **Algorithm:** Relativistic 3.5 MeV D–T alpha-particle Boris orbit pusher (following [Zafar & Khan, *Energy behavior of Boris algorithm*, 2021](https://doi.org/10.1088/1674-1056/abd161)) with an on-device `65 × 65` C¹ bicubic Hermite Solov'ev Grad–Shafranov magnetic equilibrium (`∇·B_pol = 0`, `0 B` H2D table upload), 18-coil 3D toroidal field ripple via exact Chebyshev angle multiplication, optional counter-PRNG pitch-angle scattering / electron-drag slowing-down, and 12-iteration bisection against a D-shaped diverted first wall.
+- **Scope:** This is an **ASCOT-style test-particle containment tracer** in a prescribed equilibrium + 3D ripple field on a single-node multi-GPU host (`1–8 GPUs`, NVSwitch), not a self-consistent MHD equilibrium or gyrokinetic plasma solver. Because particles integrate independently after the one-time `473 KB` field-table broadcast, the 8× B300 runs validate **owned-slab memory virtualization (`1.70 TB` / `6×` single-GPU HBM3e), multi-GPU scheduling, and compiler PTX parity with `nvcc`**; communication-coupled collectives are benchmarked by separate workloads in this repository.
+- **Verification:** Every `scale/` run verifies exact population conservation, energy/momentum conservation bounds in axisymmetric mode, and 32 boundary particles straddling all 8-way GPU partition seams against an independent host `f64` oracle (`mismatches = 0`).
 
-## Exempla et mensurae
+---
 
-Omnia sunt sine dimensionibus: q/m = 1, R₀ = 3, radius minor = 1,
-Δt = 0.05. Utrumque exemplum habet 256 particulas et summum 1,000 gradus.
-Initia determinata sunt; velocitates ad tempus dimidii gradus pertinent.
-Initia omnia apud y = z = 0 sunt, non distributio isotropa.
+## Package Layout
 
-- `uniform`: Bᵣ = Bφ = 0, Bz = 1; exemplum ad gyrationem probandam.
-- `torus`: Bᵣ = −0.3 z/R, Bφ = 3/R, Bz = 0.3(R−3)/R.
-
-Campus secundus praescriptus est. Non est aequilibrium ex aequatione
-Grad–Shafranov computatum. Murus est (R−3)² + z² = 1. Collisiones, campus
-electricus, energia 3.5 MeV et turbatio desunt. Experimentum machinam veram
-non praedicit.
-
-Referentia analytica separata: [`EQUILIBRIUM.md`](EQUILIBRIUM.md) describit
-campum Grad–Shafranov exactum, probationes Python et mensuras reproducibiles.
-[`BIRTH_POPULATION.md`](BIRTH_POPULATION.md) definit fontem idealizatum
-reproducibilem, contractum seminum/ID, fixture et probationem qualitatum.
-Haec referentia exempla `uniform` et `torus` non mutat.
-
-## Usus
-
-Ex radice repositorii:
-
-```sh
-cargo build -p faber
-target/debug/faber check simulations/fusion-containment --device metal
-target/debug/faber run simulations/fusion-containment --device metal
-python3 the internal acceptance archive/fusion-containment/run_spike.py --output /private/tmp/fusion-orbit-proof
-```
-
-Via `--device metal` GPU expresse postulat. Via `--device cpu --threads 4`
-idem opus in CPU probat. Probatio Python bibliotheca ordinaria sola eget.
-Directorium exitus novum esse debet. Optio `--build` compilatorem aedificat.
-
-## Experimentum maius
-
-```sh
-target/debug/faber run simulations/fusion-containment/src/magna.fab --device metal -- 1048576 1 0
-python3 the internal acceptance archive/fusion-containment/run_scale.py --output /private/tmp/fusion-orbitae-magnae
-```
-
-Argumenta sunt particulae per gregem, numerus gregum, et primus numerus
-particulae. `run_scale.py` primum GPU metitur, deinde saltem unum secundum
-operis GPU colligit. Si probationes valent, triginta secunda addita colligit.
-Unus grex continet 1,048,576 particulas; usque ad 32 greges in una vocatione.
-Tempus GPU ex mensuris singulorum nucleorum sumitur, non ex tempore hospitis.
-
-Semina in GPU fiunt. Post omnem periodum 17,809,936 numerorum, distantia
-radialis initialis 0.001 additur, ne status initiales iterentur. Tempus
-physicum cuiusque orbitae manet 1,000 gradus: hoc est experimentum plurium
-particularum, non orbitarum longiorum.
-
-Census totius gregis in GPU computatur. Octo orbitae per gregem cum referentia
-Python conferuntur. Haec comparatio exempla probat, non omnes particulas
-independenter. Exitus et mensurae cuiusque vocationis in directorio servato sunt.
-
-## Eadem programma in CPU
-
-```sh
-target/debug/faber run simulations/fusion-containment/src/magna.fab --device cpu --threads 8 -- 1024 1 0
-python3 the internal acceptance archive/fusion-containment/run_scale.py --device cpu --threads 8 --particles 1024 --output /private/tmp/fusion-cpu
-python3 the internal acceptance archive/fusion-containment/run_cpu.py --workers 1 2 4 8 --particles 1024 --output /private/tmp/fusion-cpu-probatio
-```
-
-Codex Faber idem manet. `--device cpu` eligit CPU; `--threads` numerum
-operariorum eligit. Ansae `filum` easdem particulas inter operarios dividunt.
-Optio `--device interpreter` sequitur viam simplicem, non hanc viam concurrentem.
-
-In CPU `run_scale.py` numerum fixum particularum et gregum probat, non tempus
-GPU. Optiones `--particles`, `--batches` et `--offset` pertinent ad CPU;
-via Metal adhuc tempora unius et triginta secundorum probat.
-`run_cpu.py` comparat exitus et tempora apud numeros operariorum diversos.
-Ratio temporis CPU ad tempus elapsum usum plurium nucleorum demonstrat.
-
-## Auditio partitionum
-
-Eadem particulae 1,024 et idem numerus operariorum CPU (4) probantur cum
-partitionibus 1, 2 et 4; adest etiam experimentum Metal sine partitione et
-probatio Metal duarum partitionum logicarum ut metadata `device.runtime.span`
-reperiatur. Ex radice repositorii, post `cargo build -p faber`:
-
-```sh
-python3 the internal acceptance archive/fusion-containment/run_partitions.py \\
-  --output the internal acceptance archive/fusion-containment/receipts/partition-audit-YYYY-MM-DD
-```
-
-Directorium novum continet stdout, stderr, mensuras cuiusque vocationis et
-`receipt.json` cum hash, verificatum per `receipt.sha256`. Partitio logica CPU
-est tantum substitutum locale pro grege CPU; non est probatio plurium
-hospitum neque GPU physicaliter multiplicitatis. Census particularum et
-ordines muri aequaliter exacti esse debent; summa graduum `f32` admittit
-errorem absolutum 0.5 gradus. Omnis transcriptio etiam contra exempla
-referentiae `binary64` verificatur. Defectus probationis partitionum vel
-locorum memoriae exitum falsum producit, sed receptaculum mensurae servatur.
-
-`partition_compare.py` et `test_partition_compare.py` probationes metadatorum
-span et census continent. Candidati munerum ex magnitudine memoriae tantum
-indicantur: plures tensores `[N]` eiusdem magnitudinis sunt, et schema
-mensurarum hodiernum IDs bufferorum ad bindinges Faber non coniungit. Relatio
-cum sententia de promptitudine segmentorum in `PARTITION_AUDIT.md` est.
-
-Exitus CSV habet locum, velocitatem, gradum ultimum et errorem energiae.
-Numerus muri: 0 intus, 1 extra/supra, 2 intra/supra, 3 intra/infra,
-4 extra/infra. “Extra” et “intra” hic R ≥ 3 et R < 3 significant.
-Locus scriptus est post transitum muri, non punctum exactum intersectionis.
-
-Comparatio postulat eandem fractionem intra murum et easdem quattuor
-fractiones ictuum, errore unius particulae permisso in singulis ordinibus.
-Error relativus energiae debet esse ≤ 10⁻⁴. Distantia locorum ultimorum
-refertur, sed non est lex comparationis orbitarum longarum.
-
-## Convergentia temporis ad horizonem fixum
-
-`run_convergence.py` est studium finitum et reproducibile: 256 particulae,
-eadem tabula 33 × 33, `dt = 0.05, 0.025, 0.0125`, atque horizon toroidalis
-`T = 50` exactus (1,000, 2,000, 4,000 gradus). Singulus gradus mittitur in
-CPU octo operariis et in una machina Metal; nullus numerus particularum,
-reticuli, campi vel distributionis iactus generalizatur. Exemplum campi
-uniformis sine muro habet `T = 2` et solutionem continuam analyticam.
-
-Velocitas initialis declarata est `v(0)` physica. Pro quolibet `dt`, nucleus
-conversionem inversam dimidii anguli gyrationis Boris, non simplicem
-`dt/2`-push, facit ut velocitatem interpositam `v(-dt/2)` obtineat. Situs
-incipit apud `t=0`; situs redditus est ad `T`, velocitas autem interposita ad
-`T-dt/2`. Probatio uniformis errores positionis et phaseos refert, atque
-ante experimentum ordinem secundum cum rationibus inter 3 et 5 (per
-reductionem dimidiae magnitudinis) definit.
-
-Usus a radice repositorii; directorium exitus novum esse debet:
-
-```sh
-python3 the internal acceptance archive/fusion-containment/run_convergence.py --output /private/tmp/fusion-convergence
-```
-
-`receipt.json` continet hashes fontium et cuiusque exitus, horizontes, errores
-analyticos, census reliquorum et fractiones omnium quinque generum muri, ac
-Differentias temporum evasionis ad `dt=0.0125`. Discrepantiae backend CPU/Metal
-et discrepantiae utriusque cum referentia binaria64 separatam sectionem habent;
-non sunt confundendae cum mutatione temporis. `receipt.sha256` signat
-recipissum JSON. Exitus CSV singulorum processuum in directorio dati manent;
-quisque sub 256 KiB est. Mensura huius mutationis et probatio veteris
-imperii servantur in `receipts/convergence-study-2026-10-30/`, cum SHA-256.
-
-Proprietas `dt=0.05` pro observabilibus toroidalibus non praesumitur:
-fractiones reliquorum et quinque generum muri, necnon differentiae temporum
-evasionis ad optimam resolutionem, referuntur. In mensura servata fractiones
-muri eadem manent; maximum discrimen temporis inter communes evasiones est
-unus gradus grossioris resolutionis (`0.05`). Ergo `dt=0.05` sufficit ad has
-fractiones in hoc exemplo, sed non ad tempora evasionis subtiliora quam unus
-gradus. Hoc iudicium observatis innititur, non limine ad exitum accommodato.
-
-## Examen aequilibrii exati nativi
-
-`src/aequilibrium.fab` est portus Latinus campi aequilibrii exati. Tabula
-33 × 33 in hospite per f64 construitur (a = 1/32, b = 1/8, R0 = 3, F0 = 3,
-iuxta `EQUILIBRIUM.md`) et semel ad f32 rotundatur; deinde omnes 1,089 nodi
-per `nota` scribuntur, ut Python possit contra oraculum independentem
-comparare. Nucleus integrationis et murus absorbens veteres (`orbita.fab`)
-manent; solum tabula campi mutatur. Populatio 256 particularum eadem est
-atque in exemplo veteri; initia sunt v(0) physica, quae nucleus, more operis
-convergentiae, conversione inversa dimidii anguli Boris ad v(−dt/2) pervertit.
-Tempus gradus 0.05, horizon 1,000 graduum (T = 50).
-
-Haec populatio examen moderationis est, non distributio plasma scientifica:
-experimentum machinam veram non praedicit. Aequilibrium non solvitur (campus
-datus ex familia exata est), physica muri non mutatur, neque exempla
-`uniform`/`torus`, receptacula scalae aut opus scalae default tanguntur.
-
-Usus a radice repositorii; directorium exitus novum esse debet:
-
-```sh
-python3 the internal acceptance archive/fusion-containment/run_equilibrium.py --output /private/tmp/fusion-aequilibrium-proof
-```
-
-Directorium novum retinet imperia, identitates backend, hashes fontium et
-binarii, stdout, stats et comparationes numericas utriusque backend (CPU octo
-operariis et Metal). Omnes 1,089 nodi contra oraculum binary64 semel ad f32
-rotundatum comparantur sub lege exposita: `nota` valorem f32 octo digitis
-significantibus scribit, ergo unus ULP binary32 (dimidius ULP pro
-decimalizatione impressa et dimidius ULP pro una rotatione hospitis)
-admittitur; index Python `[z][r]` contra Faber `[r, z, component]` explicite
-convertitur, et probationes comparationis tabulam transpositam et Br reversum
-repellunt. Maxima pars admissa mensa: 0.47 ULP.
-
-Omnis 256 ordines orbitarum per backend examinantur: status finitus,
-consistentia terminationis et muri, energia (limites 10⁻⁴) et discrepantia a
-referentia binary64, scilicet differentiae classium muri ≤ 2, differentia
-gradus evasionis ≤ 1, locus ultimus — si graduatione evasionis differunt, ad
-tempus commune (prior gradus, reflexo transitu ulterioris cum velocitate
-dimidii gradus reddita) — tolerantia 5 × 10⁻⁴ comparatur. `receipt.sha256`
-recipissum JSON signat. Mensura huius mutationis servatur in
-`receipts/equilibrium-control-2026-10-30/`, cum SHA-256. Probationes
-comparationis (`test_equilibrium_compare.py`) sine compilatore currunt.
-
-## Fides et fines
-
-Referentia separatim scripta est in Python, numeris binary64; nucleus utitur
-`f32`, tabula in hospite per `f64` constructa et semel rotundata. Probationes
-referentiae gyrationem discretam analyticam, motum parallelum, interpolationem
-et conservationem energiae examinant.
-
-Forma rotationis et tempora dimidii gradus sequuntur aequationes (3)–(4):
-[Zafar et Khan, *Energy behavior of Boris algorithm*, 2021](https://doi.org/10.1088/1674-1056/abd161).
-Hic campus electricus nullus est; conservatio energiae hic tantum affirmatur.
-
-`GAPS.md` describit impedimenta instrumentorum. `receipts/` servat mensuras
-locales. Hoc experimentum neque verificatorem omnium linguarum neque
-solutorem aequilibrii neque probationem CUDA complet. In porta cotidiana
-nondum inclusum est.
+| Path | Description |
+| --- | --- |
+| [`scale/`](scale/README.md) | Primary portable single-source multi-GPU engine (`src/main.fab`), full hardware ladder & `nvcc` results, and multi-GPU CUDA C++ reference ([`scale/reference/fusion_scale.cu`](scale/reference/fusion_scale.cu) + [`cli_args_test.cpp`](scale/reference/cli_args_test.cpp)) |
+| [`smoke/`](smoke/src/main.fab) | Fast 256-particle fixture smoke package pinning [`fixtures/magna-256.expected`](fixtures/magna-256.expected) across CPU, Metal, and CUDA |
+| [`src/`](src/main.fab) | Original multi-module Latin solver (`magna.fab`, `orbita.fab`, `fluxus.fab`, `aequilibrium.fab`, `experimentum.fab`) and native GEQDSK reader (`aeqdsk.fab`, `campus_publicus.fab`, `campus_sparc.fab`) |
+| [`english/canonical.fab`](english/canonical.fab) | Converter-rendered English version of [`src/canonical.fab`](src/canonical.fab) (`faber convert --from la --to en`) |
+| [`fixtures/`](fixtures/magna-256.args) | Checked 256-particle fixture and vendored public SPARC FreeGS GEQDSK equilibrium ([`fixtures/sparc-vv/`](fixtures/sparc-vv/UPSTREAM_README.md)) |
+| [`reference/`](reference/orbit_baseline.py) | Independent Python NumPy and Numba `@njit` baselines and comparison harnesses for `src/{magna,orbita}.fab` |
+| [`SCIENTIFIC_MODEL.md`](SCIENTIFIC_MODEL.md) | Model formulation, units, normalization, and verification criteria for `src/experimentum.fab` |
+| [`PUBLISHED_EQUILIBRIUM.md`](PUBLISHED_EQUILIBRIUM.md) | Coordinate conventions, parity limits, and field probe notes for the vendored SPARC GEQDSK equilibrium |
+| [`PROVENANCE.md`](PROVENANCE.md) | Data provenance and licensing notes |
