@@ -283,6 +283,64 @@ class ColabSimBenchTests(unittest.TestCase):
             self.assertIn("Regressions detected", md)
             self.assertIn("rocket-nozzle-flow", md)
 
+    def test_compare_marks_target_change_incomparable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_rec = sample_receipt("1111", 0.26, 31.6)
+            curr_rec = sample_receipt("2222", 0.26, 31.6)
+            prev_rec["sweet_spot"]["fusion-containment"] = {
+                "target": "simulations/fusion-containment/src/magna.fab",
+                "unit": "kparticle",
+                "lo_label": "64k",
+                "hi_label": "1M",
+                "default": {
+                    "hi": {"stats": {"launches": 8}},
+                    "slope": {"gpu_ms_per_unit": 0.05, "wall_ms_per_unit": 0.06},
+                },
+            }
+            curr_rec["sweet_spot"]["fusion-containment"] = {
+                "target": "simulations/fusion-containment",
+                "unit": "kparticle",
+                "lo_label": "64k",
+                "hi_label": "1M",
+                "default": {
+                    "hi": {"stats": {"launches": 5}},
+                    "slope": {"gpu_ms_per_unit": 0.50, "wall_ms_per_unit": 0.52},
+                },
+            }
+            cmp_res = MOD.compare_receipts(prev_rec, curr_rec, regression_pct=15.0)
+            self.assertEqual(cmp_res["regressions"], [])
+            fc_rows = [d for d in cmp_res["diffs"] if d["sim"] == "fusion-containment"]
+            self.assertEqual(len(fc_rows), 1)
+            self.assertFalse(fc_rows[0]["comparable"])
+            self.assertIsNone(fc_rows[0]["gpu_delta_pct"])
+            self.assertIsNone(fc_rows[0]["gpu_speedup"])
+            self.assertIn("target changed", fc_rows[0]["incomparable_reason"])
+
+            prev_p = Path(tmp) / "prev.json"
+            curr_p = Path(tmp) / "curr.json"
+            md_p = Path(tmp) / "report.md"
+            prev_p.write_text(json.dumps(prev_rec), encoding="utf-8")
+            curr_p.write_text(json.dumps(curr_rec), encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_PATH),
+                    "--compare-only",
+                    str(prev_p),
+                    str(curr_p),
+                    "--fail-on-regression",
+                    "15",
+                    "--markdown-out",
+                    str(md_p),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            md = md_p.read_text(encoding="utf-8")
+            self.assertIn("incomparable", md)
+            self.assertNotIn("Regressions detected", md)
+
     def test_health_catches_golden_mismatch(self) -> None:
         rec = sample_receipt("1111", 0.26, 31.6, smoke_golden="FLOAT_MISMATCH")
         issues = MOD.check_receipt_health(rec)
