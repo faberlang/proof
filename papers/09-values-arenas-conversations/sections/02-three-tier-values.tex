@@ -1,0 +1,93 @@
+\section{Three-Tier Value Acquisition Without Lifetimes}
+\label{sec:three-tier}
+
+Faber separates mutability from aliasing at every binding site. Runtime locals open with \code{let} (write-once read-only), \code{mut} (writable), or \code{ref} (read-only view), while compile-time constants use \code{const} with \code{=}. Unlike Rust, where a uniform affine ownership model requires explicit lifetime parameters (\code{'a}) whenever references live in structs or tie multiple inputs to a returned reference~\cite{matsakis2014rust,matsakis2017nll}, Faber organizes acquisition semantics around \textbf{three} structural tiers summarized in Table~\ref{tab:three-tiers}.
+
+\begin{table}[htbp]
+\centering
+\caption{Faber's three-tier value-acquisition taxonomy in \code{faber 1.33.0}. Each tier fixes unmarked binding behavior and permitted acquisition markers (\code{copy}, \code{own}, \code{ref}); immutable and structural composite types inherit sharing rules as noted below the table.}
+\label{tab:three-tiers}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabularx}{\linewidth}{@{}L{2.1cm}L{4.5cm}L{3.4cm}Y@{}}
+\toprule
+\textbf{Tier} & \textbf{Member Types} & \textbf{Unmarked Bind} & \textbf{Markers \& Static Rules} \\
+\midrule
+\textbf{Tier 1:}\newline Always-copy value types &
+Numeric primitives (\code{int}, \code{signed}, \code{unsigned}, \code{float}, \code{decimal}, sized/ranged/policy numerics, heap-backed \code{inf}, \code{complex<T>}), \code{bool}, \code{none}, \code{void}, \code{never}, \code{instant}, \code{bits[W]}, \code{vector<T, [N]>}, \code{matrix<T, [R, C]>}.$^\dagger$ &
+Copies value unconditionally into destination slot (\code{inf} behaves as an immutable value despite arena storage; \S\ref{sec:inf-pooling}). &
+Rejects local/return/field \code{ref}, \code{copy}, and \code{own} with \code{E0739} (function parameters still admit \code{ref}/\code{mut} on scalars, e.g., \code{fn f(ref int x)}). \\
+\addlinespace[4pt]
+\textbf{Tier 2:}\newline Non-aliasing bounded buffers (7~carriers) &
+\code{list<T, [N]>}, finite upper-bound \code{list<T, [lo…hi]>} / \code{list<T, [lo‥hi]>}, fixed byte buffer \code{list<b8, [N]>} (distinct internal byte carrier), \code{string[N]}, \code{ascii[N]}, \code{queue<T, [N]>}, \code{stack<T, [N]>} (preserved through \code{T ∪ none} and aliases). &
+\textbf{Forbidden} from a named place (\code{E1666}; \code{E1665} in fields/returns). Fresh literals, call results, and last-use local returns need no marker. &
+Must spell \code{copy} (deep duplicate), \code{own} (move), or \code{ref} (read-only view freezing source until last use: \code{E1535}/\code{E1537}). No local escape (\code{E1539}/\code{E1832}) or closure capture (\code{E1664}). \\
+\addlinespace[4pt]
+\textbf{Tier 3:}\newline Aliasing containers \& classes (11+2) &
+Unbounded \code{list<T>}, open-ended \code{list<T, [lo…∞]>}, unbounded \code{queue<T>}, \code{stack<T>}, \code{heap<T>}, \code{map<K, V>}, insertion-ordered \code{ledger<K, V>}, \code{set<T>}, \code{tensor<T, S>}, compressed \code{sparse<T, S>}, \code{pages[N]}; plus \code{class} instances and \code{interface} values (and \code{T ∪ none}). &
+Aliases backing storage on compatible \code{let}/\code{mut} binds. &
+Deep read-only \code{let} blocks direct mutation (\code{E1502}/\code{E1503}/\code{E1504}), nested mutation (\code{E1506}), and \code{let}-to-\code{mut} aliasing (\code{E1662}). Explicit \code{copy} duplicates; \code{own} moves; \code{ref} re-points read-only. \\
+\bottomrule
+\end{tabularx}
+\vspace{2pt}
+\par\noindent\scriptsize $^\dagger$Composite and remaining built-in types: immutable \code{string}, \code{ascii}, and \code{enum} values sit outside \code{E0739} and behave safely as shared immutable values (strings allocate on the root arena; \S\ref{sec:root-arena-mechanics}); structural \code{record} values have immutable fields while preserving deep \code{let} on any Tier~3 field; and \code{tuple}/\code{union} types are treated as shareable whenever any member is shareable. Audit nuance (\code{faber 1.33.0}): \code{char} is currently omitted from the Tier~1 \code{E0739} check, so \code{ref char} checks cleanly unlike \code{ref int} or \code{ref bool}. Note also that \code{pages[N]} is excluded from Tier~2 and binds as Tier~3.
+\end{table}
+
+\subsection{Tier 2 Lexical Freeze-Until-Last-Use and Parameter-Backed Views}
+\label{sec:tier2-borrows}
+
+Tier~2 comprises exactly \textbf{seven} fixed-capacity or finite-upper-bound carriers whose storage can be laid out inline without unbounded heap growth. Because inline buffers cannot safely alias across independent mutable names, an unmarked bind from a named Tier~2 place fails with \code{E1666} (or \code{E1665} when initializing an aggregate field or returning a bounded parameter directly). Spread literals over bounded elements must similarly mark the spread operand itself (\code{[copy spread src]}): wrapping the outer literal as \code{copy [spread src]} still reports \code{E1666} because each spread element is read from the named source.
+
+When a programmer binds a Tier~2 read-only view via \code{ref T view ← buf}, the compiler enforces borrow safety without lifetime parameters by combining \textbf{three} local checks:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{Body-local freeze-until-last-use:} A per-body control-flow graph (CFG) backward may-liveness pass computes the exact points where \code{view} remains live. Mutating \code{buf} while \code{view} is still live fails with \code{E1535}; moving \code{own buf} while borrowed fails with \code{E1537}; writing through \code{view} itself fails with \code{E1542}. Once \code{view}'s last use completes, \code{buf} unfreezes immediately in the same block. Propagating the view via \code{let \_ c ← view} keeps the view uncopied and extends the freeze until \code{c}'s last use. Unsupported CFG shapes fail closed rather than silently falling back to coarse block scope.
+  \item \textbf{Strict non-escape of local views:} A Tier~2 \code{ref} view backed by a local binding cannot be returned (\code{E1539}), stored into a longer-lived place or aggregate field (\code{E1832}), or captured by a closure (\code{E1538} alongside the general Tier~2 closure-capture ban \code{E1664}). Because views can never inhabit persistent fields or closures, structs never require lifetime parameters.
+  \item \textbf{Parameter-backed view returns (\code{→ ref T}):} A function or closure whose signature ends in \code{→ ref T} may return a \code{ref} view derived from its \code{ref}-marked parameters (as in \code{first\_view} in Listing~\ref{lst:three-tier}). At the call site, provenance analysis tracks the returned view back to whichever \code{ref} arguments may reach the return—freezing conditional multi-parameter returns while leaving unreturned \code{ref} parameters unfrozen—until the returned view's last use, with zero lifetime-variable syntax. \emph{Audit nuance (\code{faber 1.33.0}):} call-site freezing requires the parameter itself to be declared \code{ref}; omitting \code{ref} on a bounded parameter in a \code{→ ref T} function currently passes checking without \code{E1539} while dropping call-site provenance tracking (logged in Table~\ref{tab:limitations}).
+\end{enumerate}
+
+\subsection{Tier 3 Deep Read-Only \code{let}, Explicit Moves, and Call-Site Echoing}
+\label{sec:tier3-deep-const}
+
+For general dynamically sized containers (unbounded \code{list}, \code{map}, \code{set}, \code{tensor}, \code{pages[N]}) and \code{class} instances, Tier~3 permits unmarked aliasing while enforcing a \textbf{deep read-only \code{let}} invariant. Direct mutation of a \code{let} container fails with \code{E1502} (index store), \code{E1503} (mutating method such as \code{xs.append(3)}), or \code{E1504} (passing to a \code{mut} parameter); mutating a container reachable through a \code{let} wrapper (such as \code{b.items.append(3)} on \code{let Box b}) fails with \code{E1506}; and aliasing a \code{let} Tier~3 container or shareable \code{record}/\code{tuple}/\code{union} field into a \code{mut} binding without explicit \code{copy} or \code{own} fails with \code{E1662}.
+
+We emphasize an important trade-off plainly: Tier~3 does \emph{not} enforce Rust's aliasing-XOR-mutability rule for sequential code. As lines 29--32 of Listing~\ref{lst:three-tier} show, binding \code{let list<int> alias ← shared} from a \code{mut} list creates a read-only alias that observes subsequent mutations through \code{shared} (\code{alias.length()} becomes \code{3}, whereas \code{dup ← copy shared} stays \code{2}). Two \code{mut} aliases to the same Tier~3 container can likewise observe each other's mutations within a single task. Faber accepts this sequential aliasing on Tier~3—paired with serialized host execution (\S\ref{sec:root-arena-mechanics}), compile-time collection-mutation-during-iteration checks (\code{E1192}), and share-nothing route boundaries (\S\ref{sec:conversations})—precisely to avoid lifetime parameters on general heap structures, while reserving strict non-aliasing for Tier~2 bounded buffers.
+
+Ownership transfer and call boundaries remain explicit in source tokens:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{Move semantics (\code{own}):} Acquisition markers sit on the value expression (\code{let T b ← own a}), never on the binding's type (\code{let own T a} is \code{E0287}). Reading a local initialized via \code{copy} or \code{own} after moving it fails with \code{E1528}; using an unmarked local after handing it to an \code{own} parameter fails with \code{E1529}; and binding a still-live unmarked \code{let} or \code{mut} local into \code{own} fails with \code{E1574} (moving a dead unmarked local succeeds).
+  \item \textbf{Call-site echoing:} Passing arguments to \code{mut}, \code{own}, or \code{copy} parameters requires echoing the same marker at the call site (omitting it is \code{E1550}; mismatching it is \code{E1549}). Read-only parameters accept an optional \code{ref} echo and reject \code{mut}/\code{own}/\code{copy} with \code{E1551}.
+  \item \textbf{Copy-with-changes (\code{from}):} Constructing a \code{class} via \code{Entry \{ id ← 2 \} from e1} (lines 35--37 of Listing~\ref{lst:three-tier}) duplicates inherited container fields so mutating \code{e1.tags.append(9)} leaves \code{e2.tags.length()} at \code{2} while \code{e1.tags.length()} becomes \code{3}. Two caveats apply in \code{1.33.0}: structural \code{record} updates via \code{from} duplicate only unmarked Tier~2 buffers (not Tier~3 containers), and \code{class} field duplication recurses through type aliases and \code{T ∪ none} wrappers but not through generic user-defined wrappers or unions.
+\end{itemize}
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/01_three_tier_acquisition.fab}
+\caption{Live-verified three-tier value acquisition (\code{examples/01\_three\_tier\_acquisition.fab}). Verified on \code{faber 1.33.0} (\code{faber check --deny-warnings} and \code{faber run}); exact stdout: \code{view=20}, \code{t1=1.0 snap=20 moved=99}, \code{alias=3 dup=2 e1=3 e2=2}.}
+\label{lst:three-tier}
+\end{listing}
+
+Table~\ref{tab:value-diagnostics} consolidates the live-verified diagnostic refusal census for \S\ref{sec:three-tier}; every listed code is verified automatically against \code{faber 1.33.0} by the paper's build suite (\path{scripta/verify-prose-probes.py}). Faber follows BSD \code{sysexits.h} conventions for tool exit codes (\code{65} for source diagnostics, \code{69} for unavailable runtime/target support, and \code{70} for runtime traps).
+
+\begin{table}[htbp]
+\centering
+\caption{Live-verified compile-time refusal census for three-tier value acquisition (\code{faber 1.33.0}, exit \code{65}).}
+\label{tab:value-diagnostics}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabularx}{\linewidth}{@{}L{2.2cm}L{3.8cm}Y@{}}
+\toprule
+\textbf{Code(s)} & \textbf{Violated Rule} & \textbf{Representative Rejected Construct} \\
+\midrule
+\code{E0739} & Tier~1 access marker & Local/return \code{ref int}, or \code{copy v} / \code{own v} on scalar or \code{vf32[2]} / \code{mf32[2, 2]} (params still admit \code{ref}/\code{mut} scalars). \\
+\code{E1666}, \code{E1665} & Tier~2 unmarked acquisition & \code{let list<int, [4]> b ← a}; \code{copy [spread src]} on bounded elements; returning bounded param unmarked. \\
+\code{E1535}, \code{E1537} & Tier~2 mutation/move while frozen & Modifying \code{buf[0] ← 9} or moving \code{own buf} before a \code{ref} view (including \code{first\_view(ref buf)} or \code{let \_ c ← view}) reaches last use. \\
+\code{E1542} & Write through \code{ref} view & \code{v[0] ← 9} when \code{v} is a \code{ref} view. \\
+\code{E1539}, \code{E1832} & Local Tier~2 \code{ref} escape & Returning a local-backed \code{ref} view or storing it into a longer-lived place/field. \\
+\code{E1664}, \code{E1538} & Tier~2 closure capture & Capturing a bounded buffer (\code{E1664}) or bounded \code{ref} view (\code{E1538} + \code{E1664}) in a closure. \\
+\code{E1502}--\code{E1504} & Direct \code{let} mutation & Index store (\code{E1502}), \code{xs.append(3)} (\code{E1503}), or \code{mut xs} argument (\code{E1504}) on a \code{let} binding. \\
+\code{E1506}, \code{E1662} & Deep read-only \code{let} & Mutating \code{b.items.append(3)} through \code{let Box b} (\code{E1506}); \code{mut list<int> ys ← xs} from \code{let xs} (\code{E1662}). \\
+\code{E1192} & Loop shape mutation & Mutating a collection's length while iterating over it (\code{xs.append(x)} inside \code{for from xs}). \\
+\code{E0287}, \code{E1528}, \code{E1529}, \code{E1574} & \code{own} placement \& use-after-move & \code{let own T a} (\code{E0287}); reading moved \code{copy}/\code{own} local (\code{E1528}); use after \code{own} param (\code{E1529}); \code{own} from still-live unmarked \code{let}/\code{mut} (\code{E1574}). \\
+\code{E1549}--\code{E1551} & Call-site marker echoing & Mismatched (\code{E1549}), missing (\code{E1550}), or non-\code{ref} marker on read-only param (\code{E1551}). \\
+\bottomrule
+\end{tabularx}
+\end{table}

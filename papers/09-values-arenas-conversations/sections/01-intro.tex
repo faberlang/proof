@@ -1,0 +1,56 @@
+\section{Introduction}
+\label{sec:intro}
+
+Programming languages that target native execution without a tracing garbage collector (GC) typically pay for memory safety and effect control in one of two currencies: either pervasive type-level lifetime and capability annotations (as in Rust~\cite{matsakis2014rust,jung2018rustbelt} or Pony~\cite{clebsch2015pony}), or unchecked manual allocation paired with shared-memory synchronization disciplines enforced by convention and dynamic sanitizers (as in C and Zig~\cite{zig2025docs}, while even garbage-collected systems such as Go~\cite{go2022mem} rely on programmer discipline and a dynamic race detector when mutable pointers cross channels). Both currencies impose non-local review costs: a reader inspecting a function body must either trace lifetime parameters and variance constraints across module boundaries, or audit whether an arbitrary pointer aliases shared mutable state across threads or outlives a reset allocator.
+
+\textbf{Faber} (\code{faber 1.33.0}) tests an alternative point in this design space: making copying, moving, borrowing, mutating, allocating, capturing, suspending, and route invocation locally legible in the source tokens on the page, while omitting lifetime-parameter generics, general heap tracing, and shared-mutable-state concurrency from the language model. Rather than solving memory management and effect isolation with a single universal mechanism, Faber coordinates \textbf{five} distinct mechanisms, each audited against the live \code{faber 1.33.0} toolchain in this report:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=3pt,topsep=4pt]
+  \item \textbf{Three-tier value acquisition without lifetimes (\S\ref{sec:three-tier}):} Types partition into always-copy scalars and register aggregates (Tier~1), non-aliasing bounded buffers governed by explicit \code{copy}/\code{own}/\code{ref}, body-local freeze-until-last-use, and parameter-backed \code{→ ref T} views (Tier~2), and aliasing heap containers guarded by deep read-only \code{let} (Tier~3).
+  \item \textbf{Explicit root arenas and selective reclamation (\S\ref{sec:arenas}):} The native Cranelift host runtime threads a single stack-owned root arena explicitly down every call with zero global allocator state, pools transient arbitrary-precision \code{inf} operands, and reclaims host tensors via precise root-stack mark-and-sweep over the tensor handle table alone.
+  \item \textbf{Postfix callable and block effect discipline (\S\ref{sec:callables}):} Four orthogonal qualifiers (\code{pure}, \code{static}, \code{readonly}, \code{capture}) govern side effects, dynamic host-collection allocation, state mutation, and closure environments across functions, methods, closures, interfaces, and \code{do} blocks, backed by intra-module greatest-fixed-point inference for \code{pure} and \code{static}.
+  \item \textbf{Statement-boundary \code{async} and generators (\S\ref{sec:async}):} Post-parameter postures (\code{async}, \code{generator}, \code{async generator}) restrict suspension to statement boundaries (\code{await}, \code{← await}, \code{↢}, \code{return await}, \code{yield await}) and reject silently discarded failable promises as hard compile-time errors.
+  \item \textbf{Typed route conversations (\S\ref{sec:conversations}):} Program-unique \code{@ answer 'prefix:name'} handlers and \code{call} expressions exchange typed \code{channel<O, R>} handles supporting single-shot materialization (\code{↤}) or directional streaming (\code{send<O>()} / \code{receive<R>()}) without shared global state.
+\end{enumerate}
+
+\subsection{Scope, Notation, and Explicit Non-Claims}
+\label{sec:scope}
+
+All source examples in this paper use Faber's default sealed English (\code{en}) reader locale and import standard console I/O from Faber's built-in standard library (\code{norma:console}). Every runnable listing passes \code{faber check --deny-warnings} and executes verbatim on \code{faber 1.33.0}, and every cited diagnostic code and cross-target matrix cell is verified live by the paper's build suite. Table~\ref{tab:notation} defines the non-ASCII glyphs, loop/error forms, and type shorthands used across our listings so readers seeing Faber for the first time can read every example without external reference.
+
+\begin{table}[htbp]
+\centering
+\caption{First-use notation primer for glyphs, statements, and type shorthands appearing in Paper~09 listings (all in the default \code{en} reader locale).}
+\label{tab:notation}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabularx}{\linewidth}{@{}L{2.5cm}Y L{2.6cm}Y@{}}
+\toprule
+\textbf{Sign / Form} & \textbf{Meaning} & \textbf{Sign / Form} & \textbf{Meaning} \\
+\midrule
+\code{←} & Runtime binding or assignment store (\code{=} is compile-time only). &
+\code{↢} & Await-directed single-name binding (\code{let T x ↢ fut}). \\
+\code{↤} & Convert-assign into the declared destination type. &
+\code{⇇} & Copy-into / sink write (\code{console.out ⇇ "§\textbackslash n"(x)}). \\
+\code{↦} & Explicit conversion (\code{x ↦ T via policy ⊥ fallback}). &
+\code{§} / \code{¶} & Positional format placeholder / display-format operator. \\
+\code{→} / \code{⇥} & Return type arrow / recoverable error-channel arrow. &
+\code{∴} / \code{⋅} / \code{∑} & Single-expression return / dot product / sum reduction. \\
+\code{⊥} & Inline fallback for a failable call or conversion. &
+\code{≺} / \code{≻} / \code{∪} & Strict less-than / greater-than / closed union type. \\
+\code{\_} / \code{?} / \code{?.} & Type-inference hole / discard name hole / optional access. &
+\code{…} / \code{‥} & Inclusive (\code{lo…hi}) / half-open (\code{lo‥hi}) range bounds. \\
+\code{vf32[N]} / \code{mf32[R, C]} / \code{tf32[N]} & Shorthands for \code{vector<f32, [N]>}, \code{matrix<f32, [R, C]>}, and \code{tensor<f32, [N]>}. &
+\code{list<T, [N]>} / \code{b8} & Bounded list (at most \code{N} elements, non-aliasing) / raw 8-bit byte. \\
+\code{inf} / \code{pages[N]} & Arbitrary-precision integer / \code{N} 4096-byte aligned pages. &
+\code{for exclusive} / \code{inclusive} / \code{from} & Loops over $0 \dots n{-}1$, $0 \dots n$, or an iterable source; \code{do/catch} handles \code{throw}/\code{⇥ E}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+To keep claims falsifiable and prevent overlap with companion reports in the Faber Technical Papers series,\footnote{The companion reports referenced below are hosted in the public series index at \url{https://faberlang.github.io/proof/}.} we state our boundaries upfront:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{No empirical wall-clock or memory-footprint benchmarks:} This is a pinned language-semantics, static-contract, and runtime-architecture audit. We report zero throughput, latency, or resident set size (RSS) comparisons against Rust, Zig, Go, Erlang, or Pony; cross-target performance belongs to the companion benchmark series (Paper~06).
+  \item \textbf{No re-derivation of sibling subsystems:} Lexical sign partitions (Paper~03), sealed reader locales (Paper~04), four-layer intermediate representation (IR) lowering across High-level IR (HIR), Automatic-differentiation IR (AIR), Mid-level IR (MIR), and Kernel IR (KIR) (Paper~05), destination-owned numerics (Paper~07), solver-free range narrowing and policy generics (Paper~08), and GPU device memory residency (Paper~01) are referenced only where their contracts touch host memory or effects.
+  \item \textbf{Unshipped capabilities stated plainly:} In \code{faber 1.33.0}, scoped child arena regions for reclaiming general unbounded containers mid-run are \emph{not yet shipped} (excluding long-lived daemon workloads today); Tier~3 heap containers allow sequential mutable aliasing; \code{static} still permits \code{class}, \code{tensor}, \code{sparse}, and \code{pages[N]} construction; Cranelift \code{async} executes eagerly and refuses stored failable promise variables; single-turn \code{@ answer} handlers dispatch synchronously on the caller's thread (and generator routes on a lockstep rendezvous thread) rather than on concurrent actor threads; and static ring channels (\code{channel<O, R, size N>}), interrupt routes, and cross-module kernel helpers are unshipped.
+\end{itemize}

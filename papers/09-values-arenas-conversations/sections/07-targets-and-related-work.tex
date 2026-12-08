@@ -1,0 +1,67 @@
+\section{Cross-Target Lowering Boundaries and Related Work}
+\label{sec:targets-and-related}
+
+Because Faber compiles one canonical source to native Cranelift machine code, WebAssembly (Wasm), MIR S-expressions (\code{sexp}), and source-emitted target ecosystems, memory and effect features must either lower faithfully or fail closed with named diagnostics. Table~\ref{tab:target-matrix} reports a live 14-probe capability and refusal census across all ten general-purpose host emission routes in \code{faber 1.33.0}. Every probe is a minimal import-free program passing \code{faber check --deny-warnings}, using \code{i32} arithmetic where needed so \code{wasm} and \code{sexp} are not masked by 128-bit integer widening refusals.
+
+\begin{table}[htbp]
+\centering
+\caption{Live-verified cross-target capability and refusal census across 14 feature-isolated probes in \code{faber 1.33.0} (\code{faber emit --target <t>} and \code{faber run} for \code{clif-jit}). \code{✓} denotes clean emission/run; codes (\code{E1765}, \code{E0051}, \code{E0002}) denote exact fail-closed named refusals verified by \code{scripta/verify-prose-probes.py}.}
+\label{tab:target-matrix}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\linewidth}{@{}Y cccccccccc@{}}
+\toprule
+\textbf{Feature Probe} &
+\makecell{\textbf{clif-}\\\textbf{jit}} &
+\textbf{clif} &
+\textbf{rust} &
+\textbf{go} &
+\textbf{ts} &
+\textbf{py} &
+\textbf{c} &
+\textbf{swift} &
+\textbf{wasm} &
+\textbf{sexp} \\
+\midrule
+Bounded \code{copy} + \code{ref} freeze & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{1}$ & \code{✓} \\
+Bounded \code{ref} freeze (no \code{copy}) & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} \\
+Param-backed \code{→ ref T} (\code{ref} param) & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} \\
+\code{pure}/\code{static}/\code{readonly}/\code{capture} + \code{do} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} \\
+Infallible \code{async} (direct \code{↢}) & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} \\
+Failable \code{async} (direct \code{↢ load()}) & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{2}$ & \code{E1765}$^{3}$ & \code{✓} & \code{✓} \\
+Stored \code{promise<T ⇥ E>} variable & \code{E0051}$^{4}$ & \code{E1765}$^{4}$ & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{2}$ & \code{E1765}$^{3}$ & \code{E1765}$^{4}$ & \code{E1765}$^{4}$ \\
+Sync \code{generator} (stored \code{iterator<T>}) & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{5}$ & \code{✓} & \code{E1765}$^{6}$ & \code{E0002}$^{7}$ \\
+\code{async generator} (stored) & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{5}$ & \code{E1765}$^{8}$ & \code{E1765}$^{9}$ & \code{E0002}$^{7}$ \\
+\code{@ answer} + \code{call} + \code{↤} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{10}$ & \code{E1765}$^{11}$ & \code{E1765}$^{12}$ & \code{E1765}$^{13}$ & \code{✓} \\
+\code{@ answer} generator + \code{receive()} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{10}$ & \code{E1765}$^{11}$ & \code{E1765}$^{12}$ & \code{E1765}$^{6}$ & \code{E0002}$^{14}$ \\
+Builtin \code{call 'runtime:echo'} + \code{↤} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{10}$ & \code{E1765}$^{11}$ & \code{E1765}$^{12}$ & \code{✓} & \code{✓} \\
+\code{inf} arbitrary-precision integer & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} & \code{✓} \\
+\code{pages[1]} 4\,KiB buffer (live alloc) & \code{✓} & \code{✓} & \code{✓} & \code{E1765}$^{15}$ & \code{E1765}$^{15}$ & \code{E1765}$^{15}$ & \code{E1765}$^{15}$ & \code{E1765}$^{15}$ & \code{E1765}$^{15}$ & \code{E1765}$^{15}$ \\
+\bottomrule
+\end{tabularx}
+\vspace{2pt}
+\par\noindent\scriptsize Refusal summary: $^{1}$Wasm MIR lowering lacks bounded-buffer \code{copy} duplication; $^{2}$C declines failable \code{async}; $^{3}$Swift admits immediately awaited infallible calls only; $^{4}$MIR lowering declines stored failable \code{promise<T ⇥ E>} carriers (\code{E0051} exit \code{69} on \code{run}); $^{5}$C declines stored generator locals (direct \code{for from g()} loops lower to C switch state machines); $^{6}$Wasm lacks value-returning channel runtime calls; $^{7}$S-expression MIR lacks channel drain; $^{8}$Swift declines \code{async generator} (\code{AsyncStream} is not a lazy synchronous iterator); $^{9}$Wasm lacks async iterator types; $^{10,12}$Python and Swift emit no conversation route runtime; $^{11}$C declines route annotations/streams and optional sized-integer fields on receive frames; $^{13,14}$Wasm/S-expression decline user-route scalar materialization / receive views; $^{15}$\code{pages[N]} is carried only on \code{clif}/\code{clif-jit} and \code{rust} (probe allocates and round-trips a 4096-byte page buffer via \code{list<b8>}).
+\end{table}
+
+Three structural takeaways emerge from Table~\ref{tab:target-matrix}. First, the static guarantees of \S\ref{sec:three-tier} and \S\ref{sec:callables} (bounded buffers with \code{ref} freezing, \code{→ ref T} views, and all four callable qualifiers) lower cleanly across every mainstream target (with only \code{wasm} lacking bounded \code{copy} duplication). Second, \code{rust} passes all 14 probes, while \code{clif}/\code{clif-jit}, \code{go}, and \code{ts} each pass 13/14 (differing cleanly on stored failable promises vs.\ \code{pages[N]}). Third, targets without a route or coroutine carrier (\code{c}, \code{py}, \code{swift}, \code{wasm}, \code{sexp}) never emit silently broken stubs; every gap terminates with an explicit named refusal.
+
+\FloatBarrier
+\subsection{Related Work}
+\label{sec:related-work}
+
+Faber's memory and effect architecture sits at the intersection of \textbf{four} established research lineages:
+
+\paragraph{Ownership, Region-Based Memory, and Deterministic Reference Counting.}
+Rust~\cite{matsakis2014rust,jung2018rustbelt} establishes the gold standard for GC-free memory and data-race safety through affine ownership, aliasing-XOR-mutability borrows, and CFG-based non-lexical lifetimes~\cite{matsakis2017nll}, at the cost of explicit lifetime parameters (\code{'a}) whenever references inhabit structs or relate multiple inputs to outputs. Region-based memory management began with Tofte and Talpin's stack-of-regions calculus and MLKit~\cite{tofte1994regions,tofte1997region}, extended to explicit safe-C regions in Cyclone~\cite{grossman2002cyclone}. Crucially, MLKit's hybrid GC studies and retrospective~\cite{hallenberg2002combining,tofte2004retrospective} documented outer-region space leaks in long-running loops—precisely the trade-off Faber currently faces before scoped child arenas ship (\S\ref{sec:daemon-limit}). Zig~\cite{zig2025docs} popularizes explicit \code{Allocator} and \code{ArenaAllocator} threading with zero hidden global allocator state, giving programmers resettable child arenas today without static dangling-pointer checks on reset. Another prominent lifetime-free path is reuse-aware deterministic reference counting such as Perceus~\cite{reinking2021perceus} (deployed in Koka and Lean~4), which reclaims arbitrary containers mid-run without tracing pauses; Faber instead bets on single-pointer arena bump allocation plus $O(1)$ bulk region teardown (once child arenas land) to avoid per-object reference-count updates, cycle handling, and recursive drop traversals.
+
+\paragraph{Second-Class References and Modern Ownership Alternatives.}
+Banning non-owning references from escaping into heap fields or closures follows Osvald et al.'s second-class values discipline~\cite{osvald2016secondclass}, which restores stack-like static safety without lifetime polymorphism. Among modern systems languages, Austral~\cite{borretti2023austral} pairs linear types with second-class references that still carry an explicit lexical region parameter (\code{\&[T, R]}); Vale~\cite{ovadia2023vale} uses single ownership with ubiquitous runtime generational reference checks (whereas Faber restricts generational handles to host tensor recycling and checks Tier~2 \code{ref} purely statically); Mojo~\cite{modular2025mojo} provides explicit value conventions (\code{read}, \code{mut}, \code{var}, \code{ref}, \code{deinit}, \code{out}) alongside compile-time \code{Origin} parameters for reference provenance; Swift adds opt-in \code{borrowing}/\code{consuming} modifiers~\cite{gottesman2023se0377} and noncopyable types~\cite{groff2023se0390} atop Automatic Reference Counting (ARC); and Val/Hylo~\cite{racordon2022mvs} pursues pure Mutable Value Semantics (MVS) with second-class projections. Faber combines Osvald/Hylo-style second-class references (on Tier~2) with Zig-style explicit root arenas and selective tensor handle collection.
+
+\paragraph{Pragmatic Effect Qualifiers vs.\ Algebraic Effects.}
+Faber's four postfix qualifiers follow the pragmatic qualifier lineage of D's \code{pure}, \code{@nogc}, and transitive \code{const}/\code{immutable}~\cite{dlang2025spec} (where weak \code{pure} permits mutating mutable parameters and strong \code{pure} forbids mutable parameter indirections, with \code{immutable} unlocking memoization) and Nim's \code{func} / \code{\{.noSideEffect.\}} / \code{\{.gcsafe.\}}~\cite{nim2025manual} (which similarly permits mutating \code{var}/\code{ref} parameters and provides a cast escape hatch). Unlike compile-time evaluation qualifiers such as C++20 \code{constexpr} (which permits transient compile-time heap allocation) or Rust \code{const fn}, Faber's \code{static}—like D's \code{@nogc}, though targeting dynamic host collections and strings rather than a GC heap—applies to arbitrary dynamic runtime inputs (subject to the \code{1.33.0} \code{class}/\code{tensor} boundary noted in \S\ref{sec:qualifier-semantics}). Conversely, algebraic effect languages such as Eff~\cite{bauer2015eff} and Koka~\cite{leijen2017koka} provide extensible, row-polymorphic effect handlers that allow higher-order combinators to be polymorphic over callback effects—a generality Faber deliberately trades away for a closed four-qualifier lattice.
+
+\paragraph{Async Coloring and Suspension Visibility.}
+Nystrom~\cite{nystrom2015color} crystallized the split between synchronous and asynchronous function colors. Rust~\cite{cramer2018asyncawait} lowers \code{async fn} to lazy \code{Pin}/\code{Future} state machines with expression-level \code{.await} and a default \code{unused\_must\_use} warning; ECMAScript~\cite{ecma262_2025} creates eager \code{Promise} values with expression \code{await} and runtime \code{HostPromiseRejectionTracker} hooks; Swift~\cite{mccall2021se0296,mccall2021se0304,mccall2021se0306} marks potentially suspending expressions with \code{await} alongside structured task groups and \code{actor} isolation; and Zig's 2025 redesign replaces its retired pre-0.11 async keywords with an explicit \code{std.Io} capability interface~\cite{kelley2025zigio}. Faber retains explicit \code{async} coloring while tightening two local invariants: strict statement-boundary suspension (\code{E1850}) and hard compile-time rejection of discarded failable promises (\code{E1820}).
+
+\paragraph{Share-Nothing Communication and Concurrency.}
+Hoare's Communicating Sequential Processes (CSP)~\cite{hoare1978csp} inspired Go's goroutines and typed channels, which establish happens-before ordering under Go's data-race-free sequential consistency (DRF-SC) memory model~\cite{go2022mem} but still permit sending pointers to shared mutable heap memory across channels. Erlang/BEAM~\cite{armstrong2003erlang,armstrong2007erlang} enforces share-nothing message passing over dynamically typed process mailboxes with per-process heaps and preemptive scheduling. Pony~\cite{clebsch2015pony} achieves zero-copy data-race-free actor messaging via six compile-time reference capabilities (\code{iso}, \code{val}, \code{ref}, \code{box}, \code{trn}, \code{tag}). Binary session types~\cite{honda1998session} verify arbitrary multi-phase linear protocols. Faber's \code{call}/\code{@ answer} routes adopt share-nothing typed boundaries (\code{channel<O, R>}) without six-way reference capabilities or full session-type automata, while acknowledging honestly that concurrent BEAM-style scheduling remains future work.

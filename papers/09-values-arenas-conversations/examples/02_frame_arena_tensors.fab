@@ -1,0 +1,41 @@
+import from "norma:console"
+
+# Intermediates register in this callee's root frame and become
+# unreachable on return; only the returned tensor stays live.
+fn affine_step(tf32[4] x, tf32[4] bias, f32 gain) → tf32[4] {
+    let tf32[4] scaled ← x * gain
+    let tf32[4] shifted ← scaled + bias
+    return shifted * 0.5
+}
+
+fn exact_factorial(int n) → inf ⇥ string {
+    if n ≺ 0 {
+        throw "negative factorial"
+    }
+
+    mut inf acc ← 1
+
+    for inclusive n let k {
+        if k ≻ 1 {
+            # Mixed inf * int lifts k through the transient inf pool
+            acc ← acc * k
+        }
+    }
+
+    return acc
+}
+
+main {
+    mut tf32[4] state ↤ [1.0, 2.0, 3.0, 4.0]
+    let tf32[4] bias ↤ [0.5, 0.5, 0.5, 0.5]
+
+    # 32 steps allocate 96 tensors, crossing the 64-handle sweep floor
+    for exclusive 32 {
+        state ← affine_step(state, bias, 1.25)
+    }
+
+    let f32 total ← ∑ from state let v ∴ v
+    let inf f30 ← exact_factorial(30) ⊥ 0
+    console.out ⇇ "sum=§\n"(total ¶ ".4")
+    console.out ⇇ "30!=§\n"(f30)
+}

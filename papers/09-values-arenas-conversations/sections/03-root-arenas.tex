@@ -1,0 +1,99 @@
+\section{Explicit Root Arenas and Selective Reclamation}
+\label{sec:arenas}
+
+Eliminating lifetime polymorphism on Tier~3 heap containers forces an explicit architectural answer to host deallocation. Faber's native Cranelift backend—used by both just-in-time (JIT) execution (\code{clif-jit} via \code{faber run}) and ahead-of-time (AOT) native binaries (\code{clif})—rejects both a global tracing garbage collector and hidden global or thread-local allocator state. Instead, the runtime coordinates \textbf{three} distinct memory mechanisms through one explicit stack-owned root arena (Figure~\ref{fig:arena-architecture}): bump-allocated root chunks with an intrusive last-in-first-out (LIFO) destructor chain (\S\ref{sec:root-arena-mechanics}), transient arbitrary-precision \code{inf} operand pooling (\S\ref{sec:inf-pooling}), and precise root-stack mark-and-sweep over the host tensor handle table (\S\ref{sec:tensor-recycling}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  box/.style={draw=ink!60, rounded corners=3pt, align=left, inner sep=5pt, line width=0.6pt},
+  arr/.style={-{Stealth[length=5pt]}, thick, draw=accent},
+  dasharr/.style={-{Stealth[length=5pt]}, thick, dashed, draw=muted}
+]
+  % Stack / Call Chain
+  \node[box, fill=tier1bg, minimum width=4.3cm] (stack) at (0, 2.5) {
+    \textbf{Host Call Stack}\\
+    Entry shim creates root arena\\
+    Passes arena pointer as hidden arg~0\\
+    Tier~1 scalars \& Tier~2 inline buffers
+  };
+
+  % Root Stack for Tensors
+  \node[box, fill=tier2bg, minimum width=4.3cm] (rstack) at (0, -0.5) {
+    \textbf{Per-Frame Tensor Root Stack}\\
+    8\,MiB virtual reserve ($2^{20}$ words)\\
+    Opens on tensor-bearing call frames\\
+    Publishes live 64-bit tensor handles
+  };
+
+  % Root Arena
+  \node[box, fill=tier3bg, minimum width=5.9cm] (arena) at (7.9, 2.5) {
+    \textbf{Stack-Owned Root Arena (Serialized Host)}\\
+    $\bullet$ Bump chunks: 16\,B align, 64\,KiB $\rightarrow$ 4\,MiB (2$\times$)\\
+    \phantom{$\bullet$ }Holds Tier~3 containers, strings, records, closures\\
+    $\bullet$ Intrusive LIFO destructor chain (\code{pages[N]}, handles)\\
+    $\bullet$ Transient \code{inf} operand pool (single-op reuse)\\
+    $\bullet$ Single-sweep teardown at program exit
+  };
+
+  % Tensor Handle Table & Size-Class Free Lists
+  \node[box, fill=codebg, minimum width=5.9cm] (tensors) at (7.9, -0.5) {
+    \textbf{Host Tensor Handle Table \& Free Lists}\\
+    $\bullet$ 64-bit handle: $(\text{gen} \ll 32) \mid (\text{idx} + 1)$\\
+    $\bullet$ Sweep at $\max(64,\text{survivors})$ registrations\\
+    $\bullet$ Unreachable unpinned buffers $\rightarrow$ 64 power-of-2\\
+    \phantom{$\bullet$ }size-class free lists carved from root arena\\
+    $\bullet$ Tensors stored in Tier~3 aggregates are \textbf{pinned}
+  };
+
+  \draw[arr] (stack.east) -- node[above=2pt, font=\scriptsize\sffamily, color=accent] {explicit ptr} (arena.west);
+  \draw[arr] (stack.south) -- node[right=2pt, font=\scriptsize\sffamily, color=accent] {push/pop frame} (rstack.north);
+  \draw[arr] (rstack.east) -- node[above=2pt, font=\scriptsize\sffamily, color=accent] {precise roots} (tensors.west);
+  \draw[dasharr] (arena.south) -- node[right=2pt, font=\scriptsize\sffamily, color=muted] {backing slabs / pin barrier} (tensors.north);
+\end{tikzpicture}
+\caption{Native Cranelift host memory architecture in \code{faber 1.33.0}. General non-tensor containers, strings, and records bump-allocate out of the single stack-owned root arena and release in one sweep at exit; transient \code{inf} operands pool per operation; and host tensors recycle mid-run through precise root-stack mark-and-sweep over the tensor handle table alone.}
+\label{fig:arena-architecture}
+\end{figure}
+
+\subsection{Root Arena Threading, Bump Chunks, and Page Buffers}
+\label{sec:root-arena-mechanics}
+
+Before invoking \code{main}, the Cranelift entry shim allocates one root arena on the host stack, clears run-scoped conversation and lazy-producer dispatch tables (separate from allocator state, with generation-tagged handles so handles from earlier in-process JIT runs can never alias), and passes the arena pointer as a hidden first parameter to every compiled function and runtime helper. Because Cranelift host execution is strictly serialized—even when lazy generators or generator routes use auxiliary producer threads, a zero-capacity rendezvous channel ensures at most one thread executes at any instant (\S\ref{sec:async-runtime-reality})—arena allocation requires zero locks or atomic operations.
+
+All general non-tensor heap objects—Tier~3 containers (unbounded lists, maps, sets, classes), immutable \code{string}/\code{ascii} payloads, \code{record} values, closures, and heap-boxed optional values—bump-allocate out of 16-byte-aligned chunks owned by this root arena. Chunk capacity begins at 64\,KiB and doubles geometrically up to a 4\,MiB ceiling (with oversized single allocations served by dedicated chunks sized to fit). Objects that own external operating-system or system-allocator resources register an intrusive LIFO destructor node directly inside the arena. For example, each \code{pages[N]} value ($1 \le N \le 65535$) allocates a 4096-byte page-aligned buffer of $4096 \cdot N$ bytes via the system allocator and registers a destructor node. When \code{main} returns, the entry shim runs the destructor chain newest-first while arena chunks remain intact, then frees every arena chunk in one sweep.
+
+\subsection{Transient \code{inf} Operand Pooling}
+\label{sec:inf-pooling}
+
+Arbitrary-precision \code{inf} integers represent exact values beyond fixed machine widths without silent overflow. Because mixed arithmetic such as \code{acc ← acc * k} (where \code{acc} is \code{inf} and \code{k} is \code{int}) repeatedly lifts fixed-width loop variables into \code{inf} operands, bump-allocating a fresh permanent slot on every iteration would needlessly bloat the root arena.
+
+The Cranelift runtime mitigates this with a dedicated \code{inf} free list on the root arena (recycling both the arena slot and its destructor node). Precision matters here: \textbf{only} temporary \code{inf} operands materialized from fixed-width integers for a single arithmetic or comparison operation allocate from this pool and release immediately afterward—destroying their temporary limb buffer and pushing the zeroed slot back onto the free list. Stored and returned \code{inf} bindings (such as each intermediate product assigned back to \code{acc} in Listing~\ref{lst:arena-tensors}) remain allocated on the root arena until program exit.
+
+\subsection{Precise Root-Stack Mark-and-Sweep for Host Tensors}
+\label{sec:tensor-recycling}
+
+Unlike small host containers, iterative numerical and machine-learning loops routinely allocate megabytes of intermediate host tensors per step (for example, \code{scaled} and \code{shifted} inside \code{affine\_step} in Listing~\ref{lst:arena-tensors}). Retaining unreachable intermediate tensors until exit would exhaust host memory on ordinary training or simulation loops; conversely, scanning the entire general arena would reintroduce tracing garbage collection.
+
+Faber resolves this cleanly by restricting mid-run collection strictly to the \textbf{host tensor handle table}:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{Generational 64-bit handles:} Each host tensor is represented by a 64-bit packed handle $(\text{generation} \ll 32) \mid (\text{index} + 1)$, where zero is never issued and generations range up to $2^{31}-1$ ($2{,}147{,}483{,}647$). Stale or forged handles trap deterministically on lookup.
+  \item \textbf{Per-frame root stack:} Any compiled function carrying tensor locals opens a root-stack frame at entry (backed by an 8\,MiB virtual reservation of $2^{20}$ words), publishes live tensor handles and tagged tensor-bearing tuples before calls that may trigger collection, and closes the frame on return.
+  \item \textbf{Threshold-triggered mark-and-sweep over arena slabs:} Whenever tensor registrations since the previous sweep reach $\max(64, \text{survivors})$, the tensor host marks handles reachable from open root-stack frames plus active call-argument roots. Unreachable, unpinned tensor payloads return their backing buffers to 64 power-of-two size-class intrusive free lists carved directly out of the root arena—avoiding per-tensor \code{malloc}/\code{free} churn during iterative loops—while incrementing slot generation counters and recycling registry indices.
+  \item \textbf{Explicit pinning at the aggregate boundary:} A tensor returned across a function boundary survives via active call/result registers and publication in the caller's root frame. However, if a program stores a tensor inside a general Tier~3 arena container (such as a \code{list}, \code{map}, \code{class}, or closure), Cranelift lowers that store with an explicit pin operation that holds the tensor alive for the rest of the run. By pinning container-embedded tensors, the collector never has to trace general arena memory.
+\end{itemize}
+
+Listing~\ref{lst:arena-tensors} exercises both mechanisms live on \code{faber 1.33.0}: the 32-iteration loop invokes \code{affine\_step} 32 times—registering 2 initial tensors (\code{state} and \code{bias}) plus $32 \times 3 = 96$ loop tensors (98 total), crossing the 64-registration sweep floor while retaining only the 2 live tensors (\code{state} and \code{bias})—and \code{exact\_factorial(30)} exercises mixed \code{inf * int} transient operand pooling alongside a recoverable \code{⇥ string} negative-input guard.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/02_frame_arena_tensors.fab}
+\caption{Live-verified callee-frame host tensor allocation and mixed \code{inf * int} arithmetic (\code{examples/02\_frame\_arena\_tensors.fab}). Verified on \code{faber 1.33.0} (\code{faber check --deny-warnings} and \code{faber run}); exact stdout: \code{sum=2.6667} and \code{30!=265252859812191058636308480000000}.}
+\label{lst:arena-tensors}
+\end{listing}
+
+\subsection{Honest Boundary: Outer-Region Retention and Daemon Workloads}
+\label{sec:daemon-limit}
+
+Region-based memory literature—most famously the MLKit retrospectives~\cite{hallenberg2002combining,tofte2004retrospective}—established that allocating short-lived objects into a long-lived outer region causes unbounded \emph{region space leaks} in iterative loops and persistent services. Faber \code{1.33.0} faces this exact architectural boundary today: \textbf{scoped child arena regions for reclaiming general non-tensor Tier~3 containers mid-run are not yet implemented.}
+
+Consequently, while stack-allocated Tier~1/2 values, transient \code{inf} operands, and unpinned host tensors (plus GPU device buffers on device routes, Paper~01) recycle cleanly across iterations, a long-lived native host loop or network daemon that repeatedly allocates unbounded \code{list}, \code{string}, \code{map}, \code{set}, \code{class}, or stored \code{inf} values retains them in the root arena until process exit. Because every compiled function already accepts the arena pointer as an explicit hidden argument in its application binary interface (ABI), introducing scoped child arenas in a future release requires passing a child arena pointer down the call chain without changing the calling convention—but in \code{faber 1.33.0}, native host execution targets batch, command-line interface (CLI), compiler, simulation, and numerical/ML workloads rather than long-lived daemons.

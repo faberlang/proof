@@ -1,0 +1,148 @@
+% !TEX program = xelatex
+\documentclass[10.5pt,letterpaper]{article}
+
+\usepackage[margin=0.92in,headheight=19pt]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{libertinus}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{makecell}
+\usepackage{enumitem}
+\usepackage{fancyvrb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,backgrounds}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{newfloat}
+\usepackage{flafter}
+\usepackage{placeins}
+\usepackage{fancyhdr}
+\usepackage{xurl}
+\usepackage{hyperref}
+
+\raggedbottom
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
+
+\DeclareFloatingEnvironment[fileext=lol,placement=htbp,name=Listing]{listing}
+
+% Monospace font from shared reproducible cache (full Faber Unicode coverage)
+\setmonofont{JuliaMono-Regular}[
+  Path = ../.cache/fonts/,
+  Extension = .ttf,
+  BoldFont = JuliaMono-Bold,
+  ItalicFont = JuliaMono-RegularItalic,
+  BoldItalicFont = JuliaMono-BoldItalic,
+  Scale = 0.78,
+  RawFeature = {-calt,-liga}
+]
+
+% Color palette (aligned with Papers 00--08)
+\definecolor{ink}{HTML}{1B1F23}
+\definecolor{muted}{HTML}{57606A}
+\definecolor{rulecol}{HTML}{D0D7DE}
+\definecolor{codebg}{HTML}{F7F8FA}
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{tier1bg}{HTML}{EBF3FA}
+\definecolor{tier2bg}{HTML}{EAF6EE}
+\definecolor{tier3bg}{HTML}{FDF4E7}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  citecolor=accent,
+  urlcolor=accent,
+  pdftitle={Paper 09: Values, Arenas, and Conversations: Memory Without Lifetimes and Effects Without Shared State},
+  pdfauthor={Faber Language Project}
+}
+
+% Section styling (identical to Papers 00--08)
+\titleformat{\section}
+  {\large\bfseries\sffamily\color{ink}}
+  {\thesection}{0.6em}{}[\vspace{2pt}{\color{rulecol}\titlerule[0.6pt]}]
+\titleformat{\subsection}
+  {\normalsize\bfseries\sffamily\color{ink}}
+  {\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+\titlespacing*{\subsection}{0pt}{10pt}{4pt}
+
+% Running header/footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{muted} Faber Technical Papers $\cdot$ Paper 09}
+\fancyhead[R]{\footnotesize\sffamily\color{muted} Values, Arenas, and Conversations (\texttt{faber 1.33.0})}
+\fancyfoot[C]{\footnotesize\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulecol}\leaders\hrule height \headrulewidth\hfill}}
+
+% Helpers
+\setlength{\emergencystretch}{2.5em}
+\newcommand{\breakableus}{\textunderscore\penalty\exhyphenpenalty}
+\newcommand{\code}[1]{{\let\_\breakableus\texttt{#1}}}
+\pdfstringdefDisableCommands{\def\code#1{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\RecustomVerbatimCommand{\VerbatimInput}{VerbatimInput}{
+  fontsize=\scriptsize,
+  baselinestretch=0.95,
+  frame=lines,
+  framesep=3pt,
+  rulecolor=\color{rulecol},
+  numbers=left,
+  numbersep=6pt,
+  formatcom=\normalfont\ttfamily
+}
+
+\newcommand{\PaperDate}{2026-12-07}
+\newcommand{\PaperRev}{Pinned Language \& Runtime-Semantics Report --- \texttt{faber 1.33.0} (\PaperDate{})}
+
+\begin{document}
+
+% Clean Technical Report Title Block
+\thispagestyle{plain}
+\begin{flushleft}
+  {\footnotesize\sffamily\bfseries\color{accent} FABER TECHNICAL PAPERS \quad$\cdot$\quad PAPER 09}\\[6pt]
+  {\LARGE\bfseries\sffamily\color{ink} Values, Arenas, and Conversations:\\[2pt]
+  Memory Without Lifetimes and Effects Without Shared State}\\[8pt]
+  {\normalsize\color{ink} Faber Language Project}\\[3pt]
+  {\footnotesize\sffamily\color{muted} \PaperRev{}}
+\end{flushleft}
+\vspace{2pt}
+{\color{rulecol}\hrule height 0.8pt}
+\vspace{10pt}
+
+\begin{quote}
+\small\noindent\textbf{Abstract.}\;
+Systems languages typically ask programmers to choose among pervasive lifetime-parameter annotations (as in Rust), general tracing garbage collection (as in Go or Java), or unchecked manual allocators paired with shared-memory synchronization (as in C and Zig). We present and audit the memory-lifecycle and effect-isolation model of \textbf{Faber} (\code{faber 1.33.0}), which coordinates five locally inspectable mechanisms without lifetime polymorphism or shared-mutable-state concurrency: (1)~a three-tier value-acquisition taxonomy partitioning always-copy scalars and register aggregates, non-aliasing bounded buffers with body-local freeze-until-last-use borrows (\code{ref}) and parameter-backed view returns (\code{→ ref T}), and aliasing heap containers guarded by deep read-only \code{let}; (2)~an explicit stack-owned Cranelift native root arena paired with transient arbitrary-precision \code{inf} operand pooling and precise root-stack mark-and-sweep recycling over the host tensor handle table alone; (3)~four orthogonal postfix callable and block qualifiers (\code{pure}, \code{static}, \code{readonly}, \code{capture}) with intra-module greatest-fixed-point inference for \code{pure} and \code{static}; (4)~statement-boundary \code{async} and generators (\code{await}, \code{← await}, \code{↢}, \code{return await}, \code{yield await}) enforcing hard compile-time checks against discarded failable promises; and (5)~typed \code{call}/\code{@ answer} route conversations (\code{channel<O, R>}) separating host and service effects from shared state.
+
+Every runnable \code{.fab} listing, diagnostic refusal code, and cross-target capability matrix cell in this report is verified live against \code{faber 1.33.0}. We state our boundaries plainly: scoped child arena regions for mid-run reclamation of unbounded lists, strings, maps, and classes are not yet shipped (excluding long-lived daemon workloads today); Tier~3 heap containers allow sequential mutable aliasing; \code{static} forbids unbounded host collections, strings, \code{inf}, promises, iterators, and routes while still admitting \code{class}, \code{tensor}, \code{sparse}, and \code{pages[N]}; Cranelift \code{async} currently executes eagerly and refuses stored failable promise carriers; user \code{@ answer} single-turn routes currently dispatch synchronously on the caller's thread (and generator routes on a lockstep rendezvous thread) rather than via a concurrent actor scheduler; and this report evaluates static contracts and runtime architecture rather than wall-clock performance benchmarks.
+\end{quote}
+
+\vspace{4pt}
+
+\input{sections/01-intro}
+\FloatBarrier
+\input{sections/02-three-tier-values}
+\FloatBarrier
+\input{sections/03-root-arenas}
+\FloatBarrier
+\input{sections/04-callable-discipline}
+\FloatBarrier
+\input{sections/05-statement-async}
+\FloatBarrier
+\input{sections/06-route-conversations}
+\FloatBarrier
+\input{sections/07-targets-and-related-work}
+\FloatBarrier
+\input{sections/08-conclusion}
+
+\FloatBarrier
+\vspace{6pt}
+\bibliographystyle{plainurl}
+\bibliography{references}
+
+\end{document}

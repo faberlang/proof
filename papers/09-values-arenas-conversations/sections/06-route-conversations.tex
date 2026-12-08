@@ -1,0 +1,45 @@
+\section{Typed Route Conversations (\code{call} / \code{@ answer})}
+\label{sec:conversations}
+
+Rather than exposing raw thread spawning, mutex-guarded globals, and ad-hoc foreign callbacks across host code, Faber models both built-in host effects and isolated program services through one unified abstraction: typed \textbf{conversations} opened with \code{call 'prefix:name' (opener)} and served by \code{@ answer 'prefix:name'}.
+
+\subsection{Program-Wide Unique Route Registration}
+\label{sec:route-registration}
+
+Annotating a function with \code{@ answer 'prefix:name'} (or \code{'prefix/name'}) registers it in a single program-wide static route table spanning all imported modules. The semantic checker enforces \textbf{nine} user-reachable structural invariants on every \code{@ answer} declaration (grouped across three categories; a tenth internal check guards retired external-function annotations):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{Program-wide uniqueness:} Registering two handlers on the same route fails with \code{E0553}, ruling out silent handler shadowing across modules.
+  \item \textbf{Shape and arity restrictions:} A handler must be a top-level (\code{E1460}), bodied (\code{E1455}), non-generic (\code{E1457}), non-kernel (\code{E1458}) function carrying at most one route annotation (\code{E1459}) and taking either zero or one opener parameter (\code{E1454}).
+  \item \textbf{Route syntax and reserved host names:} Malformed route strings fail with \code{E1462}. User code cannot claim the reserved \code{runtime:} prefix or built-in host routes (such as \code{runtime:echo} or the process exit route), failing with \code{E1461}.
+\end{itemize}
+
+\subsection{Typed \code{channel<O, R>}, Materialization, and Directional Views}
+\label{sec:channel-types}
+
+Every \code{call 'prefix:name' (arg)} evaluates to a conversation handle. When a matching \code{@ answer} handler is visible in the current module or its imports, the compiler assigns the handle the typed contract \code{channel<O, R>}, where \code{O} is the handler's opener parameter type (or \code{none} for a zero-argument handler like \code{service:ping} in Listing~\ref{lst:route-conversations}) and \code{R} is the handler's reply or generator yield type. Missing openers (\code{E0821}), opener type mismatches (\code{E0822}), and unexpected openers on zero-argument routes (\code{E0823}) are rejected at check time.
+
+Unknown or host-provided routes (such as \code{runtime:echo}) type as bare \code{channel} (shorthand for \code{channel<value, value>}, where \code{value} is Faber's dynamic wire-value type). A typed \code{channel<O, R>} widens cleanly to bare \code{channel}, whereas narrowing bare \code{channel} back to \code{channel<O, R>} is refused with \code{E1055}. \code{channel} accepts either 0 or 2 type arguments; any other count—including planned bounded static ring-channel syntax \code{channel<O, R, size N>}—is rejected with \code{E0744}. Note an honest check-time trade-off: unknown route names default to untyped host \code{channel} so host-provided routes can be invoked without boilerplate declarations, which means a misspelled or unregistered user route (such as \code{'math:scael'}) currently passes \code{faber check} and fails closed at runtime on \code{clif-jit} with exit \code{70}; restricting implicit untyped routes to a reserved host prefix would close that gap.
+
+Callers consume a conversation in one of \textbf{two} ways (both illustrated in Listing~\ref{lst:route-conversations}):
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{One-shot materialization (\code{↤}):} Converting a typed \code{channel<O, R>} via \code{let R r ↤ ch} extracts a single reply frame, while \code{let list<R> rs ↤ ch} drains a streaming generator route into a list. Any other destination type on a typed channel fails with \code{E1053}.
+  \item \textbf{Live directional views (\code{send<O>()} and \code{receive<R>()}):} A caller can obtain typed outbound and inbound views over an open conversation. An outbound \code{send<T>} view exposes \code{sink(v)}, \code{flush()}, and \code{finish() → status} (where \code{status} is the built-in stream completion enum, e.g., \code{status.done}); calling \code{sink} against a user \code{@ answer} handler (which receives only its initial opener, not subsequent inbound frames) is rejected statically with \code{E0824}. An inbound \code{receive<R>} view exposes \code{get() → frame<R> ∪ none}, \code{iterator() → iterator<frame<R>>} (yielding \code{frame<R>} records whose payload lives in \code{.data}), \code{drain()}, and \code{finish() → status}. \emph{Cranelift \code{1.33.0} transport caveat:} on \code{clif}/\code{clif-jit}, outbound \code{send<T>.sink()} is currently a boundary-only no-op with no outbound transport buffer (\code{finish()} returns \code{status.done}), and \code{runtime:echo} is a one-shot opener echo rather than a full bidirectional stream.
+\end{enumerate}
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/05_route_conversations.fab}
+\caption{Live-verified typed route conversations (\code{examples/05\_route\_conversations.fab}): single-frame \code{channel<int, int>}, zero-opener \code{channel<none, string>}, multi-frame \code{generator} route via both \code{receive<int>().iterator()} and \code{↤} list materialization, plus built-in opener-echo \code{call 'runtime:echo'} exercising the typed \code{send<value>}/\code{receive<string>} view API. Verified on \code{faber 1.33.0}; exact stdout: \code{scaled=42 reply=pong total=60} and \code{all=[10, 20, 30] echo=hello out=status.done}.}
+\label{lst:route-conversations}
+\end{listing}
+
+\subsection{Isolation Boundary Today vs.\ Unshipped Concurrency}
+\label{sec:conversation-status}
+
+A skeptical reader may fairly ask whether \code{call}/\code{@ answer} in \code{faber 1.33.0} is merely synchronous string-keyed dispatch rather than concurrent actor isolation. We separate the \textbf{shipped static isolation contract} from the \textbf{unshipped concurrent runtime} explicitly:
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{Shipped in \code{faber 1.33.0}:} Program-unique route ownership (\code{E0553}), static opener/reply typing (\code{channel<O, R>}), explicit \code{call} effect boundaries rejected inside \code{pure} (\code{E0981}) and \code{static} (\code{E1809}) code, and working single-turn and generator-streaming dispatch across \code{clif}, \code{clif-jit}, \code{rust}, \code{go}, and \code{ts}.
+  \item \textbf{Cranelift lowering limits in \code{1.33.0}:} Single-turn \code{@ answer} handlers dispatch synchronously on the caller's thread and currently support scalar/string/void replies (\code{int}, \code{float}, \code{bool}, \code{string}, \code{char}, \code{void}); non-scalar replies (such as \code{list<int>}) decline at JIT lowering with \code{E0051} (\code{ad handler reply representation}). Generator \code{@ answer} routes run on the lockstep rendezvous producer thread (\S\ref{sec:async-runtime-reality}) and currently admit \code{int}-yielding streams only (non-\code{int} generator routes decline with \code{E0051}: \code{ad handler generator shape}). Outbound \code{send<T>.sink()} is a boundary-only no-op on Cranelift.
+  \item \textbf{Not yet shipped in \code{faber 1.33.0}:} Concurrent handler scheduling, multi-threaded actor isolation, static ring channels (\code{channel<O, R, size N>}, currently \code{E0744}), and interrupt routes are not yet implemented.
+  \item \textbf{Scope vs.\ session types:} Unlike binary session types~\cite{honda1998session}, \code{channel<O, R>} fixes a uniform opener/reply type pair per route rather than verifying arbitrary multi-phase branching state machines.
+\end{itemize}
