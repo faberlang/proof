@@ -221,19 +221,28 @@ fi
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
 
-# 7. Publish atomically (only after all gates pass; complete any export before replacing canonical PDF)
-if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
-  out_dir="$(dirname "$PAPER_PDF_OUT")"
-  mkdir -p "$out_dir"
-  OUT_STAGE_FILE="$(mktemp "$out_dir/.paper-pdf-out.XXXXXX")"
-  cp "$BUILD_TMP/main.pdf" "$OUT_STAGE_FILE"
-  chmod 0644 "$OUT_STAGE_FILE"
-  mv -f "$OUT_STAGE_FILE" "$PAPER_PDF_OUT"
-  OUT_STAGE_FILE=""
-fi
+# 7. Publish atomically (only after all gates pass; stage every copy before any rename)
 STAGE_FILE="$(mktemp "$PAPER_DIR/.07-destination-owned-numerics.XXXXXX")"
 cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
 chmod 0644 "$STAGE_FILE"
+
+EXPORT_DISTINCT=0
+if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
+  out_dir="$(dirname "$PAPER_PDF_OUT")"
+  mkdir -p "$out_dir"
+  canon_out="$(cd "$out_dir" && pwd)/$(basename "$PAPER_PDF_OUT")"
+  if [ "$canon_out" != "$PUBLISHED_PDF" ]; then
+    EXPORT_DISTINCT=1
+    OUT_STAGE_FILE="$(mktemp "$out_dir/.paper-pdf-out.XXXXXX")"
+    cp "$BUILD_TMP/main.pdf" "$OUT_STAGE_FILE"
+    chmod 0644 "$OUT_STAGE_FILE"
+  fi
+fi
+
+if [ "$EXPORT_DISTINCT" -eq 1 ]; then
+  mv -f "$OUT_STAGE_FILE" "$PAPER_PDF_OUT"
+  OUT_STAGE_FILE=""
+fi
 mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
 STAGE_FILE=""
 echo "[build] Wrote $PUBLISHED_PDF"

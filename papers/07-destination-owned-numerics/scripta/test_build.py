@@ -273,6 +273,20 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertNotEqual(res_bad_out.returncode, 0)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
+        # Aliasing PAPER_PDF_OUT to the canonical PDF must publish in a single copy/rename.
+        real_cp = shutil.which("cp")
+        cp_log = self.tmp / "cp.log"
+        (self.bindir / "cp").unlink()
+        self.write_script(
+            self.bindir / "cp",
+            f'#!/bin/sh\nprintf "%s\\n" "$2" >> "{cp_log}"\nexec "{real_cp}" "$@"\n',
+        )
+        alias_path = str(self.paper / ".." / "07-destination-owned-numerics" / "07-destination-owned-numerics.pdf")
+        res_single = self.run_build(PAPER_PDF_OUT=alias_path)
+        self.assertEqual(res_single.returncode, 0, res_single.stderr)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+        self.assertEqual(len(cp_log.read_text(encoding="utf-8").splitlines()), 1)
+
         out_copy = self.tmp / "export" / "paper07.pdf"
         res_ok = self.run_build(PAPER_PDF_OUT=str(out_copy))
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)

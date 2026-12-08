@@ -445,8 +445,14 @@ def main() -> int:
                 return None
             if exp.startswith("RC:"):
                 want_rc = int(exp.split(":", 1)[1])
-                if res.returncode != want_rc or (needle and needle not in combined):
-                    return f"{label}: expected rc={want_rc} + '{needle}', got rc={res.returncode}: {combined.strip()[:140]}"
+                if res.returncode != want_rc:
+                    return f"{label}: expected rc={want_rc}, got rc={res.returncode}: {combined.strip()[:140]}"
+                if needle is not None:
+                    if want_rc == 0:
+                        if res.stdout.strip() != needle:
+                            return f"{label}: expected exact stdout '{needle}', got '{res.stdout.strip()[:140]}'"
+                    elif needle not in combined:
+                        return f"{label}: expected '{needle}' in output, got: {combined.strip()[:140]}"
                 return None
             if res.returncode == 0 or exp not in combined:
                 return f"{label}: expected nonzero + {exp}, got rc={res.returncode}: {combined.strip()[:140]}"
