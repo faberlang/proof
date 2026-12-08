@@ -216,5 +216,109 @@ class Paper11BuildTest(unittest.TestCase):
         self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
 
 
+class AuditRawTranscriptsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="paper11-audit-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.script = Path(__file__).resolve().parent / "audit-raw-transcripts.py"
+
+    def _write_export(self, slug: str, events: list[dict]) -> Path:
+        d = self.tmp / "runs" / slug
+        d.mkdir(parents=True)
+        p = d / "opencode-export.json"
+        import json
+
+        p.write_text(json.dumps({"messages": events}), encoding="utf-8")
+        return p
+
+    def test_denied_reads_and_bare_symlink_do_not_count_as_read_norma(self) -> None:
+        import json
+
+        fac = self.tmp / "factorial.jsonl"
+        fac.write_text(
+            "\n".join(
+                [
+                    json.dumps({"trial_slug": "t_denied", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_symlink", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_real_read", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_full_matched", "ablation_arm": "full"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        # 1. Denied read of cached norma source
+        self._write_export(
+            "t_denied",
+            [
+                {
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "/home/trial/.cache/faber/x/lib/norma/src/console.fab"},
+                        "output": "Error: external_directory access denied",
+                    },
+                }
+            ],
+        )
+        # 2. Bare symlink creation only (no actual file read)
+        self._write_export(
+            "t_symlink",
+            [
+                {
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "ln -s /home/trial/.cache/faber/x/lib/norma /workspace/.norma"},
+                        "output": "ok",
+                    },
+                }
+            ],
+        )
+        # 3. Genuine non-denied read of unpacked norma source via symlink
+        self._write_export(
+            "t_real_read",
+            [
+                {
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "/workspace/.norma/src/console.fab"},
+                        "output": "pub fn println(string s) { ... }",
+                    },
+                }
+            ],
+        )
+        # 4. Unpinned extra trial outside factorial.jsonl must be ignored
+        self._write_export(
+            "t_unpinned_extra",
+            [
+                {
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "/workspace/.norma/src/console.fab"},
+                        "output": "pub fn println(string s) { ... }",
+                    },
+                }
+            ],
+        )
+        # 5. Matched full trial without norma read
+        self._write_export("t_full_matched", [])
+
+        res = subprocess.run(
+            ["python3", str(self.script), "--factorial-jsonl", str(fac), str(self.tmp / "runs")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertIn("diagnostics-only  : n= 3/25  read_norma= 1/3", res.stdout)
+        self.assertIn("full              : n= 1/25  read_norma= 0/1", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

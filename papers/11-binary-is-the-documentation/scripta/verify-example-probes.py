@@ -86,7 +86,6 @@ def main() -> int:
     live_diag_lines = [
         line.replace("\u2068", "").replace("\u2069", "")
         for line in diag_res.stderr.splitlines()
-        if line != "compilation failed"
     ]
     expected_lst2_tail = [*live_diag_lines, "# exit code: 65"]
     actual_lst2_tail = lst2[eof_idx + 1 :]
