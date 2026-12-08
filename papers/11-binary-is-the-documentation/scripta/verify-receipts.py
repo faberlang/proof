@@ -661,7 +661,8 @@ def main() -> int:
         for t in fac_json
         if t["ablation_arm"] != "full"
     ]
-    gap_span = f"{min(cell_gaps_h):.1f}--{max(cell_gaps_h):.1f}"
+    gap_lo, gap_hi = f"{min(cell_gaps_h):.1f}", f"{max(cell_gaps_h):.1f}"
+    gap_approx_tex = f"$\\approx {gap_lo}$--${gap_hi}$"
 
     kimi_full = [t for t in fac_json if t["model_id"] == "moonshotai/kimi-k2.7-code" and t["ablation_arm"] == "full"]
     kimi_hard = [t for t in fac_json if t["model_id"] == "moonshotai/kimi-k2.7-code" and t["ablation_arm"] != "full"]
@@ -681,12 +682,12 @@ def main() -> int:
     s7_tex = (sections_dir / "07_related_threats_conclusion.tex").read_text(encoding="utf-8")
     t8_full_blk = parse_tex_block(sections_dir / "05_study2.tex", r"\label{tab:study2-models}", r"\end{table}")
 
-    assert f"finished {gap_span}\\,h earlier" in main_tex
-    assert f"finishing {gap_span}\\,h earlier per matched cell" in s1_tex
-    assert f"finishing {gap_span} hours before each matched hardened cell" in s7_tex
+    assert f"finished {gap_approx_tex}\\,h earlier than the three hardened arms" in main_tex
+    assert f"finishing {gap_approx_tex}\\,h earlier per matched cell than the three hardened arms" in s1_tex
+    assert f"finishing {gap_approx_tex} hours before each matched hardened cell" in s7_tex
     assert f"finished {full_win}~UTC under \\code{{linux\\_netns\\_unshare}}" in s5_tex
     assert (
-        f"finished {gap_span} hours later per matched cell ({hard_win}~UTC under \\code{{linux\\_netns\\_unshare+setgid\\_exec\\_only\\_shim}}"
+        f"finished {gap_approx_tex} hours later per matched cell ({hard_win}~UTC under \\code{{linux\\_netns\\_unshare+setgid\\_exec\\_only\\_shim}}"
         in s5_tex
     )
     assert (
