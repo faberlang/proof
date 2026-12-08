@@ -220,6 +220,17 @@ class Paper08BuildTest(unittest.TestCase):
         self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
 
+    def test_pdf_out_symlink_replaces_link_and_preserves_target(self) -> None:
+        backing = self.tmp / "backing.pdf"
+        backing.write_text(OLD_PDF, encoding="utf-8")
+        link = self.tmp / "out-link.pdf"
+        os.symlink(backing, link)
+        res = self.run_build("--unverified", extra_env={"PAPER_PDF_OUT": str(link)})
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(backing.read_text(encoding="utf-8"), OLD_PDF)
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(encoding="utf-8"), NEW_PDF)
+
 
 if __name__ == "__main__":
     unittest.main()
