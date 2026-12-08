@@ -1,0 +1,127 @@
+\needspace{5\baselineskip}
+\section{Canonical Identity Registry and Vocabulary Partition}\label{sec:registry}
+
+Faber's multilingual design rests on one structural invariant: \emph{locale is a compile-time lexical and semantic projection over a single canonical language, never a dialect grammar or an execution-semantics variant} (aside from four code-locale default display-formatting tokens serialized into the runtime contract; Section~\ref{sec:display-tokens}). Every language construct—a function declaration, a binding modifier, a primitive type, an intrinsic method, or a standard-library export—possesses one stable canonical identity keyed by an ASCII Latin registry identifier (for example, \code{functio} for function declarations, \code{textus} for UTF-8 strings, and \code{longitudo} for collection length).
+
+Why key internal identities in Latin rather than English or opaque numeric IDs? Numeric IDs work mechanically at runtime but make formal grammar sources, pack manifests, and intermediate-representation dumps opaque to human engineers. Keying in Latin gives compiler maintainers readable, culturally neutral canonical keys decoupled from spelling churn in any modern living language—including English, whose surface pack maps \code{functio} to \code{fn}, \code{numerus} to \code{int}, and \code{bivalens} to \code{bool}. Crucially, Latin's role as the \emph{internal key alphabet} grants the Latin reader pack (\code{la}) zero fallback privilege for core syntax inside non-Latin files (Section~\ref{sec:sealing}).
+
+\subsection{End-to-End Front-End Pipeline}\label{sec:pipeline}
+
+Figure~\ref{fig:pipeline} traces how thirteen distinct source surfaces converge into one canonical AST and typed HIR before lowering to mid-level intermediate representation (MIR) and native just-in-time (JIT), ahead-of-time (AOT), or source targets—or re-emitting localized source via \code{faber convert}.
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    node distance=6mm and 4.5mm,
+    box/.style={
+      rectangle, rounded corners=2pt, draw=accent, line width=0.6pt,
+      fill=tintblue, align=center, font=\scriptsize\sffamily,
+      minimum height=9.5mm, inner xsep=4.5pt, inner ysep=3.5pt
+    },
+    packbox/.style={
+      rectangle, rounded corners=2pt, draw=muted, line width=0.5pt,
+      fill=tintamber, align=center, font=\scriptsize\sffamily,
+      minimum height=8.5mm, inner xsep=5pt, inner ysep=3.5pt
+    },
+    irbox/.style={
+      rectangle, rounded corners=2pt, draw=accent, line width=0.8pt,
+      fill=tintviolet, align=center, font=\scriptsize\sffamily\bfseries,
+      minimum height=9.5mm, inner xsep=5.5pt, inner ysep=3.5pt
+    },
+    outbox/.style={
+      rectangle, rounded corners=2pt, draw=accent!70!black, line width=0.6pt,
+      fill=tintgreen, align=center, font=\scriptsize\sffamily,
+      minimum height=9mm, inner xsep=5pt, inner ysep=3.5pt
+    },
+    arr/.style={-{Stealth[length=2mm]}, draw=ink, line width=0.6pt},
+    darr/.style={-{Stealth[length=2mm]}, draw=muted, line width=0.6pt, dashed}
+  ]
+    % Row 1: Front-end convergence
+    \node[packbox] (src) {Source \code{.fab} File\\(\code{locale = "L"})};
+    \node[box, right=of src] (lex) {Frontmatter + NFKC Lexer\\(Sealed Pack Side Tables)};
+    \node[box, right=of lex] (parse) {Single Parser\\$\rightarrow$ 1 Canonical AST};
+    \node[irbox, right=of parse] (hir) {Semantic Analysis\\$\rightarrow$ 1 Typed HIR};
+
+    % Row 2: Shared diagnostic bus (top-to-bottom clean separation)
+    \node[packbox, below=12mm of src, xshift=16mm] (packs) {13 Embedded Packs (\code{schema\_version = 2})\\\code{ar de en es fr hi la pt-BR ru th-TH vi zh-Hans zh-Hant}};
+    \node[outbox, right=10mm of packs] (emit) {HIR-to-Faber Re-Emitter (\code{faber convert --to L'})\\+ 4-Gate Preservation Verifier (\code{E0043}--\code{E0049})};
+
+    % Row 3: Orthogonal diagnostic renderer & backends
+    \node[box, below=9mm of packs.south west, anchor=north west] (diagrend) {Shared Diagnostic Renderer\\(All Phases + Verifier)};
+    \node[packbox, right=5mm of diagrend] (diagpack) {\code{--diagnostics-locale}\\(Orthogonal Prose Pack)};
+    \node[outbox, below=9mm of emit] (back) {MIR / Cranelift JIT / AOT \& Source Targets\\(Code-Locale Display Tokens)};
+
+    % Primary horizontal pipeline
+    \draw[arr] (src) -- (lex);
+    \draw[arr] (lex) -- (parse);
+    \draw[arr] (parse) -- (hir);
+
+    % Pack feeds (clean vertical/orthogonal routes, zero box crossings)
+    \draw[arr] (packs.north -| lex.south) -- (lex.south);
+    \draw[arr] ([xshift=14mm]packs.north) -- ++(0,4.5mm) -| ([xshift=-7mm]hir.south);
+    \draw[arr] (packs.east) -- (emit.west);
+
+    % HIR outputs (clean right-hand rail, zero overlap with packs)
+    \draw[arr] ([xshift=6mm]hir.south) -- ++(0,-4.5mm) -| ([xshift=-8mm]emit.north);
+    \draw[arr] ([xshift=14mm]hir.south) -- ++(0,-4.5mm) -- ++(18mm,0) |- (back.east);
+
+    % Orthogonal diagnostics bus (clean outer-left rail + lower lane, zero crossings)
+    \draw[darr] (diagpack.west) -- (diagrend.east);
+    \draw[darr] ([xshift=-4mm]parse.south) -- ++(0,-4.5mm) -| ([xshift=-4.5mm]packs.west) |- (diagrend.west);
+    \draw[darr] ([xshift=-12mm]emit.south) -- ++(0,-4.5mm) -| ([xshift=8mm]diagrend.north);
+  \end{tikzpicture}
+  \caption{Convergence of thirteen sealed reader packs into one canonical AST and typed HIR in \code{faber 1.33.0}. Structured diagnostics from all front-end and conversion phases flow into a shared renderer parameterized orthogonally by \code{--diagnostics-locale}, while \code{faber convert} re-emits typed HIR under any target pack.}\label{fig:pipeline}
+\end{figure}
+
+Five architectural mechanics distinguish this pipeline from a token-rewriting preprocessor:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=3pt]
+  \item \textbf{Pre-lex frontmatter peeling.} Before lexing begins, the frontmatter header parser strips an optional line-1 \code{\#!} shebang and parses the \code{+++ toml} header to extract \code{locale = "..."}. Unknown or non-string locale declarations fail closed with \code{E0470} rather than falling back.
+  \item \textbf{NFKC normalization with preserved author spelling.} During lexing, identifier tokens undergo Unicode Normalization Form KC (Compatibility Decomposition followed by Canonical Composition, NFKC) while string literals and comments remain untouched. Crucially, the lexer does \emph{not} rewrite surface identifiers to Latin strings; it preserves the author's exact spelling while attaching active-pack side tables mapping recognized surface tokens to canonical Latin keyword, type, and math-prefix keys.
+  \item \textbf{Positional slot claiming without global reservation.} Because keywords are positional (Paper~03), the single canonical parser consults the active pack's side table only at grammatical slots expecting a keyword, type, annotation, directive, or import-record field. Outside those slots, foreign keywords and types remain ordinary identifiers.
+  \item \textbf{Type-directed intrinsic and library projection.} Intrinsic methods (such as \code{length}/\code{longitudo}/\code{长度}) and standard-library members (\code{text.reverse}/\code{text.retorta}) cannot be resolved lexically because their meaning depends on receiver type or imported module identity. Semantic analysis resolves them only after typing the receiver or binding the imported interface.
+  \item \textbf{Binary-embedded validated packs.} At compiler build time, all thirteen packs are parsed, schema-validated, serialized into compact binary tables, and embedded directly inside the single \code{faber} executable. Every installation understands all thirteen locales out of the box, with no per-language compiler binaries and no runtime pack-download step.
+\end{enumerate}
+
+\subsection{Locale Pack Schema (Version 2)}\label{sec:schema}
+
+Every shipped pack conforms to pack schema version~2 (\code{schema\_version = 2}), identified by an IETF BCP~47 language tag~\cite{rfc5646}. Each core language pack defines five section groups, supplemented by per-library member fragments merged at import time:
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{\code{[pack]} metadata:} Declares \code{id}, \code{schema\_version = 2}, and optional \code{inherits} / \code{fallback} hooks. Across all thirteen shipped packs in \code{faber 1.33.0}, zero packs declare inheritance and zero packs declare a non-empty fallback list (\code{la} explicitly sets \code{fallback = []}).
+  \item \textbf{\code{[keywords]} and \code{[types]}:} Map canonical Latin keys to active-pack surface spellings (e.g., \code{functio = "fn"} and \code{textus = "string"} in \code{en}; \code{functio = "函数"} and \code{textus = "文本"} in \code{zh-Hans}). While the loader schema supports a \code{\{ canonical, aliases \}} record form, \textbf{zero alias entries} ship in any of the thirteen packs or their standard-library fragments in \code{1.33.0}.
+  \item \textbf{\code{[intrinsics]}:} Maps canonical built-in method identities to localized receiver-method spellings (e.g., \code{longitudo = "length"}, \code{continet = "contains"}).
+  \item \textbf{\code{[diagnostics.<CODE>]}:} Maps every flat diagnostic code (\code{E\#\#\#\#}, \code{W\#\#\#\#}, \code{I\#\#\#\#}) to localized \code{message} and \code{help} templates with named interpolation slots.
+  \item \textbf{\code{[llm]}:} Carries a pack-specific \code{system\_prompt\_snippet} and a build-time-validated relative path to a runnable locale exemplar (\code{salve-munde.<id>.fab}), ensuring LLM code-generation guidance matches the compiler's exact accepted surface.
+  \item \textbf{Library fragments (\code{[[library\_members]]}):} Shipped alongside libraries such as \code{norma}, each row binds a \code{(provider, module\_path, owner, kind, canonical)} tuple to a localized \code{surface} spelling. Because projection is identity-scoped, translating \code{norma:text.reverse} to \code{retorta} in Latin never hijacks a user-defined function named \code{reverse} in another module.
+\end{itemize}
+
+\subsection{Exact Boundary: Sealed vs.\ Pack-Uniform vs.\ Invariant Tokens}\label{sec:partition}
+
+Multilingual systems fail when authors cannot tell which tokens translate and which remain fixed. Swidan and Hermans~\cite{swidan2023localization} classify programming-language localization across twelve dimensions—including keywords, built-in types, library APIs, error messages, literals, punctuation, numerals, and syntactic word order. Faber occupies a bounded point in this space: it localizes linguistic vocabulary, holds selected technical/mathematical stems uniform across pack tables, and enforces strict invariance on structural glyphs, exact numeric width tags, module coordinates, and user text (Table~\ref{tab:partition}).
+
+\begin{table}[htbp]
+  \centering
+  \caption{Vocabulary partition in \code{faber 1.33.0}: locale-sealed tables, pack-uniform technical stems, and compiler-enforced locale-invariant tokens.}\label{tab:partition}
+  \footnotesize
+  \begin{tabularx}{\linewidth}{@{}l l L@{}}
+    \toprule
+    \textbf{Category} & \textbf{Scope} & \textbf{Concrete Tokens / Surface Rules} \\
+    \midrule
+    Keywords \& modifiers & \textbf{Sealed} & Declarations, control flow, bindings, boolean/null literals (\code{true}/\code{false}/\code{null}), annotations (\code{@ public}, \code{@ kernel}, \code{@ shared}), compiler directives (\code{deprecated}, \code{allow}), kernel tiers (\code{relaxed}, \code{unsafe}), annotation attachment targets (\code{fn}, \code{field}), and record-import fields (\code{from}, \code{as}). \\
+    \code{via} policy words & \textbf{Sealed} & All 10 conversion hints (\code{le}, \code{be}, \code{hex}, \code{bin}, \code{oct}, \code{code}, \code{floor}, \code{ceil}, \code{trunc}, \code{half\_even}), 10 reduction operators (\code{sum}, \code{product}, \code{max}, \code{min}, \dots), and 2 sort directions (\code{asc}, \code{desc}) are \code{[keywords]} rows. \\
+    Built-in types & \textbf{Sealed} & All 59 named types (\code{int}, \code{string}, \code{bool}, \code{none}, \code{list}, \code{map}, \code{set}, \code{tensor}, \dots). Null literal (\code{null}) and null type (\code{none}) are distinct words in every pack. \\
+    Intrinsics \& \code{norma} APIs & \textbf{Sealed}$^{\dagger}$ & Receiver-typed built-in methods (\code{length}, \code{contains}, \dots) and identity-scoped library-member projections (unmapped modules and omitted \code{logsumexp} resolve canonically; Section~\ref{sec:census}). \\
+    Diagnostic prose & \textbf{Orthogonal} & 1,982 \code{message}/\code{help} templates per pack, selectable independently via \code{--diagnostics-locale}. \\
+    \midrule
+    Pack-uniform stems & \textbf{Uniform pack} & Pack rows held identical across all 13 packs: \code{NaN} (\code{keywords.nonnumerus}; retired Latin/lowercase forms report \code{E1819}), 17 math prefix words (\code{sin}, \code{cos}, \code{tan}, \code{asin}--\code{atanh}, \code{exp}, \code{ln}, \code{abs}, \code{sigmoid}, \code{rsqrt}), and 8 set-inclusion/lattice methods (\code{subset}/\code{subseteq}/\code{supset}/\code{supseteq}; \code{below}/\code{beloweq}/\code{above}/\code{aboveeq}). \\
+    \midrule
+    Structural glyphs & \textbf{Invariant} & Mathematical/operator glyphs (\code{←}, \code{→}, \code{↤}, \code{↦}, \code{⇇}, \code{↢}, \code{⇥}, \code{⊥}, \code{≡}, \code{≢}, \code{≺}, \code{≻}, \code{∪}, \code{‥}, \code{…}, \code{§}, \code{∴}, \code{∑}, \code{√}, \code{π}, \code{∞}, \code{«…»}, \code{+++}, \code{@}, \code{\_}, \code{?}). \\
+    Width markers \& sugars & \textbf{Invariant} & Signed/unsigned widths (\code{i8}--\code{i512}, \code{u8}--\code{u512}), binary/decimal floats (\code{f16}, \code{bf16}, \code{f32}, \code{f64}, \code{d64}), opt-in arbitrary-precision integer (\code{inf}), raw-bits (\code{b8}--\code{b512}), complex (\code{cf32}/\code{cf64}), and container sugars (\code{t}/\code{v}/\code{m}/\code{s}/\code{l<W>} for tensor/vector/matrix/sparse/list). \\
+    Thread \& import tokens & \textbf{Invariant} & \code{lane}/\code{group} thread directives and English \code{"norma:<module>"} import coordinates (retired Latin paths like \code{"norma:solum"} fail with \code{E1739}). \\
+    User-authored text & \textbf{Invariant} & User identifiers (any UAX~\#31 script~\cite{unicode_uax31}), import aliases, string contents, numerals, and \code{\#} comments. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+One nuance in Table~\ref{tab:partition} frequently surprises first-time readers: \code{via} policy words are \emph{not} locale-invariant. In \code{zh-Hans}, writing \code{f ↦ 整数 经由 floor} fails semantic analysis with \code{E1362} (\code{'floor' is not a convert hint}), whereas \code{f ↦ 整数 经由 向下取整} passes cleanly. Conversely, the 17 mathematical prefix words (\code{sin}, \code{exp}, \code{rsqrt}, \dots), IEEE width markers (\code{f32}, \code{i64}), and \code{NaN}/\code{∞} remain uniform across all thirteen scripts so formulas and precision annotations stay immediately recognizable across borders.
