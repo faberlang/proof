@@ -219,36 +219,100 @@ def rank_cost_effective_candidates(
     return filtered
 
 
+def _finite_positive_number(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f <= 0.0:
+        return None
+    return f
+
+
+def _finite_nonneg_number(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f) or f < 0.0:
+        return None
+    return f
+
+
 def verify_discovered_vram_floor(
     pod_envs: list[dict[str, Any]],
     *,
-    min_vram_gb: int,
-    resolved_tier: str,
-    prefer_skus: list[str] | None = None,
-) -> None:
-    """Verify discovered nvidia-smi per-GPU VRAM meets min_vram_gb for non-smoke tiers."""
-    if resolved_tier == "smoke" or min_vram_gb <= 0:
-        return
-    if prefer_skus and any(s.strip() for s in prefer_skus):
-        return
-    vram_mibs = [
-        float(g["memory_total_mib"])
-        for env in pod_envs
-        for g in (env.get("nvidia_smi") or [])
-        if g.get("memory_total_mib") is not None
-    ]
-    if not vram_mibs:
-        raise RuntimeError(
-            f"unable to verify per-GPU VRAM from nvidia-smi against --min-vram-gb {min_vram_gb} "
-            f"for non-smoke tier {resolved_tier!r}"
-        )
-    min_gib = min(vram_mibs) / 1024.0
-    required_gib = float(min_vram_gb) * 0.90
-    if min_gib < required_gib:
-        raise RuntimeError(
-            f"discovered minimum per-GPU VRAM ({min_gib:.2f} GiB) is below "
-            f"--min-vram-gb floor ({min_vram_gb} GB; threshold {required_gib:.2f} GiB)"
-        )
+    expected_gpus_per_pod: list[int] | None = None,
+    min_vram_gb: int = DEFAULT_MIN_VRAM_GB,
+    tier_requested: str = "auto",
+    resolved_tier: str | None = None,
+    allow_low_vram: bool = False,
+) -> float | None:
+    """Verify finite VRAM readings for every allocated GPU and enforce min_vram_gb floor.
+
+    - On non-smoke runs (including `tier_requested == "auto"`), every pod MUST report
+      a finite positive `memory_total_mib` reading for every allocated GPU
+      (`len(finite_readings) == expected_gpus_for_pod`).
+    - Enforces `min(all_vram_mibs) / 1024.0 >= min_vram_gb * 0.90` unless
+      `allow_low_vram=True` is explicitly passed (never implicitly waived by `--prefer-sku`).
+    - Returns the minimum finite `memory_total_mib` across all GPUs (or `None` on smoke
+      runs with no readings).
+    """
+    is_smoke = (resolved_tier == "smoke") or (resolved_tier is None and tier_requested == "smoke")
+    if not pod_envs:
+        if not is_smoke:
+            raise RuntimeError("no pod environment telemetry available to verify per-GPU VRAM")
+        return None
+
+    if expected_gpus_per_pod is not None:
+        if len(expected_gpus_per_pod) != len(pod_envs):
+            raise RuntimeError(
+                f"pod_envs count ({len(pod_envs)}) does not match expected_gpus_per_pod ({len(expected_gpus_per_pod)})"
+            )
+        expected_counts = [int(g) for g in expected_gpus_per_pod]
+    else:
+        expected_counts = [max(1, int(env.get("gpus") or 1)) for env in pod_envs]
+
+    all_vram_mibs: list[float] = []
+    for idx, (env, exp_gpus) in enumerate(zip(pod_envs, expected_counts)):
+        smi_rows = env.get("nvidia_smi")
+        readings: list[float] = []
+        if isinstance(smi_rows, list):
+            for g in smi_rows:
+                if not isinstance(g, dict):
+                    continue
+                val = _finite_positive_number(g.get("memory_total_mib"))
+                if val is not None:
+                    readings.append(val)
+        if not is_smoke and len(readings) != exp_gpus:
+            raise RuntimeError(
+                f"pod-{idx} reported {len(readings)}/{exp_gpus} finite positive nvidia-smi VRAM readings; "
+                f"cannot proceed on tier={resolved_tier or tier_requested!r}"
+            )
+        all_vram_mibs.extend(readings)
+
+    if not all_vram_mibs:
+        if not is_smoke:
+            raise RuntimeError(
+                f"unable to verify per-GPU VRAM from nvidia-smi against --min-vram-gb {min_vram_gb}"
+            )
+        return None
+
+    min_vram_mib = min(all_vram_mibs)
+    if not is_smoke and not allow_low_vram and min_vram_gb > 0:
+        min_gib = min_vram_mib / 1024.0
+        required_gib = float(min_vram_gb) * 0.90
+        if min_gib < required_gib:
+            raise RuntimeError(
+                f"discovered minimum per-GPU VRAM ({min_gib:.2f} GiB) is below "
+                f"--min-vram-gb floor ({min_vram_gb} GB; threshold {required_gib:.2f} GiB); "
+                "pass --allow-low-vram to waive explicitly"
+            )
+    return min_vram_mib
 
 
 def resolve_tier(requested_tier: str, min_vram_mib: float | None) -> str:
@@ -658,9 +722,9 @@ def extract_entries_gpu_us(stats: dict[str, Any] | None) -> dict[str, float]:
         if not isinstance(row, dict):
             continue
         name = row.get("entry")
-        gpu_us = row.get("gpu_us")
+        gpu_us = _finite_nonneg_number(row.get("gpu_us"))
         if name is not None and gpu_us is not None:
-            out[str(name)] = out.get(str(name), 0.0) + float(gpu_us)
+            out[str(name)] = out.get(str(name), 0.0) + gpu_us
     return out
 
 
@@ -721,6 +785,8 @@ def compute_two_point_slope(
     stats_hi: dict[str, Any],
     n_lo: int,
     n_hi: int,
+    *,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     """Compute Paper 01/02 two-point steady-state slope metrics from paired stats JSONs.
 
@@ -733,18 +799,33 @@ def compute_two_point_slope(
     delta = int(n_hi) - int(n_lo)
     if delta <= 0:
         raise ValueError(f"n_hi ({n_hi}) must be greater than n_lo ({n_lo})")
+    if not isinstance(stats_lo, dict) or not isinstance(stats_hi, dict):
+        raise ValueError("stats_lo and stats_hi must both be dicts")
 
-    dev_lo = stats_lo.get("device") or {}
-    dev_hi = stats_hi.get("device") or {}
+    dev_lo = stats_lo.get("device")
+    dev_hi = stats_hi.get("device")
+    if not isinstance(dev_lo, dict) or not isinstance(dev_hi, dict):
+        raise ValueError("missing device timing dictionary in stats_lo or stats_hi")
     p = max(1, int(stats_hi.get("partitions") or stats_lo.get("partitions") or 1))
 
-    exec_ns_lo = int(dev_lo.get("execution_ns", 0))
-    exec_ns_hi = int(dev_hi.get("execution_ns", 0))
+    exec_ns_lo = _finite_nonneg_number(dev_lo.get("execution_ns"))
+    exec_ns_hi = _finite_nonneg_number(dev_hi.get("execution_ns"))
+    if exec_ns_lo is None or exec_ns_hi is None:
+        raise ValueError("missing or invalid device.execution_ns in stats_lo or stats_hi")
     exec_ms = (exec_ns_hi - exec_ns_lo) / (delta * 1e6)
 
-    gbusy_ns_lo = int(dev_lo.get("gpu_busy_ns", 0))
-    gbusy_ns_hi = int(dev_hi.get("gpu_busy_ns", 0))
-    gpu_busy_slope_ms = (gbusy_ns_hi - gbusy_ns_lo) / (delta * p * 1e6)
+    gbusy_ns_lo = _finite_nonneg_number(dev_lo.get("gpu_busy_ns"))
+    gbusy_ns_hi = _finite_nonneg_number(dev_hi.get("gpu_busy_ns"))
+    if backend != "cpu":
+        if gbusy_ns_lo is None or gbusy_ns_hi is None:
+            raise ValueError("missing or invalid device.gpu_busy_ns in stats_lo or stats_hi")
+        gpu_busy_slope_ms = (gbusy_ns_hi - gbusy_ns_lo) / (delta * p * 1e6)
+    else:
+        gpu_busy_slope_ms = (
+            (gbusy_ns_hi - gbusy_ns_lo) / (delta * p * 1e6)
+            if (gbusy_ns_lo is not None and gbusy_ns_hi is not None)
+            else 0.0
+        )
 
     ent_lo = extract_entries_gpu_us(stats_lo)
     ent_hi = extract_entries_gpu_us(stats_hi)
@@ -1546,12 +1627,37 @@ def _classify_error_token(
     return f"{prefix}{tok}" if prefix else tok
 
 
+def _validate_stats_device_timings(stats: dict[str, Any], *, backend: str = "cuda") -> str | None:
+    """Validate required stats.device timing fields so missing counters never default to 0."""
+    dev = stats.get("device")
+    if not isinstance(dev, dict):
+        return "missing_device_timings"
+    exec_ns = _finite_nonneg_number(dev.get("execution_ns"))
+    if exec_ns is None:
+        return "missing_device_timings"
+    if backend != "cpu":
+        gbusy_ns = _finite_nonneg_number(dev.get("gpu_busy_ns"))
+        if gbusy_ns is None:
+            return "missing_device_timings"
+        entries = extract_entries_gpu_us(stats)
+        timed_launches = _finite_nonneg_number(dev.get("timed_launches"))
+        has_gpu_activity = (
+            gbusy_ns > 0.0
+            or any(v > 0.0 for v in entries.values())
+            or (timed_launches is not None and timed_launches > 0.0)
+        )
+        if not entries or not has_gpu_activity:
+            return "missing_device_timings"
+    return None
+
+
 def _point_failure_reason(
     res: dict[str, Any],
     ver: dict[str, Any],
     *,
     prefix: str = "",
     expected_partitions: int | None = None,
+    backend: str = "cuda",
 ) -> tuple[str, str] | None:
     """Return (status, classified_error_token) if a single execution point failed, else None."""
     raw_status = str(res.get("status") or "error")
@@ -1576,6 +1682,9 @@ def _point_failure_reason(
         actual_p = int(stats.get("partitions") or 0)
         if actual_p != expected_partitions:
             return "error", f"{prefix}partition_count_mismatch"
+    timing_err = _validate_stats_device_timings(stats, backend=backend)
+    if timing_err is not None:
+        return "error", f"{prefix}{timing_err}"
     if raw_status != "ok":
         return "error", _classify_error_token(res.get("coord_stderr", ""), c_rc, w_rcs, prefix=prefix)
     if ver.get("verified") is not True:
@@ -1871,7 +1980,7 @@ def run_benchmark_cases(
                     faber_commit = (lo_res["stats"].get("faber") or {}).get("commit")
                 lo_ver = parse_workload_verification(wl, lo_res.get("stdout", ""), lo_res["status"])
                 lo_fail = _point_failure_reason(
-                    lo_res, lo_ver, prefix="low_point_", expected_partitions=expected_partitions
+                    lo_res, lo_ver, prefix="low_point_", expected_partitions=expected_partitions, backend=backend
                 )
                 if lo_fail is not None:
                     st, note = lo_fail
@@ -1895,12 +2004,12 @@ def run_benchmark_cases(
                     faber_commit = (hi_res["stats"].get("faber") or {}).get("commit")
                 hi_ver = parse_workload_verification(wl, hi_res.get("stdout", ""), hi_res["status"])
                 hi_fail = _point_failure_reason(
-                    hi_res, hi_ver, prefix="high_point_", expected_partitions=expected_partitions
+                    hi_res, hi_ver, prefix="high_point_", expected_partitions=expected_partitions, backend=backend
                 )
                 slope: dict[str, Any] | None = None
                 if hi_fail is None:
                     try:
-                        slope = compute_two_point_slope(lo_res["stats"], hi_res["stats"], n_lo, n_hi)
+                        slope = compute_two_point_slope(lo_res["stats"], hi_res["stats"], n_lo, n_hi, backend=backend)
                     except Exception:
                         hi_fail = ("error", "invalid_two_point_slope")
                 if hi_fail is not None or slope is None:
@@ -1941,7 +2050,7 @@ def run_benchmark_cases(
                 if res.get("stats") and not faber_commit:
                     faber_commit = (res["stats"].get("faber") or {}).get("commit")
                 ver = parse_workload_verification(wl, res.get("stdout", ""), res["status"])
-                fail = _point_failure_reason(res, ver, expected_partitions=expected_partitions)
+                fail = _point_failure_reason(res, ver, expected_partitions=expected_partitions, backend=backend)
                 metrics = _extract_fusion_metrics(res.get("stats"), res["elapsed_s"]) if fail is None else None
                 if fail is None and metrics is None:
                     fail = ("error", "missing_metrics")
@@ -2241,23 +2350,66 @@ def build_pytorch_stencil_baseline_record(
         st = str(r0.get("status", "error")).lower()
         mm = r0.get("mismatches")
         seams = r0.get("seams")
+        gpu_ms = _finite_positive_number(r0.get("gpu_ms_median"))
+        wall_ms = _finite_positive_number(r0.get("wall_ms_median"))
+        gcells = _finite_positive_number(r0.get("gcells_per_s"))
+        eff_gbs = _finite_positive_number(r0.get("eff_gb_per_s"))
+        peak_total = _finite_positive_number(r0.get("peak_gb_total"))
+        peak_per_gpu = _finite_positive_number(r0.get("peak_gb_per_gpu"))
+        peak_gb = (
+            peak_total
+            if peak_total is not None
+            else (round(peak_per_gpu * total_gpus, 4) if peak_per_gpu is not None else None)
+        )
+        seams_ok = (
+            seams is not None
+            and not isinstance(seams, bool)
+            and isinstance(seams, (int, float))
+            and math.isfinite(float(seams))
+            and int(seams) > 0
+        )
+        mm_ok = (
+            mm is not None
+            and not isinstance(mm, bool)
+            and isinstance(mm, (int, float))
+            and math.isfinite(float(mm))
+            and int(mm) == 0
+        )
+        oracle_verified = bool(seams_ok and mm_ok)
         if not proc_ok:
             status = "error"
             verified: bool | None = False
             prov_note = _classify_error_token(all_err, c_rc, w_rcs, default_token="baseline_exit_nonzero")
+        elif st == "oom":
+            status = "oom"
+            verified = False
+            prov_note = _classify_error_token(
+                str(r0.get("error", "")) + "\n" + all_err,
+                c_rc,
+                w_rcs,
+                default_token="oom",
+            )
+        elif st != "ok":
+            status = "error"
+            verified = False
+            prov_note = _classify_error_token(
+                str(r0.get("error", "")) + "\n" + all_err,
+                c_rc,
+                w_rcs,
+                default_token="baseline_error",
+            )
+        elif not all(v is not None for v in (gpu_ms, wall_ms, gcells, eff_gbs, peak_gb)):
+            status = "error"
+            verified = False
+            prov_note = "incomplete_baseline_row"
+        elif not oracle_verified:
+            status = "error"
+            verified = False
+            prov_note = "baseline_verification_failed"
         else:
-            status = "ok" if st == "ok" else ("oom" if st == "oom" else "error")
-            if status == "ok":
-                verified = (mm == 0 and (seams is None or seams > 0)) if mm is not None else None
-                prov_note = ""
-            else:
-                verified = False
-                prov_note = _classify_error_token(
-                    str(r0.get("error", "")) + "\n" + all_err,
-                    c_rc,
-                    w_rcs,
-                    default_token="oom" if status == "oom" else "baseline_error",
-                )
+            status = "ok"
+            verified = True
+            prov_note = ""
         return {
             "workload": "nvlink-stencil",
             "scaling_mode": case["scaling_mode"],
@@ -2275,20 +2427,12 @@ def build_pytorch_stencil_baseline_record(
             "verified": verified,
             "eof_noise": 0,
             "worker_rcs": list(w_rcs),
-            "gpu_ms_median": r0.get("gpu_ms_median"),
-            "wall_ms_median": r0.get("wall_ms_median"),
-            "gcells_loop": r0.get("gcells_per_s"),
-            "eff_gb_s_loop": r0.get("eff_gb_per_s"),
-            "peak_gb_per_gpu": r0.get("peak_gb_per_gpu"),
-            "peak_gb": (
-                r0.get("peak_gb_total")
-                if r0.get("peak_gb_total") is not None
-                else (
-                    round(float(r0["peak_gb_per_gpu"]) * total_gpus, 4)
-                    if r0.get("peak_gb_per_gpu") is not None
-                    else None
-                )
-            ),
+            "gpu_ms_median": gpu_ms,
+            "wall_ms_median": wall_ms,
+            "gcells_loop": gcells,
+            "eff_gb_s_loop": eff_gbs,
+            "peak_gb_per_gpu": peak_per_gpu,
+            "peak_gb": peak_gb,
             "verification": {
                 "seams": seams,
                 "mismatches": mm,
@@ -2402,26 +2546,48 @@ def build_exllamav3_baseline_records(
     out: list[dict[str, Any]] = []
     for r0 in parsed_rows:
         st = str(r0.get("status", "error")).lower()
+        gpu_ms = _finite_positive_number(r0.get("gpu_ms_median"))
+        wall_ms = _finite_positive_number(r0.get("wall_ms_median"))
+        real_gbs = _finite_positive_number(r0.get("real_gb_per_s"))
+        vram_total = _finite_positive_number(r0.get("vram_gb_total"))
+        vram_per_gpu = _finite_positive_number(r0.get("vram_gb_per_gpu"))
+        peak_gb = (
+            vram_total
+            if vram_total is not None
+            else (round(vram_per_gpu * total_gpus, 4) if vram_per_gpu is not None else None)
+        )
         if not proc_ok:
             status = "error"
             verified: bool | None = False
             err_tok = _classify_error_token(all_err, c_rc, w_rcs, default_token="baseline_exit_nonzero")
-        else:
-            status = "ok" if st == "ok" else ("oom" if st == "oom" else "error")
-            verified = None if status == "ok" else False
-            err_tok = (
-                ""
-                if status == "ok"
-                else _classify_error_token(
-                    str(r0.get("error", "")) + "\n" + all_err,
-                    c_rc,
-                    w_rcs,
-                    default_token="oom" if status == "oom" else "baseline_error",
-                )
+        elif st == "oom":
+            status = "oom"
+            verified = False
+            err_tok = _classify_error_token(
+                str(r0.get("error", "")) + "\n" + all_err,
+                c_rc,
+                w_rcs,
+                default_token="oom",
             )
+        elif st != "ok":
+            status = "error"
+            verified = False
+            err_tok = _classify_error_token(
+                str(r0.get("error", "")) + "\n" + all_err,
+                c_rc,
+                w_rcs,
+                default_token="baseline_error",
+            )
+        elif not all(v is not None for v in (gpu_ms, wall_ms, real_gbs, peak_gb)):
+            status = "error"
+            verified = False
+            err_tok = "incomplete_baseline_row"
+        else:
+            status = "ok"
+            verified = None
+            err_tok = ""
         notes = [n for n in (padding_note, err_tok) if n]
         shape_id = r0.get("shape", 0)
-        real_gbs = r0.get("real_gb_per_s")
         out.append({
             "workload": "exl3-trellis-slab",
             "scaling_mode": case["scaling_mode"],
@@ -2441,20 +2607,12 @@ def build_exllamav3_baseline_records(
             "verified": verified,
             "eof_noise": 0,
             "worker_rcs": list(w_rcs),
-            "gpu_ms_median": r0.get("gpu_ms_median"),
-            "wall_ms_median": r0.get("wall_ms_median"),
+            "gpu_ms_median": gpu_ms,
+            "wall_ms_median": wall_ms,
             "real_gb_s_loop": real_gbs,
-            "fp16_equiv_gb_s_loop": round(float(real_gbs) * 4.0, 2) if real_gbs is not None else None,
-            "vram_per_gpu_gb": r0.get("vram_gb_per_gpu"),
-            "peak_gb": (
-                r0.get("vram_gb_total")
-                if r0.get("vram_gb_total") is not None
-                else (
-                    round(float(r0["vram_gb_per_gpu"]) * total_gpus, 4)
-                    if r0.get("vram_gb_per_gpu") is not None
-                    else None
-                )
-            ),
+            "fp16_equiv_gb_s_loop": round(real_gbs * 4.0, 2) if real_gbs is not None else None,
+            "vram_per_gpu_gb": vram_per_gpu,
+            "peak_gb": peak_gb,
             "provenance_note": "; ".join(notes),
         })
     return out
@@ -2724,6 +2882,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--pod-gpu-counts", type=str, default="", help="Comma-separated asymmetric per-pod GPU counts, e.g. '3,2,1,1,1'")
     ap.add_argument("--prefer-sku", action="append", default=None, help="Explicit GPU SKU preference(s); required to select H100/H200/B200/B300")
     ap.add_argument("--min-vram-gb", type=int, default=DEFAULT_MIN_VRAM_GB, help="Minimum per-GPU VRAM (GB) for default cost-effective ranking")
+    ap.add_argument("--allow-low-vram", action="store_true", help="Explicitly waive the post-boot --min-vram-gb floor check on non-smoke tiers")
     ap.add_argument("--same-dc", action="store_true", help="Require all pods in the same datacenter")
     ap.add_argument("--exclude-dc", action="append", default=[], help="Exclude specific datacenter IDs")
     ap.add_argument("--allow-heterogeneous", action="store_true", help="Fill remaining pods from other cheap overlay-capable SKUs")
@@ -3381,21 +3540,15 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
             api_base, api_origin, key, created_ids, created_meta, faber_release, expected_sha256, hard_deadline
         )
         remote_hostnames = extract_and_strip_env_hostnames(pod_envs)
-        all_vram_mibs = [
-            float(g["memory_total_mib"])
-            for env in pod_envs
-            for g in (env.get("nvidia_smi") or [])
-            if g.get("memory_total_mib") is not None
-        ]
-        min_vram_mib = min(all_vram_mibs) if all_vram_mibs else None
         tier_req = "smoke" if (args.study == "dry-run-smoke" and args.tier == "auto") else args.tier
-        resolved_tier = resolve_tier(tier_req, min_vram_mib)
-        verify_discovered_vram_floor(
+        min_vram_mib = verify_discovered_vram_floor(
             pod_envs,
+            expected_gpus_per_pod=[int(m["gpus"]) for m in created_meta],
             min_vram_gb=args.min_vram_gb,
-            resolved_tier=resolved_tier,
-            prefer_skus=args.prefer_sku,
+            tier_requested=tier_req,
+            allow_low_vram=bool(args.allow_low_vram),
         )
+        resolved_tier = resolve_tier(tier_req, min_vram_mib)
 
         rf_mib = min(args.roofline_mib, 4) if resolved_tier == "smoke" else args.roofline_mib
         roofline = _cloud_measure_roofline(

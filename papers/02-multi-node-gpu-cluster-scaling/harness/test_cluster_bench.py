@@ -403,19 +403,56 @@ class TestReviewHardeningFixes(unittest.TestCase):
         )
         self.assertEqual([r[0] for r in explicit], ["NVIDIA Mystery Unlisted Card"])
 
-        # Post-boot nvidia-smi floor check
-        env_16g = [{"nvidia_smi": [{"memory_total_mib": 16376.0}]}]
-        env_24g = [{"nvidia_smi": [{"memory_total_mib": 24564.0}]}]
-        env_48g = [{"nvidia_smi": [{"memory_total_mib": 46068.0}]}]
+        # Post-boot nvidia-smi floor check requires finite VRAM for EVERY allocated GPU
+        env_16g = [{"gpus": 1, "nvidia_smi": [{"memory_total_mib": 16376.0}]}]
+        env_24g = [{"gpus": 1, "nvidia_smi": [{"memory_total_mib": 24564.0}]}]
+        env_48g = [{"gpus": 1, "nvidia_smi": [{"memory_total_mib": 46068.0}]}]
+        env_2pod_missing = [
+            {"gpus": 1, "nvidia_smi": [{"memory_total_mib": 81920.0}]},
+            {"gpus": 1, "nvidia_smi": []},
+        ]
+        env_2gpu_partial = [
+            {"gpus": 2, "nvidia_smi": [{"memory_total_mib": 46068.0}, {"memory_total_mib": float("nan")}]},
+        ]
+        # Missing VRAM on 1 of 2 pods fails even when pod-0 has 80 GiB (for auto and non-smoke tiers)
         with self.assertRaises(RuntimeError):
-            cb.verify_discovered_vram_floor(env_16g, min_vram_gb=24, resolved_tier="24gb")
-        cb.verify_discovered_vram_floor(env_24g, min_vram_gb=24, resolved_tier="24gb")
-        cb.verify_discovered_vram_floor(env_48g, min_vram_gb=48, resolved_tier="48gb")
-        # Smoke tier and explicit prefer_skus bypass the floor check
-        cb.verify_discovered_vram_floor(env_16g, min_vram_gb=24, resolved_tier="smoke")
-        cb.verify_discovered_vram_floor(
-            env_16g, min_vram_gb=24, resolved_tier="24gb", prefer_skus=["NVIDIA RTX A4000"]
+            cb.verify_discovered_vram_floor(
+                env_2pod_missing, expected_gpus_per_pod=[1, 1], min_vram_gb=24, tier_requested="auto"
+            )
+        with self.assertRaises(RuntimeError):
+            cb.verify_discovered_vram_floor(
+                env_2pod_missing, expected_gpus_per_pod=[1, 1], min_vram_gb=24, resolved_tier="24gb"
+            )
+        # Missing/NaN VRAM on 1 of 2 GPUs on a single pod fails
+        with self.assertRaises(RuntimeError):
+            cb.verify_discovered_vram_floor(
+                env_2gpu_partial, expected_gpus_per_pod=[2], min_vram_gb=24, tier_requested="auto"
+            )
+        # Low-VRAM GPU fails on non-smoke tiers even if --prefer-sku was set, unless --allow-low-vram is passed
+        with self.assertRaises(RuntimeError):
+            cb.verify_discovered_vram_floor(
+                env_16g, expected_gpus_per_pod=[1], min_vram_gb=24, resolved_tier="24gb", allow_low_vram=False
+            )
+        self.assertEqual(
+            cb.verify_discovered_vram_floor(
+                env_16g, expected_gpus_per_pod=[1], min_vram_gb=24, resolved_tier="24gb", allow_low_vram=True
+            ),
+            16376.0,
         )
+        self.assertEqual(
+            cb.verify_discovered_vram_floor(env_24g, expected_gpus_per_pod=[1], min_vram_gb=24, resolved_tier="24gb"),
+            24564.0,
+        )
+        self.assertEqual(
+            cb.verify_discovered_vram_floor(env_48g, expected_gpus_per_pod=[1], min_vram_gb=48, resolved_tier="48gb"),
+            46068.0,
+        )
+        # Smoke tier skips floor enforcement
+        cb.verify_discovered_vram_floor(env_16g, expected_gpus_per_pod=[1], min_vram_gb=24, resolved_tier="smoke")
+        # CLI parser exposes explicit --allow-low-vram flag (default False)
+        ap = cb.build_arg_parser()
+        self.assertFalse(ap.parse_args(["--prefer-sku", "NVIDIA RTX A4000"]).allow_low_vram)
+        self.assertTrue(ap.parse_args(["--prefer-sku", "NVIDIA RTX A4000", "--allow-low-vram"]).allow_low_vram)
 
     def test_two_point_pair_rejects_missing_lo_stats_failed_lo_and_partial_repeats(self) -> None:
         good_stdout = "nvlink-stencil,seam-checks,21,mismatches,0,max-err,0.0\n"
@@ -545,10 +582,85 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertNotEqual(recs3[0]["verified"], True)
         self.assertIn("partial_repeat_failure", recs3[0]["provenance_note"])
 
+    def test_two_point_pair_rejects_empty_device_timings_and_slope_requires_fields(self) -> None:
+        good_stdout = "nvlink-stencil,seam-checks,21,mismatches,0,max-err,0.0\n"
+        good_hi_stats = _make_stats(
+            partitions=2,
+            execution_ns=50_000_000,
+            gpu_busy_ns=48_000_000,
+            entries=[{"entry": "kir_step", "gpu_us": 48000}],
+            part_gpu_ns=[24_000_000, 24_000_000],
+            wall_ms=130,
+        )
+        # Empty device: {} with matching partitions and verified=True must fail two-point gate
+        empty_dev_stats = {
+            "kind": "faber-run-stats",
+            "partitions": 2,
+            "run": {"wall_ms": 100, "exit": 0},
+            "device": {},
+        }
+        case = {
+            "workload": "nvlink-stencil",
+            "scaling_mode": "strong",
+            "label": "rows=256",
+            "rows": 256,
+            "n_lo": 4,
+            "n_hi": 16,
+            "reps": 1,
+        }
+
+        def exec_empty_lo_dev(tag: str, _args: list[str]) -> dict:
+            return {
+                "coord_rc": 0,
+                "worker_rcs": [0],
+                "status": "ok",
+                "eof_noise": 0,
+                "elapsed_s": 0.5,
+                "stdout": good_stdout,
+                "coord_stderr": "",
+                "stats": empty_dev_stats if tag.endswith("_lo") else good_hi_stats,
+            }
+
+        recs, _ = cb.run_benchmark_cases(
+            [case],
+            exec_empty_lo_dev,
+            proof_root="/tmp/work/proof",
+            library_home="/tmp/work",
+            partitions_fallback=2,
+            backend="cuda",
+            transport_stack="faber_mtls_tcp",
+            expected_partitions=2,
+        )
+        self.assertNotEqual(recs[0]["status"], "ok")
+        self.assertNotEqual(recs[0]["verified"], True)
+        self.assertIn("low_point_missing_device_timings", recs[0]["provenance_note"])
+
+        # GPU run missing gpu_busy_ns / entries also fails
+        no_gpu_stats = {
+            "kind": "faber-run-stats",
+            "partitions": 2,
+            "run": {"wall_ms": 100, "exit": 0},
+            "device": {"execution_ns": 20_000_000},
+        }
+        with self.assertRaises(ValueError):
+            cb.compute_two_point_slope(empty_dev_stats, good_hi_stats, 4, 16)
+        with self.assertRaises(ValueError):
+            cb.compute_two_point_slope(no_gpu_stats, good_hi_stats, 4, 16, backend="cuda")
+
     def test_baselines_require_zero_exits_emit_error_on_missing_json_and_all_ok_nonempty(self) -> None:
         st_case = {"workload": "nvlink-stencil", "scaling_mode": "strong", "label": "rows=256", "rows": 256}
         ok_pt_json = json.dumps([
-            {"status": "ok", "seams": 21, "mismatches": 0, "max_err": 0.0, "gpu_ms_median": 1.2}
+            {
+                "status": "ok",
+                "seams": 21,
+                "mismatches": 0,
+                "max_err": 0.0,
+                "gpu_ms_median": 1.2,
+                "wall_ms_median": 1.5,
+                "gcells_per_s": 14.0,
+                "eff_gb_per_s": 224.0,
+                "peak_gb_per_gpu": 2.1,
+            }
         ])
         # Non-zero worker rc must override JSON status="ok"
         pt_bad = cb.build_pytorch_stencil_baseline_record(
@@ -593,7 +705,18 @@ class TestReviewHardeningFixes(unittest.TestCase):
             "rows": 262144,
             "layers": 2,
         }
-        ok_exl_json = json.dumps([{"status": "ok", "shape": 0, "rows": 262144, "layers": 2, "real_gb_per_s": 500.0}])
+        ok_exl_json = json.dumps([
+            {
+                "status": "ok",
+                "shape": 0,
+                "rows": 262144,
+                "layers": 2,
+                "gpu_ms_median": 5.1,
+                "wall_ms_median": 5.8,
+                "real_gb_per_s": 500.0,
+                "vram_gb_per_gpu": 2.4,
+            }
+        ])
         exl_bad = cb.build_exllamav3_baseline_records(
             exl_case,
             transport_stack="exllamav3_nccl_tcp",
@@ -625,6 +748,86 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertEqual(exl_missing[0]["status"], "error")
         self.assertIs(exl_missing[0]["verified"], False)
         self.assertEqual(exl_missing[0]["provenance_note"], "missing_baseline_json")
+
+        # Bare {"status": "ok"} baseline JSON rows with rc=0 MUST be rejected as error
+        pt_bare_ok = cb.build_pytorch_stencil_baseline_record(
+            st_case,
+            variant="pytorch_eager",
+            transport_stack="pytorch_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json=json.dumps([{"status": "ok"}]),
+        )
+        self.assertEqual(pt_bare_ok["status"], "error")
+        self.assertIs(pt_bare_ok["verified"], False)
+        self.assertEqual(pt_bare_ok["provenance_note"], "incomplete_baseline_row")
+        self.assertFalse(cb.is_run_all_ok([pt_bare_ok]))
+
+        # PyTorch stencil row with complete metrics but missing oracle verification is rejected
+        pt_unverified = cb.build_pytorch_stencil_baseline_record(
+            st_case,
+            variant="pytorch_eager",
+            transport_stack="pytorch_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json=json.dumps([
+                {
+                    "status": "ok",
+                    "gpu_ms_median": 1.2,
+                    "wall_ms_median": 1.5,
+                    "gcells_per_s": 14.0,
+                    "eff_gb_per_s": 224.0,
+                    "peak_gb_per_gpu": 2.1,
+                }
+            ]),
+        )
+        self.assertEqual(pt_unverified["status"], "error")
+        self.assertIs(pt_unverified["verified"], False)
+        self.assertEqual(pt_unverified["provenance_note"], "baseline_verification_failed")
+        self.assertFalse(cb.is_run_all_ok([pt_unverified]))
+
+        # Complete verified PyTorch stencil row passes cleanly
+        pt_ok = cb.build_pytorch_stencil_baseline_record(
+            st_case,
+            variant="pytorch_eager",
+            transport_stack="pytorch_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json=ok_pt_json,
+        )
+        self.assertEqual(pt_ok["status"], "ok")
+        self.assertIs(pt_ok["verified"], True)
+        self.assertTrue(cb.is_run_all_ok([pt_ok]))
+
+        # Bare {"status": "ok"} ExLlamaV3 baseline JSON row with rc=0 MUST be rejected as error
+        exl_bare_ok = cb.build_exllamav3_baseline_records(
+            exl_case,
+            transport_stack="exllamav3_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json=json.dumps([{"status": "ok"}]),
+        )
+        self.assertEqual(len(exl_bare_ok), 1)
+        self.assertEqual(exl_bare_ok[0]["status"], "error")
+        self.assertIs(exl_bare_ok[0]["verified"], False)
+        self.assertEqual(exl_bare_ok[0]["provenance_note"], "incomplete_baseline_row")
+        self.assertFalse(cb.is_run_all_ok(exl_bare_ok))
 
         # Empty Study 4 bench_records must NEVER report all_ok=True
         self.assertFalse(cb.is_run_all_ok([]))
@@ -662,8 +865,20 @@ class TestReviewHardeningFixes(unittest.TestCase):
             w_rcs=[0] * 7,
             c_out="",
             c_err="",
-            raw_json=json.dumps([{"status": "ok", "shape": 0, "rows": 1_048_576, "layers": 2, "real_gb_per_s": 900.0}]),
+            raw_json=json.dumps([
+                {
+                    "status": "ok",
+                    "shape": 0,
+                    "rows": 1_048_576,
+                    "layers": 2,
+                    "gpu_ms_median": 19.0,
+                    "wall_ms_median": 20.5,
+                    "real_gb_per_s": 900.0,
+                    "vram_gb_total": 18.2,
+                }
+            ]),
         )
+        self.assertEqual(recs[0]["status"], "ok")
         self.assertEqual(recs[0]["label"], "17.18GB_34.36B_padded_1048576")
         self.assertEqual(recs[0]["provenance_note"], "unmatched_row_padding:padded_from_1048320_to_1048576")
 
