@@ -22,7 +22,7 @@ Every charter must state each item explicitly:
 1. **Dataset identity & target repo:**
    - Local directory: `datasets/<slug>/`
    - Hugging Face dataset ID: `faberlang/<slug>`
-   - Release version tag: e.g., `v1.33.0` (matching the immutable `runs/` snapshot and compiler release)
+   - Dataset release version tag: dataset SemVer (e.g., `v1.0.0`), decoupled from the compiler release (`faber_release = "faber-v1.33.0"`) so additive dataset revisions or card fixes on the same compiler do not collide with compiler tags
    - License: e.g., `cc-by-4.0` (or dual `mit` / `apache-2.0`)
 2. **Pinned ground-truth snapshot:**
    - Exact `faberlang/proof` commit SHA (`origin/main`)

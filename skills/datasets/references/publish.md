@@ -56,7 +56,7 @@ hf repo create faberlang/<slug> --type dataset
 # Upload staged bundle (use --delete="*" on subsequent version bumps if files were renamed):
 hf upload faberlang/<slug> "$STAGE_DIR" . \
   --repo-type dataset \
-  --commit-message "Publish <version> benchmark receipts (faber <version>)"
+  --commit-message "Publish <version> benchmark dataset (<faber_release>)"
 
 # Create an immutable Git tag matching the release version:
 hf repo tag create faberlang/<slug> <version> --repo-type dataset
