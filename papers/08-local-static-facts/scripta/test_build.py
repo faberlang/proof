@@ -231,6 +231,20 @@ class Paper08BuildTest(unittest.TestCase):
         self.assertFalse(link.is_symlink())
         self.assertEqual(link.read_text(encoding="utf-8"), NEW_PDF)
 
+    def test_pdf_out_symlink_parent_dotdot_resolves_real_parent(self) -> None:
+        out_root = self.tmp / "out"
+        actual_nested = out_root / "actual" / "nested"
+        actual_nested.mkdir(parents=True)
+        unrelated = out_root / "report.pdf"
+        unrelated.write_text(OLD_PDF, encoding="utf-8")
+        link = out_root / "link"
+        os.symlink(actual_nested, link)
+
+        res = self.run_build("--unverified", extra_env={"PAPER_PDF_OUT": f"{link}/../report.pdf"})
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), OLD_PDF)
+        self.assertEqual((out_root / "actual" / "report.pdf").read_text(encoding="utf-8"), NEW_PDF)
+
 
 if __name__ == "__main__":
     unittest.main()
