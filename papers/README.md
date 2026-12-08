@@ -17,7 +17,7 @@ PDFs are built automatically from LaTeX sources and published inline via [GitHub
 | # | Title | Kind | Status | PDF |
 | :---: | --- | --- | --- | --- |
 | `00` | [Introducing Faber](00-introducing-faber/README.md) | Living overview | Rev 2 (`1.33.0`) | [00-introducing-faber.pdf](https://faberlang.github.io/proof/papers/00-introducing-faber.pdf) |
-| `01` | [Single-Source GPU Computing from Laptop to 8× B300](01-single-source-gpu-scaling/README.md) | Pinned empirical report | `faber 1.33.0-pre` (`2026-12-07`) | [01-single-source-gpu-scaling.pdf](https://faberlang.github.io/proof/papers/01-single-source-gpu-scaling.pdf) |
+| `01` | [Single-Source GPU Computing from Laptop to 8× B300](01-single-source-gpu-scaling/README.md) | Pinned empirical report | Rev 2 (`faber 1.33.0`, `2026-12-07`) | [01-single-source-gpu-scaling.pdf](https://faberlang.github.io/proof/papers/01-single-source-gpu-scaling.pdf) |
 | `03` | [One Sign, One Job: Lexical Semiotics, Mathematical Glyphs, and Positional Keywords in Faber](03-lexical-semiotics/README.md) | Pinned language & front-end report | `faber 1.33.0` (`2026-12-07`) | [03-lexical-semiotics.pdf](https://faberlang.github.io/proof/papers/03-lexical-semiotics.pdf) |
 
 ## Reserved Roadmap (`02`, `04`–`12`)

@@ -1,48 +1,41 @@
 \section{Workload 4: Terabyte-Scale 3D Tokamak Fusion Containment}
 \label{sec:fusion}
 
-\subsection{Compute-Bound Particle Physics and Single-Line Precision Toggle}
+\subsection{Full-Orbit Relativistic-Boris Tracer and Bicubic Hermite Fields}
 
-\code{simulations/fusion-containment} models 3D alpha-particle confinement in an 18-coil toroidal-field-ripple tokamak using a relativistic Boris pusher~\cite{boris1970relativistic} over bilinearly interpolated poloidal flux tables ($65 \times 65$), tracking up to 52.43~billion particles across 200 resident banks. The entire simulation lives in a single \code{.fab} file (\code{src/main.fab}) with a \textbf{one-line precision toggle} (\code{type Real = f32} vs.\ \code{f64} on line~45), compiling unchanged to CPU, Apple Metal, and 1--8 NVIDIA CUDA GPUs via \code{--partitions P}.
+\code{simulations/fusion-containment} is an ASCOT-style (Accelerated Simulation of Charged Orbits in Tori~\cite{hirvijoki2014ascot,varje2019ascot5}) \textbf{6D full-orbit relativistic-Boris test-particle tracer}~\cite{boris1970relativistic} in a static Solov'ev tokamak equilibrium (zero self-consistent field solve, zero charge/current deposition). Each particle step evaluates the magnetic field via \textbf{$C^1$ bicubic Hermite interpolation} across four $65 \times 65$ flux tables (16 scattered L1 reads per step) plus a zero-trig Chebyshev 18-coil toroidal-field ripple ($\sim$265~FLOPs and 7 special-function operations—3~\code{sqrt}, 4~\code{div}—per active interior step), integrating up to 52.43~billion particles across 200 banks. The entire simulation resides in one 1,182-line file (\code{src/main.fab}) with a single-line precision toggle (\code{type Real = f32} vs.\ \code{f64} on line~45), compiling unchanged across Apple Metal and 1--8 NVIDIA GPUs.
 
-Unlike the bandwidth-bound EXL3 kernel or halo-coupled stencil, each particle bank integrates 32--512 relativistic Boris steps per epoch entirely in registers—making this workload strongly compute-bound and an ideal test of raw SASS instruction scheduling at multi-terabyte scale.
+\subsection{Co-Equal Kernel and End-to-End Multi-GPU Results}
 
-\subsection{Results: 348.7\x{} Scaling and Multi-GPU \texorpdfstring{\code{nvcc}}{nvcc} Head-to-Head}
+Figure~\ref{fig:fusion-scaling} and Table~\ref{tab:fusion-synth} present cross-hardware scaling from Apple~M1 to 8$\times$~B300 (up to 1.701~TB / 1.547~TiB in \code{f32} and 1.118~TB / 1.017~TiB in \code{f64}) and head-to-head parity against \code{fusion\_scale.cu} in three compilation modes: \code{--use\_fast\_math} (matching Faber's approximate \code{f32} trig), strict IEEE \code{f32}, and \code{f64} (\code{-DUSE\_F64}). Complete rows appear in Table~\ref{tab:app-fusion}. As defined in \S\ref{sec:timing}, \code{gpu\_busy} reports \emph{aggregate GPU-seconds summed across all $P$ GPUs} (without dividing by $P$), while \code{exec} reports wall-clock end-to-end time across all $P$ GPUs and saturation is $\text{Sat.} = \text{gpu\_busy} / (P \cdot t_{\text{exec}})$.
 
-Figure~\ref{fig:fusion-scaling} and Table~\ref{tab:fusion-synth} report the unchanged cross-hardware ladder from an 8~GB Apple~M1 to 8$\times$~B300 (1.70~TB \code{f32}, 1.12~TB \code{f64}) and the head-to-head comparison against the 5-kernel multi-GPU CUDA C++ port (\code{reference/fusion\_scale.cu}, which requires $\sim$120 extra lines of manual \code{cudaSetDevice}, per-GPU streams, global particle offsets, and pinned async gather to scale past one GPU). Complete 20-row archival records appear in Table~\ref{tab:app-fusion}.
-
-\begin{figure}[t]
+\begin{figure}[tb]
   \centering
   \begin{minipage}[t]{0.48\linewidth}
     \centering
     \begin{tikzpicture}
       \begin{axis}[
-        width=\linewidth, height=5.3cm,
+        width=\linewidth, height=5.2cm,
         ymode=log, log basis y=10,
-        ybar, bar width=11pt,
-        ymin=0.5, ymax=3500,
-        ylabel={Est.\ Throughput (Gsteps/s, log)},
+        ybar, bar width=6pt,
+        ymin=0.3, ymax=40,
+        ylabel={Time (s, log, lower is better)},
         ylabel style={font=\footnotesize\sffamily},
         tick label style={font=\scriptsize\sffamily},
-        symbolic x coords={M1,M5 32c,M5 40c,RTX 5070,1x B300,2x B300,4x B300,8x B300},
+        symbolic x coords={M1,M5 32c,RTX 5070,1x B300},
         xtick=data,
-        x tick label style={rotate=32,anchor=east},
         ymajorgrids=true, grid style={rulecol,dashed},
-        nodes near coords,
-        nodes near coords style={font=\tiny\sffamily,rotate=90,anchor=west,color=ink},
-        point meta=explicit symbolic,
-        title={\footnotesize\sffamily\bfseries (a) Unchanged \code{f32}: M1 $\rightarrow$ 8$\times$ B300 (348.7$\times$)},
+        legend style={at={(0.97,0.97)},anchor=north east,font=\scriptsize\sffamily,draw=rulecol,fill=white},
+        title={\footnotesize\sffamily\bfseries (a) Identical \code{16.8M$\times$4, S=256} (\code{f32}, 67.1M)},
       ]
       \addplot[fill=fabercol!85,draw=fabercol] coordinates {
-        (M1,1.33) [1.33]
-        (M5 32c,19.14) [19.1]
-        (M5 40c,24.34) [24.3]
-        (RTX 5070,28.66) [28.7]
-        (1x B300,61.10) [61.1]
-        (2x B300,121.25) [121]
-        (4x B300,233.37) [233]
-        (8x B300,463.76) [464]
+        (M1,21.627) (M5 32c,1.419) (RTX 5070,0.960) (1x B300,0.441)
       };
+      \addlegendentry{Faber \code{gpu\_busy}}
+      \addplot[fill=accent!75,draw=accent] coordinates {
+        (M1,21.761) (M5 32c,1.459) (RTX 5070,1.046) (1x B300,0.527)
+      };
+      \addlegendentry{Faber \code{exec}}
       \end{axis}
     \end{tikzpicture}
   \end{minipage}\hfill
@@ -50,61 +43,61 @@ Figure~\ref{fig:fusion-scaling} and Table~\ref{tab:fusion-synth} report the unch
     \centering
     \begin{tikzpicture}
       \begin{axis}[
-        width=\linewidth, height=5.3cm,
-        ybar, bar width=9pt,
-        ylabel={Faber GPU Speed (\% of \code{nvcc -O3})},
+        width=\linewidth, height=5.2cm,
+        ybar, bar width=5.5pt,
+        ylabel={Faber Speed (\% of \code{nvcc})},
         ylabel style={font=\footnotesize\sffamily},
         tick label style={font=\scriptsize\sffamily},
-        symbolic x coords={5070 f32,5070 f64,B300 P2-8,B300 1.7TB,B300 f64,B300 1.1TB},
+        symbolic x coords={5070 f32,5070 f64,B300 359G,B300 1.7TB,B300 23G,B300 1.1TB},
         xtick=data,
-        x tick label style={rotate=28,anchor=east},
-        ymin=70, ymax=108,
+        x tick label style={rotate=24,anchor=east},
+        ymin=75, ymax=106,
         ymajorgrids=true, grid style={rulecol,dashed},
-        nodes near coords,
-        nodes near coords style={font=\tiny\sffamily,color=ink},
-        point meta=explicit symbolic,
-        title={\footnotesize\sffamily\bfseries (b) Kernel GPU Speed vs.\ Hand-Written \code{nvcc}},
+        legend style={at={(0.03,0.04)},anchor=south west,font=\scriptsize\sffamily,draw=rulecol,fill=white},
+        title={\footnotesize\sffamily\bfseries (b) Parity vs.\ \code{nvcc} (\code{gpu\_busy} vs.\ \code{exec})},
       ]
-      \addplot[fill=nvcccol!80,draw=nvcccol] coordinates {
-        (5070 f32,100.16) [100.2\%]
-        (5070 f64,94.0) [94.0\%]
-        (B300 P2-8,95.1) [95.1\%]
-        (B300 1.7TB,91.8) [91.8\%]
-        (B300 f64,94.7) [94.7\%]
-        (B300 1.1TB,87.2) [87.2\%*]
+      \addplot[fill=fabercol!85,draw=fabercol] coordinates {
+        (5070 f32,99.52) (5070 f64,94.69) (B300 359G,99.19) (B300 1.7TB,99.05) (B300 23G,94.96) (B300 1.1TB,87.70)
       };
-      \draw[fabercol,thick,dashed] (axis cs:5070 f32,100) -- (axis cs:B300 1.1TB,100);
+      \addlegendentry{\code{gpu\_busy} vs.\ \code{nvcc}}
+      \addplot[fill=accent!75,draw=accent] coordinates {
+        (5070 f32,94.16) (5070 f64,94.16) (B300 359G,83.13) (B300 1.7TB,96.36) (B300 23G,93.09) (B300 1.1TB,86.26)
+      };
+      \addlegendentry{\code{exec} vs.\ \code{nvcc}*}
+      \draw[nvcccol,thick,dashed] (axis cs:5070 f32,100) -- (axis cs:B300 1.1TB,100);
       \end{axis}
     \end{tikzpicture}
   \end{minipage}
-  \caption{3D tokamak fusion containment. (a)~Unchanged \code{src/main.fab} (\code{f32}) scales 348.7$\times$ from 8~GB Apple~M1 Metal (1.33~Gsteps/s) to 8$\times$~B300 (463.76~Gsteps/s, 1.70~TB, 52.43B particles, 96.9\% saturation). (b)~Direct kernel \code{gpu\_busy} parity vs.\ multi-GPU \code{nvcc -O3} (*95.6\% on the \code{f64} Boris pusher at 1.12~TB; 87.2\% total due to \code{f64} \code{init} trig).}
+  \caption{3D tokamak full-orbit relativistic-Boris fusion containment. (a)~Unchanged \code{src/main.fab} (\code{f32}, 67.1M particles) drops from 21.76~s (\code{exec}) on Apple~M1 Metal to 1.46~s on M5~Max (32c), 1.05~s on RTX~5070, and 0.527~s on 1$\times$~B300. (b)~Co-equal aggregate \code{gpu\_busy} and wall-clock \code{exec} parity vs.\ \code{nvcc} (\code{f32} compared to \code{--use\_fast\_math}; *note \code{nvcc exec} omits device zero-clear, table broadcast, and final-bank/seam D2H).}
   \label{fig:fusion-scaling}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[tb]
   \centering
-  \caption{Fusion Containment head-to-head vs.\ hand-written multi-GPU CUDA C++ (\code{fusion\_scale.cu}, \code{nvcc -O3}, 0 spills) across RTX~5070 and 8$\times$~B300 (\code{mismatches = 0} on all runs).}
+  \caption{Fusion Containment synthesis reporting aggregate \code{gpu\_busy} (summed GPU-seconds across $P$ GPUs) and wall-clock \code{exec} for Faber and \code{fusion\_scale.cu} (\code{mismatches = 0}; $\text{Sat.} = \text{gpu\_busy} / (P \cdot t_{\text{exec}})$). \code{f32} ratios compare against \code{nvcc --use\_fast\_math}; strict IEEE \code{f32} is noted where measured.}
   \label{tab:fusion-synth}
   \vspace{4pt}
   \fitwidth{\small
-  \begin{tabular}{@{}lllrrrrl@{}}
+  \begin{tabular}{@{}lllrrrrrr@{}}
     \toprule
-    \textbf{Hardware ($P$)} & \textbf{Prec} & \textbf{Config ($N \times \text{banks}$, $S$)} & \textbf{Peak HBM} & \textbf{Faber \code{gpu\_busy}} & \textbf{\code{nvcc} \code{gpu\_busy}} & \textbf{vs \code{nvcc}} & \textbf{Notes} \\
+    \textbf{Hardware ($P$)} & \textbf{Prec} & \textbf{Config ($N \times B$, $S$)} & \textbf{Peak (Dec./Bin.)} & \textbf{Faber agg.\ \code{gpu}/\code{exec}} & \textbf{\code{nvcc} agg.\ \code{gpu}/\code{exec}} & \textbf{vs \code{nvcc} (\code{gpu}/\code{exec})} & \textbf{Notes} \\
     \midrule
-    RTX 5070 (1) & \code{f32} & 33.6M$\times$6, $S{=}256$ & 9.42~GB & \textbf{2.881~s} & 2.886~s & \textbf{100.2\%} & Boris within 0.05\% \\
-    RTX 5070 (1) & \code{f64} & 4.19M$\times$2, $S{=}256$ & 1.25~GB & 4.567~s & 4.292~s & 94.0\% & 95.1\% on Boris pusher \\
-    8$\times$ B300 (2/4/8) & \code{f32} & 262.1M$\times$40, $S{=}256$ & 358.8~GB & 72.46--72.52~s & 68.87--68.95~s & \textbf{95.0\%--95.1\%} & 96.4\% sat at $P{=}2$ \\
-    8$\times$ B300 (8) & \code{f32} & 262.1M$\times$200, $S{=}512$ & \textbf{1.70~TB} & \textbf{710.26~s} & 652.31~s & \textbf{91.8\%} & 52.43B particles; 96.9\% sat \\
-    8$\times$ B300 (2/4/8) & \code{f64} & 33.6M$\times$8, $S{=}256$ & 22.86~GB & 68.02--68.17~s & 64.37--64.54~s & \textbf{94.6\%--94.7\%} & 3.93$\times$ ($P{=}2{\rightarrow}8$, 98.3\%) \\
-    8$\times$ B300 (8) & \code{f64} & 262.1M$\times$64, $S{=}32$ & \textbf{1.12~TB} & 642.48~s & 560.31~s & 87.2\% (\textbf{95.6\%} Boris) & $3.60{\times}10^{-15}$ energy drift \\
+    Apple M1 (1) & \code{f32} & 16.8M$\times$4, $S{=}256$ & 3.63~GB / 3.38~GiB & 21.63 / 21.76~s & \emph{N/A} & — & 99.47\% sat (8.00~GiB) \\
+    M5 Max 32c (1) & \code{f32} & 67.1M$\times$8, $S{=}256$ & 23.12~GB / 21.54~GiB & 11.29 / 11.42~s & \emph{N/A} & — & 536.9M particles, 98.83\% sat \\
+    RTX 5070 (1) & \code{f32} & 33.6M$\times$6, $S{=}256$ & 9.42~GB / 8.77~GiB & 2.882 / 3.052~s & 2.868 / 2.874~s & \textbf{99.52\% / 94.16\%} & 100.17\% / 94.78\% vs IEEE \\
+    RTX 5070 (1) & \code{f64} & 4.19M$\times$2, $S{=}256$ & 1.25~GB / 1.16~GiB & 4.543 / 4.571~s & 4.302 / 4.304~s & 94.69\% / 94.16\% & 95.91\% Boris pusher \\
+    8$\times$ B300 (8) & \code{f32} & 262.1M$\times$40, $S{=}256$ & 358.8~GB / 334.1~GiB & 68.98 / 10.43~s & 68.42 / 8.67~s & \textbf{99.19\% / 83.13\%} & 99.72\% / 83.57\% vs IEEE \\
+    8$\times$ B300 (8) & \code{f32} & 262.1M$\times$200, $S{=}512$ & \textbf{1.701~TB / 1.547~TiB} & 656.11 / 84.78~s & 649.85 / 81.70~s & \textbf{99.05\% / 96.36\%} & 52.43B part.; 96.73\% sat \\
+    8$\times$ B300 (8) & \code{f64} & 33.6M$\times$8, $S{=}256$ & 22.86~GB / 21.29~GiB & 67.92 / 8.70~s & 64.50 / 8.10~s & 94.96\% / 93.09\% & 3.93$\times$ strong ($P{=}2{\rightarrow}8$) \\
+    8$\times$ B300 (8) & \code{f64} & 262.1M$\times$64, $S{=}32$ & \textbf{1.118~TB / 1.017~TiB} & 640.37 / 81.67~s & 561.62 / 70.45~s & 87.70\% / 86.26\% & \textbf{95.88\%} Boris; $3.71{\times}10^{-15}$ \\
     \bottomrule
   \end{tabular}}
 \end{table}
 
-\subsection{Key Findings}
+\subsection{Key Findings: \texorpdfstring{\code{f32}}{f32} Compute Parity and \texorpdfstring{\code{init\_bank\_slab}}{init\_bank\_slab} Anatomy}
 
-\paragraph{Near-\code{nvcc} Compute Efficiency Across 1.70~TB and 52.43~Billion Particles.}
-On RTX~5070, Faber matches \code{nvcc 13.4 -O3} at \textbf{100.16\%} in \code{f32} (and 99.41\% even against \code{--use\_fast\_math}) with zero register spills. Scaling unchanged onto 8$\times$~B300, Faber sustains \textbf{95.0\%--95.1\%} of hand-written multi-GPU \code{nvcc} across the 358.8~GB $P{=}2,4,8$ ladder and \textbf{91.8\%} at \textbf{1.70~TB} (52.43B particles, 96.9\% 8-GPU saturation), actually beating \code{nvcc} on the \code{init} (111.6\%) and \code{reduce} (109.8\%) stages while reaching 95.5\% on \code{step\_first}.
+\paragraph{99\% Kernel Parity Across 52.43~Billion Particles (\code{1.70~TB}).}
+Comparing matched approximate-trig \code{f32} execution against \code{nvcc --use\_fast\_math}, Faber achieves \textbf{99.52\%} aggregate \code{gpu\_busy} (94.16\% \code{exec}) on RTX~5070, \textbf{99.19\%} \code{gpu\_busy} (83.13\% \code{exec}) on 358.8~GB $P{=}8$, and \textbf{99.05\%} \code{gpu\_busy} (\textbf{656.11~s vs.\ 649.85~s}) and \textbf{96.36\%} \code{exec} (\textbf{84.78~s vs.\ 81.70~s}, 96.73\% multi-GPU saturation) at \textbf{1.701~TB} (52.43B particles; \code{nvcc} reaches 522.93~Gsteps/s GPU and 519.93~Gsteps/s \code{exec}; strict IEEE \code{nvcc} was not run on the 1.70~TB case). On \code{262.1M$\times$40}, \code{exec} scales $35.84 \rightarrow 18.65 \rightarrow 10.43$~s across $P=2{\rightarrow}4{\rightarrow}8$, with $t_{\text{exec}} - \text{gpu\_busy}/8 = 1.806$~s (vs.\ \code{nvcc}'s 0.116~s). Telemetry confirms that one-time launch planning (163.7~ms on \code{262.1M$\times$40}, 13.07~s on \code{262.1M$\times$64}) and the post-loop host seam oracle sit \emph{outside} \code{exec\_ms} (in process \code{wall\_ms}); the remaining $\sim$1.81~s overhead inside \code{exec\_ms} grows with bank count (86~ms at 4 banks, 648~ms at 16, 1.81~s at 40, 2.77~s at 200) and reflects device buffer allocation/zero-clear, per-bank dispatch/sync, and full summary D2H inside \code{exec\_ms}.
 
-\paragraph{Honest Attribution of the \code{f64} Initialization Gap.}
-At \textbf{1.12~TB} in \code{f64} (16.78B particles, $S{=}32$, 97.9\% 8-GPU saturation, $3.60 \times 10^{-15}$ bank-0 energy drift), Faber reaches \textbf{95.6\%} of \code{nvcc} on the relativistic Boris pusher kernels themselves, but 87.2\% on total \code{gpu\_busy} (642.48~s vs.\ 560.31~s). Per-kernel telemetry isolates the entire 82~s delta to a single kernel: \code{f64} trigonometric evaluation (\code{sin}/\code{cos}) inside \code{init} takes 101.5~s in Faber vs.\ 43.3~s in \code{nvcc} (which links CUDA's specialized \code{libdevice} range-reduction routines). At longer trajectories ($S \ge 256$), \code{init} amortizes away and total parity immediately returns to \textbf{94.6\%--94.7\%}.
+\paragraph{Honest Attribution of the \code{f64} \code{init\_bank\_slab} Gap.}
+Both \code{src/main.fab} and \code{fusion\_scale.cu} implement \code{init\_bank\_slab} using an \textbf{8-thread-per-particle layout} ($8 \times N$ threads, where each thread $i$ computes all 5 PRNG draws, 2~\code{sqrt}s, and 6~\code{sin}/\code{cos} calls to write 1 of 8 coordinates $i \bmod 8$ under Faber's lane-independence rule). On 1.118~TB \code{f64} ($S{=}32$, 16.78B particles, device-zeroed buffers included in footprint), Faber achieves \textbf{95.88\%} of \code{nvcc} on the Boris pusher kernels themselves (538.46~s vs.\ 516.29~s), while \code{init\_bank\_slab}'s $8\times$ redundant \code{f64} trig costs \textbf{101.49~s} in Faber (15.8\% of \code{gpu\_busy}) vs.\ \textbf{44.92~s} in \code{nvcc} (8.0\%), explaining \textbf{72\%} of the total \code{gpu\_busy} gap (640.37 vs.\ 561.62~s, 87.70\%) and leaving \code{exec} at 81.67 vs.\ 70.45~s (86.26\%). On longer trajectories ($S{=}256$, fixed \code{33.6M$\times$8} = 268.4M particles), \code{init} amortizes to $<2.5\%$ and total \code{gpu\_busy} parity reaches \textbf{94.96\%} (93.09\% \code{exec}, $3.93\times$ strong scaling across $P{=}2{\rightarrow}8$ vs.\ $4.0\times$ ideal). Note that \code{nvcc}'s $3.71{\times}10^{-15}$ energy drift at $E=0$ tests floating-point/symplectic preservation under static $B$, not coupled plasma physics.
