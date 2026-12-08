@@ -550,12 +550,16 @@ def main() -> int:
             ptc_ms, ptc_gb = nums(row[7])[0], nums(row[7])[1]
             check_close(ptc_ms, pt_c["gpu_ms_median"], 0.002, ctx + " ptc_ms")
             check_close(ptc_gb, pt_c["peak_gb"], 0.002, ctx + " ptc_gb")
-            if pt_e is not None and pt_e.get("status") == "ok":
+            if pt_e is None:
+                raise SystemExit(f"error: {ctx} missing eager PyTorch receipt row")
+            if pt_e.get("status") == "ok":
                 pte_ms, pte_gb = nums(row[8])[0], nums(row[8])[1]
                 check_close(pte_ms, pt_e["gpu_ms_median"], 0.002, ctx + " pte_ms")
                 check_close(pte_gb, pt_e["peak_gb"], 0.002, ctx + " pte_gb")
-            else:
+            elif pt_e.get("status") == "OOM":
                 assert "OOM" in row[8], f"{ctx} expected OOM"
+            else:
+                raise SystemExit(f"error: {ctx} unexpected eager status={pt_e.get('status')!r}")
             check_close(nums(row[9])[0], nv["gpu_ms_median"] / fab["exec_ms"]["median"], 0.015, ctx + " vs_nvcc")
             check_close(nums(row[10])[0], pt_c["gpu_ms_median"] / fab["exec_ms"]["median"], 0.015, ctx + " vs_ptc")
 
@@ -575,10 +579,14 @@ def main() -> int:
             check_close(nums(row[3])[0], fab["exec_ms"]["median"], tol_ms, ctx + " exec_ms")
             check_close(nums(row[4])[0], nv["gpu_ms_median"], tol_ms, ctx + " nv_ms")
             check_close(nums(row[5])[0], pt_c["gpu_ms_median"], tol_ms, ctx + " ptc_ms")
-            if pt_e is not None and pt_e.get("status") == "ok":
+            if pt_e is None:
+                raise SystemExit(f"error: {ctx} missing eager PyTorch receipt row")
+            if pt_e.get("status") == "ok":
                 check_close(nums(row[6])[0], pt_e["gpu_ms_median"], tol_ms, ctx + " pte_ms")
+            elif pt_e.get("status") == "OOM":
+                assert "OOM" in row[6], f"{ctx} expected OOM"
             else:
-                assert "OOM" in row[6]
+                raise SystemExit(f"error: {ctx} unexpected eager status={pt_e.get('status')!r}")
             check_close(nums(row[7])[0], nv["gpu_ms_median"] / fab["exec_ms"]["median"], 0.015, ctx + " vs_nvcc")
             check_close(nums(row[8])[0], pt_c["gpu_ms_median"] / fab["exec_ms"]["median"], 0.015, ctx + " vs_ptc")
 
@@ -595,11 +603,16 @@ def main() -> int:
         exp_x = f"C{fab['n']}"
         if ax != exp_x:
             raise SystemExit(f"error: x-coordinate mismatch in fig3a pte_gb[{i}]: '{ax}' vs '{exp_x}'")
-        if pt_e is not None and pt_e.get("status") == "ok":
+        if pt_e is None:
+            raise SystemExit(f"error: fig3a pte_gb[{i}] ({ax}) missing eager PyTorch receipt row")
+        status = pt_e.get("status")
+        if status == "ok":
             check_close(ay, pt_e["peak_gb"], 0.02, f"fig3a pte_gb[{i}] (x={ax})")
-        else:
+        elif status == "OOM":
             if ay != 0.0:
                 raise SystemExit(f"error: fig3a pte_gb[{i}] ({ax}) OOM sentinel must be exact 0.0, got {ay}")
+        else:
+            raise SystemExit(f"error: fig3a pte_gb[{i}] ({ax}) unexpected eager status={status!r}")
     f3b = [("M5 CPU", gf_all[2]), ("5070 C1536", gf_all[7]), ("B300 C8192", gf_all[17]), ("A100 C4096", gf_all[11])]
     check_series(fig3_plots[4], [(x, row[2]["mcells_exec"]) for x, row in f3b], 0.02, "fig3b fab")
     check_series(fig3_plots[5], [(x, row[3]["mcells_per_s"]) for x, row in f3b[1:]], 0.02, "fig3b nv")
@@ -639,12 +652,12 @@ def main() -> int:
 
     def check_fusion_config(cell: str, fab: dict, ctx: str) -> None:
         cleaned = strip_tex(cell)
-        m = re.match(r"^(\d+(?:\.\d+)?)Mx(\d+),\s*S\{?=\}?(\d+)$", cleaned)
+        m = re.match(r"^(\d+\.\d{1,2})Mx(\d+),\s*S\{?=\}?(\d+)$", cleaned)
         if not m:
-            raise SystemExit(f"error: could not parse Fusion config (N, B, S) in {ctx}: '{cleaned}'")
+            raise SystemExit(f"error: could not parse Fusion config (N with 1-2 decimals, B, S) in {ctx}: '{cleaned}'")
         n_str, banks, steps = m.group(1), int(m.group(2)), int(m.group(3))
         exp_n, exp_steps, exp_epochs, exp_banks, exp_ripple, exp_coll = fab["args"]
-        dec = len(n_str.split(".")[1]) if "." in n_str else 0
+        dec = len(n_str.split(".")[1])
         exp_n_str = f"{exp_n / 1e6:.{dec}f}"
         if n_str != exp_n_str:
             raise SystemExit(f"error: {ctx} config_N_M='{n_str}M' vs rounded receipt='{exp_n_str}M'")
