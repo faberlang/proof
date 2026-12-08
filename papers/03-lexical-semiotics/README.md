@@ -2,6 +2,8 @@
 
 **Pinned Language Design & Front-End Report (`faber 1.33.0`, `2026-12-07`)**
 
+**Read online:** [03-lexical-semiotics.pdf](https://faberlang.github.io/proof/papers/03-lexical-semiotics.pdf) (built and published automatically via [GitHub Pages](https://faberlang.github.io/proof/)).
+
 This directory contains the LaTeX manuscript, verified `.fab` example programs, bibliography, and reproducible build/verification driver for **Paper 03** in the Faber Technical Papers series.
 
 ## Building

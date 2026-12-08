@@ -26,23 +26,27 @@ Crucially, Global Flood's \code{508~B/cell} footprint reflects explicit \code{fa
 
 Table~\ref{tab:portability-matrix} summarizes engineering portability across the four workloads. Across 5,775 lines of \code{.fab} application driver code (excluding reusable \code{gradus:quant/exl3} library kernels), \textbf{zero lines change} between Apple~M1 Metal, Apple~M5~Max Metal/CPU, RTX~5070, 2$\times$~A100, and 8$\times$~B300. Regarding RQ2's placement scope, \code{faber 1.33.0}'s static halo planner is a \emph{first-generation rank-1 regular-shift proof}: \textbf{only NVLink Stencil} exercises multi-GPU halo exchange (1.05--7.34~MB/step across seams); EXL3 and Fusion are zero-halo owned slabs, and Global Flood falls back to \code{replica} under \code{--partitions 8} because its 2D cubed-sphere cross-face stencils use indirect gather tables.
 
-\begin{table}[tb]
+\begin{table}[htbp]
   \centering
   \caption{Engineering portability and multi-GPU scaling comparison across the four evaluated workloads. ``Multi-GPU Scaling'' states the mechanism or source changes required to scale from 1 GPU to 8 GPUs.}
   \label{tab:portability-matrix}
   \vspace{4pt}
-  \fitwidth{\small
-  \begin{tabular}{@{}llllll@{}}
+  {\footnotesize\setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\linewidth}{@{}L{2.2cm}L{2.1cm}L{2.3cm}L{2.4cm}YL{2.65cm}@{}}
     \toprule
     \textbf{Stack} & \textbf{Apple Silicon} & \textbf{NVIDIA CUDA} & \textbf{Blackwell \code{sm\_103a}} & \textbf{Multi-GPU Scaling} & \textbf{Runtime Dependencies} \\
     \midrule
     \textbf{Faber (\code{1.33.0})} & Metal (\code{f32}) / CPU (\code{f64}) & Direct PTX (1--8 GPUs) & Native driver JIT & \textbf{0 lines} (\code{--partitions P}; 3/4 apps, GF replica) & Single $\sim$30~MB binary \\
+    \addlinespace[2pt]
     \textbf{\code{nvcc -O3} C++} & Not supported & Native (1--8 GPUs) & Native (\code{CUDA 13.2+}) & Manual P2P/streams ($\sim$90--120 LOC/app) & CUDA Toolkit + P2P/streams \\
+    \addlinespace[2pt]
     \textbf{ExLlamaV3 v1.7.0} & Not supported & Native (EXL3 only) & \code{HMMA} (archived CU12.8) & Explicit \code{torch.distributed} + NCCL & PyTorch + CUDA ext + NCCL \\
+    \addlinespace[2pt]
     \textbf{PyTorch Eager} & MPS (\code{f32} only) & Native (1--8 GPUs) & Native ($\sim$860~B/cell GF) & Explicit \code{mp.spawn} + NCCL P2P & PyTorch + CUDA + NCCL \\
+    \addlinespace[2pt]
     \textbf{PyTorch \code{compile}} & Limited & Triton (A100 / 5070 / B300) & Native (\code{2.12.0+cu132}) & Explicit \code{mp.spawn} + NCCL P2P & PyTorch + Triton + NCCL \\
     \bottomrule
-  \end{tabular}}
+  \end{tabularx}}
 \end{table}
 
 \needspace{4\baselineskip}

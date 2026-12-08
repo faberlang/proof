@@ -2,6 +2,8 @@
 
 **Pinned Empirical Technical Report — Rev. 2 (`faber 1.33.0`, December 2026)**
 
+**Read online:** [01-single-source-gpu-scaling.pdf](https://faberlang.github.io/proof/papers/01-single-source-gpu-scaling.pdf) (built and published automatically via [GitHub Pages](https://faberlang.github.io/proof/)).
+
 This directory contains the LaTeX source, bibliography, and reproducible build/verification scripts for **Paper 01 (Rev. 2)** in the Faber Technical Papers series:
 
 > *Single-Source GPU Computing from Laptop to 8× B300: An Empirical Evaluation of Faber Against CUDA C++, ExLlamaV3, and PyTorch*

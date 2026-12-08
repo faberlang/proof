@@ -71,13 +71,13 @@ def parse_table_rows(tex: str, label: str) -> list[list[str]]:
     for m in re.finditer(r"\\begin\{table\}.*?\\end\{table\}", tex, flags=re.S):
         blk = m.group(0)
         if f"\\label{{{label}}}" in blk:
-            tm = re.search(r"\\begin\{tabular\}.*?\\midrule(.*?)\\bottomrule", blk, flags=re.S)
+            tm = re.search(r"\\begin\{tabular[x*]?\}.*?\\midrule(.*?)\\bottomrule", blk, flags=re.S)
             if not tm:
                 raise SystemExit(f"error: could not parse tabular body for {label}")
             rows = []
             for raw_line in tm.group(1).splitlines():
                 line = raw_line.strip()
-                if not line or line.startswith("%") or line == r"\midrule":
+                if not line or line.startswith("%") or line == r"\midrule" or line.startswith(r"\addlinespace"):
                     continue
                 if line.endswith(r"\\"):
                     line = line[:-2].strip()

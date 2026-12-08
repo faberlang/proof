@@ -4,6 +4,16 @@
 
 > **Experimental.** Like Faber itself, this repository is experimental until Faber 2; workloads and interfaces change as the language evolves.
 
+## Technical Papers (PDF)
+
+Built automatically from LaTeX sources and published inline via [GitHub Pages](https://faberlang.github.io/proof/) (see [`papers/README.md`](papers/README.md) for the full roadmap):
+
+| # | Title | Version | PDF |
+| :---: | --- | --- | --- |
+| `00` | [Introducing Faber](papers/00-introducing-faber/README.md) | Rev 2 (`1.33.0`, living) | [00-introducing-faber.pdf](https://faberlang.github.io/proof/papers/00-introducing-faber.pdf) |
+| `01` | [Single-Source GPU Computing from Laptop to 8× B300](papers/01-single-source-gpu-scaling/README.md) | Rev 2 (`faber 1.33.0`) | [01-single-source-gpu-scaling.pdf](https://faberlang.github.io/proof/papers/01-single-source-gpu-scaling.pdf) |
+| `03` | [One Sign, One Job: Lexical Semiotics, Mathematical Glyphs, and Positional Keywords in Faber](papers/03-lexical-semiotics/README.md) | `faber 1.33.0` | [03-lexical-semiotics.pdf](https://faberlang.github.io/proof/papers/03-lexical-semiotics.pdf) |
+
 ## Install `faber`
 
 Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com/faberlang/releases/releases/latest) (documentation at [faberlang.dev](https://faberlang.dev)), and ensure `faber` is on your `PATH` (or set `FABER_BIN=/path/to/faber`).

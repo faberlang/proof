@@ -17,7 +17,7 @@ Because the benchmark applies \code{fwht128} once per pass and streams the same 
 
 Figure~\ref{fig:exl3-scaling} and Table~\ref{tab:exl3-synth} report both $t_{\text{loop\_gpu}}$ and $t_{\text{exec}}$ across all four EXL3 hardware tiers (Apple~M1, Apple~M5~Max, RTX~5070, and 8$\times$~B300), including realistic LLM shapes ($N{=}16\text{K}$, $L{=}32$ and $L{=}128$ at $P=1$ and $P=8$) and the \code{nvcc\_reg32} register-cap ablation (complete sweeps in Tables~\ref{tab:app-exl3-edge} and~\ref{tab:app-exl3-b300}).
 
-\begin{figure}[tb]
+\begin{figure}[htbp]
   \centering
   \begin{minipage}[t]{0.48\linewidth}
     \centering
@@ -87,30 +87,30 @@ Figure~\ref{fig:exl3-scaling} and Table~\ref{tab:exl3-synth} report both $t_{\te
   \label{fig:exl3-scaling}
 \end{figure}
 
-\begin{table}[tb]
+\begin{table}[htbp]
   \centering
   \caption{EXL3 (\code{MUL1}, $K=16{,}384$, $m=1$) synthesis reporting both \code{loop\_gpu} and \code{exec} bandwidths (\code{mismatches = 0} on all Faber runs). B300 \code{ExLlamaV3} figures are from the \code{2026-12-07} CUDA~12.8 archive.}
   \label{tab:exl3-synth}
   \vspace{4pt}
-  \fitwidth{\small
-  \begin{tabular}{@{}llrrrrrr@{}}
+  {\footnotesize\setlength{\tabcolsep}{3pt}
+  \begin{tabularx}{\linewidth}{@{}L{2.85cm}L{2.0cm}rrrrrY@{}}
     \toprule
-    \textbf{Hardware ($P$)} & \textbf{Shape ($N{\times}L$, Params)} & \textbf{Faber \code{loop\_gpu}} & \textbf{Faber \code{exec}} & \textbf{\code{nvcc\_default}} & \textbf{ExLlamaV3} & \textbf{vs \code{nvcc} (\code{loop}/\code{exec})} & \textbf{Notes} \\
+    \makecell[l]{\textbf{Hardware ($P$)}} & \makecell[l]{\textbf{Shape}\\\textbf{($N{\times}L$, Params)}} & \makecell[r]{\textbf{Faber}\\\code{loop\_gpu}} & \makecell[r]{\textbf{Faber}\\\code{exec}} & \makecell[r]{\code{nvcc}\\\textbf{default}} & \makecell[r]{\textbf{ExL3}} & \makecell[r]{\textbf{vs \code{nvcc}}\\\textbf{(\code{l}/\code{e})}} & \makecell[l]{\textbf{Notes}} \\
     \midrule
-    Apple M1 (1, Metal) & 262K$\times$1 (4.3B) & 35.70~GB/s & 30.70~GB/s & \emph{N/A} & \emph{N/A} & — & 58.2\% / 50.1\% of 61.3~GB/s STREAM \\
-    Apple M5 Max (1, Metal) & 1M$\times$2 (34.4B) & \textbf{403.92~GB/s} & 399.94~GB/s & \emph{N/A} & \emph{N/A} & — & \textbf{97.2\%} / 96.3\% of 415.5~GB/s STREAM \\
+    Apple M1 (1, Metal) & 262K$\times$1 (4.3B) & 35.70~GB/s & 30.70~GB/s & \emph{N/A} & \emph{N/A} & — & 58.2\%/50.1\% of 61.3~GB/s STREAM \\
+    Apple M5 Max (1, Metal) & 1M$\times$2 (34.4B) & \textbf{403.92~GB/s} & 399.94~GB/s & \emph{N/A} & \emph{N/A} & — & \textbf{97.2\%}/96.3\% of 415.5~GB/s STREAM \\
     RTX 5070 (1, CUDA) & 16K$\times$32 (8.6B) & 581.44~GB/s & 639.76~GB/s* & 601.51~GB/s & 596.40~GB/s & 96.7\% / —* & 40 vs 31 regs identical BW \\
     RTX 5070 (1, CUDA) & 1M$\times$1 (17.2B) & \textbf{627.84~GB/s} & \textbf{626.60~GB/s} & 628.47~GB/s & 427.26~GB/s & \textbf{99.9\% / 99.7\%} & \code{shape=3} fails (\code{illegal mem}) \\
     1$\times$ B300 (1, CUDA) & 16K$\times$32 (8.6B) & 1.29~TB/s & 1.21~TB/s & 1.46~TB/s & 1.71~TB/s & 88.0\% / 82.5\% & 32 layers (66 launches/pass) \\
-    8$\times$ B300 (8, CUDA) & 16K$\times$32 (8.6B) & 2.45~TB/s & 0.63~TB/s & 3.21~TB/s & 7.11~TB/s & 76.1\% / 19.7\% & 2,048 rows/GPU; host launch bound \\
-    8$\times$ B300 (8, CUDA) & 16K$\times$128 (34.4B) & 2.47~TB/s & 0.70~TB/s & 3.21~TB/s & 7.24~TB/s & 76.9\% / 21.9\% & 128 layers (2,050 dev launches/pass) \\
+    8$\times$ B300 (8, CUDA) & 16K$\times$32 (8.6B) & 2.45~TB/s & 0.63~TB/s & 3.21~TB/s & 7.11~TB/s & 76.1\% / 19.7\% & 2,048 rows/GPU; launch bound \\
+    8$\times$ B300 (8, CUDA) & 16K$\times$128 (34.4B) & 2.47~TB/s & 0.70~TB/s & 3.21~TB/s & 7.24~TB/s & 76.9\% / 21.9\% & 128 layers (2,050 launches/pass) \\
     1$\times$ B300 (1, CUDA) & 1M$\times$4 (68.7B) & 1.99~TB/s & 2.00~TB/s* & 1.93~TB/s & 2.22~TB/s & 102.9\% / 103.3\%* & \code{nvcc\_default}=\code{reg32} (32 regs) \\
     1$\times$ B300 (1, CUDA) & 1M$\times$16 (275B) & 1.99~TB/s & \textbf{1.98~TB/s} & 1.93~TB/s & 2.21~TB/s & \textbf{102.9\% / 102.5\%} & Clean 1$\times$ B300 wide-slab \code{exec} \\
     2$\times$ B300 (2, CUDA) & 1M$\times$40 (687B) & 3.96~TB/s & \textbf{3.94~TB/s} & 3.84~TB/s & 4.33~TB/s & \textbf{103.0\% / 102.5\%} & 68.2~KB/pass NVLink \\
     4$\times$ B300 (4, CUDA) & 1M$\times$80 (1.37T) & 7.80~TB/s & 7.46~TB/s & 7.60~TB/s & 8.40~TB/s & 102.6\% / 98.1\% & 212.2~KB/pass NVLink \\
     8$\times$ B300 (8, CUDA) & 1M$\times$224 (\textbf{3.85T}) & 15.10~TB/s & 13.24~TB/s & 14.88~TB/s & 17.63~TB/s & 101.5\% / 89.0\% & \textbf{1.926~TB} (1.925~TB moved); 6.88/s \\
     \bottomrule
-  \end{tabular}}
+  \end{tabularx}}
   \vspace{2pt}
   \begin{minipage}{\linewidth}\scriptsize\color{muted}\raggedright
   *Cross-process two-point \code{exec} subtraction exhibits startup variance where $t_{\text{exec}} < t_{\text{loop\_gpu}}$ (RTX~5070 \code{16K$\times$32}, and B300 \code{1M$\times$4}, $P{=}1$: 17.226 vs.\ 17.292~ms, range 15.965--17.600~ms); longer runs (\code{1M$\times$1} on RTX~5070, \code{1M$\times$16} and \code{1M$\times$40} on B300) give clean $t_{\text{exec}} > t_{\text{loop\_gpu}}$.
