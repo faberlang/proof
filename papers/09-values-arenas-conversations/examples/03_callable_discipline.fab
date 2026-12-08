@@ -1,0 +1,46 @@
+import from "norma:console"
+
+class Meter {
+    mut int count
+
+    fn read() readonly → int {
+        return self.count
+    }
+
+    fn add(int delta) pure static → void {
+        self.count ← self.count + delta
+    }
+}
+
+type Transform = (int) pure static → int
+
+type Offset = (int) readonly capture → int
+
+# Unmarked same-module helper: inferred pure static by fixed point
+fn dbl(int x) → int {
+    return x * 2
+}
+
+fn dot2(vf32[2] a, vf32[2] b) pure static → f32 {
+    return a ⋅ b
+}
+
+fn compute_folded(Transform f, int seed) readonly pure static → int {
+    let vf32[2] va ↤ [1.0, 2.0]
+    let vf32[2] vb ↤ [3.0, 4.0]
+
+    do pure readonly static {
+        let int y ← f(f(seed))
+        let f32 d ← dot2(va, vb)
+        return y + (d ↦ int via floor ⊥ 0)
+    }
+}
+
+main {
+    mut Meter m ← Meter { count ← 10 }
+    m.add(5)
+    let int base ← m.read()
+    let Offset off ← fn (int x) readonly capture → int ∴ x + base
+    let int folded ← compute_folded(dbl, 3)
+    console.out ⇇ "base=§ off=§ folded=§\n"(base, off(7), folded)
+}

@@ -1,0 +1,44 @@
+import from "norma:console"
+
+fn first_view(ref list<int, [4]> xs) → ref list<int, [4]> {
+    return xs
+}
+
+class Entry {
+    let int id
+    mut list<int> tags
+}
+
+main {
+    # Tier 1: scalars and register vectors always copy on bind
+    mut vf32[2] v1 ↤ [1.0, 2.0]
+    let vf32[2] v2 ← v1
+    v1 ↤ [9.0, 9.0]
+
+    # Tier 2: bounded buffers never alias (copy, ref, own)
+    mut list<int, [4]> buf ← [10, 20, 30]
+    let list<int, [4]> snap ← copy buf
+    ref list<int, [4]> view ← first_view(ref buf)
+    console.out ⇇ "view=§\n"(view[1])
+
+    # After view's last use, buf unfreezes for mutation and move
+    buf[1] ← 99
+    let list<int, [4]> moved ← own buf
+
+    # Tier 3: unbounded containers alias unless copied
+    mut list<int> shared ← [1, 2]
+    let list<int> alias ← shared
+    let list<int> dup ← copy shared
+    shared.append(3)
+
+    # Copy-update duplicates inherited collection fields
+    mut Entry e1 ← Entry { id ← 1, tags ← [7, 8] }
+    let Entry e2 ← Entry { id ← 2 } from e1
+    e1.tags.append(9)
+    let int n_a ← alias.length()
+    let int n_d ← dup.length()
+    let int n1 ← e1.tags.length()
+    let int n2 ← e2.tags.length()
+    console.out ⇇ "t1=§ snap=§ moved=§\n"(v2[0], snap[1], moved[1])
+    console.out ⇇ "alias=§ dup=§ e1=§ e2=§\n"(n_a, n_d, n1, n2)
+}

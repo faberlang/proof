@@ -1,0 +1,50 @@
+\section{Statement-Boundary \code{async} and Generators}
+\label{sec:async}
+
+Asynchronous code often fails code review not because asynchronous functions exist, but because suspension points hide inside deeply nested sub-expressions, short-circuiting boolean chains, or ignored return values whose failure surfaces only at runtime. Faber adopts an explicitly colored \code{async} model—we do \emph{not} claim to eliminate function coloring~\cite{nystrom2015color}—but confines every suspension point to a statement or declaration boundary and enforces must-use checks on failable promises at compile time.
+
+\subsection{Postures, Wrapper Types, and Statement-Only Suspension}
+\label{sec:async-surface}
+
+Faber provides \textbf{three} non-default callable postures written after the parameter list (and after any effect qualifiers, before \code{→}): \code{async} (returning \code{promise<T>}, or \code{promise<T ⇥ E>} when failable), \code{generator} (returning \code{iterator<T>} in the \code{en} locale—the Latin spelling \code{cursor<T>} is rejected as a foreign locale token \code{E0438}, and \code{stream<T>} as unknown \code{E0528}), and \code{async generator} (producing an async iterator stream, which currently has no separate user-spellable named type in \code{1.33.0} and is bound via \code{let \_} or consumed directly). Program entry points support \code{main async \{ … \}} alongside synchronous \code{main \{ … \}}.
+
+\needspace{7\baselineskip}
+Suspension is legal in exactly \textbf{five} statement-boundary families:
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \code{await fut} — awaits a promise and discards its resolved value (propagating any \code{⇥ E} error to an enclosing \code{do/catch} or failable caller).
+  \item \code{let T x ← await fut} and \code{mut T x ← await fut} — awaits and binds the result in a new declaration, including destructuring (e.g., \code{let [a, b] ← await pair()}).
+  \item \code{let T x ↢ fut} (including name-hole discard \code{let T ? ↢ fut}) and \code{mut T x ↢ fut} — single-name await-directed declaration shorthand; destructuring before \code{↢} is refused at parse time (\code{E0110}).
+  \item \code{return await fut} — awaits and returns the resolved value directly.
+  \item \code{yield await fut} — awaits and yields the resolved value inside an \code{async generator} body (refused in plain \code{async} with \code{E0850} and in synchronous \code{generator} with \code{E0833}).
+\end{enumerate}
+
+Counting \code{let} and \code{mut} declarations separately yields seven concrete suspension forms. Embedding \code{await} inside any sub-expression—such as \code{1 + await f()}—or in a plain reassignment (\code{x ← await f()}) is rejected immediately by the parser with \code{E1850}; likewise, \code{x ↢ f()} is rejected outside a declaration with \code{E0397}. This deliberately costs extra lines when chaining dependent awaits compared to expression-level \code{a().await + b().await}, in exchange for guaranteeing that every suspension point occupies its own visible line with unambiguous evaluation order.
+
+\subsection{Static Refusal Rules and Must-Use Failable Promises}
+\label{sec:async-refusals}
+
+Several static checks harden asynchronous control flow beyond syntax:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{Context and operand checks:} Using \code{await} or \code{↢} outside \code{async} or \code{main async} fails with \code{E0833}. Awaiting a non-promise fails with \code{E0851} on statement \code{await} and \code{E0834} on \code{↢}.
+  \item \textbf{Error-channel syntax:} Failable promise types use the error arrow \code{promise<T ⇥ E>}. Writing a comma (\code{promise<int, string>}) fails with \code{E0432}, and writing a return arrow (\code{promise<int → string>}) fails at parse time with \code{E0256}.
+  \item \textbf{Hard error on discarded failable promises:} Calling a failable \code{async} function without binding or awaiting its \code{promise<T ⇥ E>} is an unconditional compile-time error (\code{E1820}), rather than a default warning that requires opt-in escalation (as with Rust's \code{\#[deny(unused\_must\_use)]}) or a runtime unhandled-rejection event (as in JavaScript~\cite{ecma262_2025}). By contrast, discarding an \emph{infallible} \code{promise<T>} (such as calling \code{label(41)} as a bare statement) is permitted without error, because no failure channel can be dropped.
+  \item \textbf{Qualifier exclusions:} Combining \code{pure} with \code{async} or \code{generator} fails with \code{E0979}, and combining \code{static} with \code{async} fails with \code{E1812}.
+\end{itemize}
+
+Listing~\ref{lst:statement-async} demonstrates infallible stored \code{promise<int>}, failable \code{async} error propagation via \code{return await}, \code{↢}, and statement \code{await} inside \code{do/catch}, and \code{yield await} inside an \code{async generator}.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/04_statement_async_generators.fab}
+\caption{Live-verified statement-boundary \code{async} and \code{async generator} (\code{examples/04\_statement\_async\_generators.fab}). Verified on \code{faber 1.33.0} (\code{faber check --deny-warnings} and \code{faber run}); exact stdout: \code{plain=42 ok=80 failed=invalid id} and \code{stream=[1, 11, 21]}.}
+\label{lst:statement-async}
+\end{listing}
+
+\subsection{Cranelift Native Execution Reality vs.\ Portable Semantics}
+\label{sec:async-runtime-reality}
+
+An honest distinction separates Faber's \emph{portable language contract} from the \emph{Cranelift native runtime} in \code{faber 1.33.0}. When emitting to Rust, TypeScript, Python, or Go, Faber maps \code{async} onto native target asynchronous primitives (Table~\ref{tab:target-matrix}). On the native Cranelift backend (\code{clif} AOT and \code{clif-jit}), however, \code{1.33.0} does \emph{not} yet ship a cooperative async scheduler or stackless coroutine state machine:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
+  \item \textbf{Eager execution on \code{clif}/\code{clif-jit}:} Infallible \code{async} functions (\code{promise<T>}) and directly awaited failable calls (\code{let T x ↢ load()}, \code{await load()}, \code{return await load()}) complete synchronously and eagerly, carrying their payload directly.
+  \item \textbf{Refusal of stored failable promise carriers:} Storing a \emph{failable} \code{promise<T ⇥ E>} in a local variable (such as \code{let promise<int ⇥ string> fut ← fetch\_score(4)}) or awaiting a failable call into a name hole (\code{let int ? ↢ fetch\_score(-2)}) passes \code{faber check --deny-warnings} cleanly, then fails closed at MIR lowering with \code{E1765} on \code{faber emit} and \code{E0051} (exit \code{69}, \code{unsupported MIR lowering: async value carrier}) on \code{faber run}.
+  \item \textbf{Lockstep rendezvous threads for lazy generators:} While pure, effect-free generators may materialize eagerly, stepped lazy synchronous generators (and generator \code{@ answer} routes) run on one operating-system thread per producer synchronized by a zero-capacity rendezvous channel. Every step performs a strict ping-pong hand-off—a producer runs only between the consumer's next-item request and the matching \code{yield} or completion—so \textbf{exactly one thread executes at any instant}. This happens-before serialization prevents concurrent access to the unsynchronized root arena and tensor root stack (\S\ref{sec:root-arena-mechanics}) even when a consumer interleaves multiple lazy generators, while any shared mutable Tier~3 container passed into a paused generator obeys ordinary sequential Tier~3 aliasing between steps. If a consumer exits early with \code{break}, disconnecting the channel prevents further producer side effects, but a producer parked inside \code{yield} cannot safely unwind across a C-ABI call frame and remains parked until process exit.
+\end{itemize}

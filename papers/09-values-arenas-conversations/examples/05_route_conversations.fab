@@ -1,0 +1,47 @@
+import from "norma:console"
+
+@ answer 'math:scale'
+fn scale(int n) → int {
+    return n * 3
+}
+
+@ answer 'service:ping'
+fn ping() → string {
+    return "pong"
+}
+
+@ answer 'stream:steps'
+fn steps(int n) generator → int {
+    for exclusive n let i {
+        yield (i + 1) * 10
+    }
+}
+
+main {
+    # Single-frame typed conversation: channel<int, int>
+    let _ ch ← call 'math:scale' (14)
+    let int scaled ↤ ch
+
+    # Zero-opener conversation: channel<none, string>
+    let channel<none, string> pong ← call 'service:ping'
+    let string reply ↤ pong
+
+    # Multi-frame generator route: stream or materialize list
+    let _ stream ← call 'stream:steps' (3)
+    mut int total ← 0
+
+    for from stream.receive<int>().iterator() let f {
+        total ← total + f.data
+    }
+
+    let list<int> all ↤ call 'stream:steps' (3)
+
+    # Built-in opener-echo route with typed send/receive view API
+    let channel echo ← call 'runtime:echo' ("hello")
+    let send<value> out ← echo.send<value>()
+    let status done ← out.finish()
+    let frame<string> ∪ none got ← echo.receive<string>().get()
+
+    console.out ⇇ "scaled=§ reply=§ total=§\n"(scaled, reply, total)
+    console.out ⇇ "all=§ echo=§ out=§\n"(all, got?.data, done)
+}

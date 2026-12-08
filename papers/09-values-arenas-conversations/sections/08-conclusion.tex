@@ -1,0 +1,53 @@
+\section{Threats to Validity, Limitations, and Conclusion}
+\label{sec:conclusion}
+
+Every language model that rejects lifetime polymorphism, tracing heap collection, and shared-mutable-state concurrency accepts concrete architectural trade-offs and implementation boundaries. Table~\ref{tab:limitations} consolidates every confirmed limitation and audit nuance of \code{faber 1.33.0} surfaced across Sections~\ref{sec:three-tier}--\ref{sec:targets-and-related}.
+
+\begin{table}[htbp]
+\centering
+\caption{Consolidated limitations, unshipped capabilities, and audit nuances in \code{faber 1.33.0}.}
+\label{tab:limitations}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabularx}{\linewidth}{@{}L{3.0cm}L{5.8cm}Y@{}}
+\toprule
+\textbf{Area} & \textbf{Current Boundary in \code{faber 1.33.0}} & \textbf{Impact / Planned Path} \\
+\midrule
+Root-arena retention &
+No scoped child arena regions yet; unbounded Tier~3 containers, strings, records, classes, and stored \code{inf} values release only at program exit (\S\ref{sec:daemon-limit}). &
+Excludes long-lived daemon loops today; explicit arena argument ABI is already prepared for future child regions. \\
+\addlinespace[3pt]
+Pinned aggregate tensors &
+Host tensors stored inside general Tier~3 containers are pinned for the run so the tensor collector never scans general arena chunks (\S\ref{sec:tensor-recycling}). &
+Short-lived tensors should stay in local/callee frames rather than long-lived lists or maps. \\
+\addlinespace[3pt]
+Tier~3 aliasing \& \code{→ ref T} nuance &
+\code{mut} Tier~3 aliases observe each other's updates within a task (\S\ref{sec:tier3-deep-const}); omitting \code{ref} on a bounded param in a \code{→ ref T} function bypasses call-site freezing (\S\ref{sec:tier2-borrows}). &
+Deliberate trade-off on Tier~3; always mark bounded parameters \code{ref} in \code{→ ref T} signatures pending a checker tighten. \\
+\addlinespace[3pt]
+\code{static} \& effect polymorphism &
+\code{static} forbids unbounded host collections, strings, \code{inf}, promises, iterators, and routes, yet still admits \code{class}, \code{tensor}, \code{sparse}, and \code{pages[N]}; no algebraic effect variables; \code{readonly} is not inferred (\S\ref{sec:callables}). &
+\code{static} is not yet a blanket zero-arena-allocation proof; generic user-defined higher-order APIs stay qualifier-monomorphic. \\
+\addlinespace[3pt]
+Cranelift \code{async} \& generators &
+Infallible/direct \code{async} runs eagerly; stored \code{promise<T ⇥ E>} variables fail closed (\code{E0051}/\code{E1765}); abandoned lazy sync generators park their OS thread until exit (\S\ref{sec:async-runtime-reality}). &
+Native cooperative scheduling and async value carriers remain unshipped on MIR targets; lockstep rendezvous serializes arena access. \\
+\addlinespace[3pt]
+Route dispatch \& Cranelift cliffs &
+Single-turn \code{@ answer} runs synchronously (scalar/string/void replies only, else \code{E0051}); generator routes run on a lockstep thread (\code{int}-only, else \code{E0051}); Cranelift \code{send<T>.sink()} is a no-op; ring channels (\code{E0744}) and interrupts unshipped; unknown routes fail at runtime (\S\ref{sec:conversations}). &
+Provides static route ownership and schema isolation today; full transport buffers, aggregate replies, and concurrent scheduling are future work. \\
+\addlinespace[3pt]
+Other audit nuances &
+\code{char} is currently omitted from Tier~1 \code{E0739}; \code{record} \code{from} skips Tier~3 duplication and \code{class} \code{from} skips generic wrappers/unions; \code{do eligible} GPU placement and cross-module kernel helpers remain incomplete. &
+Documented transparently from live \code{1.33.0} verification rather than hidden behind aspirational prose. \\
+\addlinespace[3pt]
+Non-empirical scope &
+Zero wall-clock latency, throughput, or RSS comparisons against Rust, Zig, Go, Erlang, or Pony. &
+Deferred to companion cross-target empirical studies (Paper~06 series). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\FloatBarrier
+\paragraph{Conclusion.}
+Faber demonstrates that a coherent, locally inspectable memory and effect architecture does not require solving every resource-management problem with a single global mechanism. By partitioning values into three structural acquisition tiers (\S\ref{sec:three-tier}), separating bump-allocated root-arena storage from transient \code{inf} pooling and precise tensor-table mark-and-sweep (\S\ref{sec:arenas}), enforcing four orthogonal postfix qualifiers with intra-module \code{\{pure, static\}} inference (\S\ref{sec:callables}), confining \code{async} suspension to statement boundaries with hard compile-time checks on failable promises (\S\ref{sec:async}), and channeling service and host effects through typed \code{call}/\code{@ answer} conversations (\S\ref{sec:conversations}), \code{faber 1.33.0} makes every ownership, mutation, allocation, suspension, and I/O boundary directly readable in source tokens while failing closed with named diagnostics on every unsupported probe cell across the ten audited emission and execution routes (\S\ref{sec:targets-and-related}). Addressing the remaining runtime boundaries—especially scoped child arena regions, cooperative Cranelift async lowering, full outbound channel transport, and concurrent route scheduling—can proceed incrementally behind these already-enforced static contracts without introducing lifetime annotations or shared-state locks into user code.
