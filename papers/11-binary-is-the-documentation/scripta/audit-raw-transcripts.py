@@ -80,23 +80,71 @@ def has_faber_source_lines(out_clean: str) -> bool:
     return bool(FAB_SOURCE_LINE_RE.search(stripped))
 
 
+NORMA_LINE_PREFIX_RE = re.compile(
+    r"^(?:\./|/|~/)?(?:[^\s:]*/)?(?:lib/norma/src/|norma/src/|\.norma/src/)[a-zA-Z0-9_/-]+\.fab:(?:\d+:)?(.*)$"
+)
+
+
 def has_norma_attributed_source_line(out_clean: str) -> bool:
-    """Return True iff at least one output line pairs a Norma `.fab` path prefix
-    with Faber source code on that same line (e.g. `.../norma/src/x.fab:12: pub fn ...`).
+    """Return True iff at least one output line begins with a Norma `.fab` file path
+    prefix (`.../norma/src/x.fab:` or `.../norma/src/x.fab:12:`) followed by Faber
+    source code on that same line.
     """
     if DIR_LISTING_RE.search(out_clean):
         return False
     for line in out_clean.splitlines():
-        m = NORMA_FAB_RE.search(line)
-        if not m:
-            continue
-        remainder = line[m.end() :]
-        if ":" in remainder:
-            content = remainder.split(":", 1)[1]
-            content = re.sub(r"^\s*\d+:\s*", "", content)
-            if FAB_SOURCE_TOKEN_RE.search(content):
-                return True
+        m = NORMA_LINE_PREFIX_RE.match(line)
+        if m and FAB_SOURCE_TOKEN_RE.search(m.group(1)):
+            return True
     return False
+
+
+def segment_has_norma_file_operand(tokens: list[str]) -> bool:
+    """Return True iff `tokens` invokes a file-read or content-search command with
+    at least one Norma path as a file/directory operand (never as a search pattern).
+    """
+    if not tokens:
+        return False
+    cmd = Path(tokens[0]).name
+    if cmd not in (SIMPLE_READ_CMDS | SIMPLE_SEARCH_CMDS | {"sed", "awk", "less", "more"}):
+        return False
+    args = tokens[1:]
+    has_explicit_pattern = False
+    positionals: list[str] = []
+    val_flags_by_cmd: dict[str, set[str]] = {
+        "head": {"-n", "-c"},
+        "tail": {"-n", "-c"},
+        "sed": {"-e", "-f"},
+        "awk": {"-F", "-v", "-f"},
+        "grep": {"-e", "-f", "-m", "-A", "-B", "-C", "--regexp", "--file", "--include", "--exclude", "--exclude-dir"},
+        "rg": {"-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "--regexp", "--file", "--glob", "--type", "--type-not"},
+    }
+    val_flags = val_flags_by_cmd.get(cmd, set())
+    i = 0
+    after_dd = False
+    while i < len(args):
+        tok = args[i]
+        if not after_dd and tok == "--":
+            after_dd = True
+            i += 1
+            continue
+        if not after_dd and tok.startswith("-") and tok != "-":
+            if tok in ("-e", "-f", "--regexp", "--file") or tok.startswith(("--regexp=", "--file=", "-e", "-f")):
+                has_explicit_pattern = True
+            if tok in val_flags:
+                i += 2
+                continue
+            i += 1
+            continue
+        positionals.append(tok)
+        i += 1
+    if cmd in (SIMPLE_SEARCH_CMDS | {"sed", "awk"}) and not has_explicit_pattern:
+        file_operands = positionals[1:]
+    else:
+        file_operands = positionals
+    if cmd in SIMPLE_SEARCH_CMDS:
+        return any(NORMA_FAB_RE.search(p) or NORMA_DIR_RE.search(p) for p in file_operands)
+    return any(NORMA_FAB_RE.search(p) for p in file_operands)
 
 
 def tokenize_shell_segment(seg: str) -> list[str] | None:
@@ -211,13 +259,14 @@ def is_successful_norma_read(tool_name: str, inp_obj: object, out_str: str) -> b
         cmd_str = str(inp_obj.get("command", "")).strip()
         if not cmd_str:
             return False
-        # Fast path 1: explicit per-line Norma `.fab` path attribution in output from a shell command
-        # that actually invokes a file-read or content-search utility referencing a Norma path.
-        if (
-            (NORMA_DIR_RE.search(cmd_str) or NORMA_FAB_RE.search(cmd_str))
-            and re.search(r"\b(?:cat|head|tail|nl|sed|awk|grep|rg|less|more)\b", cmd_str)
-            and has_norma_attributed_source_line(out_clean)
-        ):
+        # Fast path 1: explicit start-of-line Norma `.fab:` attribution in output from a shell
+        # command that invokes a file-read or content-search utility with a Norma file operand.
+        all_segs = [s.strip() for s in SHELL_SPLIT_RE.split(cmd_str) if s.strip()]
+        has_norma_operand = any(
+            (toks := tokenize_shell_segment(seg)) is not None and segment_has_norma_file_operand(toks)
+            for seg in all_segs
+        )
+        if has_norma_operand and has_norma_attributed_source_line(out_clean):
             return True
         # Fast path 2 (fail-closed): only accept unprefixed Faber source lines if the shell
         # command is strictly a single allowlisted Norma-only read/search optionally piped

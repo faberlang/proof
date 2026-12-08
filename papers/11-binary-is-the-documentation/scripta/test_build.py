@@ -246,6 +246,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                     json.dumps({"trial_slug": "t_rg_l_plus_other_cat", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_mixed_grep_h", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_mixed_grep_regexp", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_grep_pattern_notes", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_mixed_grep_attributed", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_rg_compound_norma_line", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_real_read", "ablation_arm": "diagnostics-only"}),
@@ -376,6 +377,21 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
+        # 7c. Grepping workspace notes for a Norma path pattern (must NOT count even if note text contains Norma path)
+        self._write_export(
+            "t_grep_pattern_notes",
+            [
+                {
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "grep -n '/workspace/.norma/src' /workspace/notes.txt"},
+                        "output": "3:/workspace/.norma/src/console.fab: pub fn println(string s)",
+                    },
+                }
+            ],
+        )
         # 8. Mixed-input `grep -n` with explicit Norma-file-attributed output line (MUST count)
         self._write_export(
             "t_mixed_grep_attributed",
@@ -460,7 +476,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("diagnostics-only  : n=12/25  read_norma= 4/12", res.stdout)
+        self.assertIn("diagnostics-only  : n=13/25  read_norma= 4/13", res.stdout)
         self.assertIn("full              : n= 1/25  read_norma= 0/1", res.stdout)
 
 
