@@ -641,6 +641,22 @@ def main() -> int:
     assert statistics.median(by_arm["full"][k]["turns_to_pass"] for k in common_18) == 21.0
     assert statistics.median(by_arm["diagnostics-only"][k]["turns_to_pass"] for k in common_18) == 50.0
 
+    # Verify Study 2 wave timestamps and kimi-k2.7-code provider-drift counts directly against prose
+    fac_slugs = {r["trial_slug"] for r in fac_rows}
+    fac_json = [t for t in main_json + abl_json if t["trial_slug"] in fac_slugs]
+    full_fin = [t["finished_at"][11:16] for t in fac_json if t["ablation_arm"] == "full"]
+    hard_fin = [t["finished_at"][11:16] for t in fac_json if t["ablation_arm"] != "full"]
+    assert min(full_fin) == "04:37" and max(full_fin) == "05:53"
+    assert min(hard_fin) == "10:45" and max(hard_fin) == "12:31"
+    kimi_hard = [t for t in fac_json if t["model_id"] == "moonshotai/kimi-k2.7-code" and t["ablation_arm"] != "full"]
+    kimi_slow = [t for t in kimi_hard if (t["api_latency_s"] / t["turns_total"]) >= 6.0]
+    assert len(kimi_slow) == 9 and sum(t["status"] == "timeout" for t in kimi_slow) == 8
+    s5_tex = (sections_dir / "05_study2.tex").read_text(encoding="utf-8")
+    s7_tex = (sections_dir / "07_related_threats_conclusion.tex").read_text(encoding="utf-8")
+    assert "04:37--05:54" in s5_tex and "10:46--12:32" in s5_tex
+    assert "9/15 hardened trials" in s5_tex and "9/15 hardened trials" in s7_tex
+    assert "8/15 hardened trials" not in s5_tex and "8/15 hardened trials" not in s7_tex
+
     # 8. Table 9 (tab:discovery-adoption) — all 10 rows cell-by-cell directly from main_25x10_full.json
     t9_rows = parse_latex_rows(
         parse_tex_block(sections_dir / "06_mechanics_economics.tex", r"\label{tab:discovery-adoption}", r"\end{table}")
