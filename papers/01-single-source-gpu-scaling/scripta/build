@@ -49,12 +49,17 @@ if [ "$MODE" = verified ]; then
     echo "error: verified build requires faber 1.33.0 (set FABER_BIN or pass --unverified)" >&2
     exit 69
   fi
-  FABER_VER="$("$FABER_BIN" --version)"
-  if ! printf '%s\n' "$FABER_VER" | grep -Eq '^faber 1\.33\.0([[:space:]]|$)'; then
-    echo "error: Paper 01 (Rev. 2) requires faber 1.33.0, got: $FABER_VER" >&2
-    exit 1
+  EXPECTED_FABER_VERSION="faber 1.33.0"
+  if ! RAW_VERSION="$("$FABER_BIN" --version 2>&1)"; then
+    echo "error: faber at $FABER_BIN is not usable (faber --version failed)" >&2
+    exit 69
   fi
-  echo "[build] Verified toolchain: $FABER_VER"
+  ACTUAL_VERSION="$(printf '%s\n' "$RAW_VERSION" | head -n 1)"
+  if [ "$ACTUAL_VERSION" != "$EXPECTED_FABER_VERSION" ]; then
+    echo "error: Paper 01 (Rev. 2) requires exact '$EXPECTED_FABER_VERSION', got: '$ACTUAL_VERSION'" >&2
+    exit 69
+  fi
+  echo "[build] Verified toolchain: $ACTUAL_VERSION"
 
   for pkg in simulations/nvlink-stencil simulations/global-flood simulations/fusion-containment; do
     echo "[build] faber check $pkg"
@@ -69,12 +74,12 @@ if [ "$MODE" = verified ]; then
       LIB_HOME="$(cd "$PROOF_DIR/../.." && pwd)"
     fi
   fi
-  if [ -n "$LIB_HOME" ] && [ -d "$LIB_HOME/gradus/src" ]; then
-    echo "[build] faber check inference/exl3-trellis-slab (with gradus provider)"
-    "$FABER_BIN" check --no-diagnostics --library-home "$LIB_HOME" "$PROOF_DIR/inference/exl3-trellis-slab" >/dev/null
-  else
-    echo "[build] note: skipping faber check on inference/exl3-trellis-slab (sibling gradus checkout not found; set FABER_LIBRARY_HOME to enable)"
+  if [ -z "$LIB_HOME" ] || [ ! -d "$LIB_HOME/gradus/src" ]; then
+    echo "error: verified build requires a Gradus checkout at FABER_LIBRARY_HOME (or sibling ../gradus) to check inference/exl3-trellis-slab; pass --unverified to skip live faber checks" >&2
+    exit 69
   fi
+  echo "[build] faber check inference/exl3-trellis-slab (with gradus provider)"
+  "$FABER_BIN" check --no-diagnostics --library-home "$LIB_HOME" "$PROOF_DIR/inference/exl3-trellis-slab" >/dev/null
 fi
 
 # 1. Ensure JuliaMono fonts are cached in proof/papers/.cache/fonts/

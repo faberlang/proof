@@ -11,7 +11,8 @@ All empirical measurements in Rev. 2 are pinned against the released `faber 1.33
 ## Building Locally
 
 ```bash
-# Verified build (runs faber 1.33.0 version + faber check across workloads,
+# Verified build (requires exact `faber 1.33.0` and a local `gradus` checkout
+# at FABER_LIBRARY_HOME or sibling ../gradus; runs faber check on all 4 workloads,
 # full table/TikZ 14-receipt JSON cross-check, Tectonic, pdftotext, and hygiene)
 ./papers/01-single-source-gpu-scaling/scripta/build
 

@@ -19,7 +19,7 @@ on:
       faber_tag:
         description: "faberlang/releases tag (used when verify_faber is true)"
         type: string
-        default: faber-edge
+        default: faber-v1.33.0
 
 permissions:
   contents: read
@@ -69,7 +69,7 @@ jobs:
         if: ${{ inputs.verify_faber == true }}
         env:
           GH_TOKEN: ${{ github.token }}
-          FABER_TAG: ${{ inputs.faber_tag || 'faber-edge' }}
+          FABER_TAG: ${{ inputs.faber_tag || 'faber-v1.33.0' }}
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/faber"
@@ -81,6 +81,17 @@ jobs:
           tar xzf "$d"/*.tar.gz -C "$d"
           echo "FABER_BIN=$d/bin/faber" >> "$GITHUB_ENV"
           "$d/bin/faber" --version
+
+      - name: Checkout faberlang/gradus (optional live verification)
+        if: ${{ inputs.verify_faber == true }}
+        uses: actions/checkout@v4
+        with:
+          repository: faberlang/gradus
+          path: .verify-libs/gradus
+
+      - name: Export FABER_LIBRARY_HOME for live verification
+        if: ${{ inputs.verify_faber == true }}
+        run: echo "FABER_LIBRARY_HOME=${{ github.workspace }}/.verify-libs" >> "$GITHUB_ENV"
 
       - name: Build numbered paper series (papers/*)
         run: |
