@@ -48,15 +48,15 @@ configs:
 
 # Faber Paper 01 — Single-Source GPU Scaling Benchmarks (`v1.0.0`)
 
-Reproducible multi-tier GPU and CPU benchmark measurements accompanying **Faber Paper 01: *Single-Source GPU Scaling from Laptop to 8× B300***, pinned to the immutable compiler release **`faber-v1.33.0`** (commit `c04070f45723feafa4d14899e768a13057d91272`).
+Reproducible multi-tier GPU and CPU benchmark measurements accompanying **Faber Paper 01 (Rev. 2): *Single-Source GPU Computing from Laptop to 8× B300***, pinned to the immutable compiler release **`faber-v1.33.0`** (commit `c04070f45723feafa4d14899e768a13057d91272`).
 
 This dataset aggregates **245 structured benchmark rows** (238 successful measurements, 6 out-of-memory records, and 1 baseline CUDA error record) plus **17 hardware-environment provenance rows** deterministically exported from 15 archived JSON run receipts spanning **4 workloads** and **5 hardware tiers**:
 
-- **Apple M1** (8-core Metal GPU, 8 GiB unified memory)
-- **Apple M5 Max** (32-core Metal GPU / multicore CPU for native `f64`, 36 GiB unified memory)
-- **1× NVIDIA GeForce RTX 5070** (12 GiB GDDR7, `sm_120`, CUDA 13.2)
-- **1× / 2× NVIDIA A100-SXM4-80GB** (80 GiB HBM2e per GPU, NV12 NVLink, `sm_80`, CUDA 13.2)
-- **1× / 8× NVIDIA B300 SXM6** (275,040 MiB HBM3e per GPU, 2.30 TB aggregate HBM3e, full-mesh NV18 NVLink 5, `sm_103a`, CUDA 13.2; plus paired CUDA 12.8 container `ExLlamaV3 v1.7.0` baseline)
+- **Apple M1** (8-core Metal GPU, 8.00 GiB / 8.59 GB unified memory)
+- **Apple M5 Max** (32-core Metal GPU / 16-thread CPU for native `f64`, 36.00 GiB / 38.65 GB unified memory)
+- **1× NVIDIA GeForce RTX 5070** (`12,227 MiB` / `11.94 GiB` GDDR7, `sm_120a`, `nvcc 13.4.92`, driver `615.78.08`)
+- **1× / 2× NVIDIA A100-SXM4-80GB** (`81,920 MiB` / `80.00 GiB` HBM2e per GPU, NV12 NVLink, `sm_80`, `CUDA 13.2.86`, `PyTorch 2.12.0+cu132`, driver `595.112.07`)
+- **1× / 8× NVIDIA B300 SXM6** (`275,040 MiB` / `268.59 GiB` HBM3e per GPU; `2.10 TiB` / `2.31 TB` aggregate HBM3e on `8× B300 SXM6 PC`, plus `1× B300 SXM6 AC` for Global Flood; full-mesh NV18 NVLink 5, `sm_103a`, `CUDA 13.2.86`, `PyTorch 2.12.0+cu132`, driver `595.112.07`; plus paired CUDA 12.8 archive `ExLlamaV3 1.7.0+cu128.torch2.8.0` baseline)
 
 Every row links directly to its verbatim source receipt under `raw/` (on the Hugging Face Hub, verified by `SHA256SUMS.txt`) and in [`faberlang/proof`](https://github.com/faberlang/proof).
 
@@ -125,20 +125,20 @@ ORDER BY mcells_loop DESC;
 
 All figures below are read directly from the exported `test.jsonl` tables:
 
-| Workload | Tier & Case | Faber (`v1.33.0`) | Hand-written `nvcc` | Domain / Framework Baseline |
+| Workload | Tier & Case | Faber (`v1.33.0`, `loop_gpu` / `exec`) | Hand-written `nvcc` | Domain / Framework Baseline |
 | --- | --- | --- | --- | --- |
-| **EXL3 Trellis Slab** | Apple M1 (`2.15GB_4.3B`, P=1) | `35.70 GB/s` (`loop_gpu`) | — | Metal STREAM Copy `61.3 GB/s` |
-| **EXL3 Trellis Slab** | Apple M5 Max (`17.2GB_34.4B`, P=1) | `403.92 GB/s` (`loop_gpu`) | — | Metal STREAM Copy `415.5 GB/s` peak |
-| **EXL3 Trellis Slab** | RTX 5070 (`8.59GB_17.2B`, P=1) | `627.84 GB/s` (`loop_gpu`) | `628.47 GB/s` (`default`) / `628.35 GB/s` (`reg32`) | ExLlamaV3 `shape=0`: `427.26 GB/s` on `8.59GB_17.2B` (`599.73 GB/s` peak on `16Kx16Kx16`); `shape=3` errors on `8.59GB_17.2B` |
-| **EXL3 Trellis Slab** | 8× B300 (`1.92TB_3.85T`, P=8) | `15,100.09 GB/s` (`loop_gpu`, `1925.91 GB` peak) | `14,876.12 GB/s` (`default`) | ExLlamaV3 `v1.7.0+cu128` (`shape=0`): `17,630.00 GB/s` (`240.52 GB/GPU`) |
-| **NVLink Stencil (`f64`)** | RTX 5070 (`rows=8192`, P=1) | `35.996 Gcells/s` (`8.591 GB`) | `35.950 Gcells/s` | PyTorch eager & `torch.compile`: `oom` |
-| **NVLink Stencil (`f64`)** | 2× A100 (`rows=32760`, P=2) | `172.668 Gcells/s` (`34.356 GB`) | `197.167 Gcells/s` | `torch.compile`: `219.233 Gcells/s`; eager: `22.209 Gcells/s` |
-| **NVLink Stencil (`f64`)** | 8× B300 (`rows=32760`, P=8) | `797.77 Gcells/s` (`34.374 GB`) | `788.36 Gcells/s` | `torch.compile`: `794.714 Gcells/s`; eager: `345.325 Gcells/s` |
-| **Global Flood (`f64`)** | RTX 5070 (`C1536`, matched dynamic) | `101.65 Mcells/s` (`7.23 GB`) | `131.577 Mcells/s` (`dynamic_crust_flip`) | `torch.compile`: `59.023 Mcells/s`; eager: `oom` |
-| **Global Flood (`f64`)** | 1× A100 (`C4096`) | `768.14 Mcells/s` (`51.238 GB`) | `1005.153 Mcells/s` (`fixed_spin_pre_fix`*) | `torch.compile`: `166.161 Mcells/s`; eager: `oom` |
-| **Global Flood (`f64`)** | 1× B300 (`C8192`) | `223.41 Mcells/s` (`204.749 GB`) | `323.480 Mcells/s` (`fixed_spin_pre_fix`*) | `torch.compile`: `236.497 Mcells/s`; eager: `oom` |
-| **Fusion Containment (`f32`)** | 8× B300 (`262.1Mx200_P8`, 1.70 TB) | `82,013.27 ms` (`gpu_busy_per_part`) | `81,231.09 ms` (`nvcc_f32_fast_math`) | `nvcc_f32_ieee` at `262.1Mx40_P8`: `8,597.75 ms` vs Faber `8,622.12 ms` |
-| **Fusion Containment (`f64`)** | 8× B300 (`262.1Mx64_P8`, 1.12 TB) | `80,046.15 ms` (`gpu_busy_per_part`) | `70,202.90 ms` (`nvcc_f64`) | — |
+| **EXL3 Trellis Slab** | Apple M1 (`2.15GB_4.3B`, P=1) | `35.70` / `30.70 GB/s` | — | Metal STREAM Copy `61.3 GB/s` |
+| **EXL3 Trellis Slab** | Apple M5 Max (`17.2GB_34.4B`, P=1) | `403.92` / `399.94 GB/s` | — | Metal STREAM Copy `415.5 GB/s` peak |
+| **EXL3 Trellis Slab** | RTX 5070 (`8.59GB_17.2B`, P=1) | `627.84` / `626.60 GB/s` | `628.47 GB/s` (`default`) / `628.35 GB/s` (`reg32`) | ExLlamaV3 `shape=0`: `427.26 GB/s` on `8.59GB_17.2B` (`599.73 GB/s` peak on `16Kx16Kx16`); `shape=3` errors on `8.59GB_17.2B` |
+| **EXL3 Trellis Slab** | 8× B300 (`1.92TB_3.85T`, P=8) | `15,100.09` / `13,238.26 GB/s` (`1,925.91 GB` peak; peak `loop_gpu` `15,126.9 GB/s` at `L=80`) | `14,876.12 GB/s` (`default`) | ExLlamaV3 `1.7.0+cu128.torch2.8.0` (`shape=0`): `17,630.00 GB/s` (`240.52 GB/GPU`) |
+| **NVLink Stencil (`f64`)** | RTX 5070 (`rows=8192`, P=1) | `35.996` / `35.994 Gcells/s` (`8.591 GB`) | `35.950 Gcells/s` | PyTorch eager & `torch.compile`: `oom` |
+| **NVLink Stencil (`f64`)** | 2× A100 (`rows=32760`, P=2) | `172.668` / `169.495 Gcells/s` (`34.356 GB`) | `197.167 Gcells/s` | `torch.compile`: `219.233 Gcells/s`; eager: `22.209 Gcells/s` |
+| **NVLink Stencil (`f64`)** | 8× B300 (`rows=32760`, P=8) | `797.77` / `727.59 Gcells/s` (`34.374 GB`) | `788.36 Gcells/s` | `torch.compile`: `794.714 Gcells/s`; eager: `345.325 Gcells/s` |
+| **Global Flood (`f64`)** | RTX 5070 (`C1536`, matched dynamic) | `101.65` / `101.64 Mcells/s` (`7.23 GB`) | `131.577 Mcells/s` (`dynamic_crust_flip`) | `torch.compile`: `59.023 Mcells/s` (`8.221 GB`); eager: `oom` |
+| **Global Flood (`f64`)** | 1× A100 (`C4096`) | `768.14` / `750.76 Mcells/s` (`51.238 GB`) | `1005.153 Mcells/s` (`fixed_spin_pre_fix`*) | `torch.compile`: `166.161 Mcells/s` (`57.571 GB`); eager: `oom` |
+| **Global Flood (`f64`)** | 1× B300 (`C8192`) | `223.41` / `223.30 Mcells/s` (`204.749 GB`) | `323.480 Mcells/s` (`fixed_spin_pre_fix`*, `148.371 GB`) | `torch.compile`: `236.497 Mcells/s` (`229.745 GB`); eager: `oom` |
+| **Fusion Containment (`f32`)** | 8× B300 (`262.1Mx200_P8`, 1.70 TB) | `82,013.27 ms` (`gpu_busy_per_part`, `84.78 s` `exec`) | `81,231.09 ms` (`nvcc_f32_fast_math`, `81.70 s` `exec`) | `nvcc_f32_ieee` at `262.1Mx40_P8`: `8,597.75 ms` vs Faber `8,622.12 ms` |
+| **Fusion Containment (`f64`)** | 8× B300 (`262.1Mx64_P8`, 1.12 TB) | `80,046.15 ms` (`gpu_busy_per_part`, `81.67 s` `exec`) | `70,202.90 ms` (`nvcc_f64`, `70.45 s` `exec`) | — |
 
 \* See **Provenance & Known Caveats** below regarding `forcing_mode = "fixed_spin_pre_fix"`.
 
@@ -179,7 +179,7 @@ All figures below are read directly from the exported `test.jsonl` tables:
    - Metal does not provide native `f64` hardware arithmetic; `nvlink_stencil` and `global_flood` therefore execute on the Apple M5 Max multicore CPU backend (`backend = "cpu"`, `variant = "faber_cpu"`).
 
 8. **Companion Paper 01 snapshot note:**
-   - This dataset pins the immutable **`faber-v1.33.0`** (`2026-12-07-v1.33.0`, CUDA 13.2, PyTorch `2.12.0+cu132`, including `global_flood_nvcc.cu` and working `sm_103a` `torch.compile`) release archive corresponding to the `v1.33.0` revision of Paper 01. Earlier `2026-12-07` Paper 01 preprints reflected the `faber 1.33.0-pre` (`PyTorch 2.8.0+cu128`) snapshot; exact provenance for every row is recorded in `raw_receipt` and `environments`.
+   - This dataset pins the immutable **`faber-v1.33.0`** (`2026-12-07-v1.33.0`, CUDA 13.2.86 on A100/B300, CUDA 13.4.92 on RTX 5070, PyTorch `2.12.0+cu132` on A100/B300, including `global_flood_nvcc.cu` and working `sm_103a` `torch.compile`) release archive corresponding to **Paper 01 (Rev. 2)**. Earlier `2026-12-07` Paper 01 preprints reflected the `faber 1.33.0-pre` (`PyTorch 2.8.0+cu128`) snapshot; exact provenance for every row is recorded in `raw_receipt` and `environments`.
 
 ## Reproducibility & Integrity
 
