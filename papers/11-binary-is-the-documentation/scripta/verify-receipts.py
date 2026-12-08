@@ -209,20 +209,25 @@ def parse_latex_rows(block: str) -> list[list[str]]:
     return rows
 
 
-def parse_tex_p(token: str) -> float:
+def assert_p_exact_precision(token: str, expected: float, label: str) -> None:
+    """Compare a published p-value string against `expected` rounded to the exact
+    printed decimal/mantissa precision (zero loose relative tolerance).
+    """
     t = token.strip().replace(" ", "")
-    m = re.match(r"^([0-9.]+)x10\^\{(-?\d+)\}$", t)
-    if m:
-        return float(m.group(1)) * (10.0 ** int(m.group(2)))
-    return float(t)
-
-
-def assert_p_close(actual: float, expected: float, label: str) -> None:
-    if expected == 0:
-        assert actual == 0, f"{label}: {actual} != {expected}"
+    m_sci = re.match(r"^([0-9]+(?:\.([0-9]+))?)x10\^\{(-?\d+)\}$", t)
+    if m_sci:
+        mant_dec = len(m_sci.group(2) or "")
+        fmt = f"{expected:.{mant_dec}e}"
+        m_exp = re.match(r"^([0-9.]+)e([+-]\d+)$", fmt)
+        assert m_exp
+        exp_str = f"{m_exp.group(1)}x10^{{{int(m_exp.group(2))}}}"
+        assert t == exp_str, f"{label}: published {t!r} != exact rounded {exp_str!r} (raw={expected:.6g})"
         return
-    rel = abs(actual - expected) / max(abs(expected), 1e-15)
-    assert rel <= 0.06, f"{label}: published p={actual:g} drifted from computed p={expected:g} (rel={rel:.3f})"
+    m_dec = re.match(r"^([0-9]+)\.([0-9]+)$", t)
+    assert m_dec, f"{label}: unrecognized p-value token {t!r}"
+    decimals = len(m_dec.group(2))
+    exp_str = f"{expected:.{decimals}f}"
+    assert t == exp_str, f"{label}: published {t!r} != exact rounded {exp_str!r} (raw={expected:.6g})"
 
 
 def fmt_signed_usd(val: float) -> str:
@@ -401,14 +406,18 @@ def main() -> int:
             f"${tc:.2f}",
         ], f"Table 5 cell mismatch for {task}: got {row}"
 
-    # 6. Appendix Table 11 (tab:full-25) — all 25 models row-by-row across numeric columns
+    # 6. Appendix Table 11 (tab:full-25) — all 25 models row-by-row across ALL columns (incl. providers & status)
     app_rows = parse_latex_rows(
         parse_tex_block(sections_dir / "appendix_full_scoreboard.tex", r"\label{tab:full-25}", r"\end{table}")
     )
     assert len(app_rows) == 25
     app_map = {r[1]: r for r in app_rows}
+    by_model_json = defaultdict(list)
+    for t in main_json:
+        by_model_json[t["model_id"]].append(t)
     for mid, rs in by_model.items():
         row = app_map[mid]
+        jrs = by_model_json[mid]
         p = sum(r["passed"] for r in rs)
         cal = sum(r["passed"] for r in rs if r["task_split"] == "calibration")
         held = sum(r["passed"] for r in rs if r["task_split"] == "held-out")
@@ -431,6 +440,41 @@ def main() -> int:
             f"{af:.1f}",
             f"${tc:.2f}",
         ], f"Appendix Table 11 cell mismatch for {mid}: got {row[1:12]}"
+
+        # Column 12: Providers Used (exact sorted first 3, Amazon Bedrock -> Bedrock, plus +N)
+        provs = sorted({prov for t in jrs for prov in (t.get("providers_used") or [])})
+        short_provs = ["Bedrock" if pv == "Amazon Bedrock" else pv for pv in provs]
+        if len(short_provs) <= 3:
+            expected_provs = ", ".join(short_provs)
+        else:
+            expected_provs = ", ".join(short_provs[:3]) + f", +{len(short_provs) - 3}"
+        assert row[12] == expected_provs, f"Appendix Table 11 providers mismatch for {mid}: {row[12]!r} != {expected_provs!r}"
+
+        # Column 13: Status Notes (verify timeout counts, timeout-pass counts, error counts, zero-step counts)
+        status_note = row[13]
+        tos = [t for t in jrs if t["status"] == "timeout"]
+        to_pass = sum(t["passed"] for t in tos)
+        errs = [t for t in jrs if t["status"] == "error"]
+        zero_steps = sum(1 for t in jrs if t.get("tool_steps", 0) == 0)
+        if not tos and not errs and zero_steps == 0:
+            assert status_note == "all ok", f"Appendix Table 11 status mismatch for {mid}: {status_note!r}"
+        else:
+            if tos:
+                word = "timeout" if len(tos) == 1 else "timeouts"
+                assert f"{len(tos)} {word}" in status_note, f"Table 11 timeout count mismatch for {mid}: {status_note!r}"
+                if to_pass > 0:
+                    if len(tos) == 1 and to_pass == 1:
+                        assert "(passed)" in status_note or "(1 pass" in status_note, (
+                            f"Table 11 timeout-pass mismatch for {mid}: {status_note!r}"
+                        )
+                    else:
+                        assert f"({to_pass} pass" in status_note, f"Table 11 timeout-pass mismatch for {mid}: {status_note!r}"
+                else:
+                    assert "pass" not in status_note, f"Table 11 spurious pass note for {mid}: {status_note!r}"
+            if errs:
+                assert f"{len(errs)} error" in status_note, f"Table 11 error count mismatch for {mid}: {status_note!r}"
+            if zero_steps > 0:
+                assert f"{zero_steps}/10 tool_steps=0" in status_note, f"Table 11 zero-step mismatch for {mid}: {status_note!r}"
 
     # 7. Study 2 Tables 6, 7, 8, 10 & Figure 3
     arms = ("full", "no-help-banner", "no-skills", "diagnostics-only")
@@ -508,8 +552,8 @@ def main() -> int:
         assert row[5] == f"b={b}, c={c}", f"Table 7 McNemar stat {arm}: {row[5]}"
         m_p = re.match(r"^([0-9.]+)\s*\(([0-9.]+)\)$", row[6])
         assert m_p, f"Table 7 McNemar p format {arm}: {row[6]}"
-        assert_p_close(float(m_p.group(1)), rp, f"Table 7 McNemar raw p {arm}")
-        assert_p_close(float(m_p.group(2)), hp, f"Table 7 McNemar Holm p {arm}")
+        assert_p_exact_precision(m_p.group(1), rp, f"Table 7 McNemar raw p {arm}")
+        assert_p_exact_precision(m_p.group(2), hp, f"Table 7 McNemar Holm p {arm}")
 
     # 12 continuous rows (4 metrics x 3 arms)
     for metric in ("turns_total", "wall_s", "faber_failed_cmds", "cost_usd"):
@@ -545,8 +589,8 @@ def main() -> int:
             assert row[5] == f"W={w:.1f}", f"Table 7 W {arm}/{metric}: {row[5]}"
             m_p = re.match(r"^([^\s(]+)\s*\(([^)]+)\)$", row[6])
             assert m_p, f"Table 7 p format {arm}/{metric}: {row[6]}"
-            assert_p_close(parse_tex_p(m_p.group(1)), rp, f"Table 7 raw p {arm}/{metric}")
-            assert_p_close(parse_tex_p(m_p.group(2)), hp, f"Table 7 Holm p {arm}/{metric}")
+            assert_p_exact_precision(m_p.group(1), rp, f"Table 7 raw p {arm}/{metric}")
+            assert_p_exact_precision(m_p.group(2), hp, f"Table 7 Holm p {arm}/{metric}")
             assert row[7] == f"+{delta:.3f}", f"Table 7 Cliff {arm}/{metric}: {row[7]} vs +{delta:.3f}"
 
         # Verify exact zero-tie permutation footnote for cost_usd
@@ -628,7 +672,7 @@ def main() -> int:
             assert m_or.group(1) == "inf", f"Table 9 row {idx} OR expected inf, got {m_or.group(1)}"
         else:
             assert m_or.group(1) == f"{odds:.2f}", f"Table 9 row {idx} OR {m_or.group(1)} != {odds:.2f}"
-        assert_p_close(parse_tex_p(m_or.group(2)), p_val, f"Table 9 row {idx} Fisher p")
+        assert_p_exact_precision(m_or.group(2), p_val, f"Table 9 row {idx} Fisher p")
     # Row 9: excluded non-writing trials
     nw_disc = sum(1 for r in non_writers if first_disc_step(r) is not None or subcmd_count(r, "help") > 0)
     assert t9_rows[9][1:5] == [
@@ -679,9 +723,31 @@ def main() -> int:
     luna_c4 = f"{sum(r['cost_usd'] for r in by_model['openai/gpt-6-luna']):.4f}"
     assert f"({mav_c4},0) ({luna_c4},0) ({luna_c4},10)" in fig4_blk, "Figure 4 Pareto envelope anchor drift"
 
+    # 11. Reconcile published Abstract headline numbers directly against receipts
+    abs_txt = strip_tex(parse_tex_block(paper_dir / "main.tex", r"\begin{abstract}", r"\end{abstract}"))
+    total_spend = sum(r["cost_usd"] for r in all_unique)
+    luna_cost = sum(r["cost_usd"] for r in by_model["openai/gpt-6-luna"])
+    ds_cost = sum(r["cost_usd"] for r in by_model["deepseek/deepseek-v4.1-flash"])
+    full_rs = list(by_arm["full"].values())
+    diag_rs = list(by_arm["diagnostics-only"].values())
+    for expected_frag in (
+        f"${total_spend:.2f} spend",
+        f"{sum(r['passed'] for r in main_rows)}/250 ({100*sum(r['passed'] for r in main_rows)/250:.1f}%)",
+        f"{sum(r['passed'] for r in main_rows if r['task_split'] == 'calibration')}/100 calibration",
+        f"{sum(r['passed'] for r in main_rows if r['task_split'] == 'held-out')}/150 held-out",
+        f"gpt-6-luna ${luna_cost:.2f}",
+        f"deepseek-v4.1-flash ${ds_cost:.2f}",
+        f"{sum(r['passed'] for r in main_rows)}/{sum(r['passed'] for r in main_rows)} passing trials",
+        f"{sum(r['passed'] for r in writers)}/226 vs.\\ 0/2 code-writers; {len(non_writers)} wrote no files",
+        f"full ({sum(r['passed'] for r in full_rs)}/25, {statistics.median(r['turns_total'] for r in full_rs):.1f} turns, {int(round(statistics.median(r['wall_s'] for r in full_rs)))} s, {sum(r['faber_failed_cmds'] for r in full_rs)/25:.1f} failed cmds, ${sum(r['cost_usd'] for r in full_rs):.2f})",
+        f"diagnostics-only ({sum(r['passed'] for r in diag_rs)}/25, {statistics.median(r['turns_total'] for r in diag_rs):.1f} turns, {int(round(statistics.median(r['wall_s'] for r in diag_rs)))} s, {sum(r['faber_failed_cmds'] for r in diag_rs)/25:.1f} failed cmds, ${sum(r['cost_usd'] for r in diag_rs):.2f}",
+        f"McNemar p = {mcnemar_exact_two_sided(5, 0):.4f}",
+    ):
+        assert expected_frag in abs_txt, f"Abstract headline mismatch: missing {expected_frag!r} in:\n{abs_txt}"
+
     print(
         f"[build] Verified {checked} SHA-256 digests, 325/325 isolation proofs, 324/325 api_latency<=wall, "
-        f"row-and-column LaTeX reconciliation for Tables 4-11 & Figures 2-4, and exact paired tests."
+        f"abstract headlines, exact-precision paired tests, and row-and-column LaTeX reconciliation for Tables 4-11 & Figures 2-4."
     )
     return 0
 

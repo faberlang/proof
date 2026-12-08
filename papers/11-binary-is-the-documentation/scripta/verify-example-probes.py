@@ -76,17 +76,20 @@ def main() -> int:
     )
 
     # 2. Compare FULL published Listing 2 (lst:diag-loop) verbatim against live `faber check -`
-    #    (normalizing only documented Unicode bidi isolate controls U+2068/U+2069)
+    #    (faber 1.33.0 emits 8 structured stderr lines with no trailing summary line;
+    #    only documented Unicode bidi isolate controls U+2068/U+2069 are normalized).
     lst2 = snippets[1]
     assert lst2[0] == "$ faber check - <<'EOF'", f"unexpected Listing 2 header: {lst2[0]}"
     eof_idx = lst2.index("EOF")
     diag_src = "\n".join(lst2[1:eof_idx]) + "\n"
     diag_res = run_faber(faber, ["check", "-"], stdin=diag_src)
     assert diag_res.returncode == 65, f"expected exit 65 for Listing 2, got {diag_res.returncode}"
+    assert diag_res.stdout == "", f"expected empty stdout for Listing 2, got {diag_res.stdout!r}"
     live_diag_lines = [
         line.replace("\u2068", "").replace("\u2069", "")
         for line in diag_res.stderr.splitlines()
     ]
+    assert len(live_diag_lines) == 8, f"expected 8 full stderr lines from faber check -, got {len(live_diag_lines)}"
     expected_lst2_tail = [*live_diag_lines, "# exit code: 65"]
     actual_lst2_tail = lst2[eof_idx + 1 :]
     assert actual_lst2_tail == expected_lst2_tail, (

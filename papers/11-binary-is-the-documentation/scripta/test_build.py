@@ -240,6 +240,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 [
                     json.dumps({"trial_slug": "t_denied", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_symlink", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_glob_only", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_real_read", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_full_matched", "ablation_arm": "full"}),
                 ]
@@ -277,7 +278,22 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 3. Genuine non-denied read of unpacked norma source via symlink
+        # 3. Completed glob returning only Norma filenames (no source content read)
+        self._write_export(
+            "t_glob_only",
+            [
+                {
+                    "type": "tool",
+                    "tool": "glob",
+                    "state": {
+                        "status": "completed",
+                        "input": {"pattern": ".norma/src/*.fab"},
+                        "output": "/workspace/.norma/src/console.fab\n/workspace/.norma/src/process.fab",
+                    },
+                }
+            ],
+        )
+        # 4. Genuine non-denied read of unpacked norma source via symlink
         self._write_export(
             "t_real_read",
             [
@@ -292,7 +308,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 4. Unpinned extra trial outside factorial.jsonl must be ignored
+        # 5. Unpinned extra trial outside factorial.jsonl must be ignored
         self._write_export(
             "t_unpinned_extra",
             [
@@ -307,7 +323,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 5. Matched full trial without norma read
+        # 6. Matched full trial without norma read
         self._write_export("t_full_matched", [])
 
         res = subprocess.run(
@@ -316,7 +332,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("diagnostics-only  : n= 3/25  read_norma= 1/3", res.stdout)
+        self.assertIn("diagnostics-only  : n= 4/25  read_norma= 1/4", res.stdout)
         self.assertIn("full              : n= 1/25  read_norma= 0/1", res.stdout)
 
 
