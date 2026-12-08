@@ -54,6 +54,79 @@ def expect_reject(
             raise AssertionError(f"probe {label} missing text {sub!r}:\n{combined}")
 
 
+def expect_pkg_reject(
+    faber: Path,
+    tmp: Path,
+    label: str,
+    main_source: str,
+    expected_codes: list[str],
+    expected_exit: int = 65,
+    expected_substrings: list[str] | None = None,
+) -> None:
+    pkg = tmp / f"pkg_{label}"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "faber.toml").write_text(
+        f'[package]\nname = "pkg_{label}"\nversion = "0.1.0"\n[paths]\nentry = "main.fab"\n[build]\nkind = "bin"\n',
+        encoding="utf-8",
+    )
+    (pkg / "src" / "main.fab").write_text(main_source, encoding="utf-8")
+    res = run_faber(faber, ["build", "-t", "clif", str(pkg)])
+    combined = res.stdout + "\n" + res.stderr
+    if res.returncode != expected_exit:
+        raise AssertionError(f"package probe {label} exited {res.returncode}, expected {expected_exit}:\n{combined}")
+    for code in expected_codes:
+        if code not in combined:
+            raise AssertionError(f"package probe {label} missing diagnostic {code}:\n{combined}")
+    for sub in expected_substrings or []:
+        if sub not in combined:
+            raise AssertionError(f"package probe {label} missing text {sub!r}:\n{combined}")
+
+
+EXPECTED_DENSE_LOSS_STABLEHLO = (
+    'module @"main" {\n'
+    '  func.func public @"dense_loss"(%v0: tensor<2x3xf32>, %v1: tensor<3x4xf32>) -> tensor<f32> {\n'
+    '    %v2 = "stablehlo.dot_general"(%v0, %v1) <{dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}> : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>\n'
+    '    %v3 = stablehlo.constant dense<0x00000000> : tensor<2x4xf32>\n'
+    '    %v4 = stablehlo.maximum %v2, %v3 : tensor<2x4xf32>\n'
+    '    %wide5 = stablehlo.convert %v4 : (tensor<2x4xf32>) -> tensor<2x4xf64>\n'
+    '    %init5 = stablehlo.constant dense<0.000000e+00> : tensor<f64>\n'
+    '    %reduced5 = "stablehlo.reduce"(%wide5, %init5) ({\n'
+    '    ^bb0(%lhs5: tensor<f64>, %rhs5: tensor<f64>):\n'
+    '      %sum5 = stablehlo.add %lhs5, %rhs5 : tensor<f64>\n'
+    '      stablehlo.return %sum5 : tensor<f64>\n'
+    '    }) {dimensions = array<i64: 0, 1>} : (tensor<2x4xf64>, tensor<f64>) -> tensor<f64>\n'
+    '    %v5 = stablehlo.convert %reduced5 : (tensor<f64>) -> tensor<f32>\n'
+    '    return %v5 : tensor<f32>\n'
+    '  }\n'
+    '  func.func public @"dense_loss_backward"(%v0: tensor<2x3xf32>, %v1: tensor<3x4xf32>, %v2: tuple<>, %v3: tensor<f32>) -> tuple<tensor<2x3xf32>, tensor<3x4xf32>> {\n'
+    '    %v4 = "stablehlo.dot_general"(%v0, %v1) <{dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}> : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>\n'
+    '    %v5 = stablehlo.constant dense<0x00000000> : tensor<2x4xf32>\n'
+    '    %v6 = stablehlo.maximum %v4, %v5 : tensor<2x4xf32>\n'
+    '    %wide7 = stablehlo.convert %v6 : (tensor<2x4xf32>) -> tensor<2x4xf64>\n'
+    '    %init7 = stablehlo.constant dense<0.000000e+00> : tensor<f64>\n'
+    '    %reduced7 = "stablehlo.reduce"(%wide7, %init7) ({\n'
+    '    ^bb0(%lhs7: tensor<f64>, %rhs7: tensor<f64>):\n'
+    '      %sum7 = stablehlo.add %lhs7, %rhs7 : tensor<f64>\n'
+    '      stablehlo.return %sum7 : tensor<f64>\n'
+    '    }) {dimensions = array<i64: 0, 1>} : (tensor<2x4xf64>, tensor<f64>) -> tensor<f64>\n'
+    '    %v7 = stablehlo.convert %reduced7 : (tensor<f64>) -> tensor<f32>\n'
+    '    %v8 = "stablehlo.broadcast_in_dim"(%v3) <{broadcast_dimensions = array<i64>}> : (tensor<f32>) -> tensor<2x4xf32>\n'
+    '    %v9 = stablehlo.constant dense<0x0DA24260> : tensor<f32>\n'
+    '    %v10 = "stablehlo.broadcast_in_dim"(%v9) <{broadcast_dimensions = array<i64>}> : (tensor<f32>) -> tensor<2x4xf32>\n'
+    '    %v11 = stablehlo.add %v4, %v10 : tensor<2x4xf32>\n'
+    '    %v12 = stablehlo.divide %v6, %v11 : tensor<2x4xf32>\n'
+    '    %v13 = stablehlo.multiply %v8, %v12 : tensor<2x4xf32>\n'
+    '    %v14 = "stablehlo.transpose"(%v1) <{permutation = array<i64: 1, 0>}> : (tensor<3x4xf32>) -> tensor<4x3xf32>\n'
+    '    %v15 = "stablehlo.dot_general"(%v13, %v14) <{dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}> : (tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>\n'
+    '    %v16 = "stablehlo.transpose"(%v0) <{permutation = array<i64: 1, 0>}> : (tensor<2x3xf32>) -> tensor<3x2xf32>\n'
+    '    %v17 = "stablehlo.dot_general"(%v16, %v13) <{dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}> : (tensor<3x2xf32>, tensor<2x4xf32>) -> tensor<3x4xf32>\n'
+    '    %v18 = "stablehlo.tuple"(%v15, %v17) : (tensor<2x3xf32>, tensor<3x4xf32>) -> tuple<tensor<2x3xf32>, tensor<3x4xf32>>\n'
+    '    return %v18 : tuple<tensor<2x3xf32>, tensor<3x4xf32>>\n'
+    '  }\n'
+    '}\n'
+)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--faber", type=Path, required=True, help="Path to faber binary")
@@ -179,16 +252,18 @@ def main() -> int:
         expect_reject(faber, tmp, "ad_cycle_run", cycle_run, ["run"], ["E0051"], expected_exit=69, expected_substrings=["mutual recursion cycle"])
         refusal_count += 1
 
-        # Row 11 (1 probe): Sparse leaf in record gradient
-        sparse_src = '@ faber { lane = "air" }\n@ faber backward "loss_bwd"\nfn loss(record<w: tf32[2], s: sparse<f32, [2]>> m) → f32 { return m.w.sum() }\nmain { pass }\n'
+        # Row 11 (1 probe): Sparse leaf in record gradient (single-file E0002/E0051 + package E0470)
+        sparse_src = '@ public\n@ faber { lane = "air" }\n@ faber backward "loss_bwd"\nfn loss(record<w: tf32[2], s: sparse<f32, [2]>> m) → f32 { return m.w.sum() }\nmain { pass }\n'
         expect_reject(faber, tmp, "ad_sparse_clif", sparse_src, ["check", "-t", "clif"], ["E0002"], expected_exit=65, expected_substrings=["record_gradient_sparse_unsettled"])
         expect_reject(faber, tmp, "ad_sparse_run", sparse_src, ["run"], ["E0051"], expected_exit=69, expected_substrings=["record_gradient_sparse_unsettled"])
+        expect_pkg_reject(faber, tmp, "ad_sparse_pkg", sparse_src, ["E0470"], expected_exit=65, expected_substrings=["record_gradient_sparse_unsettled"])
         refusal_count += 1
 
-        # Row 12 (1 probe): Nested type-alias record
-        alias_src = 'type Weights = record<w: tf32[2]>\ntype Model = record<enc: Weights, step: int>\n@ faber { lane = "air" }\n@ faber backward "loss_bwd"\nfn loss(Model m) → f32 { return m.enc.w.sum() }\nmain { pass }\n'
+        # Row 12 (1 probe): Nested type-alias record (single-file E0002/E0051 + package E0470)
+        alias_src = 'type Weights = record<w: tf32[2]>\ntype Model = record<enc: Weights, step: int>\n@ public\n@ faber { lane = "air" }\n@ faber backward "loss_bwd"\nfn loss(Model m) → f32 { return m.enc.w.sum() }\nmain { pass }\n'
         expect_reject(faber, tmp, "ad_nested_alias_clif", alias_src, ["check", "-t", "clif"], ["E0002"], expected_exit=65, expected_substrings=["reverse_ad_record_gradient_shape_mismatch"])
         expect_reject(faber, tmp, "ad_nested_alias_run", alias_src, ["run"], ["E0051"], expected_exit=69, expected_substrings=["reverse_ad_record_gradient_shape_mismatch"])
+        expect_pkg_reject(faber, tmp, "ad_nested_alias_pkg", alias_src, ["E0470"], expected_exit=65, expected_substrings=["reverse_ad_record_gradient_shape_mismatch"])
         refusal_count += 1
 
         # Row 13 (1 probe): Device kernel record gradient E1750 (--device cpu and -t metal-text)
@@ -257,7 +332,7 @@ def main() -> int:
         # PART C: 5 Positive / Diagnostic Behavior Probes
         # =====================================================================
 
-        # 1. StableHLO positive emission (dense_loss + dense_loss_backward)
+        # 1. StableHLO positive emission: exact byte-for-byte MLIR fixture match
         shlo_pos = write_probe(
             tmp, "stablehlo_pos.fab",
             '@ public\n@ faber { lane = "air" }\n@ faber backward "dense_loss_backward"\nfn dense_loss(tf32[2, 3] x, tf32[3, 4] w) → f32 {\n    let tf32[2, 4] z ← x ⋅ w\n    return z.relu().sum()\n}\n',
@@ -265,9 +340,11 @@ def main() -> int:
         res_shlo = run_faber(faber, ["emit", "-t", "stablehlo", "--deny-warnings", "--deny-deprecated", str(shlo_pos)])
         if res_shlo.returncode != 0:
             raise AssertionError(f"StableHLO positive probe failed:\n{res_shlo.stdout}\n{res_shlo.stderr}")
-        for tok in ('func.func public @"dense_loss"', 'func.func public @"dense_loss_backward"', "stablehlo.dot_general", "stablehlo.transpose", "tuple<>", "0x0DA24260", "%wide7"):
-            if tok not in res_shlo.stdout:
-                raise AssertionError(f"StableHLO output missing {tok!r}:\n{res_shlo.stdout}")
+        if res_shlo.stdout != EXPECTED_DENSE_LOSS_STABLEHLO:
+            raise AssertionError(
+                "StableHLO emitted MLIR diverged from verbatim fixture:\n"
+                f"--- expected ---\n{EXPECTED_DENSE_LOSS_STABLEHLO}\n--- actual ---\n{res_shlo.stdout}"
+            )
         behavior_count += 1
 
         # 2. matmul VJP clif-jit execution vs clif AOT E1765

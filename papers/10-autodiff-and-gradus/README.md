@@ -1,6 +1,6 @@
 # Paper 10: Compile-Time Reverse-Mode Autodiff (AIR) and Pure-Faber Quantized ML (Gradus)
 
-**Pinned Compiler & ML-Library Report (`faber 1.33.0`, `2026-12-07`)**
+**Pinned Compiler & ML-Library Report (`faber 1.33.0`, `faberlang/gradus@342f1679`, `2026-12-07`)**
 
 **Read online:** [10-autodiff-and-gradus.pdf](https://faberlang.github.io/proof/papers/10-autodiff-and-gradus.pdf) (built and published automatically via [GitHub Pages](https://faberlang.github.io/proof/)).
 
