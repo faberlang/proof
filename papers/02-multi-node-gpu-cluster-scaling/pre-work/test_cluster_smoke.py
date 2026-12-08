@@ -126,14 +126,57 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
                     connection_cls=_FakeHTTPSConnection,
                 )
 
-    def test_deadline_enforcement_including_blocked_http_header_parsing(self) -> None:
+    def test_deadline_enforcement_including_trickling_headers_slow_body_and_blocked_connect(self) -> None:
         mod = load_module()
         with self.assertRaises(TimeoutError):
             mod.remaining_time(time.monotonic() - 1.0)
         with self.assertRaises(TimeoutError):
             mod.bounded_sleep(5.0, time.monotonic() + 0.5)
 
-        # Real socket server that sends incomplete headers and stalls inside http.client.getresponse()
+        # 1. Slow trickling body must abort at the absolute deadline
+        origin = ("https", "api.example.com", 443)
+        _FakeHTTPSConnection.responses = [_TrickleResponse(200, [b"a"] * 20, delay_s=0.05)]
+        with self.assertRaises(TimeoutError):
+            mod.https_request_bounded(
+                "https://api.example.com/v2/pods",
+                expected_origin=origin,
+                deadline=time.monotonic() + 0.15,
+                connection_cls=_FakeHTTPSConnection,
+            )
+
+        # 2. A blocked connect/DNS that unblocks AFTER timeout must NEVER send the POST request
+        release_connect = threading.Event()
+        connect_finished = threading.Event()
+        sent_requests: list[tuple[str, str]] = []
+
+        class _BlockedConnectConnection:
+            def __init__(self, host, port, timeout=None, context=None) -> None:
+                self.sock = None
+
+            def connect(self) -> None:
+                release_connect.wait(timeout=2.0)
+                connect_finished.set()
+
+            def request(self, method, target, body=None, headers=None) -> None:
+                sent_requests.append((method, target))
+
+            def close(self) -> None:
+                pass
+
+        with self.assertRaises(TimeoutError):
+            mod.https_request_bounded(
+                "https://api.example.com/v2/pods",
+                method="POST",
+                expected_origin=origin,
+                deadline=time.monotonic() + 0.1,
+                connection_cls=_BlockedConnectConnection,
+            )
+        release_connect.set()
+        connect_finished.wait(timeout=1.0)
+        time.sleep(0.05)
+        self.assertEqual(sent_requests, [])
+
+        # 3. Real socket server that actively trickles header bytes every 20ms (defeating inactivity timeouts)
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
@@ -141,14 +184,16 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
         port = srv.getsockname()[1]
         stop_evt = threading.Event()
 
-        def slow_header_server() -> None:
+        def trickling_header_server() -> None:
             try:
                 srv.settimeout(2.0)
                 conn, _ = srv.accept()
                 try:
                     conn.recv(4096)
-                    conn.sendall(b"HTTP/1.1 200 OK\r\nX-Slow-Header: ")
-                    stop_evt.wait(timeout=2.0)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nX-Trickle: ")
+                    while not stop_evt.is_set():
+                        conn.sendall(b"x")
+                        time.sleep(0.02)
                 finally:
                     conn.close()
             except OSError:
@@ -156,7 +201,7 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
             finally:
                 srv.close()
 
-        t = threading.Thread(target=slow_header_server, daemon=True)
+        t = threading.Thread(target=trickling_header_server, daemon=True)
         t.start()
         try:
             t0 = time.monotonic()
@@ -167,7 +212,7 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
                     deadline=t0 + 0.25,
                     connection_cls=_LoopbackHTTPConnection,
                 )
-            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertLess(time.monotonic() - t0, 0.8)
         finally:
             stop_evt.set()
             t.join(timeout=1.0)

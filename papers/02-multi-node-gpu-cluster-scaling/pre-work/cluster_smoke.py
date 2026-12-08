@@ -43,6 +43,7 @@ import pathlib
 import re
 import secrets
 import shlex
+import socket
 import ssl
 import sys
 import threading
@@ -211,6 +212,7 @@ def _execute_https_hop(
     """Execute one HTTPS hop in a bounded worker thread so DNS, TLS, headers, and body obey req_deadline."""
     rem = remaining_time(req_deadline)
     ssl_ctx = ssl.create_default_context()
+    cancelled = threading.Event()
     conn_holder: list[object] = []
     result: dict[str, object] = {}
 
@@ -219,9 +221,19 @@ def _execute_https_hop(
         try:
             conn = connection_cls(parsed.hostname, port, timeout=min(rem, 15.0), context=ssl_ctx)
             conn_holder.append(conn)
+            if hasattr(conn, "connect"):
+                conn.connect()
+            # Never transmit the request if cancelled or past deadline while resolving DNS / connecting / TLS.
+            if cancelled.is_set():
+                return
+            remaining_time(req_deadline)
             conn.request(method, target, body=body, headers=headers)
+            if cancelled.is_set():
+                return
             _set_conn_timeout(conn, remaining_time(req_deadline))
             resp = conn.getresponse()
+            if cancelled.is_set():
+                return
             status = resp.status
             if status in REDIRECT_STATUSES:
                 result["value"] = (status, resp.getheader("Location"), b"")
@@ -241,15 +253,14 @@ def _execute_https_hop(
     worker.start()
     worker.join(timeout=remaining_time(req_deadline))
     if worker.is_alive():
+        cancelled.set()
+        # Wake any blocked socket read via non-blocking shutdown() without calling conn.close()
+        # (which could block on Python's BufferedReader lock held by the worker thread).
         for conn in conn_holder:
             try:
                 sock = getattr(conn, "sock", None)
-                if sock is not None:
-                    sock.close()
-            except Exception:
-                pass
-            try:
-                conn.close()
+                if sock is not None and hasattr(sock, "shutdown"):
+                    sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
         raise TimeoutError("hard deadline reached during HTTPS request")
