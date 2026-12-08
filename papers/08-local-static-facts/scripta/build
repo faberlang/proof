@@ -140,8 +140,10 @@ if [ "$MODE" = verified ]; then
     fi
     assert_stdout_exact "05_unified_iteration.fab (--device metal)" "$EXPECTED_05" "$BUILD_TMP/out05_metal"
     echo "[build] Verified Metal and --device cpu byte-identical parity on 05_unified_iteration.fab."
-  elif grep -Eqi "no compatible metal|no metal device|metal backend is not|metal is not supported|feature .*metal" "$BUILD_TMP/err05_metal"; then
-    echo "[build] Verified 05_unified_iteration.fab on --device cpu only (no Metal GPU device on this host)."
+  elif ! grep -Fq 'selected backend `metal`' "$BUILD_TMP/err05_metal" \
+       && grep -Fq 'error[E0477]' "$BUILD_TMP/err05_metal" \
+       && grep -Fq 'E_DEVICE_UNAVAILABLE' "$BUILD_TMP/err05_metal"; then
+    echo "[build] Verified 05_unified_iteration.fab on --device cpu only (Metal device unavailable: E0477/E_DEVICE_UNAVAILABLE)."
   else
     echo "error: 05_unified_iteration.fab failed on --device metal:" >&2
     cat "$BUILD_TMP/err05_metal" >&2
@@ -225,7 +227,16 @@ publish_atomic() {
 }
 
 publish_atomic "$BUILD_TMP/main.pdf" "$PUBLISHED_PDF"
-if [ -n "${PAPER_PDF_OUT:-}" ] && [ "$PAPER_PDF_OUT" != "$PUBLISHED_PDF" ]; then
-  publish_atomic "$BUILD_TMP/main.pdf" "$PAPER_PDF_OUT"
+if [ -n "${PAPER_PDF_OUT:-}" ]; then
+  PDF_OUT_TARGET="$PAPER_PDF_OUT"
+  if [ -d "$PDF_OUT_TARGET" ]; then
+    PDF_OUT_TARGET="${PDF_OUT_TARGET%/}/main.pdf"
+  fi
+  PDF_OUT_DIR="$(dirname "$PDF_OUT_TARGET")"
+  mkdir -p "$PDF_OUT_DIR"
+  PDF_OUT_CANON="$(cd "$PDF_OUT_DIR" && pwd)/$(basename "$PDF_OUT_TARGET")"
+  if [ "$PDF_OUT_CANON" != "$PUBLISHED_PDF" ]; then
+    publish_atomic "$BUILD_TMP/main.pdf" "$PDF_OUT_CANON"
+  fi
 fi
 echo "[build] Wrote $PUBLISHED_PDF"

@@ -791,21 +791,53 @@ def verify_metal_proven_elision(faber: str, td: Path) -> None:
         if not metal_files:
             raise RuntimeError(f"no .metal output produced for {name} in {out_dir}")
         metal_src = "\n".join(p.read_text(encoding="utf-8") for p in metal_files)
-        has_read = "b_b0[" in metal_src
-        has_store = "b_b1[" in metal_src
+        m_kern = re.search(r"kernel\s+void\s+\w+\s*\([^{]*\)\s*\{", metal_src)
+        if not m_kern:
+            raise RuntimeError(f"{name} Metal shader missing `kernel void` entry:\n{metal_src}")
+        start = m_kern.end()
+        depth = 1
+        idx = start
+        while idx < len(metal_src) and depth > 0:
+            if metal_src[idx] == "{":
+                depth += 1
+            elif metal_src[idx] == "}":
+                depth -= 1
+            idx += 1
+        kernel_body = metal_src[start : idx - 1]
+
+        # Verify indexed input read flows directly into an indexed output assignment store.
+        m_flow = re.search(
+            r"const\s+float\s+(\w+)\s*=\s*b_b0\[[^\]]+\];\s*b_b1\[[^\]]+\]\s*=\s*\1;",
+            kernel_body,
+        )
+        if not m_flow:
+            raise RuntimeError(
+                f"{name} Metal kernel body missing indexed read-to-store flow (`const float v = b_b0[...]; b_b1[...] = v;`):\n{kernel_body}"
+            )
+
         has_fault = "kir_fault" in metal_src
-        has_fault_write = "kir_fault_write(" in metal_src
         has_lo = "< 0l" in metal_src
         has_hi = ">= 8l" in metal_src
-        if not (has_read and has_store):
-            raise RuntimeError(f"{name} Metal shader missing expected indexed read/store (b_b0[/b_b1[):\n{metal_src}")
         if name == "unproven":
-            if not (has_fault and has_fault_write and has_lo and has_hi):
-                raise RuntimeError(f"unproven Metal shader missing expected bounds checks / kir_fault_write:\n{metal_src}")
+            lo_guard = re.search(
+                r"if\s*\(\s*\(\s*(\w+)\s*<\s*0l\s*\)\s*\)\s*\{\s*\{[^}]*kir_fault_write\(",
+                kernel_body,
+            )
+            hi_guard = re.search(
+                r"if\s*\(\s*\(\s*(\w+)\s*>=\s*8l\s*\)\s*\)\s*\{\s*\{[^}]*kir_fault_write\(",
+                kernel_body,
+            )
+            if not (has_fault and lo_guard and hi_guard and lo_guard.group(1) == hi_guard.group(1)):
+                raise RuntimeError(f"unproven Metal kernel missing guarded kir_fault_write bounds checks:\n{kernel_body}")
         else:
-            if name == "proven" and "if (" not in metal_src:
-                raise RuntimeError(f"proven Metal shader missing user guard `if (`:\n{metal_src}")
-            if has_fault or has_fault_write or has_lo or has_hi:
+            if name == "proven":
+                proven_guarded = re.search(
+                    r"if\s*\(\s*\w+\s*\)\s*\{\s*const\s+float\s+(\w+)\s*=\s*b_b0\[[^\]]+\];\s*b_b1\[[^\]]+\]\s*=\s*\1;\s*\}",
+                    kernel_body,
+                )
+                if not proven_guarded:
+                    raise RuntimeError(f"proven Metal kernel missing guarded indexed read-to-store block:\n{kernel_body}")
+            if has_fault or has_lo or has_hi:
                 raise RuntimeError(f"{name} Metal shader unexpectedly kept kir_fault or bounds checks:\n{metal_src}")
 
 
@@ -842,6 +874,8 @@ def verify_ts_policy_and_carried_targets(faber: str, td: Path) -> set[str]:
     if proc.returncode != 0:
         raise RuntimeError(f"ts emit failed for policy probe: {proc.stdout}\n{proc.stderr}")
     ts_src = proc.stdout
+    if "switch" in ts_src:
+        raise RuntimeError(f"unexpected runtime switch in monomorphized TS output:\n{ts_src}")
 
     def extract_ts_fn_body(src: str, fn_name: str) -> str:
         m = re.search(rf"function\s+{re.escape(fn_name)}\b[^{{]*\{{", src)
@@ -875,16 +909,22 @@ def verify_ts_policy_and_carried_targets(faber: str, td: Path) -> set[str]:
         for forbidden in ("switch", "if (", "if(", "?"):
             if forbidden in body:
                 raise RuntimeError(f"unexpected runtime branch `{forbidden}` inside `{name}`:\n{body}")
-    if "exact.add(" not in sum_body or "*" in sum_body:
+    if not re.search(r"return\s+exact\.store\(\s*exact\.add\(\s*p_a\s*,\s*p_b\s*\)", sum_body) or "*" in sum_body:
         raise RuntimeError(f"`combine__Sum` body does not specialize strictly to addition:\n{sum_body}")
-    if "*" not in prod_body or "exact.add(" in prod_body:
+    if not re.search(r"return\s+exact\.store\(\s*\(\s*BigInt\(\s*p_a\s*\)\s*\*\s*BigInt\(\s*p_b\s*\)\s*\)", prod_body) or "exact.add(" in prod_body:
         raise RuntimeError(f"`combine__Prod` body does not specialize strictly to multiplication:\n{prod_body}")
-    if "+=" not in red_body:
-        raise RuntimeError(f"`forward_reduce__summa` body missing sum accumulation:\n{red_body}")
-    if "order.compare(b, a)" not in sort_body:
-        raise RuntimeError(f"`forward_sort__descendens` body missing descending comparator:\n{sort_body}")
-    if "Math.ceil(" not in round_body or "switch" in round_body or "Math.floor(" in round_body or "Math.trunc(" in round_body:
-        raise RuntimeError(f"`forward_round__ceil` body does not specialize strictly to Math.ceil:\n{round_body}")
+    if not re.search(r"r\d+_a\[[^\]]+\]\s*\+=\s*r\d+_v\s*;", red_body) or not re.search(r"return\s+r\d+_a\[0\]\s*;", red_body):
+        raise RuntimeError(f"`forward_reduce__summa` body missing direct sum accumulation:\n{red_body}")
+    if not re.search(r"return\s+\(\(__src\)\s*=>\s*\[\.\.\.__src\]\.sort\(\(a,\s*b\)\s*=>\s*order\.compare\(b,\s*a\)\)\)\(p_xs\)\s*;", sort_body):
+        raise RuntimeError(f"`forward_sort__descendens` body missing direct descending sort:\n{sort_body}")
+    if (
+        "switch" in round_body
+        or "if (" in round_body
+        or "if(" in round_body
+        or not re.search(r"\)\s*\(\s*Math\.ceil\(\s*p_x\s*\)\s*\)\s*;", round_body)
+        or any(bad in round_body for bad in ("Math.floor", "Math.trunc", '"floor"', '"ceil"', '"trunc"'))
+    ):
+        raise RuntimeError(f"`forward_round__ceil` body does not pass Math.ceil(p_x) directly without policy dispatch:\n{round_body}")
 
     # Verify Table 5 carried-reduce targets:
     # (a) General list carried reduce: C & Go succeed; Rust, TS, Swift, Python refuse with E0019.

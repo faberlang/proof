@@ -191,6 +191,14 @@ class Paper08BuildTest(unittest.TestCase):
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
         self.assertEqual(alt_pdf.read_text(encoding="utf-8"), OLD_PDF)
 
+    def test_pdf_out_directory_writes_main_pdf_without_stage_files(self) -> None:
+        out_dir = self.tmp / "pdf-dir"
+        out_dir.mkdir()
+        res = self.run_build("--unverified", extra_env={"PAPER_PDF_OUT": str(out_dir)})
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        self.assertEqual((out_dir / "main.pdf").read_text(encoding="utf-8"), NEW_PDF)
+        self.assertEqual([p.name for p in out_dir.iterdir()], ["main.pdf"])
+
 
 if __name__ == "__main__":
     unittest.main()
