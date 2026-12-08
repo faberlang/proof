@@ -172,18 +172,21 @@ def verify_cross_group_hir(
             for idx, (ca, cb) in enumerate(zip(a, b)):
                 walk(ca, cb, tag, idx)
         elif isinstance(a, str) and isinstance(b, str):
-            if a == b:
+            if (parent_tag, pos) in TYPE_ID_SLOTS:
+                if a.isdigit() and b.isdigit():
+                    old_id, new_id = int(a), int(b)
+                    assert type_id_map.get(old_id) == new_id, (
+                        f"type-ID remap mismatch at ({parent_tag}, {pos}): {old_id} -> {new_id}, expected {type_id_map.get(old_id)}"
+                    )
+                    delta = new_id - old_id
+                    if delta != 0:
+                        shift_counts[delta] = shift_counts.get(delta, 0) + 1
+                    return
+                assert a == b, f"non-numeric type-ID slot diff at ({parent_tag}, {pos}): {a!r} vs {b!r}"
                 return
-            assert (parent_tag, pos) in TYPE_ID_SLOTS, (
+            assert a == b, (
                 f"unexpected diff outside type-ID slots at ({parent_tag}, {pos}): {a!r} vs {b!r}"
             )
-            assert a.isdigit() and b.isdigit(), f"non-numeric type-ID diff at ({parent_tag}, {pos}): {a!r} vs {b!r}"
-            old_id, new_id = int(a), int(b)
-            assert type_id_map.get(old_id) == new_id, (
-                f"type-ID remap mismatch at ({parent_tag}, {pos}): {old_id} -> {new_id}, expected {type_id_map.get(old_id)}"
-            )
-            delta = new_id - old_id
-            shift_counts[delta] = shift_counts.get(delta, 0) + 1
         else:
             raise AssertionError(f"S-expr node kind mismatch under ({parent_tag}, {pos}): {a!r} vs {b!r}")
 
