@@ -4,6 +4,20 @@ set -euo pipefail
 PAPER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PAPERS_ROOT="$(cd "$PAPER_DIR/.." && pwd)"
 PROOF_DIR="$(cd "$PAPERS_ROOT/.." && pwd)"
+ORIG_PWD="$(pwd)"
+
+if [ -n "${PAPER_BUILD_LOG:-}" ] && [[ "${PAPER_BUILD_LOG}" != /* ]]; then
+  PAPER_BUILD_LOG="$ORIG_PWD/$PAPER_BUILD_LOG"
+fi
+if [ -n "${PAPER_PDF_OUT:-}" ] && [[ "${PAPER_PDF_OUT}" != /* ]]; then
+  PAPER_PDF_OUT="$ORIG_PWD/$PAPER_PDF_OUT"
+fi
+if [ -n "${FABER_BIN:-}" ] && [[ "${FABER_BIN}" == */* ]] && [[ "${FABER_BIN}" != /* ]]; then
+  FABER_BIN="$ORIG_PWD/$FABER_BIN"
+fi
+if [ -n "${FABER_LIBRARY_HOME:-}" ] && [[ "${FABER_LIBRARY_HOME}" != /* ]]; then
+  FABER_LIBRARY_HOME="$ORIG_PWD/$FABER_LIBRARY_HOME"
+fi
 
 MODE=verified
 
@@ -21,6 +35,61 @@ while [ "$#" -gt 0 ]; do
 done
 
 echo "[build] Paper 01 mode: $MODE"
+
+# 0. In verified mode, verify exact faber 1.33.0 version and run `faber check` on workloads
+if [ "$MODE" = verified ]; then
+  if [ -z "${FABER_BIN:-}" ]; then
+    if command -v faber >/dev/null 2>&1; then
+      FABER_BIN="$(command -v faber)"
+    elif [ -x "$HOME/.faber/bin/faber" ]; then
+      FABER_BIN="$HOME/.faber/bin/faber"
+    fi
+  fi
+  if [ -z "${FABER_BIN:-}" ] || [ ! -x "$FABER_BIN" ]; then
+    echo "error: verified build requires faber 1.33.0 (set FABER_BIN or pass --unverified)" >&2
+    exit 69
+  fi
+  PINNED_TAG="$(tr -d '[:space:]' < "$PAPER_DIR/faber-version")"
+  RECEIPT_IDENTITY="$(python3 - "$PROOF_DIR" "$PINNED_TAG" <<'PY'
+import json, sys
+from pathlib import Path
+proof, tag = Path(sys.argv[1]), sys.argv[2]
+rec = json.loads((proof / "inference/exl3-trellis-slab/runs/2026-12-07-v1.33.0/b300_8x_3way.json").read_text(encoding="utf-8"))
+if rec["faber"]["release_tag"] != tag:
+    raise SystemExit(f"error: faber-version ({tag}) disagrees with receipt release_tag ({rec['faber']['release_tag']})")
+print(rec["faber"]["version_output"])
+PY
+)"
+  if ! RAW_VERSION="$("$FABER_BIN" --version 2>&1)"; then
+    echo "error: faber at $FABER_BIN is not usable (faber --version failed)" >&2
+    exit 69
+  fi
+  if [ "$RAW_VERSION" != "$RECEIPT_IDENTITY" ]; then
+    echo "error: Paper 01 (Rev. 2) requires exact receipt version_output '$RECEIPT_IDENTITY', got: '$RAW_VERSION'" >&2
+    exit 69
+  fi
+  echo "[build] Verified toolchain: $RAW_VERSION (matches pinned receipt identity)"
+
+  for pkg in simulations/nvlink-stencil simulations/global-flood simulations/fusion-containment; do
+    echo "[build] faber check $pkg"
+    "$FABER_BIN" check --no-diagnostics "$PROOF_DIR/$pkg" >/dev/null
+  done
+
+  LIB_HOME="${FABER_LIBRARY_HOME:-}"
+  if [ -z "$LIB_HOME" ]; then
+    if [ -d "$PROOF_DIR/../gradus/src" ]; then
+      LIB_HOME="$(cd "$PROOF_DIR/.." && pwd)"
+    elif [ -d "$PROOF_DIR/../../gradus/src" ]; then
+      LIB_HOME="$(cd "$PROOF_DIR/../.." && pwd)"
+    fi
+  fi
+  if [ -z "$LIB_HOME" ] || [ ! -d "$LIB_HOME/gradus/src" ]; then
+    echo "error: verified build requires a Gradus checkout at FABER_LIBRARY_HOME (or sibling ../gradus) to check inference/exl3-trellis-slab; pass --unverified to skip live faber checks" >&2
+    exit 69
+  fi
+  echo "[build] faber check inference/exl3-trellis-slab (with gradus provider)"
+  "$FABER_BIN" check --no-diagnostics --library-home "$LIB_HOME" "$PROOF_DIR/inference/exl3-trellis-slab" >/dev/null
+fi
 
 # 1. Ensure JuliaMono fonts are cached in proof/papers/.cache/fonts/
 FONT_DIR="$PAPERS_ROOT/.cache/fonts"
@@ -40,7 +109,7 @@ if [ ! -f "$FONT_DIR/JuliaMono-Regular.ttf" ]; then
   trap - EXIT
 fi
 
-# 2. Verify committed JSON receipts exist and match manuscript numbers
+# 2. Verify all tables and TikZ plots against all 14 v1.33.0 JSON receipts (+ archived B300 ExLlamaV3)
 python3 "$PAPER_DIR/scripta/verify-receipts.py" --proof-root "$PROOF_DIR" --tex-dir "$PAPER_DIR"
 
 # 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
@@ -64,8 +133,11 @@ else
   exit 69
 fi
 
-# 4. Audit log for missing glyphs or undefined refs/citations
+# 4. Audit log for missing glyphs, undefined refs/citations, or Overfull \hbox
 LOG_FILE="$BUILD_TMP/main.log"
+if [ -n "${PAPER_BUILD_LOG:-}" ] && [ -f "$LOG_FILE" ]; then
+  cp "$LOG_FILE" "$PAPER_BUILD_LOG"
+fi
 if [ -f "$LOG_FILE" ]; then
   if grep -E "Missing character: There is no" "$LOG_FILE" >&2; then
     echo "error: missing Unicode glyph detected in main.log" >&2
@@ -75,11 +147,22 @@ if [ -f "$LOG_FILE" ]; then
     echo "error: undefined citation or cross-reference detected in main.log" >&2
     exit 1
   fi
+  if grep -E "^Overfull \\\\hbox" "$LOG_FILE" >&2; then
+    echo "error: Overfull \\hbox detected in main.log" >&2
+    exit 1
+  fi
 fi
 
-# 5. Audit extracted PDF text for unresolved refs (??) when pdftotext is present
+# 5. Audit extracted PDF text for unresolved refs (??) and key receipt tokens
 if command -v pdftotext >/dev/null 2>&1; then
   python3 "$PAPER_DIR/scripta/verify-receipts.py" --proof-root "$PROOF_DIR" --tex-dir "$PAPER_DIR" --pdf "$BUILD_TMP/main.pdf"
+elif [ "$MODE" = verified ]; then
+  echo "error: verified build requires pdftotext to verify PDF text" >&2
+  exit 69
+fi
+
+if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
+  cp "$BUILD_TMP/main.pdf" "$PAPER_PDF_OUT"
 fi
 
 # 6. Public repository hygiene gate

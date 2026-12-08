@@ -1,45 +1,63 @@
 \section{Workload 3: Planetary-Scale FP64 Global Flood}
 \label{sec:global-flood}
 
-\subsection{Physics Formulation and Memory Footprint}
+\subsection{Physics Formulation, Numerical Proofs, and Memory Accounting}
 
-\code{simulations/global-flood} solves the closed-sphere shallow-water equations on an equiangular gnomonic cubed sphere~\cite{ronchi1996cubed,williamson1992standard} using second-order MUSCL-MC reconstruction, Audusse hydrostatic reconstruction~\cite{audusse2004hydrostatic}, HLL Riemann fluxes, symmetric seam-face mirroring, Strang-split Coriolis rotation, two-stage SSP-RK2 integration with Manning friction, dynamic elastic body-tide centrifugal potential updates, and on-device CFL time-step reduction. Every cell maintains 73 resident planes in \code{1.33.0-pre} ($54 \times \code{f64} + 19 \times \code{i32} = 508$~B/cell, down from 75 planes / 524~B/cell in \code{1.31.0}). At resolution \code{C8192} ($\Delta x \approx 1.13$~km globally, $6 \times 8196^2 = 403{,}046{,}496$ padded cells), the single-GPU resident state reaches \textbf{204.75~GB}—exceeding A100/H100 (80~GB), H200 (141~GB), and B200 (180~GB) on a single card.
+\code{simulations/global-flood} solves the closed-sphere shallow-water equations on an equiangular gnomonic cubed sphere~\cite{ronchi1996cubed,williamson1992standard} (grid rung \code{CN} denotes $6(N+4)^2$ allocated cells including 2-cell halos around six $N{\times}N$ cube faces) using second-order Monotone Upstream-Centered Scheme for Conservation Laws with Monotonized Central limiter (MUSCL-MC), Audusse hydrostatic reconstruction~\cite{audusse2004hydrostatic}, Harten--Lax--van Leer (HLL) Riemann fluxes, 4-donor bilinear cross-face ghost interpolation, symmetric seam-face mirroring, Strang-split Coriolis rotation, Strong Stability-Preserving 2nd-order Runge--Kutta (SSP-RK2) integration with Manning friction, dynamic elastic body-tide forcing, and per-step on-device CFL time-step reduction (related in spirit to GPU ocean solvers such as Oceananigans.jl~\cite{ramadhan2020oceananigans}).
 
-\subsection{V1\toarrow{}V2 Gains, Hardware Architecture Trade-Offs, and PyTorch Comparison}
+\paragraph{Aquaplanet Scope vs.\ Verified Numerical Proofs.}
+All timed performance sweeps in \code{main.fab} execute on a \textbf{uniform 4,000~m depth aquaplanet} (all-wet ocean, zero dry cells, zero active sills). Separately, the \code{global-flood} suite verifies full dry/wet and topographic correctness:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Williamson Case~2 (45$^\circ$-tilted steady geostrophic flow, Day~5):} Normalized $l_2$ velocity error converges at second order—$5.54\times / 4.74\times$ per halving (\code{1.60e-2 / 2.89e-3 / 6.09e-4} across \code{C16 / C32 / C64}), with height error converging $6.59\times / 5.19\times$ and seam errors within $1.12\times$ of interior cells; a pre-ghost-upgrade \code{C16} Strang-split Coriolis probe documented in \code{README.md} also confirmed velocity error within $0.8\%$ between $\text{CFL}=0.4$ and $0.1$.
+  \item \textbf{Well-Balanced Lake-at-Rest \& Coastline Proofs (1,000 steps):} A synthetic ridged bed crossing cubed-sphere seams holds to \textbf{$1.31{\times}10^{-13}$~m/s} velocity with zero depth drift, and a frozen mid-flip bulge with dry coastlines holds to \textbf{$3.31{\times}10^{-13}$~m/s}.
+  \item \textbf{Conservation \& Reference Agreement:} Every GPU and CPU rung conserves mass to $<0.5$~ppb (\code{final\_mass\_error\_ppb = 0}, raw $<2.5{\times}10^{-15}$), matches the independent Python \code{f64} solver to $4.5{\times}10^{-12}$~m over 20 \code{C16} steps, and matches the $7{,}636$~m analytic post-flip bulge bit-for-bit.
+\end{itemize}
 
-Figure~\ref{fig:gf-scaling} and Table~\ref{tab:gf-synth} compare Faber \code{1.33.0-pre} against V1 (\code{1.31.0}), pure-Python CPU (\code{flood\_reference.py}), and vectorized PyTorch GPU (\code{eager} and \code{torch.compile}) across Apple~M5~Max, RTX~5070, 1$\times$~A100-80GB, and 1$\times$~B300-288GB (complete per-rung records in Table~\ref{tab:app-gf}).
+\paragraph{Materialized Plane Breakdown (\code{508~B/cell}).}
+Due to \code{faber 1.33.0} compiler boundaries documented in \S\ref{sec:limitations} (no arithmetic-derived CPU read indices, a 31-buffer kernel binding cap, and non-aliasing stage buffers), \code{main.fab} allocates \textbf{73 full-grid \code{[6*(N+4), N+4]} tensors} (\code{54 f64 + 19 i32 = 508~B/cell}), explicitly materializing \textbf{16 flux/RHS \code{f64} planes} (128~B/cell), \textbf{21 ghost/seam/neighbour index tables} (92~B/cell), and \textbf{2 setup-only diagnostic planes} (16~B/cell) rather than keeping all stage fluxes in registers. At \code{C8192} ($403{,}046{,}496$ cells, $\Delta x \approx 1.13$~km), Faber's peak footprint is \textbf{204.75~GB} (\code{190.69~GiB}), vs.\ \textbf{368~B/cell} (148.37~GB) in \code{nvcc}, \textbf{$\sim$570~B/cell} (229.75~GB) in \code{torch.compile}, and \textbf{$\sim$860~B/cell} (OOM at \code{C8192}) in \code{PyTorch eager}.
 
-\begin{figure}[t]
+\subsection{Three-Way Results Across M5 Max CPU, RTX 5070, A100, and B300}
+
+Figure~\ref{fig:gf-scaling} and Table~\ref{tab:gf-synth} compare Faber against \code{global\_flood\_nvcc.cu} and \code{global\_flood\_pytorch.py} (complete per-rung matrix in Table~\ref{tab:app-gf}). We tag \code{nvcc} forcing provenance explicitly: RTX~5070 runs matched dynamic crust-flip forcing (\code{dyn}, self-test max rel.\ err.\ $= 9.45{\times}10^{-15}$), whereas A100 and B300 \code{nvcc} receipts predate that fix and run static-spin forcing (\code{fix}, tagged \code{fixed\_spin\_pre\_fix} in receipts; enabling dynamic forcing added $+8.0\%$ step time on RTX~5070 \code{C1536}).
+
+\begin{figure}[tb]
   \centering
   \begin{minipage}[t]{0.48\linewidth}
     \centering
     \begin{tikzpicture}
       \begin{axis}[
-        width=\linewidth, height=5.4cm,
-        ybar, bar width=7pt,
-        xlabel={Cubed-Sphere Rung (1$\times$ B300, 288~GB HBM3e)},
+        width=\linewidth, height=5.2cm,
+        ybar, bar width=4.8pt,
+        xlabel={Cubed-Sphere Rung (1$\times$ B300, 268.59~GiB / 288.40~GB)},
         ylabel={Peak VRAM (GB)},
         xlabel style={font=\footnotesize\sffamily},
         ylabel style={font=\footnotesize\sffamily},
         tick label style={font=\scriptsize\sffamily},
         symbolic x coords={C512,C1024,C2048,C4096,C6144,C8192},
         xtick=data,
-        ymin=0, ymax=345,
+        ymin=0, ymax=330,
         ymajorgrids=true, grid style={rulecol,dashed},
-        legend style={at={(0.03,0.80)},anchor=north west,font=\scriptsize\sffamily,draw=rulecol,fill=white},
-        title={\footnotesize\sffamily\bfseries (a) VRAM Footprint \& B300 288~GB OOM Wall},
+        legend style={at={(0.03,0.82)},anchor=north west,font=\scriptsize\sffamily,draw=rulecol,fill=white},
+        title={\footnotesize\sffamily\bfseries (a) B300 Peak VRAM (368 vs.\ 508 vs.\ 570~B/cell)},
       ]
+      \addplot[fill=nvcccol!80,draw=nvcccol] coordinates {
+        (C512,0.68) (C1024,2.42) (C2048,9.36) (C4096,37.15) (C6144,83.54) (C8192,148.37)
+      };
+      \addlegendentry{\code{nvcc} (368~B/cell)}
       \addplot[fill=fabercol!85,draw=fabercol] coordinates {
         (C512,0.81) (C1024,3.22) (C2048,12.84) (C4096,51.24) (C6144,115.21) (C8192,204.75)
       };
-      \addlegendentry{Faber \code{1.33.0-pre}}
-      \addplot[fill=ptcol!70,draw=ptcol] coordinates {
-        (C512,1.43) (C1024,5.66) (C2048,22.56) (C4096,90.12) (C6144,202.52) (C8192,0)
+      \addlegendentry{Faber (508~B/cell)}
+      \addplot[fill=exlcol!75,draw=exlcol] coordinates {
+        (C512,1.16) (C1024,3.77) (C2048,14.57) (C4096,57.66) (C6144,129.37) (C8192,229.75)
       };
-      \addlegendentry{PyTorch Eager (OOM at C8192)}
-      \draw[red!75!black,thick,dashed] (axis cs:C512,288) -- (axis cs:C8192,288)
-        node[pos=0.72,above,font=\scriptsize\sffamily\bfseries,color=red!75!black] {288~GB HBM3e limit};
-      \node[font=\tiny\sffamily\bfseries,color=red!75!black,xshift=5.5pt] at (axis cs:C8192,16) {OOM};
+      \addlegendentry{PT \code{compile} (570~B/cell)}
+      \addplot[fill=ptcol!70,draw=ptcol] coordinates {
+        (C512,1.38) (C1024,5.45) (C2048,21.73) (C4096,86.79) (C6144,195.04) (C8192,0)
+      };
+      \addlegendentry{PT Eager (OOM C8192)}
+      \draw[red!75!black,thick,dashed] (axis cs:C512,288.4) -- (axis cs:C8192,288.4)
+        node[pos=0.55,above,font=\scriptsize\sffamily\bfseries,color=red!75!black] {288.40~GB HBM3e limit};
       \end{axis}
     \end{tikzpicture}
   \end{minipage}\hfill
@@ -47,68 +65,65 @@ Figure~\ref{fig:gf-scaling} and Table~\ref{tab:gf-synth} compare Faber \code{1.3
     \centering
     \begin{tikzpicture}
       \begin{axis}[
-        width=\linewidth, height=5.4cm,
+        width=\linewidth, height=5.2cm,
         ymode=log, log basis y=10, log origin=infty,
-        ybar, bar width=11pt,
-        ymin=0.01, ymax=15000,
+        ybar, bar width=6.5pt,
+        ymin=1, ymax=3000,
         ylabel={Throughput (Mcells/s, log)},
         ylabel style={font=\footnotesize\sffamily},
         tick label style={font=\scriptsize\sffamily},
-        symbolic x coords={Py CPU,M5 CPU,5070 Eag,5070 Comp,5070 Fab,B300 Fab,A100 Fab},
+        symbolic x coords={M5 CPU,5070 C1536,B300 C8192,A100 C4096},
         xtick=data,
-        x tick label style={rotate=32,anchor=east},
+        x tick label style={rotate=18,anchor=east},
         ymajorgrids=true, grid style={rulecol,dashed},
-        nodes near coords,
-        nodes near coords style={font=\tiny\sffamily,rotate=90,anchor=west,color=ink},
-        point meta=explicit symbolic,
-        title={\footnotesize\sffamily\bfseries (b) Peak Throughput Across Stacks (34,400$\times$)},
+        legend style={at={(0.03,0.97)},anchor=north west,font=\scriptsize\sffamily,draw=rulecol,fill=white},
+        title={\footnotesize\sffamily\bfseries (b) Peak Rung Throughput (\code{exec} vs.\ Baselines)},
       ]
-      \addplot[fill=accent!80,draw=accent] coordinates {
-        (Py CPU,0.0225) [0.023]
-        (M5 CPU,2.68) [2.68]
-        (5070 Eag,12.99) [13.0]
-        (5070 Comp,66.97) [67.0]
-        (5070 Fab,101.93) [101.9]
-        (B300 Fab,223.64) [223.6]
-        (A100 Fab,774.58) [774.6]
+      \addplot[fill=fabercol!85,draw=fabercol] coordinates {
+        (M5 CPU,2.09) (5070 C1536,101.64) (B300 C8192,223.30) (A100 C4096,750.76)
       };
+      \addlegendentry{Faber \code{exec}}
+      \addplot[fill=nvcccol!80,draw=nvcccol] coordinates {
+        (5070 C1536,131.58) (B300 C8192,323.48) (A100 C4096,1005.15)
+      };
+      \addlegendentry{\code{nvcc}*}
+      \addplot[fill=exlcol!75,draw=exlcol] coordinates {
+        (5070 C1536,59.02) (B300 C8192,236.50) (A100 C4096,166.16)
+      };
+      \addlegendentry{PT \code{compile}}
       \end{axis}
     \end{tikzpicture}
   \end{minipage}
-  \caption{Global Flood native-\code{f64} cubed-sphere solver. (a)~On 1$\times$~B300, unfused intermediates inflate PyTorch eager VRAM by 1.76$\times$, causing OOM at \code{C8192} while Faber finishes cleanly in 204.75~GB with \code{0~ppb} mass error. (b)~Peak throughput spans 34,400$\times$ from pure Python CPU to Faber on A100; A100's 1:2 \code{f64} ratio yields 3.46$\times$ higher per-cell throughput than B300, while B300's 288~GB HBM3e unlocks 4$\times$ larger grids.}
+  \caption{Global Flood \code{f64} cubed-sphere aquaplanet solver. (a)~On 1$\times$~B300, \code{torch.compile} fits \code{C8192} in 229.75~GB alongside Faber (204.75~GB) and \code{nvcc} (148.37~GB), while \code{PyTorch eager} OOMs. (b)~Peak throughput across tiers (*A100/B300 \code{nvcc} uses static-spin forcing; RTX~5070 \code{nvcc} uses matched dynamic crust-flip forcing).}
   \label{fig:gf-scaling}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[tb]
   \centering
-  \caption{Global Flood (\code{f64}, \code{mass\_ppb = 0} on all Faber rungs) synthesis across hardware tiers and frameworks.}
+  \caption{Global Flood (\code{f64}, \code{mass\_error\_ppb = 0}) synthesis across hardware tiers and stacks. Ratio columns use one consistent orientation: Faber \code{exec} speed vs.\ baseline ($>1.00\times$ = Faber faster). \code{nvcc} forcing tags: \code{dyn} = matched dynamic crust-flip (RTX~5070); \code{fix} = static-spin pre-fix provenance (A100/B300).}
   \label{tab:gf-synth}
   \vspace{4pt}
   \fitwidth{\small
-  \begin{tabular}{@{}llrrrrrr@{}}
+  \begin{tabular}{@{}llrrrrrrr@{}}
     \toprule
-    \textbf{Hardware} & \textbf{Rung (Cells)} & \textbf{Faber \code{1.33.0-pre}} & \textbf{PyTorch \code{compile}} & \textbf{PyTorch Eager} & \textbf{Faber vs \code{compile}} & \textbf{Faber vs Eager} & \textbf{Peak VRAM (Faber / PT)} \\
+    \textbf{Hardware} & \textbf{Rung (Cells)} & \textbf{Faber \code{loop}} & \textbf{Faber \code{exec}} & \textbf{\code{nvcc -O3}} & \textbf{PT \code{compile}} & \textbf{PT Eager} & \textbf{Faber vs.\ \code{nvcc}} & \textbf{Faber vs.\ \code{compile}} \\
     \midrule
-    Pure Python CPU & \code{C8} (864) & 38.45~ms (Py) & — & — & — & — & $<0.01$~GB (0.0225~M/s) \\
-    M5 Max CPU (14 thr) & \code{C256} (0.41M) & 151.61~ms (2.68~M/s) & — & — & — & — & 0.21~GB \\
-    RTX 5070 (12~GB) & \code{C512} (1.60M) & \textbf{16.41~ms} (97.4~M/s) & 23.10~ms & 72.10~ms & \textbf{1.41$\times$} & \textbf{4.39$\times$} & 0.81 / 1.43~GB \\
-    RTX 5070 (12~GB) & \code{C1024} (6.34M) & \textbf{62.93~ms} (100.8~M/s) & 94.60~ms & 488.18~ms & \textbf{1.50$\times$} & \textbf{7.76$\times$} & 3.22 / 5.66~GB \\
-    RTX 5070 (12~GB) & \code{C1536} (14.23M) & \textbf{139.61~ms} (101.9~M/s) & 212.48~ms & \textbf{OOM} & \textbf{1.52$\times$} & \emph{Faber fits} & 7.23 / 7.68~GB (\code{compile}) \\
-    1$\times$ A100 (80~GB) & \code{C4096} (100.9M) & \textbf{130.21~ms} (\textbf{774.6~M/s}) & — & — & — & — & 51.24~GB (34,400$\times$ Py) \\
-    1$\times$ B300 (288~GB) & \code{C4096} (100.9M) & \textbf{453.21~ms} (222.6~M/s) & \emph{sm\_103a err} & 792.58~ms & — & \textbf{1.75$\times$} & 51.24 / 90.12~GB \\
-    1$\times$ B300 (288~GB) & \code{C6144} (226.8M) & \textbf{1,015.7~ms} (223.3~M/s) & \emph{sm\_103a err} & 1,775.5~ms & — & \textbf{1.75$\times$} & 115.21 / 202.52~GB \\
-    1$\times$ B300 (288~GB) & \code{C8192} (\textbf{403.1M}) & \textbf{1,802.2~ms} (223.6~M/s) & \textbf{OOM} & \textbf{OOM} & \emph{Only Faber fits} & \emph{Only Faber fits} & \textbf{204.75~GB} / OOM \\
+    M5 Max CPU (16t) & \code{C512} (1.60M) & — & 765.82~ms & — & — & — & — & — \\
+    RTX 5070 & \code{C512} (1.60M) & 16.47~ms & 16.49~ms & \textbf{12.04~ms} (dyn) & 14.82~ms & 72.17~ms & 0.73$\times$ & 0.90$\times$ \\
+    RTX 5070 & \code{C1024} (6.34M) & 63.10~ms & 63.12~ms & \textbf{48.13~ms} (dyn) & 107.24~ms & 488.19~ms & 0.76$\times$ & \textbf{1.70$\times$} \\
+    RTX 5070 & \code{C1536} (14.23M) & 139.98~ms & 140.01~ms & \textbf{108.15~ms} (dyn) & 241.09~ms & \textbf{OOM} & 0.77$\times$ & \textbf{1.72$\times$} \\
+    1$\times$ A100 & \code{C1024} (6.34M) & 8.67~ms & 11.16~ms & 6.48~ms (fix) & 37.87~ms & 175.46~ms & 0.58$\times$* & \textbf{3.39$\times$} \\
+    1$\times$ A100 & \code{C4096} (100.9M) & 131.30~ms & 134.34~ms & 100.34~ms (fix) & 607.00~ms & \textbf{OOM} & 0.75$\times$* & \textbf{4.52$\times$} \\
+    1$\times$ B300 & \code{C4096} (100.9M) & 453.70~ms & 453.87~ms & 311.79~ms (fix) & 427.16~ms & 791.12~ms & 0.69$\times$* & 0.94$\times$ \\
+    1$\times$ B300 & \code{C8192} (\textbf{403.0M}) & 1,804.0~ms & 1,804.9~ms & 1,246.0~ms (fix) & 1,704.2~ms & \textbf{OOM} & 0.69$\times$* & 0.94$\times$ \\
     \bottomrule
   \end{tabular}}
 \end{table}
 
-\subsection{Key Findings}
+\subsection{Key Findings: Dynamic Regimes, Memory Walls, and A100 vs.\ B300}
 
-\paragraph{1.29$\times$--1.30$\times$ Faster and 6.45~GB Leaner Than V1.}
-Between V1 (\code{1.31.0}, 2026-12-06) and V2 (\code{1.33.0-pre}, 2026-12-07), kernel-level optimizations in the Faber source (dispatched \code{combine} modes, shared HLL wave celerities, hoisted shift views, reused mirror/corner tables, and dropping two redundant \code{f64} planes) reduced \code{C8192} step time from 2,325.2~ms to \textbf{1,802.2~ms} (\textbf{1.29$\times$}, 173.3$\rightarrow$223.6~Mcells/s) and cut peak VRAM from 211.20~GB to \textbf{204.75~GB}, maintaining flat 220--224~Mcells/s throughput across a 16$\times$ grid ramp (\code{C2048}$\rightarrow$\code{C8192}).
+\paragraph{Honest Three-Way Picture Across \code{nvcc} and \code{torch.compile}.}
+On matched RTX~5070 dynamic forcing, \code{nvcc} (\code{368~B/cell}) leads Faber (\code{508~B/cell}) by $1.29\times$--$1.95\times$ across \code{C64..C1536} (Faber at $0.51\times$--$0.77\times$ of \code{nvcc}, reflecting \code{nvcc}'s leaner memory traffic and 1-donor simplified ghost/setup-only-$\Delta t$ path), and leads by $1.34\times$--$1.72\times$ under static-spin provenance on A100/B300. Against \code{torch.compile}: on RTX~5070, \code{compile} leads by $1.07\times$--$1.21\times$ at \code{C64..C512} (though exhibiting late rep-3 guard/recompile spikes of 422.7~ms at \code{C64} and 8,201.6~ms at \code{C256}) while Faber leads by \textbf{1.70$\times$--1.72$\times$} at \code{C1024..C1536}. On \textbf{1$\times$~A100}, Faber beats \code{PyTorch 2.12.0+cu132} \code{torch.compile} at every rung by \textbf{2.65$\times$--4.57$\times$} (134.34 vs.\ 607.00~ms at \code{C4096}, 750.8 \code{exec} / 768.1 \code{loop\_gpu} Mcells/s). On \textbf{1$\times$~B300}, \code{PyTorch 2.12.0+cu132} \code{torch.compile} runs cleanly on \code{sm\_103a} through \code{C8192} (229.75~GB) and edges Faber \code{exec} by \textbf{1.05$\times$--1.20$\times$} (1,704.2 vs.\ 1,804.9~ms at \code{C8192}), while Faber uses \textbf{10.9\% less VRAM} (204.75 vs.\ 229.75~GB) and \code{PyTorch eager} OOMs at \code{C8192}. Note that both \code{nvcc} and \code{PyTorch} compute a CFL-stable $\Delta t$ once at setup (27.95~s at \code{C512} down to 1.744~s at \code{C8192}, conserving mass to 0~ppb) and hold it static across the timed aquaplanet steps, whereas Faber recomputes the CFL reduction on-device every step alongside 4-donor bilinear ghosts and symmetric seam mirrors—making its A100 throughput lead and lower B300 VRAM notable despite strictly heavier per-step numerics.
 
-\paragraph{Faber Beats \code{torch.compile} by 1.27$\times$--2.14$\times$ and Prevents OOM.}
-On RTX~5070 (\code{PyTorch 2.10.0+cu128}, where Triton compiles cleanly), Faber beats \code{torch.compile} at every rung—from \textbf{2.14$\times$} at \code{C64} (0.516 vs.\ 1.102~ms) to \textbf{1.52$\times$} at \code{C1536} (139.61 vs.\ 212.48~ms)—and beats eager PyTorch by \textbf{4.39$\times$--40.6$\times$} even though the PyTorch baseline performs \emph{less} work per step (single-donor ghost gathers and fixed $\Delta t=60$~s rather than 4-donor bilinear ghost interpolation and dynamic CFL reduction). On 1$\times$~B300, PyTorch eager consumes 1.76$\times$ more VRAM than Faber (202.52 vs.\ 115.21~GB at \code{C6144}) and OOMs at \code{C8192}, while Faber completes \code{C8192} with \code{0~ppb} mass error. (Because the PyTorch baseline uses fixed $\Delta t = 60$~s, it also exceeds the shallow-water CFL bound at \code{C4096}/\code{C6144}, underscoring the value of Faber's zero-host-sync on-device CFL reduction.)
-
-\paragraph{Architectural Trade-Off (A100 vs.\ B300) and Placement Boundary.}
-Because \code{global-flood} performs thousands of \code{f64} operations per cell, \textbf{1$\times$~A100-SXM4} (9.7~TFLOPS native 1:2 \code{f64}) runs at \textbf{774.6~Mcells/s}—\textbf{3.46$\times$ faster per cell} than B300's AI-first \code{sm\_103} \code{f64} units (223.6~Mcells/s)—while B300's 288~GB HBM3e fits 4$\times$ larger grids (\code{C8192} vs.\ \code{C4096}). Under \code{--partitions 8}, \code{faber check} honestly reports all \code{global-flood} buffers as \code{replica} because cross-face indirect index tables (\code{dr\_r0}, \code{dr\_c0}) violate 1D affine slab bounds; extending the planner to 2D panel-domain decomposition is identified as future work (\S\ref{sec:limitations}).
+\paragraph{Architectural Precision vs.\ Capacity Trade-Off.}
+Because Global Flood is \code{f64}-compute-heavy, \textbf{1$\times$~A100} delivers \textbf{3.44$\times$ higher \code{loop\_gpu} throughput} per cell than 1$\times$~B300 (768.1 vs.\ 223.4~Mcells/s), while B300's 268.59~GiB HBM3e unlocks $4\times$ larger single-card grids (\code{C8192} vs.\ \code{C4096}). Because the Faber \code{v1.33.0} receipt logs per-step execution time (1.805~s/step at \code{C8192}) without adaptive clock output, combining that step rate with the uniform 4,000~m aquaplanet CFL time step ($\Delta t_{\text{CFL}} \approx 1.744$~s recorded by the static-$\Delta t$ baselines at \code{C8192}) yields a conditional estimate of \textbf{$\sim$0.97 simulated days per wall day} ($\sim$0.0026 simulated years per wall day, or $\sim$1.04 wall days per simulated day)—essentially $1\times$ real time on a single card, motivating future 2D cubed-sphere multi-GPU partitioning for faster-than-real-time planetary forecasts (\S\ref{sec:limitations}).

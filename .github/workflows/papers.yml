@@ -17,7 +17,7 @@ on:
         type: boolean
         default: false
       faber_tag:
-        description: "faberlang/releases tag (used when verify_faber is true)"
+        description: "Default faberlang/releases tag for unpinned/living papers when verify_faber is true"
         type: string
         default: faber-edge
 
@@ -65,24 +65,21 @@ jobs:
           echo "$d" >> "$GITHUB_PATH"
           "$d/tectonic" --version
 
-      - name: Download faber (optional live verification)
+      - name: Checkout faberlang/gradus (optional live verification)
         if: ${{ inputs.verify_faber == true }}
         env:
           GH_TOKEN: ${{ github.token }}
-          FABER_TAG: ${{ inputs.faber_tag || 'faber-edge' }}
         run: |
           set -euo pipefail
-          d="$RUNNER_TEMP/faber"
-          mkdir -p "$d"
-          gh release download "$FABER_TAG" --repo faberlang/releases --dir "$d" \
-            --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz" \
-            --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz.sha256"
-          (cd "$d" && sha256sum -c ./*.tar.gz.sha256)
-          tar xzf "$d"/*.tar.gz -C "$d"
-          echo "FABER_BIN=$d/bin/faber" >> "$GITHUB_ENV"
-          "$d/bin/faber" --version
+          libs="$RUNNER_TEMP/verify-libs"
+          mkdir -p "$libs"
+          git clone --depth 1 https://github.com/faberlang/gradus.git "$libs/gradus"
+          echo "FABER_LIBRARY_HOME=$libs" >> "$GITHUB_ENV"
 
       - name: Build numbered paper series (papers/*)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_FABER_TAG: ${{ inputs.faber_tag || 'faber-edge' }}
         run: |
           set -euo pipefail
           flags="--skip-faber"
@@ -91,7 +88,26 @@ jobs:
           fi
           for build_script in papers/*/scripta/build; do
             echo "::group::Building $build_script"
-            "$build_script" $flags
+            if [ -z "$flags" ]; then
+              paper_dir="$(dirname "$(dirname "$build_script")")"
+              tag="$DEFAULT_FABER_TAG"
+              if [ -f "$paper_dir/faber-version" ]; then
+                tag="$(tr -d '[:space:]' < "$paper_dir/faber-version")"
+              fi
+              tag_dir="$RUNNER_TEMP/faber-cache/$tag"
+              if [ ! -x "$tag_dir/bin/faber" ]; then
+                mkdir -p "$tag_dir"
+                gh release download "$tag" --repo faberlang/releases --dir "$tag_dir" \
+                  --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz" \
+                  --pattern "faber-v*-x86_64-unknown-linux-gnu.tar.gz.sha256"
+                (cd "$tag_dir" && sha256sum -c ./*.tar.gz.sha256)
+                tar xzf "$tag_dir"/*.tar.gz -C "$tag_dir"
+              fi
+              "$tag_dir/bin/faber" --version
+              FABER_BIN="$tag_dir/bin/faber" "$build_script"
+            else
+              "$build_script" $flags
+            fi
             echo "::endgroup::"
           done
 

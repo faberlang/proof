@@ -1,49 +1,52 @@
 \section{Workload 2: Multi-GPU NVLink FP64 Diffusion Stencil}
 \label{sec:stencil}
 
-\subsection{Workload Design and Static Halo Promotion}
+\subsection{Workload Design, Exact Instruction Count, and Halo Promotion}
 
-Stencils with nearest-neighbor boundary coupling stress multi-GPU compilers differently than embarrassingly parallel GEMVs: every step must exchange boundary rows between adjacent GPUs without triggering full-buffer replication. \code{simulations/nvlink-stencil} is a 119-line pure-Faber 2D native-\code{f64} 5-point diffusion PDE flattened to 1D ($32{,}760 \times 65{,}536 = 2{,}146{,}959{,}360$ cells, 34.35~GB ping-pong state, 512~KB per row):
+Stencils with nearest-neighbor coupling stress multi-GPU compilers differently than embarrassingly parallel GEMVs: every step must exchange boundary rows between adjacent GPUs without triggering full-buffer replication. \code{simulations/nvlink-stencil} is a 119-line pure-Faber \code{f64} 5-point diffusion PDE flattened to 1D ($32{,}760 \times 65{,}536 = 2{,}146{,}959{,}360$ cells, 34.351~GB ping-pong state, 512~KiB per row):
 \[
   u_{t+1}(r, c) = u_t(r, c) + 0.25 \cdot \bigl(\tfrac{1}{4}\bigl(u_t(r{-}1,c)+u_t(r{+}1,c)+u_t(r,c{-}1)+u_t(r,c{+}1)\bigr) - u_t(r, c)\bigr).
 \]
-Initialized to the checkerboard eigenmode $u_0(r,c) = (-1)^{r+c}$, every interior cell decays by an exact power of two, $u_T(r,c) = (-1)^{r+c} (0.5)^T$, allowing bit-exact (\code{0.0} error) verification across all 21 cells straddling the 7 inter-GPU partition boundaries.
+This stencil executes exactly \textbf{7~FP64 FLOPs} and \textbf{6~FP64 instructions per cell} (\code{3 DADD + 1 DMUL} for \code{avg}, followed by \code{1 DADD + 1 DFMA} for \code{dst}), yielding an arithmetic intensity of $0.4375\text{ FLOP/B}$ ($0.375\text{ inst/B}$) against the minimal $16\text{ B/cell}$ (\code{1 f64} read + \code{1 f64} write) effective memory footprint. Two structural boundaries of the benchmark must be noted: (i)~flattened 1D indexing wraps $\pm 1$ horizontal shifts across row edges, and (ii)~the checkerboard oracle $u_T(r,c) = (-1)^{r+c}(0.5)^T$ with odd 4,095-row partitions at $P=8$ has identical parity on top and bottom rows, so the 21 checked seam cells cannot distinguish swapped top/bottom halos by themselves.
 
-In \code{step\_diffuse}, neighbor reads are expressed declaratively via clamped shift views with row offsets $\pm 65536$ and column offsets $\pm 1$ (\code{.shift([$\dots$]).edge<clamp>()}). In \code{faber 1.31.0} (V1, December~6, 2026), the placement planner fell back to buffer replication across GPUs, copying entire written slices over NVLink. In \code{faber 1.33.0-pre} (V2, December~7, 2026), the placement planner statically proves a bounded rank-1 halo (\code{Verdict::Slab}, \code{align\_rows = 1}, 512~KB per inter-GPU seam), allocates only $1/P$ of the grid plus two ghost rows per GPU, and synthesizes direct GPU-to-GPU \code{halo-exchange} transfers ($2(P-1)\times 512$~KB/step, 0 host bytes) with \textbf{zero changes to the 119-line \code{.fab} source}.
+In \code{step\_diffuse}, neighbor reads use clamped shift views (\code{.shift([$\dots$]).edge<clamp>()}). In \code{faber 1.33.0}, the static placement planner proves a bounded rank-1 halo (\code{align\_rows = 1}), allocates only $1/P$ of the grid plus two ghost rows per GPU, and synthesizes direct GPU-to-GPU halo transfers ($2(P-1)\times 512$~KiB/step: 1.049~MB at $P=2$, 3.146~MB at $P=4$, 7.340~MB at $P=8$; 0~host bytes) with zero changes to the 119-line \code{.fab} source. As an archived pre-halo comparison, \code{faber 1.31.0} fell back to full-slice replication on 8$\times$~B300 (slowing $21.42 \rightarrow 32.88 \rightarrow 66.15 \rightarrow 131.27$~ms across $P=1\text{--}8$ and moving 14.55~TB over 120 steps, vs.\ 880.8~MB in \code{1.33.0}; raw \code{1.31.0} JSONs are outside \code{runs/2026-12-07-v1.33.0/}).
 
-\subsection{Controlled Compiler Ablation (V1 vs.\ V2) and Three-Way Results}
+\subsection{Three-Way Results Across All Four Tiers}
 
-Figure~\ref{fig:stencil-scaling} and Table~\ref{tab:stencil-synth} present both the controlled V1$\rightarrow$V2 compiler ablation on 8$\times$~B300 and the cross-hardware comparison against hand-written multi-GPU \code{nvcc -O3} (251 lines with explicit P2P streams/events) and \code{PyTorch} (eager and \code{torch.compile} with \code{torch.distributed} NCCL P2P halos). Complete per-rung tables appear in Table~\ref{tab:app-stencil}.
+Figure~\ref{fig:stencil-scaling} and Table~\ref{tab:stencil-synth} report both $t_{\text{loop\_gpu}}$ and matched $t_{\text{exec}}$ across Apple~M5~Max CPU (16 threads), RTX~5070, 2$\times$~A100, and 8$\times$~B300 against \code{nvcc -O3} and \code{PyTorch} (\code{2.12.0+cu132} on A100/B300; full matrix in Table~\ref{tab:app-stencil}).
 
-\begin{figure}[t]
+\begin{figure}[tb]
   \centering
   \begin{minipage}[t]{0.48\linewidth}
     \centering
     \begin{tikzpicture}
       \begin{axis}[
-        width=\linewidth, height=5.3cm,
+        width=\linewidth, height=5.2cm,
         ymode=log, log basis y=10,
         xlabel={B300 GPU Count ($P$)},
-        ylabel={Steady Step Time (ms, log, lower is better)},
+        ylabel={Step Time (ms, log, lower is better)},
         xlabel style={font=\footnotesize\sffamily},
         ylabel style={font=\footnotesize\sffamily},
         tick label style={font=\scriptsize\sffamily},
         xtick={1,2,4,8},
-        ymin=1.8, ymax=220,
+        ymin=1.8, ymax=240,
         ymajorgrids=true, grid style={rulecol,dashed},
         legend style={at={(0.03,0.97)},anchor=north west,font=\scriptsize\sffamily,draw=rulecol,fill=white},
-        title={\footnotesize\sffamily\bfseries (a) V1 (1.31.0) vs.\ V2 (1.33.0-pre) Ablation},
+        title={\footnotesize\sffamily\bfseries (a) Archived \code{1.31.0} vs.\ \code{1.33.0} Halo},
       ]
-      \addplot[color=v1col,very thick,dashed,mark=x,mark size=2.8pt] coordinates {
+      \addplot[color=v1col,very thick,dashed,mark=x,mark size=2.6pt] coordinates {
         (1,21.42) (2,32.88) (4,66.15) (8,131.27)
       };
-      \addlegendentry{V1 \code{1.31.0} (replica)}
-      \addplot[color=fabercol,very thick,mark=*,mark size=2.3pt] coordinates {
-        (1,21.452) (2,10.760) (4,5.378) (8,2.691)
+      \addlegendentry{Archived \code{1.31.0} (replica)}
+      \addplot[color=fabercol,very thick,mark=*,mark size=2.2pt] coordinates {
+        (1,21.478) (2,10.758) (4,5.378) (8,2.691)
       };
-      \addlegendentry{V2 \code{1.33.0-pre} (halo)}
-      \draw[-{Stealth[length=5pt]},thick,accent] (axis cs:8,110) -- (axis cs:8,3.3)
-        node[midway,left,font=\scriptsize\sffamily\bfseries,color=accent] {48.8$\times$};
+      \addlegendentry{\code{1.33.0} \code{loop\_gpu}}
+      \addplot[color=accent,thick,dotted,mark=diamond*,mark size=2.2pt] coordinates {
+        (1,21.485) (2,10.734) (4,5.604) (8,2.951)
+      };
+      \addlegendentry{\code{1.33.0} \code{exec}}
+      \node[below left,font=\scriptsize\sffamily\bfseries,color=accent,inner sep=1pt] at (axis cs:2,10.734) {*};
       \end{axis}
     \end{tikzpicture}
   \end{minipage}\hfill
@@ -51,64 +54,82 @@ Figure~\ref{fig:stencil-scaling} and Table~\ref{tab:stencil-synth} present both 
     \centering
     \begin{tikzpicture}
       \begin{axis}[
-        width=\linewidth, height=5.3cm,
+        width=\linewidth, height=5.2cm,
         xlabel={B300 GPU Count ($P$)},
-        ylabel={Effective Bandwidth (TB/s)},
+        ylabel={Throughput (Gcells/s)},
         xlabel style={font=\footnotesize\sffamily},
         ylabel style={font=\footnotesize\sffamily},
         tick label style={font=\scriptsize\sffamily},
         xtick={1,2,4,8},
-        ymin=0, ymax=14.5,
+        ymin=0, ymax=900,
         ymajorgrids=true, grid style={rulecol,dashed},
         legend style={at={(0.03,0.97)},anchor=north west,font=\scriptsize\sffamily,draw=rulecol,fill=white},
-        title={\footnotesize\sffamily\bfseries (b) 8$\times$ B300 3-Way (34.35~GB, 2.15B \code{f64} cells)},
+        title={\footnotesize\sffamily\bfseries (b) 8$\times$ B300 3-Way (2.15B \code{f64} cells)},
       ]
-      \addplot[color=fabercol,very thick,mark=*,mark size=2.3pt] coordinates {
-        (1,1.601) (2,3.193) (4,6.387) (8,12.766)
+      \addplot[color=fabercol,very thick,mark=*,mark size=2.2pt] coordinates {
+        (1,99.96) (2,199.57) (4,399.21) (8,797.77)
       };
-      \addlegendentry{Faber \code{1.33.0-pre} (101.15\%)}
+      \addlegendentry{Faber \code{loop\_gpu}}
+      \addplot[color=exlcol,thick,mark=triangle*,mark size=2.2pt] coordinates {
+        (1,100.73) (2,200.54) (4,399.98) (8,794.71)
+      };
+      \addlegendentry{\code{torch.compile} (NCCL)}
       \addplot[color=nvcccol,thick,dashed,mark=square*,mark size=2.0pt] coordinates {
-        (1,1.604) (2,3.191) (4,6.353) (8,12.618)
+        (1,100.08) (2,199.61) (4,397.43) (8,788.36)
       };
       \addlegendentry{\code{nvcc -O3} (P2P)}
-      \addplot[color=ptcol,thick,mark=diamond*,mark size=2.3pt] coordinates {
-        (1,0.695) (2,1.387) (4,2.771) (8,5.510)
+      \addplot[color=accent,thick,dotted,mark=diamond*,mark size=2.2pt] coordinates {
+        (1,99.93) (2,200.01) (4,383.13) (8,727.59)
+      };
+      \addlegendentry{Faber \code{exec} (end-to-end)}
+      \node[above left,font=\scriptsize\sffamily\bfseries,color=accent,inner sep=1pt] at (axis cs:2,200.01) {*};
+      \addplot[color=ptcol,thick,mark=pentagon*,mark size=2.0pt] coordinates {
+        (1,43.47) (2,86.73) (4,173.11) (8,345.33)
       };
       \addlegendentry{PyTorch Eager (NCCL)}
       \end{axis}
     \end{tikzpicture}
   \end{minipage}
-  \caption{NVLink FP64 2D diffusion stencil ($32{,}760 \times 65{,}536$, 2.15B cells, 34.35~GB). (a)~Exact same 119-line \code{.fab} source: owned-slab halo promotion turns a 6.1$\times$ slowdown in \code{1.31.0} into a \textbf{7.97$\times$} speedup (\textbf{48.8$\times$} faster at $P=8$). (b)~On 8$\times$~B300, Faber beats hand-written \code{nvcc -O3} at $P=2,4,8$ and runs 2.32$\times$ faster than PyTorch eager while PyTorch~2.8.0 Triton fails on \code{sm\_103a}.}
+  \caption{NVLink \code{f64} diffusion stencil ($32{,}760 \times 65{,}536$, 2.15B cells, 34.35~GB). (a)~Static halo promotion (\code{1.33.0}) turns archived \code{1.31.0} replication into \textbf{7.98$\times$} \code{loop\_gpu} / \textbf{7.28$\times$} \code{exec} scaling. (b)~On \code{CUDA 13.2} / \code{PyTorch 2.12.0+cu132}, \code{torch.compile} runs natively on \code{sm\_103a} and leads \code{Faber exec} at every $P$ (and \code{loop\_gpu} at $P=1,2,4$), while all three compiled stacks saturate B300's $\sim$600~G-inst/s \code{f64} pipe. *The $P{=}2$ B300 \code{exec} point (10.734~ms, 200.01~Gcells/s) exhibits two-point subtraction variance ($t_{\text{exec}} < t_{\text{loop\_gpu}} = 10.758$~ms).}
   \label{fig:stencil-scaling}
 \end{figure}
 
-\begin{table}[t]
+\begin{table}[tb]
   \centering
-  \caption{NVLink FP64 stencil synthesis across hardware tiers (\code{mismatches = 0}, \code{max-err = 0.0} across all 21 seam checks). Effective bandwidth counts the minimal 16~B/cell per step (1~\code{f64} read + 1~\code{f64} write).}
+  \caption{NVLink \code{f64} stencil synthesis across all four measured tiers (\code{mismatches = 0, max\_err = 0.0} across 21 seams; Gc/s = Gcells/s). Nominal effective bandwidth uses 16~B/cell.}
   \label{tab:stencil-synth}
   \vspace{4pt}
   \fitwidth{\small
-  \begin{tabular}{@{}llrrrrrr@{}}
+  \begin{tabular}{@{}llrrrrrrr@{}}
     \toprule
-    \textbf{Hardware ($P$)} & \textbf{State} & \textbf{Faber \code{1.33.0-pre}} & \textbf{\code{nvcc -O3}} & \textbf{PyTorch \code{compile}} & \textbf{PyTorch Eager} & \textbf{vs \code{nvcc}} & \textbf{Faber Scaling / Halo} \\
+    \textbf{Hardware ($P$)} & \textbf{Rows (State)} & \textbf{Faber \code{loop\_gpu}} & \textbf{Faber \code{exec}} & \textbf{\code{nvcc -O3}} & \textbf{PT \code{compile}} & \textbf{PT Eager} & \textbf{vs \code{nvcc} (\code{loop}/\code{exec})} & \textbf{vs \code{compile} (\code{exec})} \\
     \midrule
-    M5 Max (CPU, 14 thr) & 4.29~GB & 202.9~ms (21.2~GB/s) & — & — & — & — & Native \code{f64} CPU \\
-    RTX 5070 ($P=1$) & 1.07~GB & \textbf{1.863~ms} (576.4~GB/s) & 1.867~ms & 1.864~ms & 18.342~ms & \textbf{100.2\%} & 85.8\% GDDR7; 9.8$\times$ eager \\
-    RTX 5070 ($P=1$) & 8.59~GB & \textbf{14.908~ms} (576.2~GB/s) & 14.933~ms & \textbf{OOM} & \textbf{OOM} & \textbf{100.2\%} & Only Faber + \code{nvcc} fit \\
-    2$\times$ A100 ($P=1$) & 34.35~GB & 24.660~ms (1.39~TB/s) & 21.748~ms & 19.518~ms & \textbf{OOM} & 88.2\% & 34.35~GB on 1 card \\
-    2$\times$ A100 ($P=2$) & 34.35~GB & 12.339~ms (2.78~TB/s) & 11.134~ms & 9.783~ms & 96.554~ms & 90.2\% & \textbf{2.00$\times$}; 1.05~MB/step; 7.8$\times$ eager \\
-    8$\times$ B300 ($P=1$) & 34.35~GB & 21.452~ms (1.60~TB/s) & 21.421~ms & \emph{sm\_103a err} & 49.428~ms & 99.9\% & 1.00$\times$; 0~MB/step \\
-    8$\times$ B300 ($P=2$) & 34.35~GB & \textbf{10.760~ms} (3.19~TB/s) & 10.765~ms & \emph{sm\_103a err} & 24.771~ms & \textbf{100.05\%} & \textbf{1.99$\times$}; 1.05~MB/step \\
-    8$\times$ B300 ($P=4$) & 34.35~GB & \textbf{5.378~ms} (6.39~TB/s) & 5.408~ms & \emph{sm\_103a err} & 12.399~ms & \textbf{100.56\%} & \textbf{3.99$\times$}; 3.15~MB/step \\
-    8$\times$ B300 ($P=8$) & 34.35~GB & \textbf{2.691~ms} (\textbf{12.77~TB/s}) & 2.722~ms & \emph{sm\_103a err} & 6.234~ms & \textbf{101.15\%} & \textbf{7.97$\times$} (99.6\%); 7.34~MB/step \\
+    M5 Max CPU (16t) & 4,096 (4.30~GB) & — & 173.97~ms (1.54~Gc/s) & — & — & — & — & — \\
+    M5 Max CPU (16t) & 8,192 (8.59~GB) & — & 347.01~ms (1.55~Gc/s) & — & — & — & — & — \\
+    RTX 5070 (1) & 1,024 (1.07~GB) & 1.863~ms & 1.864~ms & 1.867~ms & 1.863~ms & 18.358~ms & 100.2\% / 100.1\% & 99.9\% \\
+    RTX 5070 (1) & 4,096 (4.30~GB) & 7.455~ms & 7.456~ms & 7.467~ms & \textbf{7.416~ms} & 73.457~ms & 100.2\% / 100.1\% & 99.5\% \\
+    RTX 5070 (1) & 8,192 (8.59~GB) & 14.915~ms & \textbf{14.915~ms} & 14.934~ms & \textbf{OOM} & \textbf{OOM} & 100.1\% / 100.1\% & \emph{Faber fits} \\
+    2$\times$ A100 (1) & 32,760 (34.35~GB) & 24.861~ms & 24.890~ms & 21.644~ms & \textbf{19.459~ms} & \textbf{OOM} & 87.1\% / 87.0\% & 78.2\% \\
+    2$\times$ A100 (2) & 32,760 (34.35~GB) & 12.434~ms & 12.667~ms & 10.889~ms & \textbf{9.793~ms} & 96.671~ms & 87.6\% / 86.0\% & 77.3\% \\
+    8$\times$ B300 (1) & 32,760 (34.35~GB) & 21.478~ms & 21.485~ms & 21.453~ms & \textbf{21.314~ms} & 49.391~ms & 99.9\% / 99.9\% & 99.2\% \\
+    8$\times$ B300 (2) & 32,760 (34.35~GB) & 10.758~ms & 10.734~ms* & 10.756~ms & \textbf{10.706~ms} & 24.755~ms & 100.0\% / 100.2\%* & 99.7\%* \\
+    8$\times$ B300 (4) & 32,760 (34.35~GB) & 5.378~ms & 5.604~ms & 5.402~ms & \textbf{5.368~ms} & 12.402~ms & 100.4\% / 96.4\% & 95.8\% \\
+    8$\times$ B300 (8) & 32,760 (34.35~GB) & \textbf{2.691~ms} & 2.951~ms & 2.723~ms & \textbf{2.702~ms} & 6.217~ms & 101.2\% / 92.3\% & 91.6\% \\
     \bottomrule
   \end{tabular}}
+  \vspace{2pt}
+  \begin{minipage}{\linewidth}\scriptsize\color{muted}\raggedright
+  *At 8$\times$~B300 ($P{=}2$), two-point cross-process subtraction yields $t_{\text{exec}} = 10.734\text{ ms} < t_{\text{loop\_gpu}} = 10.758\text{ ms}$ (sample spread 10.649--10.930~ms).
+  \end{minipage}
 \end{table}
 
-\subsection{Key Findings}
+\subsection{Key Findings: FP64 Issue Saturation, A100 Codegen, and PyTorch Memory}
 
-\paragraph{16,520$\times$ Interconnect Reduction and 99.6\% Parallel Efficiency.}
-Promoting the stencil from replicated buffers to owned-slab halos cuts 120-step peer traffic at $P=8$ from \textbf{14.55~TB} (6,776 full-slice copies) to \textbf{880.8~MB} (1,680 exact 512~KB boundary copies, 18.7~ms cumulative blocked time = 11~$\mu$s per halo exchange, 0~host bytes) and shrinks per-GPU VRAM from 34.35~GB to \textbf{4.30~GB}. Step time scales $21.452 \rightarrow 10.760 \rightarrow 5.378 \rightarrow 2.691$~ms (\textbf{7.97$\times$}, 99.65\% linear efficiency), beating hand-written \code{nvcc -O3} at $P=2,4,8$ (\textbf{101.15\%} at $P=8$, 797.9 vs.\ 788.6~Gcells/s).
+\paragraph{B300 Saturates the $\sim$600~G-inst/s FP64 Pipe, Not HBM3e Bandwidth.}
+At $P=1$ on B300, Faber (99.96~Gcells/s), \code{nvcc} (100.08~Gcells/s), and \code{torch.compile} (100.73~Gcells/s) all plateau at $\sim$1.60~TB/s ($\sim$20\% of HBM3e peak). Multiplying by \textbf{6~FP64 instructions/cell} yields \textbf{599.8--604.4~G-inst/s} (\textbf{700--705~GFLOP/s}), directly saturating B300's $\sim$600~G-inst/s non-tensor \code{f64} issue pipe (whose $\sim$1.2~TFLOPS peak spec requires 100\% 2-FLOP \code{DFMA}). Across $P=1{\rightarrow}8$, Faber's \code{loop\_gpu} scales \textbf{7.98$\times$} (99.76\% efficiency) with zero host stall blocking, whereas end-to-end \code{exec} scales \textbf{7.28$\times$} (2.951~ms, 91.01\% efficiency, trailing \code{nvcc}'s 2.723~ms by 7.7\% and \code{torch.compile}'s 2.702~ms by 8.4\%) because non-overlapped host dispatch adds \textbf{0.260~ms} per step ($t_{\text{exec}} - t_{\text{loop\_gpu}}$, from 0.723~ms of host launch submission per iteration partially overlapped with device execution).
 
-\paragraph{Understanding the B300 FP64 Ceiling and the Honest A100 Gap.}
-Why does 1$\times$~B300 sustain 1.60~TB/s rather than 8~TB/s HBM3e bandwidth on this stencil? Because B300 (\code{sm\_103}) is an AI-first architecture with $\sim$1.2~TFLOPS native \code{f64} throughput: $100.1~\text{Gcells/s} \times 11~\text{FLOPs/cell} \approx 1.10~\text{TFLOPS}$, meaning both Faber and \code{nvcc -O3} saturate 100\% of B300's hardware \code{f64} roof (8.8--9.6~TFLOPS aggregate across 8 GPUs). On \textbf{2$\times$~A100} (\code{sm\_80}, 9.7~TFLOPS \code{f64}, 2.04~TB/s HBM2e), the stencil becomes pure HBM2e-bandwidth-bound instead; there, Faber achieves perfect \textbf{2.00$\times$} multi-GPU scaling (24.66$\rightarrow$12.34~ms, 7.8$\times$ faster than PyTorch eager, which OOMs at $P=1$) but trails \code{nvcc} (90.2\%) and Triton \code{torch.compile} (79.3\%, 3.51~TB/s) because Ampere benefits from wider vectorized \code{LDG.128} \code{f64x2} coalescing that Triton and \code{nvcc} emit automatically on \code{sm\_80} while Faber currently emits scalar 64-bit loads.
+\paragraph{A100 (\code{sm\_80}) Is the True Memory-Bandwidth Codegen Test.}
+On 2$\times$~A100 (1:2 \code{f64}, 2.04~TB/s HBM2e/GPU), the stencil becomes memory-bandwidth-bound, exposing real codegen differences: \code{torch.compile} reaches \textbf{1,765.3~GB/s} at $P=1$ (86.5\% of 2.04~TB/s) and \textbf{3,507.7~GB/s} at $P=2$ (86.0\% of 4.08~TB/s), beating scalar 1-cell/thread \code{nvcc} (1,587.1 / 3,154.7~GB/s, 77.8\% / 77.3\%) and Faber (1,381.7 / 2,762.7~GB/s \code{loop\_gpu}; 1,380.1 / 2,711.9~GB/s \code{exec}, 67.7\% / 66.5\%) because Triton and \code{nvcc} achieve tighter \code{sm\_80} memory coalescing and scheduling.
+
+\paragraph{PyTorch \code{torch.compile} Performance vs.\ VRAM Ceilings.}
+On \code{PyTorch 2.12.0+cu132}, \code{torch.compile} runs natively on \code{sm\_103a} across $P=1\text{--}8$ and leads \code{Faber exec} at every GPU rung where it fits. However, on single-GPU RTX~5070 (\code{11.94~GiB} / \code{12.82~GB}, where NCCL is not initialized), both \code{torch.compile} and \code{eager} raise \code{OutOfMemoryError} inside \code{step\_into} at \code{rows=8192}: the two state buffers allocate cleanly (8.59~GB), but Inductor/PyTorch caching-allocator temporary buffers exceed the remaining 4.23~GB headroom. Similarly, \code{eager} OOMs on 1$\times$~A100 (85.88~GB peak plus CUDA context exceeds 80.00~GiB / 85.90~GB), whereas Faber and \code{nvcc} run both rungs cleanly.
