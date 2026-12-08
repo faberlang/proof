@@ -18,6 +18,7 @@ import re
 import statistics
 import sys
 from collections import defaultdict
+from datetime import datetime, timedelta
 from pathlib import Path
 
 
@@ -641,21 +642,52 @@ def main() -> int:
     assert statistics.median(by_arm["full"][k]["turns_to_pass"] for k in common_18) == 21.0
     assert statistics.median(by_arm["diagnostics-only"][k]["turns_to_pass"] for k in common_18) == 50.0
 
-    # Verify Study 2 wave timestamps and kimi-k2.7-code provider-drift counts directly against prose
+    # Verify Study 2 wave UTC finish windows (nearest-minute rounded), matched-cell time gaps,
+    # and kimi-k2.7-code slow-turn & timeout counts directly against prose + Table 8 footnote.
+    def round_hhmm(dt: datetime) -> str:
+        rounded = dt + timedelta(seconds=30)
+        return rounded.strftime("%H:%M")
+
     fac_slugs = {r["trial_slug"] for r in fac_rows}
     fac_json = [t for t in main_json + abl_json if t["trial_slug"] in fac_slugs]
-    full_fin = [t["finished_at"][11:16] for t in fac_json if t["ablation_arm"] == "full"]
-    hard_fin = [t["finished_at"][11:16] for t in fac_json if t["ablation_arm"] != "full"]
-    assert min(full_fin) == "04:37" and max(full_fin) == "05:53"
-    assert min(hard_fin) == "10:45" and max(hard_fin) == "12:31"
+    full_ts = [datetime.fromisoformat(t["finished_at"]) for t in fac_json if t["ablation_arm"] == "full"]
+    hard_ts = [datetime.fromisoformat(t["finished_at"]) for t in fac_json if t["ablation_arm"] != "full"]
+    full_win = f"{round_hhmm(min(full_ts))}--{round_hhmm(max(full_ts))}"
+    hard_win = f"{round_hhmm(min(hard_ts))}--{round_hhmm(max(hard_ts))}"
+
+    full_dt_by_k = {(t["model_id"], t["task_id"]): datetime.fromisoformat(t["finished_at"]) for t in fac_json if t["ablation_arm"] == "full"}
+    cell_gaps_h = [
+        (datetime.fromisoformat(t["finished_at"]) - full_dt_by_k[(t["model_id"], t["task_id"])]).total_seconds() / 3600.0
+        for t in fac_json
+        if t["ablation_arm"] != "full"
+    ]
+    gap_span = f"{min(cell_gaps_h):.1f}--{max(cell_gaps_h):.1f}"
+
+    kimi_full = [t for t in fac_json if t["model_id"] == "moonshotai/kimi-k2.7-code" and t["ablation_arm"] == "full"]
     kimi_hard = [t for t in fac_json if t["model_id"] == "moonshotai/kimi-k2.7-code" and t["ablation_arm"] != "full"]
+    kimi_full_win = f"{round_hhmm(min(datetime.fromisoformat(t['finished_at']) for t in kimi_full))}--{round_hhmm(max(datetime.fromisoformat(t['finished_at']) for t in kimi_full))}"
+    kimi_hard_win = f"{round_hhmm(min(datetime.fromisoformat(t['finished_at']) for t in kimi_hard))}--{round_hhmm(max(datetime.fromisoformat(t['finished_at']) for t in kimi_hard))}"
     kimi_slow = [t for t in kimi_hard if (t["api_latency_s"] / t["turns_total"]) >= 6.0]
-    assert len(kimi_slow) == 9 and sum(t["status"] == "timeout" for t in kimi_slow) == 8
+    kimi_slow_to = sum(t["status"] == "timeout" for t in kimi_slow)
+    kimi_diag_drops = [
+        t for t in kimi_hard
+        if t["ablation_arm"] == "diagnostics-only" and not t["passed"] and by_arm["full"][(t["model_id"], t["task_id"])]["passed"]
+    ]
+    kimi_diag_slow_drops = sum((t["api_latency_s"] / t["turns_total"]) >= 6.0 for t in kimi_diag_drops)
+
+    main_tex = (paper_dir / "main.tex").read_text(encoding="utf-8")
+    s1_tex = (sections_dir / "01_intro.tex").read_text(encoding="utf-8")
     s5_tex = (sections_dir / "05_study2.tex").read_text(encoding="utf-8")
     s7_tex = (sections_dir / "07_related_threats_conclusion.tex").read_text(encoding="utf-8")
-    assert "04:37--05:54" in s5_tex and "10:46--12:32" in s5_tex
-    assert "9/15 hardened trials" in s5_tex and "9/15 hardened trials" in s7_tex
-    assert "8/15 hardened trials" not in s5_tex and "8/15 hardened trials" not in s7_tex
+    t8_full_blk = parse_tex_block(sections_dir / "05_study2.tex", r"\label{tab:study2-models}", r"\end{table}")
+
+    assert f"{gap_span}\\,h" in main_tex and f"{gap_span}\\,h" in s1_tex
+    assert f"{gap_span} hours" in s5_tex and f"{gap_span} hours" in s7_tex
+    assert full_win in s5_tex and hard_win in s5_tex
+    assert kimi_full_win in s5_tex and kimi_hard_win in s5_tex
+    assert f"{len(kimi_slow)}/{len(kimi_hard)} hardened trials, {kimi_slow_to} of which timed out, including {kimi_diag_slow_drops} of the {len(kimi_diag_drops)}" in s5_tex
+    assert f"{len(kimi_slow)}/{len(kimi_hard)} hardened trials ({kimi_slow_to} timed out)" in t8_full_blk
+    assert f"{len(kimi_slow)}/{len(kimi_hard)} hardened trials ({kimi_slow_to} of which timed out, including {kimi_diag_slow_drops} of the {len(kimi_diag_drops)}" in s7_tex
 
     # 8. Table 9 (tab:discovery-adoption) — all 10 rows cell-by-cell directly from main_25x10_full.json
     t9_rows = parse_latex_rows(
