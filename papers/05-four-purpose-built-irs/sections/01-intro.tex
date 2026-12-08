@@ -1,0 +1,99 @@
+\needspace{5\baselineskip}
+\section{Introduction}\label{sec:intro}
+
+A compiler that emits readable source code in several host languages, compiles native binaries and WebAssembly, synthesizes compile-time reverse-mode automatic differentiation (AD), and dispatches compute kernels to heterogeneous GPUs must satisfy four conflicting representation requirements. High-level source emitters and formatters require structured loops, lexical scopes, and resolved surface names; flattening them into a control-flow graph (CFG) forces every source backend to reconstruct control flow lossily. Compile-time AD needs a pure, shape-aware value graph before expressions lower into mutable storage and CFG jumps. Host execution needs monomorphized concrete layouts, explicit error-channel transitions, and arbitrary-width host arithmetic. Finally, single-instruction multiple-thread (SIMT) GPU kernels require explicit memory spaces, workgroup geometry, barrier uniformity, and hardware capability checks that have no meaning in sequential host code.
+
+Production compilers resolve this tension in two familiar ways. One tradition funnels compilation toward a single low-level static single assignment (SSA) intermediate representation (IR) such as LLVM~IR~\cite{lattner2004llvm}, adding high-level passes ahead of it—such as Rust's High-Level, Typed High-Level, and Mid-Level IRs (HIR/THIR/MIR)~\cite{matsakis2016mir,rustcdevguide2026} or Swift's Intermediate Language (SIL)~\cite{groff2015sil,swift2026sil}. A second tradition adopts an open, user-extensible multi-dialect meta-framework such as Multi-Level IR (MLIR)~\cite{lattner2021mlir}, gaining arbitrary extensibility at the cost of dialect-conversion infrastructure, mixed-dialect intermediate states, and C++/TableGen build coupling.
+
+This report documents the architectural alternative implemented in Faber's Radix compiler, pinned to \code{faber 1.33.0} (\PaperDate{}). Rather than collapsing incompatible semantics into one IR or embedding an extensible dialect meta-framework, Radix composes \textbf{four fixed, purpose-built IRs}:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{HIR} (high-level IR): typed, structured, presentation-preserving IR serving seven source/re-emit backends, canonical formatting, locale conversion, and portable package bundles.
+  \item \textbf{AIR} (autograd IR): a pure-functional, single-assignment A-normal form (ANF) let-binding value graph positioned \emph{above} MIR for compile-time vector-Jacobian product (VJP) companion synthesis, operator fusion, and direct export to StableHLO (OpenXLA's portable tensor-op MLIR dialect~\cite{openxla2026stablehlo}).
+  \item \textbf{MIR} (mid-level IR): a validated hybrid CFG/place IR—explicit basic blocks and error-channel terminators paired with block-local single-assignment values and mutable storage places across CFG edges—serving ahead-of-time (AOT) and just-in-time (JIT) Cranelift~\cite{cranelift2026} compilation, WebAssembly, and host verification oracles.
+  \item \textbf{KIR} (kernel IR): a structured, non-SSA typed device-kernel IR positioned \emph{below} MIR (with zero reverse dependency on MIR) that enforces sixteen static validation checks across five built-in hardware capability profiles before printing CPU, Metal, PTX, AMDGCN, or staged WebGPU kernels.
+\end{enumerate}
+
+Figure~\ref{fig:pipeline} illustrates the topology of the four-IR pipeline, its canonical S-expression document boundaries, and its downstream backends. Notice the asymmetry around MIR: AIR sits strictly \emph{above} MIR and feeds either MIR (for host/device execution) or StableHLO MLIR directly (zero MIR dependency), whereas KIR sits strictly \emph{below} MIR and flows strictly forward into device printers and an isolated host reference oracle.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize\sffamily,
+  ir/.style={draw=accent, thick, rounded corners=3pt, fill=tintbox, minimum height=6.8mm, align=center, inner sep=3.5pt},
+  airbox/.style={draw=accent, thick, rounded corners=3pt, fill=tintair, minimum height=6.8mm, align=center, inner sep=3.5pt},
+  kirbox/.style={draw=accent, thick, rounded corners=3pt, fill=tintkir, minimum height=6.8mm, align=center, inner sep=3.5pt},
+  sink/.style={draw=muted, rounded corners=2pt, fill=codebg, align=left, inner sep=3.5pt, font=\scriptsize\sffamily},
+  arr/.style={-{Stealth[length=2.1mm]}, thick, color=ink},
+  lbl/.style={font=\tiny\sffamily, color=muted, fill=white, inner sep=1pt}
+]
+  \node[sink, align=center, text width=8.6cm] (src) at (0,0)
+    {\textbf{Faber Source} (\code{.fab}, 13 localized keyword surfaces)\\[-1pt]Lex $\to$ Parse $\to$ Type \& Flow-Range Analysis};
+
+  \node[ir, text width=14.6cm] (hir) at (0,-1.25)
+    {\textbf{1. HIR} --- Typed, Structured, Presentation-Preserving \quad\textnormal{\scriptsize[\code{-t hir} S-exp schema 157; \code{build -t fhir} bundle v1]}};
+
+  \node[sink, text width=6.1cm] (hsink) at (-4.25,-2.95)
+    {\textbf{HIR Source \& Re-Emit Targets}\\
+     \code{rust}, \code{ts}, \code{go}, \code{python}, \code{swift}, \code{c}, \code{faber}\\
+     In-file cache (\code{+++ sexp hir sha256:...})\\
+     External \code{faber-emit-*} (\code{hir} tier)};
+
+  \node[airbox, text width=6.1cm] (air) at (4.25,-2.60)
+    {\textbf{2. AIR} (\emph{above} MIR)\\[-1pt]
+     \textnormal{\scriptsize Pure-functional ANF value graph (19 expr forms)}\\
+     \textnormal{\scriptsize Reverse-mode VJP synthesis \& fusion}};
+
+  \node[sink, text width=6.1cm] (shlo) at (4.25,-4.05)
+    {\textbf{StableHLO MLIR} (\code{-t stablehlo})\\
+     Direct from AIR (zero MIR dependency); emit-only};
+
+  \node[ir, text width=14.6cm] (mir) at (0,-5.45)
+    {\textbf{3. MIR} --- Validated Hybrid CFG + Block-Local SSA + Mutable Places \quad\textnormal{\scriptsize[\code{-t mir} S-exp schema 2; pkg schema 4]}};
+
+  \node[sink, text width=6.1cm] (msink) at (-4.25,-7.10)
+    {\textbf{MIR Host Backends \& Oracles}\\
+     \code{clif} (AOT), \code{clif-jit} (default \code{run}/\code{test})\\
+     \code{wasm-text}/\code{wasm}, Racket \code{sexp} oracle\\
+     MIR interpreter (source builds), external \code{mir} plugins};
+
+  \node[kirbox, text width=6.1cm] (kir) at (4.25,-6.80)
+    {\textbf{4. KIR} (\emph{below} MIR, zero reverse edge)\\[-1pt]
+     \textnormal{\scriptsize Structured non-SSA kernel IR (16 validator checks)}\\
+     \textnormal{\scriptsize [\code{-t kir --kir-target <p>} S-exp schema 1]}};
+
+  \node[sink, text width=6.1cm] (ksink) at (4.25,-8.35)
+    {\textbf{KIR Device Printers, Plugins \& Oracle}\\
+     CPU (\code{cranelift}), Metal (\code{metal-text}), PTX (\code{ptx-text}),\\
+     AMD (\code{amdgcn} LLVM), \code{wgsl} profile / external \code{kir} plugins,\\
+     Isolated dual-mode KIR host oracle};
+
+  \draw[arr] (src.south) -- (hir.north);
+  \draw[arr] ([xshift=-4.25cm]hir.south) -- (hsink.north);
+  \draw[arr] ([xshift=4.25cm]hir.south) -- (air.north);
+  \draw[arr] (air.south) -- (shlo.north);
+  \draw[arr] ([xshift=-0.75cm]hir.south) -- node[lbl, pos=0.35] {ordinary lowering} ([xshift=-0.75cm]mir.north);
+  \draw[arr] (air.west) -- ++(-0.65,0) |- node[lbl, pos=0.28] {AIR $\to$ MIR} ([xshift=0.95cm,yshift=0.35cm]mir.north) -- ([xshift=0.95cm]mir.north);
+  \draw[arr] ([xshift=-4.25cm]mir.south) -- (msink.north);
+  \draw[arr] ([xshift=4.25cm]mir.south) -- (kir.north);
+  \draw[arr] (kir.south) -- (ksink.north);
+\end{tikzpicture}
+\caption{Pipeline topology of the four purpose-built IRs in \code{faber 1.33.0}. HIR feeds high-level source emitters, AIR (above MIR), and MIR directly. AIR synthesizes reverse-mode VJP companions and either exports directly to StableHLO MLIR or lowers into MIR. MIR feeds host execution backends and lowers compute kernels forward into KIR (below MIR), which validates against five hardware capability profiles before device printing or external plugin handoff.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Contributions and Explicit Non-Claims}
+
+This qualitative architectural design report makes five concrete contributions grounded in \code{faber 1.33.0}:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Four-IR placement and invariants (Section~\ref{sec:four-irs}):} Why HIR, AIR, MIR, and KIR adopt four distinct structural styles and why AIR sits above MIR while KIR sits below MIR.
+  \item \textbf{Canonical S-expression boundaries and plugins (Section~\ref{sec:sexp}):} Verified schema versions across HIR, MIR, and KIR; dual-source in-file HIR freshness caching verified by \code{--verify-hir}; and the protocol-v1 \code{faber-emit-<name>} plugin interface.
+  \item \textbf{Verified target routing (Section~\ref{sec:routing}):} Complete target-to-IR routing map of all \code{faber 1.33.0} built-in targets, emit-only sinks, open-source vs.\ prebuilt binary boundaries, and all five KIR hardware profiles.
+  \item \textbf{Fail-closed capability refusals (Section~\ref{sec:refusals}):} A five-seam taxonomy and live-verified refusal census backed by 62 automated \code{faber 1.33.0} probes (23 positive and 39 fail-closed refusal checks).
+  \item \textbf{Compile-time oracle isolation (Section~\ref{sec:oracles}):} How build-graph dependency isolation keeps per-layer reference oracles independent of the production lowering pipelines and device printers they validate.
+\end{enumerate}
+
+\noindent\textbf{Explicit non-claims.} This report is a pinned architectural study with verified boundary invariants, not a runtime benchmark, A/B maintenance study, or formal proof: (i)~cross-target timings, binary sizes, and codegen complexity are deferred to Paper~06; (ii)~full numeric and store-policy specifications belong to Paper~07; (iii)~intraprocedural flow-range narrowing belongs to Paper~08; (iv)~host arenas and async concurrency belong to Paper~09; (v)~differentiation rules and quantized ML layers belong to Paper~10; (vi)~we do not claim mechanized soundness proofs like CompCert~\cite{leroy2009compcert}; and (vii)~we do not claim a fixed four-IR stack dominates MLIR for user-extensible, multi-frontend compiler ecosystems.
+
+\subsection{Faber Surface Notation Used in Listings}
+
+All listings use the default English (\code{en}) locale of \code{faber 1.33.0} (one of thirteen mutually sealed reader locales sharing a single grammar). For first-time readers: \code{←} is runtime binding/assignment; \code{→} introduces return types; \code{↤} is destination-typed explicit conversion initialization; \code{⇇} writes a formatted string to a sink (\code{console.out ⇇ "§\textbackslash n"(x)}, where \code{§} is a positional placeholder); \code{≺} and \code{≻} are strict less-than and greater-than; \code{⊙} is elementwise tensor product; \code{⊓} is binary minimum; \code{[[i]]} indexes a tensor (distinct from 1D list/tuple \code{[i]}); \code{let \_} infers a binding's type (\code{\_} is the type-inference hole); \code{pass} is an explicit no-op statement; \code{for exclusive N let i} loops \code{i} from \code{0} to \code{N-1}; \code{for ∞} denotes an unbounded host loop and \code{0.0…1.0} an inclusive range; \code{norma:*} is the standard library namespace (\code{import from "norma:console"} binds default \code{console}, while \code{let console} binds it explicitly for direct \code{console.print}); host \code{int} is checked signed 64-bit (\code{i64}) alongside fixed widths (\code{u8}, \code{i16}, \code{i32}, \code{i128}); \code{mut out} at a call site echoes mutable parameter passing; \code{for from xs at [i] thread lane let x} declares a SIMT parallel lane loop binding index \code{i} and element \code{x}; and \code{tf32[5] \{\}} is Faber surface shorthand for a zero-initialized IEEE binary32 \code{tensor<f32, [5]>} (\emph{not} NVIDIA's 19-bit TensorFloat-32, which we write \code{TF32} in Table~\ref{tab:kir-profiles}).

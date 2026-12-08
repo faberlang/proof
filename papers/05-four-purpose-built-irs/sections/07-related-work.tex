@@ -1,0 +1,54 @@
+\needspace{5\baselineskip}
+\section{Related Work and Design Trade-Offs}\label{sec:related}
+
+Faber's four-IR architecture intersects four established compiler lineages. We situate Radix against primary sources and explicitly address the five strongest skeptical objections against a fixed four-IR stack.
+
+\subsection{Fixed Multi-IR Pipelines vs.\ Extensible Meta-Frameworks}
+
+Fixed sequences of purpose-built IRs have a strong pedigree in production compilers. The Glasgow Haskell Compiler (GHC) optimizes Haskell on explicitly typed Core~\cite{peytonjones1998haskell}—later formalized as System~$F_C$ with type-equality coercions~\cite{sulzmann2007fc} and checked by \code{-dcore-lint}—before lowering through the Spineless Tagless G-machine (STG) IR and imperative Cmm~\cite{marlow2012ghc}. CompCert structures a formally verified C compiler across eight intermediate languages in Leroy~\cite{leroy2009compcert} (including Clight, Cminor, Register Transfer Language [RTL], and Mach) so each pass isolates a tractable proof obligation. Rust lowers AST through HIR, THIR, and CFG-based MIR (borrow checking, drop elaboration, Miri interpretation, and codegen to LLVM or Cranelift~\cite{cranelift2026}), with ongoing Stable MIR (\code{rustc\_public}) exposing a Rust API for external analyzers~\cite{matsakis2016mir,rustcdevguide2026}. Swift complements LLVM~IR~\cite{lattner2004llvm} with raw and canonical SIL, a high-level CFG/SSA IR preserving Swift types and automatic reference counting (ARC) semantics for diagnostics and optimization~\cite{groff2015sil,swift2026sil}.
+
+Faber shares Rust's HIR-before-MIR split, Cranelift native backend, and MIR interpreter, but keeps HIR presentation-preserving for seven high-level source targets, inserts dedicated AIR \emph{above} MIR and structured non-SSA KIR \emph{below} MIR, and exposes language-neutral S-expression wire boundaries instead of in-process API hooks. At the opposite pole stands MLIR~\cite{lattner2021mlir}, an extensible meta-framework supporting user-defined dialects, progressive lowering via dialect conversion, generic/custom textual assembly, and versioned binary bytecode. Radix makes a closed-world trade-off against MLIR: serving one language with four known semantic domains avoids C++/LLVM/TableGen build coupling and mixed-dialect partial-conversion state at the cost of third-party dialect extensibility.
+
+\subsection{Placement of Automatic Differentiation}
+
+Prior systems place reverse-mode AD at three distinct levels:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Dynamic tracing into a functional graph:} JAX~\cite{frostig2018jax,bradbury2018jax} traces Python/NumPy into a typed first-order functional IR (\code{jaxpr}, staging control flow via \code{lax.cond}/\code{lax.scan}) before lowering to XLA/StableHLO~\cite{openxla2026stablehlo}. Faber's AIR builds an analogous pure functional graph statically from typed HIR, avoiding host tracing hazards while forfeiting dynamic Python metaprogramming.
+  \item \textbf{Static compiler AD on a high-level typed IR:} Swift Differentiable Programming~\cite{wei2019swiftdiff} synthesizes VJP and Jacobian-vector product (JVP) passes over CFG-based SIL; Dex~\cite{paszke2021dex} uses typed index sets for parallelism-preserving static AD; Futhark~\cite{henriksen2017futhark,schenck2022futharkad} compiles purely functional nested-parallel arrays through a fixed multi-IR stack with compile-time reverse-mode AD; and SLANG.D~\cite{bangaru2023slangd} adds compiler-integrated reverse-mode AD to Slang's modular shader IR~\cite{he2018slang}. Faber's AIR belongs to this static compiler-AD lineage, differing by pairing an imperative general-purpose host language (HIR/MIR) with an isolated pure AIR tier above MIR that exports directly to StableHLO.
+  \item \textbf{Post-optimization low-level SSA AD:} Enzyme~\cite{moses2020enzyme,moses2021enzymegpu} differentiates mutating, aliased, already-optimized LLVM~IR—including CUDA and ROCm GPU bitcode—via activity analysis, type recovery, shadow memory, and caching tapes; Julia's numerical ecosystem~\cite{bezanson2017julia} spans both high-level SSA AD (Zygote~\cite{innes2018zygote}) and LLVM-level Enzyme~\cite{moses2020enzyme}. AIR above MIR occupies the complementary trade-off: simpler static synthesis and StableHLO export over a restricted differentiable subset, without Enzyme's reach over legacy C/C++/Fortran bitcode.
+\end{itemize}
+
+\subsection{Kernel / GPU IRs and Hardware Capability Asymmetry}
+
+Domain-specific GPU compilers choose different kernel abstractions: Halide~\cite{ragankelley2013halide} separates pure algorithms from explicit CPU/GPU schedules; Futhark~\cite{henriksen2017futhark} flattens nested data parallelism across fixed array/kernel/memory IRs; Triton~\cite{tillet2019triton} elevates kernels to a tile-level IR (now MLIR dialects for NVIDIA/AMD) automating shared-memory and warp scheduling; and TVM~\cite{chen2018tvm} with Relax~\cite{lai2025relax} unifies dynamic-shape graphs, TensorIR loops, and library calls in one cross-level IR. Faber's KIR instead prioritizes a compact, structured, non-SSA SIMT kernel IR below MIR focused on multi-vendor capability enforcement and oracle verifiability. Real GPU specs diverge sharply on 64-bit floats: PTX has native \code{f64}~\cite{nvidia2026ptx}, SPIR-V gates it behind \code{OpCapability Float64}~\cite{khronos2026spirv}, Apple MSL omits \code{double}~\cite{apple2026msl}, and W3C WGSL provides compile-time binary64 \code{AbstractFloat} without a runtime \code{f64} type~\cite{w3c2026wgsl}. KIR's five capability profiles and 16 validator checks model these differences explicitly and fail closed.
+
+\subsection{S-Expression Boundaries and Verification Oracles}
+
+Grammar-checked S-expression IR boundaries descend from the Nanopass Compiler Framework~\cite{sarkar2004nanopass,keep2013nanopass} (used in education and commercial Chez Scheme across dozens of micro-IRs) and WebAssembly's pairing of binary execution with canonical WAT~\cite{haas2017wasm}. Radix applies this discipline at macro-tier granularity (three CLI-serialized tiers) paired with an external Racket~\cite{flatt2010racket} oracle. On verification, per-layer oracles join Rust's Miri~\cite{rustcdevguide2026} and StableHLO's reference interpreter~\cite{openxla2026stablehlo}—sharpening fault localization over black-box differential fuzzing (Csmith~\cite{yang2011csmith}) while remaining strictly weaker than bounded SMT translation validation (Alive2~\cite{lopes2021alive2}) or mechanized proofs (CompCert~\cite{leroy2009compcert}).
+
+\subsection{Design Trade-Offs and Five Preempted Objections}
+
+Table~\ref{tab:objections} summarizes the five sharpest skeptical objections raised against Radix's four-IR stack alongside our honest engineering trade-offs.
+
+\begin{table}[htbp]
+\centering
+\caption{Five skeptical community objections to Paper~05's architecture and honest trade-off responses.}
+\label{tab:objections}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\linewidth}{@{}L{3.55cm}Y@{}}
+\toprule
+\textbf{Skeptical Objection} & \textbf{Honest Assessment \& Engineering Trade-Off} \\
+\midrule
+\textbf{1. Why not four MLIR dialects?} & MLIR can represent all four tiers, and Radix exports AIR directly to MLIR's StableHLO dialect. Avoiding MLIR inside the compiler core trades third-party dialect extensibility for a self-contained Rust build, zero TableGen/mixed-dialect partial-conversion state, and closed-world total lowerings. \\
+\addlinespace[2.5pt]
+\textbf{2. Doesn't 4 IRs mean 4$\times$ boilerplate and drift?} & Conceded: four IRs require four node schemas, three S-expression codecs, and explicit lowering passes. The bet is that this explicit cost is smaller than duplicating CFG relooping across seven source backends, handling mutation/aliasing during AD, or repeating GPU capability gates across five device printers. Drift is policed by per-layer oracles, not assumed away. \\
+\addlinespace[2.5pt]
+\textbf{3. Why text S-expressions over binary formats?} & Text S-expressions are larger and slower to parse than Cap'n Proto, FlatBuffers, or MLIR bytecode. Radix pays S-expression parsing only at explicit CLI, cache, and plugin boundaries—internal passes stay in-memory, and internal device/package framing uses binary envelopes—buying $\approx$100-line parsers in any language, readable diffs, and deterministic \code{sha256} caching. \\
+\addlinespace[2.5pt]
+\textbf{4. Isn't exact-version plugin refusal too brittle?} & Exact-version negotiation (e.g., HIR schema 153 vs.\ 157 exiting~\code{70}) reflects rapid 1.x evolution and targets co-versioned tooling and fast-fail CI rather than StableHLO's \code{vhlo} 5-year backward / 2-year forward ABI stability~\cite{openxla2026stablehlo}. When long-term ML portability is required, Radix delegates directly to StableHLO at the AIR tier. \\
+\addlinespace[2.5pt]
+\textbf{5. Doesn't a shared front end defeat oracle independence?} & Yes for front-end bugs: a parser or type-checker defect before HIR propagates across all four tiers. Oracle isolation localizes lowering and backend bugs below HIR (AIR, MIR, KIR) and complements—never replaces—front-end corpus specs or formal verification. \\
+\bottomrule
+\end{tabularx}
+\end{table}

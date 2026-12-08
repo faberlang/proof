@@ -1,0 +1,50 @@
+\needspace{5\baselineskip}
+\section{Fail-Closed Lowering and Named Capability Refusals}\label{sec:refusals}
+
+A multi-target compiler that silently emulates missing hardware features or drops precision breaks cross-target reproducibility: narrowing \code{f64} to \code{f32} on Metal, rewriting single-rounding \code{fma} to \code{a * b + c} in TypeScript, or feeding a newer HIR schema to a stale external plugin yields silent corruption rather than an actionable error. Radix enforces a uniform \textbf{fail-closed lowering contract} across all four IRs, target printers, and plugin seams. Exit statuses align largely with POSIX \code{sysexits.h} conventions: \code{64} for CLI usage errors, \code{65} for semantic, codegen, and cache-verification failures, \code{69} for unavailable release features, missing plugins, or device-run ABI rejections, \code{70} for plugin protocol/schema skew (and checked-arithmetic runtime traps), and \code{1} for KIR lowering and explicit device-selection failures.
+
+\subsection{Five Refusal Seams Across the Pipeline}
+
+Rather than deferring all checks to one monolithic verifier, Radix enforces each refusal at the earliest boundary that owns the violated invariant:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{CLI and artifact-sink contracts (exit~\code{64}/\code{65}):} Emit-only IR sinks (\code{hir}, \code{mir}, \code{kir}) refuse \code{check}/\code{build}, profile flags are scoped strictly to \code{emit -t kir}, single-unit \code{emit -t fhir} is retired, and unsupported \code{--reflection} or \code{--cache -o} combinations fail before analysis.
+  \item \textbf{Kernel-region front-end analysis (HIR boundary, exit~\code{65}):} Constructs incompatible with bounded device execution—host-heap strings, unsized integers, unbounded loops (\code{for ∞}), ranged float policies, whole-buffer parameter rebinds, and unlowered early lane exits (\code{return thread})—fail during HIR checking before MIR or KIR lowering begins.
+  \item \textbf{AIR and StableHLO boundaries (exit~\code{65}):} AIR lanes refuse HIR-direct targets, backward directives require an AIR lane, and StableHLO export refuses host \code{main} entry blocks, non-AIR host functions, and non-tensor host types.
+  \item \textbf{Per-target HIR and MIR capability gates (exit~\code{65}):} Targets without guaranteed single-rounding IEEE FMA, wide \code{i128} carriers, or ranged float checks refuse those constructs by name rather than silently degrading semantics.
+  \item \textbf{KIR profile, device-runtime, and plugin gates (exit~\code{1}/\code{69}/\code{70}):} Hardware capability mismatches (such as \code{f64} on Metal/WGSL or \code{i128} tensor ABIs), unavailable GPU runtimes, release-omitted engines (\code{--device interpreter}), and external plugin protocol/schema skew all fail closed without silent CPU fallback.
+\end{enumerate}
+
+\subsection{Live-Verified Refusal Census (\code{faber 1.33.0})}
+
+Table~\ref{tab:refusals} summarizes all 39 fail-closed refusal checks executed automatically by \code{scripta/verify-prose-probes.py} (within a 62-probe suite that also runs 23 positive schema, cache, StableHLO, KIR-profile, FHIR-bundle, and plugin-handshake checks). Live probing surfaced three candid diagnostic-ergonomics realities in \code{1.33.0}: (1)~verbatim \code{E1765} messages currently expose internal target identifiers (\code{MirSexp}, \code{HirTypeScript}); (2)~ranged float rejection on \code{ts} reports generic \code{E1765} rather than a dedicated ranged-policy code; and (3)~\code{emit -t kir} on \code{f64} or \code{i128} kernels prints terse \code{E0478}/\code{E1747} tool errors without a \code{message:} line (explanations live under \code{faber explain}), whereas \code{metal-text} and \code{--device metal} surface full lane-level diagnostics.
+
+\begin{table}[htbp]
+\centering
+\caption{Live-verified fail-closed refusal census across all five seams on \code{faber 1.33.0} (39 automated refusal probes grouped across 14 rows; every row is re-checked by \code{scripta/verify-prose-probes.py}, with the absent-GPU check guarded by host OS).}
+\label{tab:refusals}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabularx}{\linewidth}{@{}L{1.85cm}L{3.2cm}cL{1.45cm}Y@{}}
+\toprule
+\textbf{Seam (\#)} & \textbf{Trigger (CLI / Construct)} & \textbf{Exit} & \textbf{Code} & \textbf{Verbatim Key Diagnostic / Observed Output} \\
+\midrule
+CLI (8) & \code{emit -t kir} (no profile); \code{--kir-target} on \code{hir}; \code{check}/\code{build} on \code{hir}/\code{mir}/\code{kir}; \code{--cache -o}; \code{--reflection} & \code{64} & CLI & Usage refusal before lowering (e.g., \code{requires `--kir-target <PROFILE>`}; \code{no build or check artifact}; \code{target does not expose GPU reflection metadata}). \\
+FHIR retired (1) & \code{emit -t fhir} (single file) & \code{65} & \code{E0002} & \code{single-unit FHIR emission is retired; use `emit --target hir` ...; use `faber build -t fhir` for a package} \\
+HIR cache (2) & \code{check --verify-hir} (edited src / tampered body) & \code{65} & Cache & \code{stale portable HIR cache} / \code{cached payload bytes differ from fresh canonical serialization} \\
+\midrule
+HIR kernel (5) & \code{for ∞}, \code{string}, bare \code{int}, ranged float, \code{out ← a}, \code{return thread} & \code{65} & \code{E0695}, \code{E0679}, \code{E0680}, \code{E0684}, \code{E1561}, \code{E1037} & Rejected before MIR/KIR lowering: unbounded loops, host-heap values, unsized ints, ranged floats, buffer rebinds, and unlowered lane exits disallowed in kernels. \\
+AIR lane (2) & \code{check} Listing~\ref{lst:air} (default \code{rust}); \code{@ faber backward} without AIR & \code{65} & \code{E1667}, \code{E1710} & \code{lane execution requires a MIR-backed target} / \code{backward declaration requires an AIR-differentiable callable} \\
+StableHLO (3) & Host \code{main} / non-AIR \code{fn} / \code{string} param & \code{65} & \code{E1765}, \code{E0002} & \code{StableHLO does not emit host entry blocks} / \code{requires AIR-lane functions} / unsupported-type emission error (\code{E0002}). \\
+\midrule
+HIR/MIR \code{fma} (4) & \code{a.fma(b, c)} on \code{ts}, \code{python}, \code{wasm-text} (\code{E1765}); \code{sexp} (\code{E0002}) & \code{65} & \code{E1765} / \code{E0002} & Refuses \code{fma} on targets without guaranteed single-rounding fusion (never rewritten to \code{a * b + c}). \\
+MIR \code{sexp} (1) & Wide \code{i128} on \code{emit -t sexp} & \code{65} & \code{E1765} & \code{the wide integer width `i128` has no carrier on the MirSexp target} (verbatim \code{1.33.0} target name). \\
+HIR \code{ts} (1) & \code{saturating<f64, 0.0…1.0>} & \code{65} & \code{E1765} & \code{the ranged float policy `saturating<f64, 0…1>` is not supported on the HirTypeScript target yet} \\
+\midrule
+KIR \code{f64} (3) & \code{f64} kernel on \code{metal}, \code{wgsl} (\code{E0478}); \code{metal-text} (\code{E0500}) & \code{1} & \code{E0478} / \code{E0500} & \code{metal}/\code{wgsl} fail closed (\code{cranelift}/\code{nvptx}/\code{amdgcn} exit \code{0}); \code{metal-text} prints \code{the `f64` value it needs has no native Metal lane}. \\
+KIR ABI (2) & \code{tensor<i128, [N]>} kernel: \code{emit -t kir} / \code{run --device cpu} & \code{1} / \code{69} & \code{E1747} / \code{E0478} & \code{emit -t kir}: \code{error[E1747]} (no \code{message:} line; \code{explain}: \emph{invalid device descriptor}); CPU run: \code{kernel <id> ABI synthesis failed: kernel device view element i128}. \\
+Release engine (1) & \code{run --device interpreter} & \code{69} & Engine & \code{this faber build has no interpreter; rebuild with feature `interpreter`} \\
+Device select (1) & Absent GPU (\code{--device cuda} on macOS / \code{metal} on Linux) & \code{1} & \code{E0477} & \code{no runtime registered for the explicitly selected device class; selection fails closed rather than falling back} \\
+Plugins (5) & \code{stale} (153 vs 157), \code{badproto} (v2), \code{refuser} (JSON), \code{wgsl-text}, absent & \code{70} / \code{65} / \code{69} & Plugin & Schema/protocol skew (exit \code{70}), structured JSON refusal (exit \code{65}), or missing \code{faber-emit-wgsl}/executable (exit \code{69}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
