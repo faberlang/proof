@@ -1,0 +1,53 @@
+import from "norma:console"
+
+@ faber { lane = "air" }
+@ faber backward "mse_loss_backward"
+fn mse_loss(
+    tf32[4] x, tf32[4] w, tf32[4] b, tf32[4] target
+) → f32 {
+    let tf32[4] pred ← ((x ⊙ w) + b).tanh()
+    let tf32[4] diff ← pred - target
+    return (diff ⊙ diff).mean()
+}
+
+fn nil() → void {
+    pass
+}
+
+fn close(f32 got, f32 want) → bool {
+    return got.finite() and (got - want).abs() ≼ 0.00001
+}
+
+main {
+    let tf32[4] x ↤ [1.0, -2.0, 0.5, 2.0]
+    let tf32[4] target ↤ [0.5, -0.5, 0.25, -0.75]
+    mut tf32[4] w ↤ [0.0, 0.0, 0.0, 0.0]
+    mut tf32[4] b ↤ [0.0, 0.0, 0.0, 0.0]
+
+    let f32 loss0 ← mse_loss(x, w, b, target)
+    let _ g0 ← mse_loss_backward(x, w, b, target, nil(), 1.0)
+    let tf32[4] dw0 ← g0[1]
+    let tf32[4] db0 ← g0[2]
+    assert close(loss0, 0.28125)
+    assert close(dw0[[0]], -0.25) and close(dw0[[1]], -0.5)
+    assert close(dw0[[2]], -0.0625) and close(dw0[[3]], 0.75)
+    assert close(db0[[0]], -0.25) and close(db0[[3]], 0.375)
+
+    mut f32 prev ← loss0
+    for exclusive 20 let ? {
+        let _ gs ← mse_loss_backward(x, w, b, target, nil(), 1.0)
+        w ← w - (gs[1] * 0.5)
+        b ← b - (gs[2] * 0.5)
+        let f32 cur ← mse_loss(x, w, b, target)
+        assert cur.finite() and cur ≺ prev
+        prev ← cur
+    }
+
+    assert prev ≺ 0.001
+    let tf32[4] pred ← ((x ⊙ w) + b).tanh()
+    console.out ⇇ "loss0 = §\n"(loss0)
+    console.out ⇇ "loss20 = §\n"(prev)
+    console.out ⇇ "pred = [§, §, §, §]\n"(
+        pred[[0]], pred[[1]], pred[[2]], pred[[3]]
+    )
+}

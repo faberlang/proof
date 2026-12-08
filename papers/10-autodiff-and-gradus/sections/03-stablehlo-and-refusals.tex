@@ -1,0 +1,102 @@
+\needspace{7\baselineskip}
+\section{Pre-Emission-Validated StableHLO Export and Fail-Closed Diagnostics}
+\label{sec:stablehlo}
+
+Because AIR captures pure, statically shaped tensor computations and their synthesized VJP companions before low-level control-flow graph (CFG) and memory lowering, it maps cleanly onto OpenXLA's portable \textbf{StableHLO} tensor opset~\cite{openxla2024stablehlo}. StableHLO emission is live on the released \code{faber 1.33.0} binary (\code{faber targets} reports \code{stablehlo available=yes check=yes build=no run=no package=no}) and requires no experimental feature flags.
+
+\subsection{Live StableHLO Lowering and Pre-Emission Validation Contract}
+\label{sec:stablehlo-lowering}
+
+Invoking \code{faber emit -t stablehlo} on a pure AIR module emits textual MLIR containing both the primal function and its synthesized reverse-mode companion. For the compact 7-line matrix-multiply + ReLU primal \code{dense\_loss(tf32[2, 3] x, tf32[3, 4] w) → f32} returning \code{(x ⋅ w).relu().sum()} with \code{@ faber backward "dense\_loss\_backward"}, \code{faber emit -t stablehlo --deny-warnings --deny-deprecated} exits~0 and emits the excerpt shown in Figure~\ref{fig:stablehlo-excerpt}. Observe that Faber's host float-widening reduction rule (Paper~07) is preserved explicitly across the MLIR boundary via \code{stablehlo.convert} to \code{f64} before \code{stablehlo.reduce}.
+
+\begin{figure}[htbp]
+\begin{Snippet}
+module @"main" {
+  func.func public @"dense_loss"(%v0: tensor<2x3xf32>, %v1: tensor<3x4xf32>) -> tensor<f32> {
+    %v2 = "stablehlo.dot_general"(%v0, %v1) <{dot_dimension_numbers = #stablehlo.dot<
+      lhs_batching_dimensions = [], rhs_batching_dimensions = [],
+      lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}>
+      : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>
+    %v3 = stablehlo.constant dense<0x00000000> : tensor<2x4xf32>
+    %v4 = stablehlo.maximum %v2, %v3 : tensor<2x4xf32>
+    %wide5 = stablehlo.convert %v4 : (tensor<2x4xf32>) -> tensor<2x4xf64>
+    // ... stablehlo.reduce over dimensions = [0, 1] in f64, then convert to f32 (%v5) ...
+    return %v5 : tensor<f32>
+  }
+  func.func public @"dense_loss_backward"(%v0: tensor<2x3xf32>, %v1: tensor<3x4xf32>,
+      %v2: tuple<>, %v3: tensor<f32>) -> tuple<tensor<2x3xf32>, tensor<3x4xf32>> {
+    // %v4..%v7: full forward replay (dot_general + relu + dead f64 sum reduction %v7)
+    %v8  = "stablehlo.broadcast_in_dim"(%v3) <{broadcast_dimensions = array<i64>}> : (tensor<f32>) -> tensor<2x4xf32>
+    %v9  = stablehlo.constant dense<0x0DA24260> : tensor<f32>  // 1e-30 constant in relu'
+    // %v10..%v13: branchless relu VJP: upstream * (relu(z) / (z + 1e-30))
+    %v14 = "stablehlo.transpose"(%v1) <{permutation = array<i64: 1, 0>}> : (tensor<3x4xf32>) -> tensor<4x3xf32>
+    %v15 = "stablehlo.dot_general"(%v13, %v14) ... : (tensor<2x4xf32>, tensor<4x3xf32>) -> tensor<2x3xf32>
+    %v16 = "stablehlo.transpose"(%v0) <{permutation = array<i64: 1, 0>}> : (tensor<2x3xf32>) -> tensor<3x2xf32>
+    %v17 = "stablehlo.dot_general"(%v16, %v13) ... : (tensor<3x2xf32>, tensor<2x4xf32>) -> tensor<3x4xf32>
+    %v18 = "stablehlo.tuple"(%v15, %v17) : (tensor<2x3xf32>, tensor<3x4xf32>) -> tuple<tensor<2x3xf32>, tensor<3x4xf32>>
+    return %v18 : tuple<tensor<2x3xf32>, tensor<3x4xf32>>
+  }
+}
+\end{Snippet}
+\caption{Condensed live output of \code{faber emit -t stablehlo --deny-warnings --deny-deprecated} on \code{dense\_loss} (\code{//} comments summarize omitted reduction/replay lines; full verbatim emission is verified by the build probe script). Observe the \code{tuple<>} \code{void} residual slot (\code{\%v2}), widened \code{f64} reduction accumulation matching Faber host semantics, full primal forward replay including the dead primal sum \code{\%v7} prior to downstream DCE, and synthesized \code{stablehlo.transpose} + \code{stablehlo.dot\_general} matrix-multiply VJPs.}
+\label{fig:stablehlo-excerpt}
+\end{figure}
+
+Three concrete properties make the StableHLO emitter \emph{pre-emission-validated and fail-closed} inside \code{faber 1.33.0} (while noting explicitly in Section~\ref{sec:limitations} that external \code{stablehlo-opt} verification was not run):
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{Closed type and shape envelope:} Only \textbf{13} MLIR element types are admitted (\code{i1}, signed \code{i8}--\code{i64}, unsigned \code{ui8}--\code{ui64}, and \code{f16}/\code{bf16}/\code{f32}/\code{f64}). Scalars lower to rank-0 tensors (\code{tensor<f32>}), \code{void} lowers to \code{tuple<>}, and positional tuples lower to \code{tuple<...>}. Non-standard widths (\code{b8}, \code{i128}, fixed-point 64-bit decimal \code{d64}, parameterized \code{float[S, E, M]}), dynamic shapes, and record/struct parameters fail closed.
+  \item \textbf{Pre-emission SSA and per-op contract checks:} Before printing MLIR, the driver rejects host \code{main} entry blocks and non-AIR functions (\code{E1765}), runs full AIR SSA def-before-use validation, and checks \textbf{13} typed emitter error invariants (unsupported types/widths, dynamic shapes, unsupported tensor ops, duplicate functions/values, unknown SSA references, operand/result shape and broadcast-law mismatches, and missing block results).
+  \item \textbf{Explicit op boundary and semantic caveat:} Exactly \textbf{40 of 47} AIR tensor operations lower to StableHLO (Table~\ref{tab:air-ops}); the remaining \textbf{7} (\code{layer\_norm}, \code{batched attention}, \code{permute}, \code{log\_sum\_exp}, \code{integer cross\_entropy}, and the two internal VJP nodes) fail closed by name. One semantic difference is documented explicitly: StableHLO's \code{gather} and \code{scatter} follow OpenXLA native index semantics (clamping out-of-bounds gather indices and dropping out-of-bounds scatter updates with unspecified duplicate ordering), whereas Faber's MIR runner traps out-of-bounds indices.
+\end{enumerate}
+
+Note also a CLI diagnostic boundary on \code{faber 1.33.0}: while \code{faber emit -t stablehlo} is live, \code{faber debug} exposes seven subcommands (\code{lex}, \code{parse}, \code{hir}, \code{mir}, \code{cli-ir}, \code{abi}, \code{device-kernels}) and does \emph{not} expose a \code{faber debug air} subcommand.
+
+\subsection{Target Routing Matrix for AIR Modules}
+\label{sec:target-routing}
+
+Because AIR lowers directly to MIR rather than re-injecting companions into HIR, target support partitions cleanly by backend architecture. Probing every built-in target in \code{faber 1.33.0} on both a pure-AIR module and a runnable program with \code{main} + \code{norma:console} yields four distinct classes:
+
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{Full check + execute (\code{clif} ahead-of-time, \code{clif-jit} via \code{faber run}):} Both pure-AIR modules and runnable host+AIR programs pass \code{faber check -t clif} and execute via \code{faber run}. One important ahead-of-time (AOT) nuance surfaced in live probing: matrix-multiply (\code{x ⋅ w}) backward companions execute accurately on \code{clif-jit} (\code{faber run}) and emit cleanly to \code{stablehlo} (Figure~\ref{fig:stablehlo-excerpt}), whereas \code{faber check -t clif} declines the synthesized transpose view with \code{E1765} (verbatim message: \emph{tensor transpose view unavailable on clif object runtime}).
+  \item \textbf{Emit-only MIR/AIR targets (\code{stablehlo}, \code{sexp}, \code{wasm}):} Accept pure-AIR modules (exit~0) and emit both primal and synthesized backward companion artifacts; adding host runtime bindings (\code{main} entry points or \code{norma:console} I/O) fails closed with \code{E1765} where the target lacks those host bindings.
+  \item \textbf{Canonical source re-emission (\code{faber}):} Preserves \code{@ faber} annotations verbatim on both pure-AIR and runnable files.
+  \item \textbf{HIR-direct backends (\code{rust}, \code{ts}, \code{go}, \code{swift}, \code{c}, \code{python}):} \code{rust}, \code{ts}, \code{go}, and \code{swift} fail closed on AIR-lane items with \code{E1667} (\emph{lane execution requires a MIR-backed target}), and \code{c} fails closed with \code{E1765}. Because default \code{faber check} (without \code{-t}) targets \code{rust}, users checking single-file AIR programs must pass \code{-t clif} or \code{-t stablehlo}. (In multi-module Rust library packages, unreachable AIR items are omitted rather than raising \code{E1667}.) Notably, \code{python}---also an HIR-direct emitter---accepts uncalled pure-AIR primals (exit~0) while silently omitting synthesized backward companions, and fails closed with \code{E0002} (unresolved definition) if a companion is referenced.
+\end{itemize}
+
+\subsection{Live Fail-Closed Refusal Census}
+\label{sec:refusal-census}
+
+A central claim of compile-time AD is that invalid differentiation constructs fail with actionable diagnostics rather than silently producing wrong gradients or falling back to an untyped tape. Table~\ref{tab:refusals} summarizes all \textbf{18} refusal groups covering \textbf{29} live-verified refusal and runtime-trap probes executed against \code{faber 1.33.0}; every single row and every listed trigger is automatically re-verified by \code{scripta/verify-prose-probes.py} (alongside 4 numeric-primitive guardrail probes in Section~\ref{sec:quant-example} and 5 positive/diagnostic behavior probes, totaling \textbf{38} automated live probes).
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\linewidth}{L{1.65cm} L{3.8cm} L{2.25cm} c L{1.75cm} Y}
+\toprule
+\textbf{Category} & \textbf{Trigger Constructed (\# probes)} & \textbf{CLI Invocation} & \textbf{Exit} & \textbf{Code} & \textbf{Verified Fail-Closed Contract} \\
+\midrule
+Attribute (3) & Missing / non-string / extra arg on \code{@ faber backward} & \code{faber check} & 65 & \code{E1711}--\code{E1713} & Requires exactly one string literal companion name \\
+Attribute (3) & Conflicting \code{backward} attrs; non-AIR lane; name collision & \code{faber check} & 65 & \code{E1709}, \code{E1710}, \code{E0554} & Single companion per AIR callable; no symbol collision \\
+AIR purity (1) & Host I/O (\code{console.out ⇇ ...}) inside AIR body & \code{faber check -t clif} & 65 & \code{E1595}, \code{E1583} & Rejects expression statements and mutating assignments \\
+AIR purity (1) & Calling non-AIR host function from AIR & \code{faber check -t clif} & 65 & \code{E1610} & AIR calls must target another AIR-lane callable \\
+AIR purity (1) & Mutable local \code{mut f32 s} in AIR body & \code{faber check -t clif} & 65 & \code{E1608} & Mutable bindings outside pure v1 AIR subset \\
+AIR purity (2) & Dynamic \code{for} loop; dynamic \code{reduce carry} scan & \code{faber check -t clif} & 65 & \code{E1601}, \code{E1626} & Loops/scans without static unrolling bounds refused \\
+AIR purity (5) & Unbounded \code{inf}; \code{async}; \code{generator}; closure; \code{s.length()} & \code{faber check -t clif} & 65 & \code{E1581}, \code{E1584}, \code{E1596}, \code{E1588}, \code{E1605} & No heap \code{inf}, suspension, closures, or non-tensor methods \\
+AD op (1) & Unsupported \code{x.max()} in \code{@ faber backward} & \code{emit -t clif} / \code{run} & 65 / 69 & \code{E0002} / \code{E0051} & Declines \code{max} in reverse-mode AD by op name \\
+AD CFG (1) & Dynamic \code{if} / \code{when} branch in \code{@ faber backward} & \code{emit -t stablehlo} / \code{run} & 65 / 69 & \code{E1765} / \code{E0051} & Expression CFG lowering refused fail-closed \\
+AD cycle (1) & Mutual call-graph recursion cycle across AIR callees & \code{emit -t stablehlo} / \code{run} & 65 / 69 & \code{E0002} / \code{E0051} & Call-graph cycle detected and refused \\
+Record AD (1) & \code{sparse<f32, [2]>} leaf in differentiated record & \code{check}/\code{build -t clif} / \code{run} & 65 / 69 & \code{E0002} / \code{E0051} (\code{E0470} pkg) & Sparse leaf gradient shape unsettled \\
+Record AD (1) & Nested \code{type}-alias record in \code{@ faber backward} & \code{check}/\code{build -t clif} / \code{run} & 65 / 69 & \code{E0002} / \code{E0051} (\code{E0470} pkg) & Record-gradient schema mismatch refused \\
+Device AD (1) & Record gradient on \code{kernel} (\code{--device cpu} / \code{metal-text}) & \code{run --device cpu} & 1 & \code{E1750} & Training record gradient slot unsupported on device ABI \\
+Target route (1) & Default \code{faber check} (\code{rust}) or \code{emit -t ts/go/swift/c} & \code{faber check} / \code{emit} & 65 & \code{E1667} (\code{c}: \code{E1765}) & AIR lane requires a MIR-backed target \\
+Surface AD (1) & Postfix gradient syntax \code{f(x, y) ∇ [x, y]} & \code{faber check} & 65 & \code{E0888} & Parse-only surface; lowering not yet shipped \\
+StableHLO (3) & Host \code{main} entry; non-AIR host fn; \code{LayerNorm} op & \code{emit -t stablehlo} & 65 & \code{E1765} & Pure AIR only; unsupported tensor op named \\
+StableHLO (1) & \code{record<...>} parameter in StableHLO export & \code{emit -t stablehlo} & 65 & \code{E0002} & Records outside StableHLO closed type envelope \\
+Runtime trap (1) & Negative element in \code{sqrt\_sum\_backward([4.0, -1.0])} & \code{faber run} & 70 & trap & Traps \code{tensor sqrt of negative float} instead of silent \code{NaN} \\
+\bottomrule
+\end{tabularx}
+\caption{Complete 18-group, 29-probe live fail-closed refusal and trap census on \code{faber 1.33.0} (counts in column~1 sum to 29 probes; \code{metal-text} denotes textual Metal shader emission). Every row is re-verified automatically by \code{scripta/verify-prose-probes.py}. Note that \code{E1595}/\code{E1610}/\code{E1608} diagnostic text still prints the legacy prefix \code{@ radix lane "air"} verbatim.}
+\label{tab:refusals}
+\end{table}

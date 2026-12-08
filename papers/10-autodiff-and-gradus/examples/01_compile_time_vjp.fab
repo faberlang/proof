@@ -1,0 +1,48 @@
+import from "norma:console"
+
+@ faber { lane = "air" }
+@ faber backward "energy_backward"
+fn energy(tf32[4] x, tf32[4] w, tf32[4] b) → f32 {
+    let tf32[4] z ← (x ⊙ w) + b
+    let tf32[4] y ← z.relu()
+    return (y ⊙ y).sum() * 0.5
+}
+
+fn nil() → void {
+    pass
+}
+
+fn close(f32 got, f32 want) → bool {
+    return got.finite() and (got - want).abs() ≼ 0.00001
+}
+
+main {
+    let tf32[4] x ↤ [2.0, 3.0, 0.5, 1.5]
+    let tf32[4] w ↤ [1.5, -1.0, 4.0, -2.0]
+    let tf32[4] b ↤ [-1.0, 1.0, -2.0, 4.0]
+
+    let f32 primal ← energy(x, w, b)
+    let _ grads ← energy_backward(x, w, b, nil(), 2.0)
+    let tf32[4] dx ← grads[0]
+    let tf32[4] dw ← grads[1]
+    let tf32[4] db ← grads[2]
+
+    assert close(primal, 2.5)
+    assert close(dx[[0]], 6.0) and dx[[1]] ≡ 0.0
+    assert dx[[2]] ≡ 0.0 and close(dx[[3]], -4.0)
+    assert close(dw[[0]], 8.0) and dw[[1]] ≡ 0.0
+    assert dw[[2]] ≡ 0.0 and close(dw[[3]], 3.0)
+    assert close(db[[0]], 4.0) and db[[1]] ≡ 0.0
+    assert db[[2]] ≡ 0.0 and close(db[[3]], 2.0)
+
+    console.out ⇇ "primal = §\n"(primal)
+    console.out ⇇ "dx = [§, §, §, §]\n"(
+        dx[[0]], dx[[1]], dx[[2]], dx[[3]]
+    )
+    console.out ⇇ "dw = [§, §, §, §]\n"(
+        dw[[0]], dw[[1]], dw[[2]], dw[[3]]
+    )
+    console.out ⇇ "db = [§, §, §, §]\n"(
+        db[[0]], db[[1]], db[[2]], db[[3]]
+    )
+}

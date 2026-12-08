@@ -1,0 +1,60 @@
+\needspace{7\baselineskip}
+\section{Pure-Faber Low-Bit Quantization in Gradus}
+\label{sec:quantized}
+
+Weight quantization formats evolve faster than compiler release cycles: within three years, LLM deployment expanded from 32-element GGML integer blocks~\cite{gerganov2023llamacpp} to 256-element K-quants and importance-matrix I-quants, ternary BitNet weights~\cite{ma2024bitnet}, OCP microscaling \code{MXFP8}/\code{MXFP4}~\cite{ocp2023mx,rouhani2023microscaling}, NVIDIA Blackwell dual-scaled \code{NVFP4}~\cite{nvidia2025nvfp4}, and trellis-coded quantizers (\code{QTIP}/\code{EXL3})~\cite{tseng2024qtip,turboderp2025exllamav3}. Rather than hard-coding quantization intrinsics into the compiler, Gradus implements all 30 quantization modules as pure-Faber library source compiled single-source across CPU and GPU targets.
+
+\subsection{Complete Quantization Format Taxonomy}
+\label{sec:quant-taxonomy}
+
+Table~\ref{tab:quant-taxonomy} catalogs all \textbf{32} files under \code{src/quant/} in \code{faberlang/gradus} (\textbf{30} library modules plus \textbf{2} co-located test modules, totaling \textbf{275} device \code{kernel} declarations) organized into \textbf{8} families. Notice two structural patterns across the entire suite: every format exposes both host decoders and single-source device general matrix-vector (GEMV) and dequantization kernels (except the shared scalar codec library \code{fp\_primitives}), and not a single module invokes foreign C/C++/CUDA code.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\begin{tabularx}{\linewidth}{L{2.15cm} c L{3.35cm} L{2.30cm} Y}
+\toprule
+\textbf{Family} & \textbf{Mods / Kernels} & \textbf{Gradus Modules} & \textbf{Block / Bytes} & \textbf{Wire Encoding \& Scale Structure} \\
+\midrule
+GGML Legacy & 7 / 35 & \code{q1\_0}, \code{q2\_0}, \code{q4\_0}, \code{q4\_1}, \code{q5\_0}, \code{q5\_1}, \code{q8\_0} & 32--128 elems; 18--34 B & 1/2/4/5/8-bit packed quants + \code{f16} scale \code{d} (plus \code{f16} min \code{m} in \code{q4\_1}/\code{q5\_1} and high-bit plane \code{qh} in \code{q5\_*}) \\
+GGML K-Quants & 5 / 25 & \code{q2\_k}, \code{q3\_k}, \code{q4\_k}, \code{q5\_k}, \code{q6\_k} & 256 elems; 84--210 B & Hierarchical 256-element super-blocks with packed 4/6/8-bit sub-block scales/mins + \code{f16} super-scales \code{d}/\code{dmin} \\
+GGML I-Quants & 9 / 55 & \code{iq1\_s}, \code{iq1\_m}, \code{iq2\_xxs}, \code{iq2\_xs}, \code{iq2\_s}, \code{iq3\_xxs}, \code{iq3\_s}, \code{iq4\_nl}, \code{iq4\_xs} & 32 or 256 elems; 18--136 B & 1.56--4.25 bits-per-weight (bpw) importance-matrix codebook grids, sign tables, and 16-entry non-linear \code{KVALUES} LUTs + \code{f16} scale \\
+Ternary & 2 / 27 & \code{tq1\_0}, \code{tq2\_0} & 256 elems; 54 or 66 B & Base-3 SIMD-within-a-register (SWAR) packed trits (5 trits/byte in \code{tq1\_0}) or 2-bit trits (4 trits/byte in \code{tq2\_0}) + \code{f16} scale \\
+OCP / NVFP Microscaling & 4 / 76 & \code{fp\_primitives}, \code{block\_fp4}, \code{block\_fp8}, \code{dual\_scaled\_fp4} & Parametric (32 MX / 16 NVFP4) & Pure-Faber \code{E2M1FN}/\code{E4M3FN}/unsigned 8-bit exponent-only (\code{UE8M0}) codecs; MXFP4/MXFP8 (\code{u8} \code{UE8M0} scale); NVFP4 (\code{E4M3FN} block scale + \code{f32} global scale) \\
+Group-Affine & 1 (+2 test) / 33 & \code{group\_affine} & Parametric & Planar \code{u32} (2/3/4/5/6/8-bit) and \code{u8} (4/8-bit) weights with \code{f16}/\code{bf16}/\code{f32} group scales and biases \\
+Trellis (\code{EXL3}) & 1 / 19 & \code{exl3} & 16$\times$16 / 128 & Procedural \code{f16} codebook generators (\code{3INST}, \code{MCG}, \code{MUL1}), 16$\times$16 trellis decode, and block-128 fast Walsh-Hadamard transform \\
+QAT Training & 1 / 5 & \code{qat} & Group-16 & Symmetric 4-bit ($[-7, 7]$) group-16 absmax quantization with clipped-STE forward/backward kernels \\
+\midrule
+\textbf{Total} & \textbf{30 (+2) / 275} & & & \textbf{Zero FFI; zero compiler format intrinsics} \\
+\bottomrule
+\end{tabularx}
+\caption{Complete 32-file taxonomy of \code{src/quant/} in \code{faberlang/gradus} (commit \code{342f1679}, \code{2026-12-07}): 30 library modules, 2 test modules, and 275 device kernels across 8 families.}
+\label{tab:quant-taxonomy}
+\end{table}
+
+\subsection{Language-Level Parameterized Primitives vs.\ Gradus's Bit-Exact Codecs}
+\label{sec:primitives-vs-gradus}
+
+Faber's destination-owned numeric system (Paper~07) provides four language-level primitives directly relevant to low-bit storage: raw fixed-width bit vectors \code{bits[W]} ($1 \le W \le 65535$, with byte/word shorthands \code{b8}, \code{b16}, \code{b32}) that support exact-width bitwise masking (\code{∧}), union (\code{∨}), shifts (\code{⇐}, \code{⇒}), and lossless bitcasts (\code{↦}) while refusing arithmetic (\code{E1107}); exact-width unsigned integers \code{unsigned[W]} ($1 \le W \le 65535$); parameterized IEEE binary floats \code{float[S, E, M]} ($S \in \{0, 1\}$, $E \in 1..11$, $M \in 0..52$, $S + E + M \le 64$, with $M = 0$ selecting OCP exponent-only \code{UE8M0}); and destination store policies \code{saturating<T>}, \code{trapping<T, lo ‥ hi>} (using half-open range \code{‥}), and \code{wrapping<T>}.
+
+Our codebase audit and live \code{faber 1.33.0} probes revealed a critical nuance separating what the language offers from what \code{faberlang/gradus} actually uses on disk today:
+
+\begin{itemize}[leftmargin=1.3em,itemsep=2pt]
+  \item \textbf{IEEE \code{float[1, 2, 1]} vs.\ OCP \code{E2M1FN} and \code{E4M3FN}:} Live probing confirms that Faber's \code{float[1, 2, 1]} follows standard IEEE 754 binary encoding, reserving the all-ones exponent ($e = 3$) for $\pm\infty$ (\code{0x6}/\code{0xe}) and \code{NaN} (\code{0x7}/\code{0xf}), so its maximum finite magnitude is \textbf{3.0} (\code{0x5}). By contrast, OCP \code{MXFP4} \code{E2M1FN}~\cite{ocp2023mx} reclaims $e = 3$ for $\pm 4.0$ and $\pm 6.0$ (with no infinities or \code{NaN}), and OCP \code{E4M3FN} reclaims infinities for finite maximum \textbf{448.0}. Meanwhile, \code{float[0, 8, 0]} ($M = 0$) directly implements OCP \code{UE8M0} ($2^{e - 127}$ for \code{0x00..0xfe}, \code{NaN} at \code{0xff}).
+  \item \textbf{How \code{faberlang/gradus} implements all 30 codecs:} An exhaustive scan of \code{gradus} (commit \code{342f1679}) finds \textbf{0} occurrences of bracketed \code{float[S, E, M]}, \code{bits[W]}, or \code{saturating<...>} in \code{src/quant/}. Instead, every Gradus codec composes fixed numeric widths (\code{u8}--\code{u64}, \code{i8}, \code{i32}, \code{f16}, \code{bf16}, \code{f32}), raw bit shorthands (\code{b8}, \code{b16}, \code{b32} for exact bitcasts such as \code{↦ b16 ↦ f16} and \code{↦ b32 ↦ f32}), explicit \code{wrapping<...>} store policies (used in 33 files across \code{src/} for deterministic bit-twiddling and pseudorandom/trellis arithmetic), and pure-Faber LUT/bit-field decoders in \code{gradus:quant/fp\_primitives}. Probing \code{gradus:quant/fp\_primitives} live via \code{faber run --library-home} confirms \code{fp8\_e4m3(0x7e) = 448.0}, \code{ue8m0(128) = 2.0}, and \code{e2m1x2(0xd3) = (1.5, -3.0)}.
+\end{itemize}
+
+This finding reinforces our architectural thesis rather than weakening it: even where an emerging hardware standard (like finite-only \code{E2M1FN} or \code{E4M3FN}, or procedural \code{EXL3} trellis codebooks) diverges from IEEE 754 bit layouts, pure-Faber exact bitcasts and explicit \code{wrapping} policies express the wire specification without waiting for a new compiler type or FFI wrapper.
+
+\subsection{Runnable Pure-Faber Quantized Block Codec}
+\label{sec:quant-example}
+
+Listing~\ref{lst:quant} demonstrates the complementary language-level numeric surface on \code{faber 1.33.0} in a standalone 60-line block codec (\code{ScaledFp4Block}) pairing an OCP \code{UE8M0} scale (\code{float[0, 8, 0]}) with a statically sized 4-byte tensor (\code{tensor<b8, [4]>}) of nibble-packed \code{float[1, 2, 1]} 4-bit weights encoded via \code{saturating<float[1, 2, 1]>} and \code{bits[4]} bitcasts. Using \code{tensor<b8, [4]>} and a ranged lane parameter \code{trapping<int, 0 ‥ 8>} enforces both the 4-byte block size and the 8-lane index contract directly in the host type system rather than leaving block geometry unchecked. The program verifies exact \code{UE8M0} encoding (\code{0.5} $\to$ \code{0x7e} / 126), \code{NaN} fallback via \code{⊥ 0.0}, symmetric saturation of out-of-range inputs ($9.5 \to 3.0$ and $-12.0 \to -3.0$, scaled by $0.5$ to $\pm 1.5$), packed nibble bytes, and exact dequantized dot product (\code{5.75}).
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/04_pure_faber_quantized_block.fab}
+\caption{Verified pure-Faber quantized block codec and dequantized dot product (\code{examples/04\_pure\_faber\_quantized\_block.fab}). Statically sized \code{tensor<b8, [4]>} and ranged \code{trapping<int, 0 ‥ 8>} enforce block and lane invariants in the host type checker. Passes both default \code{faber check --deny-warnings --deny-deprecated} (\code{rust}) and \code{faber check -t clif}, and executes identically on \code{faber run} and \code{--device cpu}. Verbatim stdout (with \code{engine: clif-jit} on stderr): \code{ue8m0(0.5) = 0x7e (126)}, \code{packed = [0x10, 0x4b, 0x55, 0x9d]}, \code{qdot = 5.75}.}
+\label{lst:quant}
+\end{listing}
+
+Four live-verified fail-closed probes (automated in \code{scripta/verify-prose-probes.py}) confirm the type-checker guardrails on these numeric primitives: invalid sign-bit counts (\code{float[2, 4, 3]}) fail with \code{E0701}; arithmetic directly on raw \code{bits[4]} fails with \code{E1107} (\emph{bits have no arithmetic}); zero-width \code{bits[0]} fails with \code{E1798}; and modular \code{wrapping<f32, 0.0 … 1.0>} (using inclusive range \code{…}) on a float fails with \code{E0666}.

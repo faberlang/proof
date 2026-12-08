@@ -1,0 +1,53 @@
+import from "norma:console"
+
+@ faber { lane = "air" }
+@ faber backward "model_loss_backward"
+fn model_loss(
+    record<enc: record<w: tf32[2, 2]>, bias: tf32[2], step: int> m,
+    tf32[2, 2] x
+) → f32 {
+    let f32 fit ← (m.enc.w ⊙ x).sum()
+    let f32 reg ← (m.bias ⊙ m.bias).sum() * 0.5
+    return fit + reg
+}
+
+fn nil() → void {
+    pass
+}
+
+fn close(f32 got, f32 want) → bool {
+    return got.finite() and (got - want).abs() ≼ 0.00001
+}
+
+main {
+    let tf32[2, 2] w ↤ [[1.0, -2.0], [0.0, 3.0]]
+    let tf32[2] bias ↤ [-4.0, 0.0]
+    let tf32[2, 2] x ↤ [[-1.0, 2.0], [5.0, -2.0]]
+    let record<enc: record<w: tf32[2, 2]>, bias: tf32[2], step: int> m ← {
+        enc = { w = w }, bias = bias, step = 42
+    }
+
+    let f32 primal ← model_loss(m, x)
+    let _ grads ← model_loss_backward(m, x, nil(), -0.5)
+    let _ dm ← grads[0]
+    let tf32[2, 2] dx ← grads[1]
+
+    assert close(primal, -3.0)
+    assert close(dm.enc.w[[0, 0]], 0.5) and close(dm.enc.w[[0, 1]], -1.0)
+    assert close(dm.enc.w[[1, 0]], -2.5) and close(dm.enc.w[[1, 1]], 1.0)
+    assert close(dm.bias[[0]], 2.0) and dm.bias[[1]] ≡ 0.0
+    assert close(dx[[0, 0]], -0.5) and close(dx[[0, 1]], 1.0)
+    assert dx[[1, 0]] ≡ 0.0 and close(dx[[1, 1]], -1.5)
+    assert dm.step ≡ 42
+
+    console.out ⇇ "primal = §\n"(primal)
+    console.out ⇇ "dm.enc.w = [[§, §], [§, §]]\n"(
+        dm.enc.w[[0, 0]], dm.enc.w[[0, 1]],
+        dm.enc.w[[1, 0]], dm.enc.w[[1, 1]]
+    )
+    console.out ⇇ "dm.bias = [§, §]\n"(dm.bias[[0]], dm.bias[[1]])
+    console.out ⇇ "dm.step = §\n"(dm.step)
+    console.out ⇇ "dx = [[§, §], [§, §]]\n"(
+        dx[[0, 0]], dx[[0, 1]], dx[[1, 0]], dx[[1, 1]]
+    )
+}
