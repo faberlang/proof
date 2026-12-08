@@ -261,6 +261,14 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
+    def test_hygiene_gate_failure_preserves_existing_paper_pdf_out(self) -> None:
+        export_pdf = self.tmp / "exported.pdf"
+        export_pdf.write_text(OLD_PDF, encoding="utf-8")
+        result = self.run_build(HYGIENE_RC="1", PAPER_PDF_OUT=str(export_pdf))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(export_pdf.read_text(encoding="utf-8"), OLD_PDF)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+
     def test_prose_probe_gate_failure_keeps_old_pdf(self) -> None:
         (self.paper / "scripta" / "verify-prose-probes.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
         result = self.run_build(VERIFIER_RC="1")

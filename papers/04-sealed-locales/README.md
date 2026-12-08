@@ -25,10 +25,11 @@ A verified build:
 
 Pass `--unverified` to compile typography without a `faber` binary (PDF listing extraction still runs if `pdftotext` is present). Built PDFs are gitignored (`04-sealed-locales.pdf`).
 
-Run build regression tests with:
+Run build regression tests and the full 281-word Latin collision sweep with:
 
 ```bash
 python3 -m unittest papers/04-sealed-locales/scripta/test_build.py
+python3 papers/04-sealed-locales/scripta/run-collision-sweep.py --faber faber
 ```
 
 ## Structure
@@ -37,5 +38,5 @@ python3 -m unittest papers/04-sealed-locales/scripta/test_build.py
 - `sections/` — Modular sections (`01-intro.tex` through `08-limitations-and-conclusion.tex`).
 - `examples/` — Live-verified `.fab` programs and the three-locale `polyglot_pkg/` package embedded verbatim in the paper.
 - `references.bib` — Primary-source bibliography covering multilingual languages, AppleScript/Excel precedents, Hedy/Scratch/Blockly, projectional editors, Unison, and Unicode/BCP 47 standards.
-- `scripta/` — Reproducible `build` driver, PDF listing round-trip verifier, live prose-probe verifier, and `test_build.py` regression suite.
+- `scripta/` — Reproducible `build` driver, PDF listing round-trip verifier, live prose-probe verifier, 281-word collision sweep driver (`run-collision-sweep.py`), and `test_build.py` regression suite.
 - `reviews/` — Public archive of scrubbed independent cold-read reviews.
