@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 
@@ -45,6 +48,45 @@ class AssemblePagesSortTest(unittest.TestCase):
                 "11-binary-self-discovery",
             ],
         )
+
+    def test_skips_prework_dirs_without_build_script_and_fails_on_missing_pdf(self) -> None:
+        script_path = Path(__file__).resolve().parent / "assemble-pages.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Built paper directory
+            p0 = root / "papers" / "00-demo"
+            (p0 / "scripta").mkdir(parents=True)
+            (p0 / "scripta" / "build").write_text("#!/bin/sh\n", encoding="utf-8")
+            (p0 / "README.md").write_text("# Demo Paper\n", encoding="utf-8")
+            (p0 / "00-demo.pdf").write_bytes(b"%PDF-1.4\n")
+            # Pre-work-only directory (no scripta/build) must be skipped cleanly
+            prework = root / "papers" / "02-prework-only" / "pre-work"
+            prework.mkdir(parents=True)
+            (prework / "README.md").write_text("# Pre-work\n", encoding="utf-8")
+
+            out_dir = root / "site"
+            res = subprocess.run(
+                [sys.executable, str(script_path), "--repo-root", str(root), "--out", str(out_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertTrue((out_dir / "papers" / "00-demo.pdf").is_file())
+            self.assertNotIn("02-prework-only", (out_dir / "index.html").read_text(encoding="utf-8"))
+
+            # Drafted paper with scripta/build but missing PDF must still fail closed
+            p1 = root / "papers" / "01-missing-pdf"
+            (p1 / "scripta").mkdir(parents=True)
+            (p1 / "scripta" / "build").write_text("#!/bin/sh\n", encoding="utf-8")
+            res2 = subprocess.run(
+                [sys.executable, str(script_path), "--repo-root", str(root), "--out", str(out_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("expected built PDF missing", res2.stderr)
 
 
 if __name__ == "__main__":
