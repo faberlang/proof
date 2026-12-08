@@ -111,3 +111,32 @@ Safety defaults built into the launcher:
 3. **Measure both strong and weak scaling:** Pair `nvlink-stencil`, `fusion-containment`, `exl3-trellis-slab`, and larger problem sizes where compute dominates launch/sync overhead, recording `peer_bytes`, `network_bytes`, `gpu_busy_ns`, `host_blocked_ns`, and wall time across `P = 8, 16, 32, 64, 128, 256`.
 4. **Add matched multi-node baselines:** Compare unchanged Faber workloads against matched CUDA+NCCL / MPI / PyTorch DDP/FSDP baselines on the exact same cluster and interconnect.
 5. **Audit transport scaling walls:** Explicitly evaluate TCP/mTLS saturation vs. RDMA/NCCL transport progress, per-worker channel counts, and asymmetric/heterogeneous behavior as a separate qualitative capability study rather than mixing it into peak throughput curves.
+
+---
+
+## 6. Related Systems & Positioning Notes for Paper 02
+
+When drafting Paper 02's related-work and positioning sections, distinguish clearly between **what makes Faber's heterogeneous/asymmetric multi-pod behavior unusual** and **where existing systems already go further**. This keeps the paper's claims precise and defensible under external peer review:
+
+### Closest Adjacent Systems
+- **Heterogeneous ML inference & decentralized training (`exo`, `llama.cpp` RPC, Petals/Hivemind, Prime Intellect DiLoCo, Nous DisTrO):**
+  - Closest spiritual cousins for pooling arbitrary consumer and datacenter GPUs across a LAN or WAN (`exo` and `llama.cpp` RPC even mix Apple Silicon and NVIDIA hardware in one run).
+  - *Difference from Faber:* These are fixed ML inference or distributed-optimizer runtimes partitioning predefined model layers or infrequent outer-loop weight updates, not general-purpose single-source GPU compilers automatically partitioning arbitrary user-authored kernels (e.g., FP64 finite-difference stencils, particle-in-cell simulations, and custom quantized kernels) with lockstep halo exchange.
+- **Heterogeneous DNN graph compilers (Alpa, Metis, Whale, HexiScale):**
+  - Automatically search for asymmetric parallelism plans across mixed GPU SKUs and unequal node counts using offline profiling.
+  - *Difference from Faber:* Restricted to ML framework graphs (PyTorch/JAX/XLA) rather than general single-source GPU languages and zero-config runtime discovery.
+- **Task-based HPC runtimes (Stanford Legion / Regent / Legate `cuNumeric`, StarPU, Charm++, Chapel):**
+  - **Legion / Legate** is the closest general-purpose architectural peer: single-source logical region/task programs mapped onto asymmetric, heterogeneous multi-node clusters while automatically keeping intra-node transfers local and routing inter-node transfers over the network (GASNet/UCX).
+  - *Difference from Faber:* Legion targets HPC clusters with a C++/Regent task-and-region model and typically relies on custom mappers for peak tuning, whereas Faber compiles standalone single-source `.fab` kernels into one prebuilt binary with zero-config discovery over mTLS TCP.
+- **Single-source sharded array compilers (JAX `jax.sharding` / GSPMD / XLA):**
+  - Very close on single-source automatic sharding and compiler-inserted collectives/halos, but designed around structured, homogeneous device meshes rather than ad-hoc asymmetric mixed-generation bags over WAN TCP.
+- **Low-level CUDA + MPI and PyTorch + NCCL (`torchrun` / DDP / FSDP):**
+  - CUDA + MPI can technically span asymmetric mixed-generation CUDA nodes using portable `sm_80` PTX, but requires manual rank-to-GPU binding, explicit intra-node IPC vs. inter-node TCP routing, and hand-written halo packing. Standard PyTorch + NCCL launchers assume uniform homogeneous nodes and require extensive manual environment and topology configuration to cross mixed consumer/MIG/NVLink hardware over overlay TCP.
+
+### Honest Positioning Summary (What Is Rare vs. Current Gaps)
+- **What is genuinely rare in the pre-work captures:** Running **unchanged single-source general GPU programs** (stencil, particle simulation, and quantized inference) zero-config across an asymmetric `3 + 2 + 1 + 1 + 1` bag spanning 5 regions, 2 continents, 3 CUDA generations, and mixed datacenter + consumer GeForce + MIG hardware—while automatically routing intra-pod seams over local device transfers (`peer_bytes`) and only inter-pod seams over WAN mTLS (`network_bytes`).
+- **Where existing heterogeneous systems still lead Faber Phase 1:**
+  - *Weighted/proportional load balancing:* `exo`, `llama.cpp` RPC, StarPU, and Metis weight partitions by per-GPU compute and VRAM; Faber Phase 1 splits work evenly (`even_share`, so the slowest GPU paces barriers) and sizes slabs to the smallest GPU's VRAM (`min_budget`).
+  - *Cross-family hardware mixing:* `exo` and `llama.cpp` RPC can mix Metal and CUDA in a single run; Faber currently requires a single backend family (`cuda` or `metal`) per cluster.
+  - *Elasticity and mid-run fault tolerance:* Petals and Ray tolerate nodes joining or leaving mid-execution; Faber Phase 1 assumes static cluster membership for the duration of a run.
+
