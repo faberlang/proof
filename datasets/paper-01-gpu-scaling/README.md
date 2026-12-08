@@ -1,5 +1,5 @@
 ---
-pretty_name: "Faber Paper 01 — Single-Source GPU Scaling Benchmarks (v1.33.0)"
+pretty_name: "Faber Paper 01 — Single-Source GPU Scaling Benchmarks (v1.0.0)"
 license: cc-by-4.0
 task_categories:
   - other
@@ -46,7 +46,7 @@ configs:
         path: data/environments/test.jsonl
 ---
 
-# Faber Paper 01 — Single-Source GPU Scaling Benchmarks (`v1.33.0`)
+# Faber Paper 01 — Single-Source GPU Scaling Benchmarks (`v1.0.0`)
 
 Reproducible multi-tier GPU and CPU benchmark measurements accompanying **Faber Paper 01: *Single-Source GPU Scaling from Laptop to 8× B300***, pinned to the immutable compiler release **`faber-v1.33.0`** (commit `c04070f45723feafa4d14899e768a13057d91272`).
 
@@ -196,11 +196,11 @@ This dataset is released under the **Creative Commons Attribution 4.0 Internatio
 ```bibtex
 @dataset{zepp2026faber_paper01_gpu_scaling,
   author       = {Zepp, Ian},
-  title        = {Faber Paper 01: Single-Source GPU Scaling Benchmarks (v1.33.0)},
+  title        = {Faber Paper 01: Single-Source GPU Scaling Benchmarks (v1.0.0, faber-v1.33.0)},
   year         = {2026},
   month        = dec,
   publisher    = {Hugging Face},
-  version      = {v1.33.0},
+  version      = {v1.0.0},
   url          = {https://huggingface.co/datasets/faberlang/paper-01-gpu-scaling}
 }
 ```
