@@ -681,10 +681,18 @@ def main() -> int:
     s7_tex = (sections_dir / "07_related_threats_conclusion.tex").read_text(encoding="utf-8")
     t8_full_blk = parse_tex_block(sections_dir / "05_study2.tex", r"\label{tab:study2-models}", r"\end{table}")
 
-    assert f"{gap_span}\\,h" in main_tex and f"{gap_span}\\,h" in s1_tex
-    assert f"{gap_span} hours" in s5_tex and f"{gap_span} hours" in s7_tex
-    assert full_win in s5_tex and hard_win in s5_tex
-    assert kimi_full_win in s5_tex and kimi_hard_win in s5_tex
+    assert f"finished {gap_span}\\,h earlier" in main_tex
+    assert f"finishing {gap_span}\\,h earlier per matched cell" in s1_tex
+    assert f"finishing {gap_span} hours before each matched hardened cell" in s7_tex
+    assert f"finished {full_win}~UTC under \\code{{linux\\_netns\\_unshare}}" in s5_tex
+    assert (
+        f"finished {gap_span} hours later per matched cell ({hard_win}~UTC under \\code{{linux\\_netns\\_unshare+setgid\\_exec\\_only\\_shim}}"
+        in s5_tex
+    )
+    assert (
+        f"Study~1's \\code{{full}} wave ({kimi_full_win}~UTC for \\code{{kimi-k2.7-code}}) and the hardened wave ({kimi_hard_win}~UTC)"
+        in s5_tex
+    )
     assert f"{len(kimi_slow)}/{len(kimi_hard)} hardened trials, {kimi_slow_to} of which timed out, including {kimi_diag_slow_drops} of the {len(kimi_diag_drops)}" in s5_tex
     assert f"{len(kimi_slow)}/{len(kimi_hard)} hardened trials ({kimi_slow_to} timed out)" in t8_full_blk
     assert f"{len(kimi_slow)}/{len(kimi_hard)} hardened trials ({kimi_slow_to} of which timed out, including {kimi_diag_slow_drops} of the {len(kimi_diag_drops)}" in s7_tex
