@@ -609,12 +609,17 @@ TARGET_PROBES: dict[str, str] = {
     "f2": (
         "main {\n"
         "    mut list<b8> raw ← empty\n"
-        "    for exclusive 4096 { raw.append((0 ↦ u8) ↦ b8) }\n"
+        "    for exclusive 4096 let i { raw.append(((i % 251) ↦ u8) ↦ b8) }\n"
         "    do {\n"
         "        let pages[1] p ↤ raw via le\n"
         "        let list<b8> back ↤ p via le\n"
-        "        if back.length() ≡ 4096 { }\n"
-        "    } catch e { }\n"
+        "        assert back.length() ≡ 4096\n"
+        "        assert back[0] ≡ ((0 ↦ u8) ↦ b8)\n"
+        "        assert back[17] ≡ ((17 ↦ u8) ↦ b8)\n"
+        "        assert back[4095] ≡ (((4095 % 251) ↦ u8) ↦ b8)\n"
+        "    } catch e {\n"
+        "        assert false\n"
+        "    }\n"
         "}\n"
     ),
 }

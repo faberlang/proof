@@ -15,7 +15,7 @@ Requires [`tectonic`](https://tectonic-typesetting.github.io/) (or `xelatex` + `
 ```
 
 A verified build:
-1. Runs `faber check --deny-warnings` on every `examples/*.fab` file.
+1. Runs `faber format --check` and `faber check --deny-warnings` on every `examples/*.fab` file.
 2. Executes every example on `faber 1.33.0` and asserts exact verbatim `stdout`.
 3. Runs `scripta/verify-prose-probes.py` to live-verify every cited diagnostic refusal code, positive edge case, runtime refusal boundary, and cross-target emit/refusal matrix cell against `faber 1.33.0`.
 4. Compiles `main.tex` via `tectonic` (or `xelatex` + `bibtex`) and fails on any `Missing character`, undefined citation/reference, or `Overfull \hbox`.
