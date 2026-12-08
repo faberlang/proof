@@ -238,21 +238,150 @@ EMITTED_CODE_NEEDLES: dict[tuple[str, str], str] = {
 KIR_TARGETS = ["cranelift", "metal", "nvptx", "amdgcn", "wgsl"]
 
 KIR_MATRIX_PROBES: list[tuple[str, str, list[str]]] = [
-    ("k_f32_i32", "@ public\nkernel k(tf32[1] a, mut tf32[1] o) → void { for from a at [i] thread lane let x { o[[i]] ← x + 1.0 } }\n", ["OK", "OK", "OK", "OK", "OK"]),
+    ("k_f32", "@ public\nkernel k(tf32[1] a, mut tf32[1] o) → void { for from a at [i] thread lane let x { o[[i]] ← x + 1.0 } }\n", ["OK", "OK", "OK", "OK", "OK"]),
+    ("k_i32_u32", "@ public\nkernel k(tensor<i32, [1]> a, tensor<u32, [1]> b, mut tensor<i32, [1]> oa, mut tensor<u32, [1]> ob) → void { for from a at [i] thread lane let x { oa[[i]] ← x + 1\n ob[[i]] ← b[[i]] + 1 } }\n", ["OK", "OK", "OK", "OK", "OK"]),
+    ("k_i64", "@ public\nkernel k(tensor<i64, [1]> a, mut tensor<i64, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
     ("k_u64", "@ public\nkernel k(tensor<u64, [1]> a, mut tensor<u64, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
     ("k_f64", "@ public\nkernel k(tensor<f64, [1]> a, mut tensor<f64, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x + 1.0 } }\n", ["OK", "E0478", "OK", "OK", "E0478"]),
     ("k_f16", "@ public\nkernel k(tensor<f16, [1]> a, mut tensor<f16, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x + 1.0 } }\n", ["OK", "OK", "OK", "OK", "E0478"]),
+    ("k_bf16", "@ public\nkernel k(tensor<bf16, [1]> a, mut tensor<bf16, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x + 1.0 } }\n", ["OK", "OK", "OK", "OK", "E0478"]),
     ("k_fma", "@ public\nkernel k(tf32[1] a, mut tf32[1] o) → void { for from a at [i] thread lane let x { o[[i]] ← x.fma(x, 1.0) } }\n", ["OK", "OK", "OK", "OK", "OK"]),
+    ("k_d64_arith", "@ public\nkernel k(tensor<d64, [1]> a, mut tensor<d64, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x + 1.0 } }\n", ["OK", "OK", "OK", "OK", "E0478"]),
     ("k_d64_sqrt", "@ public\nkernel k(tensor<d64, [1]> a, mut tensor<d64, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← √ x } }\n", ["OK", "OK", "OK", "OK", "E0478"]),
     ("k_wrap_u64", "@ public\nkernel k(tensor<wrapping<u64>, [1]> a, mut tensor<wrapping<u64>, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x + x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
-    ("k_ranged_i32", "@ public\nkernel k(tensor<i32, [1]> a, mut tensor<saturating<i32, 0 … 10>, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
+    ("k_ranged_sat", "@ public\nkernel k(tensor<i32, [1]> a, mut tensor<saturating<i32, 0 … 10>, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
+    ("k_ranged_wrap", "@ public\nkernel k(tensor<i32, [1]> a, mut tensor<wrapping<i32, 0 … 9>, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
+    ("k_ranged_trap", "@ public\nkernel k(tensor<i32, [1]> a, mut tensor<trapping<i32, 0 … 10>, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
     ("k_trap_f32", "@ public\nkernel k(tf32[1] a, mut tensor<trapping<f32>, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x ↦ trapping<f32> } }\n", ["OK", "OK", "OK", "OK", "OK"]),
     ("k_ro_s24", "@ public\nkernel k(tensor<signed[24], [4]> a, mut tensor<i32, [4]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["OK", "OK", "OK", "OK", "OK"]),
     ("k_mut_s24", "@ public\nkernel k(mut tensor<signed[24], [4]> o) → void { for exclusive 4 thread lane let i { o[[i]] ← 1 } }\n", ["E0682", "E0682", "E0682", "E0682", "E0682"]),
     ("k_i128", "@ public\nkernel k(tensor<i128, [1]> a, mut tensor<i128, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["E1747", "E1747", "E1747", "E1747", "E1747"]),
     ("k_fp8", "@ public\nkernel k(tensor<float[4, 3], [1]> a, mut tensor<float[4, 3], [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["E0478", "E0478", "E0478", "E0478", "E0478"]),
+    ("k_ue8m0", "@ public\nkernel k(tensor<float[0, 8, 0], [1]> a, mut tensor<float[0, 8, 0], [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x } }\n", ["E0478", "E0478", "E0478", "E0478", "E0478"]),
     ("k_u64_ov", "@ public\nkernel k(tensor<u64, [1]> a, mut tensor<u64, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x + x } }\n", ["E0696", "E0696", "E0696", "E0696", "E0696"]),
+    ("k_sat_u64_ov", "@ public\nkernel k(tensor<saturating<u64>, [1]> a, mut tensor<saturating<u64>, [1]> o) → void { for from a at [i] thread lane let x { o[[i]] ← x + x } }\n", ["E0696", "E0696", "E0696", "E0696", "E0696"]),
     ("k_sat_f32", "@ public\nkernel k(tf32[1] a, mut tf32[1] o) → void { for from a at [i] thread lane let x { let saturating<f32> s ← x\n o[[i]] ← s ↦ f32 } }\n", ["E0691", "E0691", "E0691", "E0691", "E0691"]),
+    ("k_ranged_f32", "@ public\nkernel k(tf32[1] a, mut tf32[1] o) → void { for from a at [i] thread lane let x { let saturating<f32, 0.0 … 1.0> s ← x\n o[[i]] ← s ↦ f32 } }\n", ["E0684", "E0684", "E0684", "E0684", "E0684"]),
+]
+
+
+KIR_CPU_RUN_PROBES: list[tuple[str, str, int, str]] = [
+    (
+        "cpu_f32_i32_u32",
+        'import from "norma:console"\n@ public\nkernel k(tf32[1] a, tensor<i32, [1]> b, tensor<u32, [1]> c, mut tf32[1] oa, mut tensor<i32, [1]> ob, mut tensor<u32, [1]> oc) → void {\n'
+        '    for from a at [i] thread lane let x { oa[[i]] ← x + 1.0\n ob[[i]] ← b[[i]] + 2\n oc[[i]] ← c[[i]] + 3 }\n}\n'
+        'main {\n    let tf32[1] a ↤ [1.5]\n    let tensor<i32, [1]> b ↤ [-5]\n    let tensor<u32, [1]> c ↤ [7]\n'
+        '    mut tf32[1] oa ← tf32[1] {}\n    mut tensor<i32, [1]> ob ← tensor<i32, [1]> {}\n    mut tensor<u32, [1]> oc ← tensor<u32, [1]> {}\n'
+        '    k(a, b, c, mut oa, mut ob, mut oc)\n    console.out ⇇ "§,§,§\\n"(oa[[0]], ob[[0]], oc[[0]])\n}\n',
+        0,
+        "2.5,-3,10",
+    ),
+    (
+        "cpu_i64_u64",
+        'import from "norma:console"\n@ public\nkernel k(tensor<i64, [1]> a, tensor<u64, [1]> b, mut tensor<i64, [1]> oa, mut tensor<u64, [1]> ob) → void {\n'
+        '    for from a at [i] thread lane let x { oa[[i]] ← x\n ob[[i]] ← b[[i]] }\n}\n'
+        'main {\n    let tensor<i64, [1]> a ↤ [-9]\n    let tensor<u64, [1]> b ↤ [42]\n'
+        '    mut tensor<i64, [1]> oa ← tensor<i64, [1]> {}\n    mut tensor<u64, [1]> ob ← tensor<u64, [1]> {}\n'
+        '    k(a, b, mut oa, mut ob)\n    console.out ⇇ "§,§\\n"(oa[[0]], ob[[0]])\n}\n',
+        0,
+        "-9,42",
+    ),
+    (
+        "cpu_f64",
+        'import from "norma:console"\n@ public\nkernel k(tensor<f64, [1]> a, mut tensor<f64, [1]> o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← x + 0.25 }\n}\n'
+        'main {\n    let tensor<f64, [1]> a ↤ [1.5]\n    mut tensor<f64, [1]> o ← tensor<f64, [1]> {}\n'
+        '    k(a, mut o)\n    console.out ⇇ "§\\n"(o[[0]])\n}\n',
+        0,
+        "1.75",
+    ),
+    (
+        "cpu_f16_bf16",
+        'import from "norma:console"\n@ public\nkernel k(tensor<f16, [1]> a, tensor<bf16, [1]> b, mut tensor<f16, [1]> oa, mut tensor<bf16, [1]> ob) → void {\n'
+        '    for from a at [i] thread lane let x { oa[[i]] ← x + 1.0\n ob[[i]] ← b[[i]] + 2.0 }\n}\n'
+        'main {\n    let tensor<f16, [1]> a ↤ [1.5]\n    let tensor<bf16, [1]> b ↤ [3.0]\n'
+        '    mut tensor<f16, [1]> oa ← tensor<f16, [1]> {}\n    mut tensor<bf16, [1]> ob ← tensor<bf16, [1]> {}\n'
+        '    k(a, b, mut oa, mut ob)\n    console.out ⇇ "§,§\\n"(oa[[0]], ob[[0]])\n}\n',
+        0,
+        "2.5,5.0",
+    ),
+    (
+        "cpu_fma",
+        'import from "norma:console"\n@ public\nkernel k(tf32[1] a, mut tf32[1] o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← x.fma(x, -1.0000002) }\n}\n'
+        'main {\n    let tf32[1] a ↤ [1.0000001]\n    mut tf32[1] o ← tf32[1] {}\n'
+        '    k(a, mut o)\n    console.out ⇇ "§\\n"(o[[0]])\n}\n',
+        0,
+        "0.000000000000014210855",
+    ),
+    (
+        "cpu_d64_arith_sqrt",
+        'import from "norma:console"\n@ public\nkernel k(tensor<d64, [2]> a, mut tensor<d64, [2]> o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← √ (x + 1.0) }\n}\n'
+        'main {\n    mut tensor<d64, [2]> a ← tensor<d64, [2]> {}\n    a[[0]] ← 1.0\n    a[[1]] ← 8.0\n'
+        '    mut tensor<d64, [2]> o ← tensor<d64, [2]> {}\n'
+        '    k(a, mut o)\n    console.out ⇇ "§,§\\n"(o[[0]], o[[1]])\n}\n',
+        0,
+        "1.41421356,3",
+    ),
+    (
+        "cpu_ranged_sat_wrap",
+        'import from "norma:console"\n@ public\nkernel k(tensor<i32, [2]> a, mut tensor<saturating<i32, 0 … 10>, [2]> os, mut tensor<wrapping<i32, 0 … 9>, [2]> ow) → void {\n'
+        '    for from a at [i] thread lane let x { os[[i]] ← x\n ow[[i]] ← x }\n}\n'
+        'main {\n    let tensor<i32, [2]> a ↤ [-1, 13]\n'
+        '    mut tensor<saturating<i32, 0 … 10>, [2]> os ← tensor<saturating<i32, 0 … 10>, [2]> {}\n'
+        '    mut tensor<wrapping<i32, 0 … 9>, [2]> ow ← tensor<wrapping<i32, 0 … 9>, [2]> {}\n'
+        '    k(a, mut os, mut ow)\n    console.out ⇇ "§,§|§,§\\n"(os[[0]], os[[1]], ow[[0]], ow[[1]])\n}\n',
+        0,
+        "0,10|9,3",
+    ),
+    (
+        "cpu_ranged_trap_e0474",
+        '@ public\nkernel k(tensor<i32, [1]> a, mut tensor<trapping<i32, 0 … 10>, [1]> o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← x }\n}\n'
+        'main {\n    let tensor<i32, [1]> a ↤ [11]\n    mut tensor<trapping<i32, 0 … 10>, [1]> o ← tensor<trapping<i32, 0 … 10>, [1]> {}\n'
+        '    k(a, mut o)\n}\n',
+        70,
+        "E0474",
+    ),
+    (
+        "cpu_ro_s24",
+        '@ public\nkernel k(tensor<signed[24], [2]> a, mut tensor<i32, [2]> o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← x }\n}\n'
+        'main {\n    mut tensor<signed[24], [2]> a ← tensor<signed[24], [2]> {}\n'
+        '    a[[0]] ← -7\n    a[[1]] ← 42\n'
+        '    mut tensor<i32, [2]> o ← tensor<i32, [2]> {}\n'
+        '    k(a, mut o)\n}\n',
+        69,
+        "E0478",
+    ),
+    (
+        "cpu_i128_refused",
+        '@ public\nkernel k(tensor<i128, [1]> a, mut tensor<i128, [1]> o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← x }\n}\n'
+        'main {\n    let tensor<i128, [1]> a ↤ [1]\n    mut tensor<i128, [1]> o ← tensor<i128, [1]> {}\n'
+        '    k(a, mut o)\n}\n',
+        69,
+        "E0478",
+    ),
+    (
+        "cpu_fp8_refused",
+        '@ public\nkernel k(tensor<float[4, 3], [1]> a, mut tensor<float[4, 3], [1]> o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← x }\n}\n'
+        'main {\n    let tensor<float[4, 3], [1]> a ↤ [1.0]\n    mut tensor<float[4, 3], [1]> o ← tensor<float[4, 3], [1]> {}\n'
+        '    k(a, mut o)\n}\n',
+        69,
+        "E0478",
+    ),
+    (
+        "cpu_ue8m0_refused",
+        '@ public\nkernel k(tensor<float[0, 8, 0], [1]> a, mut tensor<float[0, 8, 0], [1]> o) → void {\n'
+        '    for from a at [i] thread lane let x { o[[i]] ← x }\n}\n'
+        'main {\n    let tensor<float[0, 8, 0], [1]> a ↤ [2.0]\n    mut tensor<float[0, 8, 0], [1]> o ← tensor<float[0, 8, 0], [1]> {}\n'
+        '    k(a, mut o)\n}\n',
+        69,
+        "E0478",
+    ),
 ]
 
 
@@ -298,6 +427,11 @@ def main() -> int:
             p.write_text(src, encoding="utf-8")
             for target, exp in zip(KIR_TARGETS, expected_row):
                 tasks.append((f"kir:{row_name}:{target}", ["emit", "-t", "kir", "--kir-target", target], p, exp, None))
+
+        for name, src, expected_rc, needle in KIR_CPU_RUN_PROBES:
+            p = tmpdir / f"cpu_{name}.fab"
+            p.write_text(src, encoding="utf-8")
+            tasks.append((f"cpu:{name}", ["run", "--device", "cpu"], p, f"RC:{expected_rc}", needle))
 
         def eval_task(item: tuple[str, list[str], Path, str, str | None]) -> str | None:
             label, cmd, path, exp, needle = item

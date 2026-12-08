@@ -262,6 +262,16 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertNotEqual(res_hyg.returncode, 0)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
+    def test_pdf_out_override_preserves_target_when_hygiene_fails(self) -> None:
+        res_alias = self.run_build(HYGIENE_RC="1", PAPER_PDF_OUT=str(self.published))
+        self.assertNotEqual(res_alias.returncode, 0)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+
+        out_copy = self.tmp / "export" / "paper07.pdf"
+        res_ok = self.run_build(PAPER_PDF_OUT=str(out_copy))
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(out_copy.read_text(encoding="utf-8"), NEW_PDF)
+
     def test_xelatex_fallback_resolves_bibliography(self) -> None:
         (self.bindir / "tectonic").unlink()
         result = self.run_build()
