@@ -7,17 +7,19 @@ Supports:
   - Asymmetric mixed-width bags of pods (--pod-gpu-counts 3,2,1,1,1)
 
 Safety & verification features:
-  - Requires HTTPS API base URL and blocks cross-origin or scheme-downgrading redirects.
-  - Enforces a single live-pod hourly spend ledger and shared wall-clock deadline across
-    every provisioning, boot, setup, and workload step.
-  - Reconciles uncertain pod creates by run-scoped pod name prefix and guarantees teardown
-    of all pods belonging to the run, failing closed if final deletion cannot be confirmed.
+  - Requires finite positive --max-cost-hr and --deadline-min limits.
+  - Requires HTTPS API base URL and blocks cross-origin or scheme-downgrading redirects;
+    checksum sidecar and archive downloads strictly enforce HTTPS on every redirect hop.
+  - Enforces a single live-pod hourly spend ledger using provider-confirmed finite rates
+    (rechecked on boot metadata) and a shared absolute deadline across redirects, body reads,
+    clique search, and every provisioning/setup/workload step.
+  - Reconciles uncertain pod creates by run-scoped pod name prefix, treats unresolved
+    reconciliation or cleanup failures as fatal across all allocation loops, and returns
+    exit code 3 if final teardown cannot be confirmed on either success or error paths.
   - Installs the published faber-edge Linux release binary after verifying the exact
     archive SHA-256 digest fetched once from the .sha256 sidecar.
   - Runs a 2-second M x M overlay TCP mesh probe and finds an exact N-pod full-mesh clique
     (cheapest valid clique) before electing the lowest-median-RTT pod as NODE_RANK=0.
-  - Distributes an ephemeral 256-bit bootstrap token (mode 0600, never logged) and
-    persists JSON summaries incrementally after every workload.
 
 Configuration (CLI flags or environment variables):
   CLUSTER_API_BASE / --api-base        HTTPS cloud pod v2 REST API base URL (required)
@@ -33,6 +35,7 @@ import base64
 import concurrent.futures
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import re
@@ -55,14 +58,20 @@ SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 TARBALL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-class SameOriginHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Allow redirects only when scheme stays HTTPS and host/port match the initial origin."""
+class FatalProvisioningError(RuntimeError):
+    """Unrecoverable provisioning/spend/cleanup failure that must never be swallowed by candidate loops."""
 
-    def __init__(self, expected_origin: tuple[str, str, int]) -> None:
+
+class SameOriginHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow redirects only when scheme stays HTTPS, origin matches, and deadline has budget."""
+
+    def __init__(self, expected_origin: tuple[str, str, int], deadline: float | None = None) -> None:
         super().__init__()
         self._expected_origin = expected_origin
+        self._deadline = deadline
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        remaining_time(self._deadline)
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         parsed = urllib.parse.urlsplit(resolved)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -72,6 +81,28 @@ class SameOriginHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
                 req.full_url,
                 code,
                 f"blocked cross-origin or non-HTTPS redirect to {parsed.scheme}://{parsed.netloc}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow redirects for public release assets ONLY when every hop stays HTTPS within deadline."""
+
+    def __init__(self, deadline: float | None = None) -> None:
+        super().__init__()
+        self._deadline = deadline
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        remaining_time(self._deadline)
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlsplit(resolved)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"blocked non-HTTPS redirect hop to {parsed.scheme}://{parsed.netloc}",
                 headers,
                 fp,
             )
@@ -96,7 +127,7 @@ def validate_ip_address(raw_ip: str) -> str:
 
 
 def validate_pod_id(pod_id: str) -> str:
-    if not POD_ID_RE.fullmatch(pod_id):
+    if not isinstance(pod_id, str) or not POD_ID_RE.fullmatch(pod_id):
         raise ValueError(f"invalid pod id: {pod_id!r}")
     return pod_id
 
@@ -108,15 +139,27 @@ def validate_dns_suffix(dns_suffix: str) -> str:
     return cleaned
 
 
+def parse_confirmed_rate(raw_cost: object, label: str = "pod cost") -> float:
+    if raw_cost is None or isinstance(raw_cost, bool):
+        raise ValueError(f"missing provider-confirmed {label}")
+    try:
+        val = float(raw_cost)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid provider-confirmed {label}: {raw_cost!r}") from exc
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"non-finite or negative provider-confirmed {label}: {raw_cost!r}")
+    return val
+
+
 def validate_cli_args(args: argparse.Namespace) -> list[int]:
     if args.pods < 2 and not args.pod_gpu_counts:
         raise ValueError("--pods must be >= 2")
     if args.spare < 0:
         raise ValueError("--spare must be >= 0")
-    if args.max_cost_hr <= 0:
-        raise ValueError("--max-cost-hr must be > 0")
-    if args.deadline_min <= 0:
-        raise ValueError("--deadline-min must be > 0")
+    if not math.isfinite(args.max_cost_hr) or args.max_cost_hr <= 0:
+        raise ValueError("--max-cost-hr must be a finite number > 0")
+    if not math.isfinite(args.deadline_min) or args.deadline_min <= 0:
+        raise ValueError("--deadline-min must be a finite number > 0")
     pod_gpu_counts = [int(x) for x in args.pod_gpu_counts.split(",") if x.strip()] if args.pod_gpu_counts else []
     if pod_gpu_counts:
         if len(pod_gpu_counts) < 2 or any(g <= 0 for g in pod_gpu_counts):
@@ -151,6 +194,34 @@ def bounded_sleep(seconds: float, deadline: float | None) -> None:
     time.sleep(seconds)
 
 
+def _set_response_socket_timeout(resp, timeout_s: float) -> None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(max(0.1, timeout_s))
+        except OSError:
+            pass
+
+
+def read_response_bounded(resp, deadline: float | None, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+    """Read an HTTP response body while enforcing the absolute deadline on every chunk."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        rem = remaining_time(deadline)
+        _set_response_socket_timeout(resp, min(30.0, rem))
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise RuntimeError(f"HTTP response exceeded {max_bytes} bytes")
+    return b"".join(chunks)
+
+
 def load_key(api_key: str, api_key_file: str) -> str:
     if api_key:
         return api_key.strip()
@@ -165,16 +236,12 @@ def load_key(api_key: str, api_key_file: str) -> str:
 def fetch_expected_sha256(sha_url: str, tarball_name: str, deadline: float | None = None) -> str:
     if not TARBALL_NAME_RE.fullmatch(tarball_name):
         raise ValueError(f"invalid tarball name: {tarball_name!r}")
-    validated_url, origin = validate_https_url(sha_url, label="faber sha256 URL")
-    # Allow standard GitHub release CDN redirects ONLY for public unauthenticated sidecar download.
-    req = urllib.request.Request(validated_url, headers={"User-Agent": "faber-cluster-smoke/0.2"})
+    validated_url, _ = validate_https_url(sha_url, label="faber sha256 URL")
+    opener = urllib.request.build_opener(HTTPSOnlyRedirectHandler(deadline=deadline))
+    req = urllib.request.Request(validated_url, headers={"User-Agent": "faber-cluster-smoke/0.3"})
     timeout = min(30.0, remaining_time(deadline))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        final_parsed = urllib.parse.urlsplit(resp.geturl())
-        if final_parsed.scheme.lower() != "https":
-            raise RuntimeError(f"refusing non-HTTPS redirect for checksum sidecar: {resp.geturl()}")
-        raw = resp.read().decode("utf-8")
-    _ = origin
+    with opener.open(req, timeout=timeout) as resp:
+        raw = read_response_bounded(resp, deadline=deadline, max_bytes=256 * 1024).decode("utf-8")
     matches: list[str] = []
     for line in raw.splitlines():
         line = line.strip()
@@ -208,32 +275,39 @@ def api_req(
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
         "Authorization": f"Bearer {key}",
-        "User-Agent": "faber-cluster-smoke/0.2",
+        "User-Agent": "faber-cluster-smoke/0.3",
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
     if retry is None:
-        # Never auto-retry non-idempotent pod creation or remote /exec commands.
         retry = method in ("GET", "DELETE")
     max_attempts = 4 if retry else 1
     url = api_base.rstrip("/") + path
-    opener = urllib.request.build_opener(SameOriginHTTPSRedirectHandler(api_origin))
+    opener = urllib.request.build_opener(SameOriginHTTPSRedirectHandler(api_origin, deadline=deadline))
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
         req_timeout = min(timeout, remaining_time(deadline))
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with opener.open(req, timeout=req_timeout) as resp:
-                raw = resp.read().decode("utf-8")
+                raw = read_response_bounded(resp, deadline=deadline).decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")[:600]
+            try:
+                err_bytes = read_response_bounded(exc, deadline=deadline, max_bytes=16384)
+            except TimeoutError:
+                raise
+            except Exception:
+                err_bytes = b""
+            err_body = err_bytes.decode("utf-8", errors="replace")[:600]
             if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
                 bounded_sleep(1.5 * (attempt + 1), deadline)
                 last_exc = RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body}")
                 continue
             raise RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if isinstance(exc, TimeoutError) and deadline is not None and time.monotonic() >= deadline:
+                raise
             if attempt + 1 < max_attempts:
                 bounded_sleep(1.5 * (attempt + 1), deadline)
                 last_exc = exc
@@ -244,7 +318,11 @@ def api_req(
 
 
 def list_pods(api_base: str, api_origin: tuple[str, str, int], key: str, deadline: float | None = None) -> list[dict]:
-    return api_req(api_base, api_origin, key, "GET", "/v2/pods", deadline=deadline).get("pods", [])
+    resp = api_req(api_base, api_origin, key, "GET", "/v2/pods", deadline=deadline)
+    pods = resp.get("pods")
+    if not isinstance(pods, list):
+        raise RuntimeError(f"unexpected /v2/pods response (missing 'pods' list): {resp!r}")
+    return pods
 
 
 def reconcile_run_pods(
@@ -265,7 +343,10 @@ def reconcile_run_pods(
             if pid not in all_created_ids:
                 all_created_ids.append(pid)
             if pid not in live_pod_rates:
-                live_pod_rates[pid] = float(pod.get("cost") or 0.0)
+                try:
+                    live_pod_rates[pid] = parse_confirmed_rate(pod.get("cost"))
+                except ValueError:
+                    live_pod_rates[pid] = 0.0
     return found
 
 
@@ -290,56 +371,81 @@ def teardown_all(
     pod_ids: list[str],
     live_pod_rates: dict[str, float] | None = None,
     run_id: str | None = None,
+    uncertain_create_names: set[str] | None = None,
     cleanup_budget_s: float = 120.0,
 ) -> tuple[bool, list[str]]:
     cleanup_deadline = time.monotonic() + cleanup_budget_s
     target_set = set(pod_ids)
-    if run_id:
-        try:
-            for p in list_pods(api_base, api_origin, key, deadline=cleanup_deadline):
-                if run_id in (p.get("name") or ""):
-                    target_set.add(p["id"])
-        except Exception as exc:
-            print(f"[teardown] WARNING: unable to list run pods for reconciliation: {exc}", flush=True)
-    if not target_set:
+    unresolved = set(uncertain_create_names or ())
+
+    if not target_set and not unresolved:
         return True, []
 
-    print(f"[teardown] deleting {len(target_set)} pod(s)...", flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(target_set))) as pool:
-        list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), sorted(target_set)))
+    inventory_confirmed = False
+    clean_empty_passes = 0
+    required_empty_passes = 2 if unresolved else 1
 
     while time.monotonic() < cleanup_deadline:
         try:
             remaining = list_pods(api_base, api_origin, key, deadline=cleanup_deadline)
+            inventory_confirmed = True
         except Exception as exc:
-            print(f"[teardown] list_pods retry error: {exc}", flush=True)
+            print(f"[teardown] inventory query failed: {exc}", flush=True)
             time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
             continue
+
+        for p in remaining:
+            pname = p.get("name") or ""
+            if (run_id is not None and run_id in pname) or pname in unresolved:
+                target_set.add(p["id"])
+
         rem_ids = sorted(
             p["id"]
             for p in remaining
-            if p["id"] in target_set or (run_id is not None and run_id in (p.get("name") or ""))
+            if p["id"] in target_set
+            or (run_id is not None and run_id in (p.get("name") or ""))
+            or (p.get("name") or "") in unresolved
         )
         if live_pod_rates is not None:
             for gone in list(live_pod_rates):
                 if gone in target_set and gone not in rem_ids:
                     live_pod_rates.pop(gone, None)
+
         if not rem_ids:
-            print("[teardown] CONFIRMED: all target pods deleted", flush=True)
-            return True, []
-        for pid in rem_ids:
-            delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline)
+            clean_empty_passes += 1
+            if clean_empty_passes >= required_empty_passes:
+                if uncertain_create_names is not None:
+                    uncertain_create_names.clear()
+                print("[teardown] CONFIRMED: all target pods deleted", flush=True)
+                return True, []
+            time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
+            continue
+
+        clean_empty_passes = 0
+        print(f"[teardown] deleting {len(rem_ids)} pod(s)...", flush=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(rem_ids))) as pool:
+            list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), rem_ids))
         time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
 
+    if not inventory_confirmed:
+        unknown = sorted(target_set | {f"unresolved:{n}" for n in unresolved})
+        print(f"[teardown] ERROR: inventory unconfirmed after cleanup budget: {unknown}", file=sys.stderr, flush=True)
+        return False, unknown
+
     try:
+        remaining = list_pods(api_base, api_origin, key, deadline=time.monotonic() + 15.0)
         final_rem = sorted(
             p["id"]
-            for p in list_pods(api_base, api_origin, key, deadline=time.monotonic() + 15.0)
-            if p["id"] in target_set or (run_id is not None and run_id in (p.get("name") or ""))
+            for p in remaining
+            if p["id"] in target_set
+            or (run_id is not None and run_id in (p.get("name") or ""))
+            or (p.get("name") or "") in unresolved
         )
     except Exception:
-        final_rem = sorted(target_set)
-    print(f"[teardown] ERROR: pods still present after cleanup budget: {final_rem}", file=sys.stderr, flush=True)
+        final_rem = sorted(target_set | {f"unresolved:{n}" for n in unresolved})
+    if not final_rem and clean_empty_passes < required_empty_passes:
+        final_rem = sorted(f"unresolved:{n}" for n in unresolved)
+    print(f"[teardown] ERROR: pods still present or unconfirmed after cleanup budget: {final_rem}", file=sys.stderr, flush=True)
     return False, final_rem
 
 
@@ -408,8 +514,6 @@ def start_bg(
     if not JOB_NAME_RE.fullmatch(job_name):
         raise ValueError(f"invalid job name: {job_name!r}")
     b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
-    # Atomic noclobber sentinel ensures a duplicate call never launches a second process
-    # or clobbers an in-flight job's .rc/.out/.err files.
     launcher = (
         f"if (set -C; > /tmp/{job_name}.started) 2>/dev/null; then "
         f"rm -f /tmp/{job_name}.rc /tmp/{job_name}.out /tmp/{job_name}.err /tmp/{job_name}.sh && "
@@ -426,7 +530,6 @@ def start_bg(
     except TimeoutError:
         raise
     except Exception as exc:
-        # Ambiguous response: check read-only whether the job actually started before failing.
         check = exec_short(
             api_base,
             api_origin,
@@ -487,11 +590,9 @@ def select_full_mesh_clique(
     pair_ok_fn,
     costs: dict[int, float],
     required_size: int,
+    deadline: float | None = None,
 ) -> list[int]:
-    """Find the lowest-cost exact full-mesh clique of size required_size (if one exists).
-
-    Falls back to the largest available clique if no clique of size required_size exists.
-    """
+    """Find the lowest-cost exact full-mesh clique of size required_size within deadline."""
     ordered = sorted(indices, key=lambda i: (costs.get(i, 0.0), i))
     adj: dict[int, set[int]] = {
         i: {j for j in ordered if j != i and pair_ok_fn(i, j)}
@@ -501,9 +602,13 @@ def select_full_mesh_clique(
     best_exact: list[int] | None = None
     best_exact_cost = float("inf")
     best_any: list[int] = []
+    steps = 0
 
     def search(chosen: list[int], chosen_cost: float, candidates: list[int]) -> None:
-        nonlocal best_exact, best_exact_cost, best_any
+        nonlocal best_exact, best_exact_cost, best_any, steps
+        steps += 1
+        if (steps & 255) == 0:
+            remaining_time(deadline)
         if len(chosen) > len(best_any):
             best_any = list(chosen)
         if len(chosen) == required_size:
@@ -525,6 +630,7 @@ def select_full_mesh_clique(
             search(chosen, next_cost, rem)
             chosen.pop()
 
+    remaining_time(deadline)
     search([], 0.0, ordered)
     return sorted(best_exact) if best_exact is not None else sorted(best_any)
 
@@ -575,11 +681,17 @@ def discover_live_candidates(
             if preferred_skus and g["id"] not in preferred_skus:
                 continue
             price = (g.get("price") or {}).get("secure")
-            if not price or price * gpu_count * pod_count > max_cost_hr:
+            if price is None:
+                continue
+            try:
+                fprice = parse_confirmed_rate(price, label="catalog price")
+            except ValueError:
+                continue
+            if fprice <= 0 or fprice * gpu_count * pod_count > max_cost_hr:
                 continue
             gn_dcs = [d["id"] for d in (g.get("dataCenters") or []) if dcs_gn.get(d["id"])]
             if gn_dcs:
-                out.append((g["id"], gpu_count, gn_dcs, float(price)))
+                out.append((g["id"], gpu_count, gn_dcs, fprice))
     return out
 
 
@@ -593,50 +705,78 @@ def create_pod_checked(
     run_id: str,
     all_created_ids: list[str],
     live_pod_rates: dict[str, float],
+    uncertain_create_names: set[str],
     deadline: float,
-) -> dict:
-    """Create one pod while strictly enforcing deadline, spend cap, and lost-response reconciliation."""
+) -> tuple[dict, float]:
+    """Create one pod while strictly enforcing deadline, confirmed finite rates, and orphan cleanup."""
     remaining_time(deadline)
     if sum(live_pod_rates.values()) + est_cost_hr > max_cost_hr + 1e-6:
         raise RuntimeError(f"hourly spend cap ${max_cost_hr:.2f}/hr would be exceeded")
 
     pod_name = body["name"]
+    uncertain_create_names.add(pod_name)
     try:
         pod = api_req(api_base, api_origin, key, "POST", "/v2/pods", body, timeout=45.0, deadline=deadline, retry=False)
     except RuntimeError as exc:
-        # Definite client-side rejection (400/401/403/404/409/422) creates no pod.
         if any(code in str(exc) for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409", "HTTP 422")):
+            uncertain_create_names.discard(pod_name)
             raise
-        # Uncertain failure (5xx): reconcile and delete any pod created under pod_name before re-raising.
-        reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
-        orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
-        if orphan_ids:
-            ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
-            if not ok:
-                raise RuntimeError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
-        raise
+        try:
+            reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
+            orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
+            if orphan_ids:
+                ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
+                if not ok:
+                    raise FatalProvisioningError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
+                uncertain_create_names.discard(pod_name)
+                raise RuntimeError(f"cleaned up reconciled orphan after uncertain error: {exc}") from exc
+        except FatalProvisioningError:
+            raise
+        except Exception as rec_exc:
+            raise FatalProvisioningError(f"unable to reconcile uncertain pod create {pod_name}: {rec_exc}") from exc
+        raise FatalProvisioningError(f"uncertain create {pod_name} could not be confirmed absent: {exc}") from exc
     except Exception as exc:
-        # Lost response / timeout: reconcile and delete any pod created under pod_name before re-raising.
-        reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
-        orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
-        if orphan_ids:
-            ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
-            if not ok:
-                raise RuntimeError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
-        raise
+        try:
+            reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
+            orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
+            if orphan_ids:
+                ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
+                if not ok:
+                    raise FatalProvisioningError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
+                uncertain_create_names.discard(pod_name)
+        except FatalProvisioningError:
+            raise
+        except Exception as rec_exc:
+            raise FatalProvisioningError(f"unable to reconcile lost create response for {pod_name}: {rec_exc}") from exc
+        raise FatalProvisioningError(f"lost create response for {pod_name}: {exc}") from exc
 
+    # Record created ID before parsing rate so cleanup always sees it.
     pid = validate_pod_id(pod["id"])
-    actual_cost = float(pod.get("cost") or est_cost_hr)
     all_created_ids.append(pid)
+    uncertain_create_names.discard(pod_name)
+
+    try:
+        actual_cost = parse_confirmed_rate(pod.get("cost"))
+    except ValueError:
+        try:
+            refreshed = api_req(api_base, api_origin, key, "GET", f"/v2/pods/{pid}", deadline=deadline)
+            actual_cost = parse_confirmed_rate(refreshed.get("cost"))
+            pod = refreshed
+        except Exception as rate_exc:
+            ok, rem = teardown_all(api_base, api_origin, key, [pid], live_pod_rates=live_pod_rates)
+            if not ok:
+                raise FatalProvisioningError(f"pod {pid} lacked confirmed rate and cleanup failed: {rem}") from rate_exc
+            raise FatalProvisioningError(f"pod {pid} lacked provider-confirmed finite rate: {rate_exc}") from rate_exc
+
     live_pod_rates[pid] = actual_cost
     if sum(live_pod_rates.values()) > max_cost_hr + 1e-6:
         ok, rem = teardown_all(api_base, api_origin, key, [pid], live_pod_rates=live_pod_rates)
         if not ok:
-            raise RuntimeError(f"pod {pid} exceeded spend cap and cleanup failed: {rem}")
-        raise RuntimeError(
+            raise FatalProvisioningError(f"pod {pid} exceeded spend cap and cleanup failed: {rem}")
+        raise FatalProvisioningError(
             f"provider-confirmed rate ${actual_cost:.2f}/hr pushed live total above ${max_cost_hr:.2f}/hr"
         )
-    return pod
+    return pod, actual_cost
 
 
 def main() -> int:
@@ -684,7 +824,6 @@ def main() -> int:
     t0 = time.monotonic()
     hard_deadline = t0 + args.deadline_min * 60.0
 
-    # Fetch and validate the exact expected release digest before provisioning any paid hardware.
     expected_sha256 = fetch_expected_sha256(faber_sha_url, tarball_name, deadline=hard_deadline)
     print(f"[preflight] pinned release digest for {tarball_name}: {expected_sha256[:16]}...", flush=True)
 
@@ -710,6 +849,7 @@ def main() -> int:
     run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
     all_created_ids: list[str] = []
     live_pod_rates: dict[str, float] = {}
+    uncertain_create_names: set[str] = set()
     created_ids: list[str] = []
     created_meta: list[dict] = []
     exit_code = 1
@@ -746,7 +886,7 @@ def main() -> int:
                         continue
                     rank = len(created_ids)
                     body = {
-                        "name": f"faber-cluster-asym-{run_id}-n{rank}-g{gpu_count}",
+                        "name": f"faber-cluster-asym-{run_id}-n{len(all_created_ids)}-g{gpu_count}",
                         "cloud": "SECURE",
                         "image": args.image,
                         "disk": 20,
@@ -755,20 +895,19 @@ def main() -> int:
                         "gpu": {"id": gpu_id, "count": gpu_count},
                     }
                     try:
-                        pod = create_pod_checked(
-                            api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                        pod, actual_cost = create_pod_checked(
+                            api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, uncertain_create_names, hard_deadline
                         )
                         pid = validate_pod_id(pod["id"])
-                        c = live_pod_rates[pid]
                         created_ids.append(pid)
                         used_sku_dc.add((dc, gpu_id))
                         if is_mig:
                             used_mig_dcs.add(dc)
-                        created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
-                        print(f"[provision-asym] created rank={rank} gpus={gpu_count} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
+                        created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": actual_cost})
+                        print(f"[provision-asym] created rank={rank} gpus={gpu_count} sku={gpu_id} dc={pod.get('dataCenterId')} cost={actual_cost}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
                         allocated = True
                         break
-                    except TimeoutError:
+                    except (TimeoutError, FatalProvisioningError):
                         raise
                     except Exception as exc:
                         used_sku_dc.add((dc, gpu_id))
@@ -807,16 +946,15 @@ def main() -> int:
                     "gpu": {"id": gpu_id, "count": gpu_count},
                 }
                 try:
-                    pod = create_pod_checked(
-                        api_base, api_origin, key, body, unit_pod_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                    pod, actual_cost = create_pod_checked(
+                        api_base, api_origin, key, body, unit_pod_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, uncertain_create_names, hard_deadline
                     )
                     pid = validate_pod_id(pod["id"])
-                    c = live_pod_rates[pid]
                     attempt_ids.append(pid)
-                    attempt_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
+                    attempt_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": actual_cost})
                     created_ids.append(pid)
-                    print(f"[provision] created rank={rank} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
-                except TimeoutError:
+                    print(f"[provision] created rank={rank} dc={pod.get('dataCenterId')} cost={actual_cost}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
+                except (TimeoutError, FatalProvisioningError):
                     raise
                 except Exception as exc:
                     print(f"[provision] rank={rank} failed ({gpu_count}x {gpu_id}): {str(exc)[:200]}", flush=True)
@@ -828,10 +966,10 @@ def main() -> int:
             if attempt_ids:
                 cleaned, rem = teardown_all(api_base, api_origin, key, attempt_ids, live_pod_rates=live_pod_rates)
                 if not cleaned:
-                    raise RuntimeError(f"stopping provisioning: failed to confirm cleanup of failed attempt pods {rem}")
+                    raise FatalProvisioningError(f"stopping provisioning: failed to confirm cleanup of failed attempt pods {rem}")
                 created_ids = [p for p in created_ids if p not in attempt_ids]
 
-        # 1b. Heterogeneous greedy cheapest-first worldwide allocation (tracks shared live_pod_rates ledger)
+        # 1b. Heterogeneous greedy cheapest-first worldwide allocation
         if len(created_ids) < target_alloc and (args.allow_heterogeneous or args.heterogeneous_only):
             target_g = gpu_counts[-1]
             het_cands = discover_live_candidates(
@@ -870,17 +1008,16 @@ def main() -> int:
                             "gpu": {"id": gpu_id, "count": gpu_count},
                         }
                         try:
-                            pod = create_pod_checked(
-                                api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                            pod, actual_cost = create_pod_checked(
+                                api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, uncertain_create_names, hard_deadline
                             )
                             pid = validate_pod_id(pod["id"])
-                            c = live_pod_rates[pid]
                             created_ids.append(pid)
                             if is_mig:
                                 used_mig_dcs.add(dc)
-                            created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
-                            print(f"[provision-het] p{pass_idx} created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
-                        except TimeoutError:
+                            created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": actual_cost})
+                            print(f"[provision-het] p{pass_idx} created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={actual_cost}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
+                        except (TimeoutError, FatalProvisioningError):
                             raise
                         except Exception as exc:
                             exhausted_slots.add((dc, gpu_id))
@@ -904,15 +1041,14 @@ def main() -> int:
                             "gpu": {"id": gpu_id, "count": gpu_count},
                         }
                         try:
-                            pod = create_pod_checked(
-                                api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                            pod, actual_cost = create_pod_checked(
+                                api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, uncertain_create_names, hard_deadline
                             )
                             pid = validate_pod_id(pod["id"])
-                            c = live_pod_rates[pid]
                             created_ids.append(pid)
-                            created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
-                            print(f"[provision-het] created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
-                        except TimeoutError:
+                            created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": actual_cost})
+                            print(f"[provision-het] created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={actual_cost}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
+                        except (TimeoutError, FatalProvisioningError):
                             raise
                         except Exception:
                             break
@@ -922,7 +1058,7 @@ def main() -> int:
         if len(created_ids) < args.pods:
             raise RuntimeError(f"unable to allocate {args.pods} pods under ${args.max_cost_hr:.2f}/hr (got {len(created_ids)})")
 
-        # 2. Boot all pods in parallel
+        # 2. Boot all pods in parallel & recheck authoritative provider rates
         remaining_time(hard_deadline)
         boot_deadline = min(hard_deadline, time.monotonic() + 150.0)
 
@@ -947,6 +1083,17 @@ def main() -> int:
         created_ids = [created_ids[i] for i in ok_boot_idxs]
         pods_info = [info for _, info in boot_results if info is not None]
         created_meta = [created_meta[i] for i in ok_boot_idxs]
+
+        # Recheck authoritative rates from RUNNING pod metadata against max_cost_hr
+        for pid, info, meta in zip(created_ids, pods_info, created_meta):
+            if info.get("cost") is not None:
+                confirmed = parse_confirmed_rate(info.get("cost"), label=f"running pod {pid} cost")
+                live_pod_rates[pid] = confirmed
+                meta["cost"] = confirmed
+        if sum(live_pod_rates.values()) > args.max_cost_hr + 1e-6:
+            raise FatalProvisioningError(
+                f"confirmed running pod rates (${sum(live_pod_rates.values()):.2f}/hr) exceed --max-cost-hr ${args.max_cost_hr:.2f}/hr"
+            )
 
         # 2b. Validate overlay IPs & run 2-second M x M TCP mesh probe + exact clique selection
         remaining_time(hard_deadline)
@@ -1025,8 +1172,8 @@ def main() -> int:
             cj = rj[i] if i < len(rj) else "ERR"
             return not ci.startswith(("FAIL", "BAD", "ERR")) and not cj.startswith(("FAIL", "BAD", "ERR"))
 
-        costs_by_idx = {i: float(created_meta[i].get("cost") or 0.0) for i in range(len(created_ids))}
-        active_idxs = select_full_mesh_clique(list(range(len(created_ids))), pair_ok, costs_by_idx, args.pods)
+        costs_by_idx = {i: float(created_meta[i]["cost"]) for i in range(len(created_ids))}
+        active_idxs = select_full_mesh_clique(list(range(len(created_ids))), pair_ok, costs_by_idx, args.pods, deadline=hard_deadline)
         if len(active_idxs) < args.pods:
             raise RuntimeError(f"full-mesh clique only has {len(active_idxs)}/{args.pods} pods")
 
@@ -1044,7 +1191,7 @@ def main() -> int:
         if dropped_ids:
             cleaned, rem = teardown_all(api_base, api_origin, key, dropped_ids, live_pod_rates=live_pod_rates)
             if not cleaned:
-                raise RuntimeError(f"failed to confirm deletion of pruned/surplus pod(s): {rem}")
+                raise FatalProvisioningError(f"failed to confirm deletion of pruned/surplus pod(s): {rem}")
 
         created_ids = [created_ids[i] for i in active_idxs]
         pods_info = [pods_info[i] for i in active_idxs]
@@ -1054,7 +1201,7 @@ def main() -> int:
         pod0_gn_ip = validate_ip_address(pod_ips[0])
         topo_label = derive_topology_label(created_meta)
 
-        # 3. Install faber-edge on all pods with direct archive SHA-256 verification
+        # 3. Install faber-edge on all pods with HTTPS-only download + direct archive SHA-256 verification
         remaining_time(hard_deadline)
         q_url = shlex.quote(faber_url)
         q_tar = shlex.quote(tarball_name)
@@ -1063,7 +1210,7 @@ def main() -> int:
             "#!/bin/sh\nset -eu\n"
             "mkdir -p /tmp/faber-bin /tmp/work\n"
             "cd /tmp/faber-bin\n"
-            f"curl -fsSL {q_url} -o {q_tar}\n"
+            f"curl --proto '=https' --proto-redir '=https' -fsSL {q_url} -o {q_tar}\n"
             f"printf '%s  %s\\n' {q_sha} {q_tar} | sha256sum -c -\n"
             f"tar -xzf {q_tar}\n"
             'FABER_BIN=$(find /tmp/faber-bin -maxdepth 3 -type f -name faber | head -n 1)\n'
@@ -1221,12 +1368,22 @@ def main() -> int:
         print(f"\n[summary] topology={topo_label} all_ok={all_ok} out_dir={out_dir}", flush=True)
         exit_code = 0 if all_ok else 1
 
+    except Exception as exc:
+        print(f"[error] run aborted: {exc}", file=sys.stderr, flush=True)
+        exit_code = 1
+
     finally:
         teardown_ok, rem_ids = teardown_all(
-            api_base, api_origin, key, all_created_ids, live_pod_rates=live_pod_rates, run_id=run_id
+            api_base,
+            api_origin,
+            key,
+            all_created_ids,
+            live_pod_rates=live_pod_rates,
+            run_id=run_id,
+            uncertain_create_names=uncertain_create_names,
         )
         if not teardown_ok:
-            print(f"[summary] FAIL: unconfirmed teardown; remaining pod IDs: {rem_ids}", file=sys.stderr, flush=True)
+            print(f"[summary] FAIL: unconfirmed teardown; remaining/unconfirmed: {rem_ids}", file=sys.stderr, flush=True)
             exit_code = 3
 
     return exit_code
