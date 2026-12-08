@@ -45,6 +45,7 @@ import secrets
 import shlex
 import socket
 import ssl
+import statistics
 import sys
 import threading
 import time
@@ -648,35 +649,61 @@ def start_bg(
     if not JOB_NAME_RE.fullmatch(job_name):
         raise ValueError(f"invalid job name: {job_name!r}")
     b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    claimed = f"/tmp/{job_name}.claimed"
+    launched = f"/tmp/{job_name}.launched"
+    prep_err = f"/tmp/{job_name}.prep_err"
+    rc_file = f"/tmp/{job_name}.rc"
     launcher = (
-        f"if (set -C; > /tmp/{job_name}.started) 2>/dev/null; then "
-        f"rm -f /tmp/{job_name}.rc /tmp/{job_name}.out /tmp/{job_name}.err /tmp/{job_name}.sh && "
-        f"printf '%s' {shlex.quote(b64)} | base64 -d > /tmp/{job_name}.sh && "
-        f"chmod +x /tmp/{job_name}.sh && "
-        f"nohup sh -c '/tmp/{job_name}.sh > /tmp/{job_name}.out 2> /tmp/{job_name}.err; echo $? > /tmp/{job_name}.rc' "
+        f"if (set -C; > {claimed}) 2>/dev/null; then "
+        f"rm -f {rc_file} /tmp/{job_name}.out /tmp/{job_name}.err /tmp/{job_name}.sh {launched} {prep_err} "
+        f"|| {{ echo rm_failed > {prep_err}; exit 1; }}; "
+        f"printf '%s' {shlex.quote(b64)} | base64 -d > /tmp/{job_name}.sh "
+        f"|| {{ echo decode_failed > {prep_err}; exit 1; }}; "
+        f"chmod +x /tmp/{job_name}.sh "
+        f"|| {{ echo chmod_failed > {prep_err}; exit 1; }}; "
+        f"command -v nohup >/dev/null 2>&1 "
+        f"|| {{ echo nohup_missing > {prep_err}; exit 1; }}; "
+        f"nohup sh -c 'set -u; (: > {launched}) || exit 1; /tmp/{job_name}.sh > /tmp/{job_name}.out 2> /tmp/{job_name}.err; echo $? > {rc_file}' "
         f"</dev/null >/dev/null 2>&1 & "
+        f"bg_pid=$!; i=0; "
+        f"while [ \"$i\" -lt 40 ] && [ ! -f {launched} ] && [ ! -f {rc_file} ]; do "
+        f"if ! kill -0 \"$bg_pid\" 2>/dev/null; then break; fi; "
+        f"sleep 0.05; i=$((i+1)); "
+        f"done; "
+        f"if [ ! -f {launched} ] && [ ! -f {rc_file} ]; then echo launch_failed > {prep_err}; exit 1; fi; "
+        f"elif [ -f {launched} ] || [ -f {rc_file} ]; then "
+        f"exit 0; "
+        f"else "
+        f"exit 1; "
         f"fi"
     )
     try:
         res = exec_short(api_base, api_origin, key, pod_id, ["sh", "-c", launcher], timeout_s=15, deadline=deadline, retry=False)
-        if res.get("exitCode") != 0:
-            raise RuntimeError(f"failed to start bg job {job_name} on {pod_id}: {res}")
     except TimeoutError:
         raise
     except Exception as exc:
+        probe_cmd = (
+            f"if [ -f {launched} ] || [ -f {rc_file} ]; then echo LAUNCHED; "
+            f"elif [ -f {prep_err} ]; then printf 'PREP_ERR:%s\\n' \"$(cat {prep_err} 2>/dev/null || true)\"; "
+            f"elif [ -f {claimed} ]; then echo CLAIMED_UNLAUNCHED; "
+            f"else echo MISSING; fi"
+        )
         check = exec_short(
             api_base,
             api_origin,
             key,
             pod_id,
-            ["sh", "-c", f"test -f /tmp/{job_name}.started && echo STARTED || echo MISSING"],
+            ["sh", "-c", probe_cmd],
             timeout_s=10,
             deadline=deadline,
             retry=True,
         )
-        if "STARTED" in (check.get("stdout") or ""):
+        status = (check.get("stdout") or "").strip()
+        if status == "LAUNCHED":
             return
-        raise RuntimeError(f"failed to start bg job {job_name} on {pod_id}: {exc}") from exc
+        raise RuntimeError(f"failed to start bg job {job_name} on {pod_id} (state={status or 'UNKNOWN'}): {exc}") from exc
+    if res.get("exitCode") != 0:
+        raise RuntimeError(f"failed to start bg job {job_name} on {pod_id}: {res}")
 
 
 def poll_bg(api_base: str, api_origin: tuple[str, str, int], key: str, pod_id: str, job_name: str, deadline: float) -> tuple[int, str, str]:
@@ -713,7 +740,8 @@ def write_secret_file(
     deadline: float | None = None,
 ) -> None:
     b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-    cmd = f"umask 077 && printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(path)} && chmod 600 {shlex.quote(path)}"
+    q_path = shlex.quote(path)
+    cmd = f"umask 077 && rm -f {q_path} && printf '%s' {shlex.quote(b64)} | base64 -d > {q_path} && chmod 600 {q_path}"
     res = exec_short(api_base, api_origin, key, pod_id, ["sh", "-c", cmd], timeout_s=10, deadline=deadline, retry=True)
     if res.get("exitCode") != 0:
         raise RuntimeError(f"failed to write secret file on {pod_id}: exit={res.get('exitCode')}")
@@ -767,6 +795,40 @@ def select_full_mesh_clique(
     remaining_time(deadline)
     search([], 0.0, ordered)
     return sorted(best_exact) if best_exact is not None else sorted(best_any)
+
+
+def median_rtt(idx: int, active_idxs: list[int], rtt_matrix) -> float:
+    """Compute true median peer RTT (ms) for node idx across active_idxs using statistics.median."""
+    row = rtt_matrix.get(idx, []) if isinstance(rtt_matrix, dict) else (rtt_matrix[idx] if idx < len(rtt_matrix) else [])
+    vals: list[float] = []
+    for j in active_idxs:
+        if j == idx or j >= len(row):
+            continue
+        cell = row[j]
+        if isinstance(cell, (int, float)) and not isinstance(cell, bool):
+            val = float(cell)
+            if math.isfinite(val):
+                vals.append(val)
+        elif isinstance(cell, str) and cell.endswith("ms"):
+            try:
+                val = float(cell[:-2])
+            except ValueError:
+                continue
+            if math.isfinite(val):
+                vals.append(val)
+    return float(statistics.median(vals)) if vals else 9999.0
+
+
+def rank_active_by_median_rtt(active_idxs: list[int], rtt_matrix) -> list[int]:
+    """Order active_idxs by ascending true median peer RTT (breaking ties by node index)."""
+    return sorted(active_idxs, key=lambda i: (median_rtt(i, active_idxs, rtt_matrix), i))
+
+
+def elect_coordinator_index(active_idxs: list[int], rtt_matrix) -> int:
+    """Elect the active node with the lowest true median peer RTT."""
+    if not active_idxs:
+        raise ValueError("active_idxs must be non-empty")
+    return rank_active_by_median_rtt(active_idxs, rtt_matrix)[0]
 
 
 def derive_topology_label(created_meta: list[dict]) -> str:
@@ -1304,16 +1366,7 @@ def main() -> int:
         if len(active_idxs) < args.pods:
             raise RuntimeError(f"full-mesh clique only has {len(active_idxs)}/{args.pods} pods")
 
-        def median_rtt(idx: int) -> float:
-            vals = [
-                float(mesh_rows[idx][j][:-2])
-                for j in active_idxs
-                if j != idx and j < len(mesh_rows.get(idx, [])) and mesh_rows[idx][j].endswith("ms")
-            ]
-            vals.sort()
-            return vals[len(vals) // 2] if vals else 9999.0
-
-        active_idxs.sort(key=lambda i: (median_rtt(i), i))
+        active_idxs = rank_active_by_median_rtt(active_idxs, mesh_rows)
         dropped_ids = [created_ids[i] for i in range(len(created_ids)) if i not in active_idxs]
         if dropped_ids:
             cleaned, rem = teardown_all(api_base, api_origin, key, dropped_ids, live_pod_rates=live_pod_rates)
