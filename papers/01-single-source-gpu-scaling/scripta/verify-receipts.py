@@ -315,7 +315,9 @@ def main() -> int:
     for idx, (row, (hw_tok, sh_tok, fab, nv, exl_val, div)) in enumerate(zip(rows_t3, t3_expected)):
         ctx = f"tab:exl3-synth row {idx} ({hw_tok} {sh_tok})"
         check_contains(row[0], hw_tok, ctx)
-        check_contains(row[1], sh_tok, ctx)
+        printed_shape = strip_tex(row[1]).split("(")[0].strip().replace(" ", "")
+        if printed_shape != sh_tok:
+            raise SystemExit(f"error: exact shape mismatch in {ctx}: manuscript='{printed_shape}' vs expected='{sh_tok}'")
         check_close(nums(row[2])[0], fab["gbs_loop"] / div, 0.02, ctx + " loop")
         check_close(nums(row[3])[0], fab["gbs_exec"] / div, 0.02, ctx + " exec")
         if nv is not None:
@@ -579,10 +581,12 @@ def main() -> int:
     check_series(fig3_plots[2], [(f"C{fab['n']}", pt_c["peak_gb"]) for _, _, fab, _, pt_c, _ in b300_gf], 0.02, "fig3a ptc_gb")
     check_series(
         fig3_plots[3],
-        [(f"C{fab['n']}", pt_e["peak_gb"] if (pt_e and pt_e.get("status") == "ok") else 0.0) for _, _, fab, _, _, pt_e in b300_gf],
+        [(f"C{fab['n']}", pt_e["peak_gb"]) for _, _, fab, _, _, pt_e in b300_gf[:-1]] + [("C8192", 0.0)],
         0.02,
         "fig3a pte_gb",
     )
+    if fig3_plots[3][-1] != ("C8192", 0.0):
+        raise SystemExit(f"error: fig3a pte_gb OOM sentinel must be exact ('C8192', 0.0), got {fig3_plots[3][-1]}")
     f3b = [("M5 CPU", gf_all[2]), ("5070 C1536", gf_all[7]), ("B300 C8192", gf_all[17]), ("A100 C4096", gf_all[11])]
     check_series(fig3_plots[4], [(x, row[2]["mcells_exec"]) for x, row in f3b], 0.02, "fig3b fab")
     check_series(fig3_plots[5], [(x, row[3]["mcells_per_s"]) for x, row in f3b[1:]], 0.02, "fig3b nv")
@@ -620,12 +624,25 @@ def main() -> int:
     boris_pct = 100.0 * nv_boris_ms / fab_boris_ms
     check_close(boris_pct, 95.88, 0.02, "fusion 1.12TB f64 Boris-only parity")
 
+    def check_fusion_config(cell: str, fab: dict, ctx: str) -> None:
+        cleaned = strip_tex(cell)
+        m = re.match(r"^(\d+(?:\.\d+)?)Mx(\d+),\s*S\{?=\}?(\d+)$", cleaned)
+        if not m:
+            raise SystemExit(f"error: could not parse Fusion config (N, B, S) in {ctx}: '{cleaned}'")
+        n_m, banks, steps = float(m.group(1)), int(m.group(2)), int(m.group(3))
+        exp_n, exp_steps, exp_epochs, exp_banks, exp_ripple, exp_coll = fab["args"]
+        check_close(n_m, exp_n / 1e6, 0.06, ctx + " config_N_M")
+        assert banks == exp_banks, f"error: {ctx} banks={banks} vs receipt={exp_banks}"
+        assert steps == exp_steps, f"error: {ctx} steps={steps} vs receipt={exp_steps}"
+        assert exp_epochs == 2 and exp_ripple == 150 and exp_coll == 0
+
     rows_a5 = parse_table_rows(tex_files["appendix-a-tables.tex"], "tab:app-fusion")
     assert len(rows_a5) == 17, f"tab:app-fusion expected 17 rows, got {len(rows_a5)}"
     for idx, (row, (kind, hw_tok, prec, fab, nv, nv_ieee)) in enumerate(zip(rows_a5, fu_all)):
         ctx = f"tab:app-fusion row {idx} ({hw_tok} {prec} {fab['label']})"
         check_contains(row[0], hw_tok, ctx)
         check_contains(row[1], prec, ctx)
+        check_fusion_config(row[2], fab, ctx)
         p = fab["partitions"]
         assert int(nums(row[3])[0]) == p
         gb, gib = nums(row[4])[0], nums(row[4])[1]
@@ -661,6 +678,7 @@ def main() -> int:
         ctx = f"tab:fusion-synth row {idx} ({hw_tok} {prec} {fab['label']})"
         check_contains(row[0], hw_tok, ctx)
         check_contains(row[1], prec, ctx)
+        check_fusion_config(row[2], fab, ctx)
         fab_gpu = fab["gpu_busy_ms"]["median"] / 1000.0
         fab_exec = fab["exec_ms"]["median"] / 1000.0
         tol_s = 0.02
