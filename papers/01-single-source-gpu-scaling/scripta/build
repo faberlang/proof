@@ -50,16 +50,25 @@ if [ "$MODE" = verified ]; then
     exit 69
   fi
   PINNED_TAG="$(tr -d '[:space:]' < "$PAPER_DIR/faber-version")"
-  EXPECTED_FABER_VERSION="faber ${PINNED_TAG#faber-v}"
+  RECEIPT_IDENTITY="$(python3 - "$PROOF_DIR" "$PINNED_TAG" <<'PY'
+import json, sys
+from pathlib import Path
+proof, tag = Path(sys.argv[1]), sys.argv[2]
+rec = json.loads((proof / "inference/exl3-trellis-slab/runs/2026-12-07-v1.33.0/b300_8x_3way.json").read_text(encoding="utf-8"))
+if rec["faber"]["release_tag"] != tag:
+    raise SystemExit(f"error: faber-version ({tag}) disagrees with receipt release_tag ({rec['faber']['release_tag']})")
+print(rec["faber"]["version_output"])
+PY
+)"
   if ! RAW_VERSION="$("$FABER_BIN" --version 2>&1)"; then
     echo "error: faber at $FABER_BIN is not usable (faber --version failed)" >&2
     exit 69
   fi
-  if [ "$RAW_VERSION" != "$EXPECTED_FABER_VERSION" ]; then
-    echo "error: Paper 01 (Rev. 2) requires exact '$EXPECTED_FABER_VERSION' (from faber-version: $PINNED_TAG), got: '$RAW_VERSION'" >&2
+  if [ "$RAW_VERSION" != "$RECEIPT_IDENTITY" ]; then
+    echo "error: Paper 01 (Rev. 2) requires exact receipt version_output '$RECEIPT_IDENTITY', got: '$RAW_VERSION'" >&2
     exit 69
   fi
-  echo "[build] Verified toolchain: $RAW_VERSION"
+  echo "[build] Verified toolchain: $RAW_VERSION (matches pinned receipt identity)"
 
   for pkg in simulations/nvlink-stencil simulations/global-flood simulations/fusion-containment; do
     echo "[build] faber check $pkg"

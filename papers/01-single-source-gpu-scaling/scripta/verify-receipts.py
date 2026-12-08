@@ -149,6 +149,16 @@ def main() -> int:
     fu_rtx = load_json(proof / "simulations/fusion-containment/runs/2026-12-07-v1.33.0/rtx5070_2way.json")
     fu_b300 = load_json(proof / "simulations/fusion-containment/runs/2026-12-07-v1.33.0/b300_8x_2way.json")
 
+    pinned_tag = (tex_dir / "faber-version").read_text(encoding="utf-8").strip()
+    for rec_doc in (
+        exl_metal, exl_rtx, exl_b300,
+        st_cpu, st_rtx, st_a100, st_b300,
+        gf_cpu, gf_rtx, gf_a100, gf_b300,
+        fu_metal, fu_rtx, fu_b300,
+    ):
+        assert rec_doc["faber"]["release_tag"] == pinned_tag, f"receipt tag mismatch: {rec_doc['faber']}"
+        assert rec_doc["faber"]["version_output"] == "faber 1.33.0", f"receipt version_output mismatch: {rec_doc['faber']}"
+
     # -------------------------------------------------------------------------
     # Verify EXL3 SASS audit, Metal STREAM anchors, and zero-mismatch oracles
     # -------------------------------------------------------------------------
@@ -579,14 +589,17 @@ def main() -> int:
     check_series(fig3_plots[0], [(f"C{fab['n']}", nv["peak_gb"]) for _, _, fab, nv, _, _ in b300_gf], 0.02, "fig3a nv_gb")
     check_series(fig3_plots[1], [(f"C{fab['n']}", fab["peak_gb"]) for _, _, fab, _, _, _ in b300_gf], 0.02, "fig3a fab_gb")
     check_series(fig3_plots[2], [(f"C{fab['n']}", pt_c["peak_gb"]) for _, _, fab, _, pt_c, _ in b300_gf], 0.02, "fig3a ptc_gb")
-    check_series(
-        fig3_plots[3],
-        [(f"C{fab['n']}", pt_e["peak_gb"]) for _, _, fab, _, _, pt_e in b300_gf[:-1]] + [("C8192", 0.0)],
-        0.02,
-        "fig3a pte_gb",
-    )
-    if fig3_plots[3][-1] != ("C8192", 0.0):
-        raise SystemExit(f"error: fig3a pte_gb OOM sentinel must be exact ('C8192', 0.0), got {fig3_plots[3][-1]}")
+    if len(fig3_plots[3]) != len(b300_gf):
+        raise SystemExit(f"error: point count mismatch in fig3a pte_gb: {len(fig3_plots[3])} vs {len(b300_gf)}")
+    for i, ((ax, ay), (_, _, fab, _, _, pt_e)) in enumerate(zip(fig3_plots[3], b300_gf)):
+        exp_x = f"C{fab['n']}"
+        if ax != exp_x:
+            raise SystemExit(f"error: x-coordinate mismatch in fig3a pte_gb[{i}]: '{ax}' vs '{exp_x}'")
+        if pt_e is not None and pt_e.get("status") == "ok":
+            check_close(ay, pt_e["peak_gb"], 0.02, f"fig3a pte_gb[{i}] (x={ax})")
+        else:
+            if ay != 0.0:
+                raise SystemExit(f"error: fig3a pte_gb[{i}] ({ax}) OOM sentinel must be exact 0.0, got {ay}")
     f3b = [("M5 CPU", gf_all[2]), ("5070 C1536", gf_all[7]), ("B300 C8192", gf_all[17]), ("A100 C4096", gf_all[11])]
     check_series(fig3_plots[4], [(x, row[2]["mcells_exec"]) for x, row in f3b], 0.02, "fig3b fab")
     check_series(fig3_plots[5], [(x, row[3]["mcells_per_s"]) for x, row in f3b[1:]], 0.02, "fig3b nv")
@@ -629,9 +642,12 @@ def main() -> int:
         m = re.match(r"^(\d+(?:\.\d+)?)Mx(\d+),\s*S\{?=\}?(\d+)$", cleaned)
         if not m:
             raise SystemExit(f"error: could not parse Fusion config (N, B, S) in {ctx}: '{cleaned}'")
-        n_m, banks, steps = float(m.group(1)), int(m.group(2)), int(m.group(3))
+        n_str, banks, steps = m.group(1), int(m.group(2)), int(m.group(3))
         exp_n, exp_steps, exp_epochs, exp_banks, exp_ripple, exp_coll = fab["args"]
-        check_close(n_m, exp_n / 1e6, 0.06, ctx + " config_N_M")
+        dec = len(n_str.split(".")[1]) if "." in n_str else 0
+        exp_n_str = f"{exp_n / 1e6:.{dec}f}"
+        if n_str != exp_n_str:
+            raise SystemExit(f"error: {ctx} config_N_M='{n_str}M' vs rounded receipt='{exp_n_str}M'")
         assert banks == exp_banks, f"error: {ctx} banks={banks} vs receipt={exp_banks}"
         assert steps == exp_steps, f"error: {ctx} steps={steps} vs receipt={exp_steps}"
         assert exp_epochs == 2 and exp_ripple == 150 and exp_coll == 0
