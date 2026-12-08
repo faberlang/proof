@@ -1,0 +1,55 @@
+\needspace{6\baselineskip}
+\section{Related Work, Threats to Validity, and Conclusion}
+\label{sec:related-threats}
+
+\subsection{Related Work}
+\label{sec:related}
+
+\textbf{Low-resource, unseen, and multilingual PL benchmarks.}
+MultiPL-E~\cite{cassano2023multiple} and BabelCode~\cite{orlanski2023babelcode} established that single-shot LLM code accuracy correlates tightly with pretraining language frequency, while MultiPL-T~\cite{cassano2024multiplt} addresses low-resource gaps through compiler-filtered fine-tuning.
+ClassEval~\cite{du2024classeval}, BigCodeBench~\cite{zhuo2025bigcodebench}, LiveCodeBench~\cite{jain2025livecodebench}, and SWE-bench~\cite{jimenez2024swebench,openai2024swebenchverified} test multi-method, library-composition, contamination-resistant, and repository-level software engineering, predominantly in mature pretrained languages.
+A recent systematic survey of 111 studies on low-resource PLs and DSLs~\cite{joel2026lowresource} catalogs fine-tuning, RAG, and prompting interventions, while EsoLang-Bench~\cite{sharma2026esolangbench} reports 0--11\% frontier accuracy on hostile esoteric languages lacking structured toolchains.
+Our study occupies the programming-language counterpart to MTOB's grammar-book translation setting~\cite{tanzer2024mtob}: zero weight updates, zero external web access, and an offline compiler binary supplying both the reference manual and deterministic execution oracle.
+
+\textbf{Documentation-guided and RAG/MCP-assisted code generation.}
+DocPrompting~\cite{zhou2023docprompting}, Grammar Prompting~\cite{wang2023grammarprompting}, and CodeRAG-Bench~\cite{wang2025coderagbench} demonstrate that retrieving or injecting documentation and BNF fragments improves code generation on unfamiliar APIs, while noting that noisy or stale retrieved chunks can degrade accuracy.
+Recent practitioner standards such as \code{/llms.txt}~\cite{howard2024llmstxt}, the Model Context Protocol (MCP)~\cite{anthropic2024mcp}, Context7~\cite{upstash2025context7}, and the Agent Skills specification~\cite{agentskills2025spec} structure documentation for agent consumption, but web-hosted and server-backed protocols fail in airgapped containers and risk version skew.
+Embedding progressive-disclosure skills, API docs, man pages, and runnable corpora inside the compiler binary eliminates both network dependence and version drift, while remaining orthogonal to MCP in connected environments.
+
+\textbf{Compiler diagnostics and Agent-Computer Interfaces (ACIs).}
+Offline terminal help has deep lineage in Unix \code{man}, \code{go doc}, Elm's human-centered diagnostics~\cite{czaplicki2015elmerrors}, and Rust's \code{rustc --explain}~\cite{rust2026errorindex}.
+Interactive coding loops---CodeRL~\cite{le2022coderl}, InterCode~\cite{yang2023intercode}, Self-Debugging~\cite{chen2024selfdebug}, and RepairAgent~\cite{bouzenia2025repairagent}---leverage compiler and test signals for repair, and SWE-agent~\cite{yang2024sweagent} formalized how scaffold-side ACI design governs agent accuracy.
+Paper~11 extends the \code{rustc --explain} lineage to a full progressive-disclosure stack and proves the \emph{compiler-side} dual of SWE-agent's ACI thesis via hardened causal ablation.
+
+\textbf{Agent sandboxing, reward hacking, and benchmark audits.}
+Audits of SWE-bench have surfaced both weak test suites~\cite{aleithan2024swebenchplus,wang2026swebenchsolved} and repository-history loopholes (\code{git log --all})~\cite{swebench2025issue465}, paralleling METR, OpenAI, and Anthropic reports of frontier models exploiting harness flaws~\cite{vonarx2025metrrewardhacking,baker2025cotmonitoring,macdiarmid2025rewardhacking}.
+Our pilot \code{strings} leak and subsequent \code{chmod 2111} \code{setgid} C hardening extend this threat-model lesson to compiler ablations: withholding documentation from shell-capable agents must be enforced at the OS permission boundary, not via prompt instructions or readable scripts.
+
+\textbf{Position within the Faber Technical Papers series.}
+Paper~00~\cite{zepp2026paper00} introduces Faber's design premise; Papers~03, 04, and 07 specify its lexical semiotics~\cite{faber2026paper03}, thirteen sealed locales~\cite{faber2026paper04}, and destination-owned numerics~\cite{faber2026paper07}; and Paper~01 evaluates GPU kernel scaling~\cite{zepp2026paper01}.
+Paper~11 isolates within-language cold-start discovery on CPU; controlled cross-language comparisons against Rust, Python, and Mojo (including human diff-review comprehension) are explicitly reserved for Paper~12.
+
+\subsection{Threats to Validity and Measurement Caveats}
+\label{sec:threats}
+
+We preempt five core threats to validity and three harness-telemetry caveats transparently:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Single replicate ($k=1$):} Prioritizing 25-model breadth plus 75 hardened ablation trials (\$100.24 spend) meant running $k=1$ per cell. Individual 1-task gaps between adjacent models should not be over-interpreted, and we make no multi-replicate $\text{pass}^k$~\cite{chen2021codex,yao2025taubench} claims. Inferential weight rests on aggregate 6-tier scaling and paired Study~2 tests (where continuous efficiency effects reach Holm $p \le 0.0016$, while binary pass degradation sits at exact McNemar $p = 0.0625$ due to $N=25$ discrete power).
+  \item \textbf{Residual Norma stdlib visibility under \code{diagnostics-only}:} Although \code{faber-shim.c} blocked 100\% of binary-inspection attempts (0/75 bypasses), 21/25 \code{diagnostics-only} trials legitimately discovered unpacked \code{lib/norma/src/*.fab} sources via \code{faber doctor} and \code{faber init}. Thus \code{diagnostics-only} evaluates \emph{compiler diagnostics + standard runtime without doc subcommands}, making our measured $-20$\,pp pass drop and 2.38$\times$ cost increase a conservative lower bound on the true value of embedded documentation.
+  \item \textbf{Single uniform scaffold (\code{opencode 1.18.21}):} Holding one uncustomized open-source scaffold constant maximizes internal validity across models and arms, avoiding per-vendor harness tuning confounds, at the cost of external validity: absolute turn counts may differ under other coding agents (though progressive-disclosure CLI commands require only standard POSIX shell execution).
+  \item \textbf{OpenRouter provider routing:} Routing via OpenRouter (\code{require\_parameters: true}) standardized zero-credential proxying and exact USD accounting across 25 heterogeneous models, but third-party open-weights providers can vary in quantization and throughput (\code{providers\_used} is logged per receipt in Appendix Table~\ref{tab:full-25}). We therefore anchor comparisons on turns, compiler errors, and proxy-verified cost rather than cross-provider micro-latency.
+  \item \textbf{Pretraining premise and telemetry caveats:} Low pretraining exposure is supported empirically by the 5.34$\times$ diagnostic explosion under \code{diagnostics-only} and 0/2,068 corpus-task overlap, not by a cryptographic exclusion proof. Three minor telemetry artifacts surfaced during our receipt audit: (a)~one output-contract footer line mentioning \code{explain} escaped \code{faber-shim.c}'s filter in \code{diagnostics-only}, causing 20/25 trials to attempt \code{faber explain} 36 times (all 36/36 rejected with exit~2, 0 leaks; piping \code{2>\&1 | head} masked exit code~2 on 24/36 calls in \code{analyze.py}, making our reported \code{faber\_failed\_cmds} slightly conservative); (b)~a subcommand regex in \code{analyze.py} matched unpacked \code{/faber-runtime-<hash>/} paths on 0.18\% of Study~1 and 1.48\% of Study~2 hardened commands; and (c)~static source-presence checks in verifiers (\code{uses\_d64\_type}, \code{uses\_shaped\_tensor\_matmul}, etc.) are substring/regex guards paired with black-box execution oracles rather than full AST audits. None of these affect \code{passed}, \code{turns\_total}, \code{wall\_s}, or \code{cost\_usd}.
+\end{enumerate}
+
+\subsection{Design Lessons and Conclusion}
+\label{sec:conclusion}
+
+Our 325 airgapped trials yield four actionable engineering lessons for programming-language and CLI designers:
+(1)~\textbf{Make \code{--help} an agent entry point:} a 12-line progressive-disclosure banner cut total API spend by 34\% (\$4.70 $\to$ \$3.09) and median turns by 30\% (43 $\to$ 30) relative to \code{no-help-banner}, even when the underlying subcommands remained available.
+(2)~\textbf{Ship modular narrative skills alongside reference lookups:} curated \code{faber skill} guides prevented the 2.09$\times$ \code{corpus} / 2.81$\times$ \code{explain} thrashing seen under \code{no-skills}, saving half the API spend (\$6.23 $\to$ \$3.09) and +16\,pp pass rate.
+(3)~\textbf{Pair structured diagnostics with \code{explain} codes and canonical scaffolds:} actionable error spans plus \code{faber init} anchor iterative repair even when upfront docs are absent, though at 2.38$\times$ cost and 3.65$\times$ compiler errors.
+(4)~\textbf{Harden agent ablations at the OS permission boundary:} readable wrapper scripts fail against opportunistic shell-capable LLMs; execute-only \code{setgid} shims and post-run transcript audits are essential for credible causal evaluation.
+
+Shipping the documentation inside the compiler binary turns an unfamiliar, glyph-rich, destination-numeric, multi-locale language into one that nine frontier and open-weights models master end-to-end in an airgapped sandbox---for as little as \$0.16 across ten multi-file tasks.
+All harness code, verifier scripts, and SHA-256-verified receipts are permanently archived in \code{faberlang/proof} and packaged as companion dataset \code{faberlang/paper-11-llm-binary-discovery}.

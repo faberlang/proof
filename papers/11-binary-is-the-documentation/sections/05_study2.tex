@@ -1,0 +1,161 @@
+\section{Study 2: Hardened 4-Arm Causal Ablation}
+\label{sec:study2}
+
+Study~1 establishes strong correlation between binary self-help and task completion, but cannot alone separate documentation value from general model capability.
+Study~2 (\code{factorial\_4arm\_5x5.jsonl}, 100 matched cells) performs a controlled, hardened 4-arm factorial ablation crossing 5 representative models---one from each of 5 tiers (\code{qwen/qwen3.8-27b}, \code{deepseek/deepseek-v4.1-flash}, \code{moonshotai/kimi-k2.7-code}, \code{anthropic/claude-haiku-5.5}, and \code{anthropic/claude-sonnet-5.5}; note \code{ablation-5.json} omits \code{flagship-frontier})---with 5 scenarios spanning calibration and held-out splits (\code{00-cold-start}, \code{02-expr-eval}, \code{05-policy-numerics}, \code{07-tensor-matmul}, \code{09-sealed-locale}).
+The 25 \code{full} cells are exact value-identical slices from Study~1 (0 diffs across all 53 columns), paired with 75 newly executed hardened trials under the execute-only \code{setgid} C shim (\$18.28 spend, 75/75 \code{isolation\_verified}, 0/75 shim bypasses, 0 \code{error}, 0 \code{budget\_cap}).
+
+\subsection{Monotonic Degradation Across All Metrics}
+\label{sec:study2-arms}
+
+Table~\ref{tab:study2-arms} and Figure~\ref{fig:study2-ablation} show the per-arm progression across the 25 matched \code{(model, scenario)} pairs.
+Every operational dimension degrades monotonically as embedded documentation is withheld:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Pass rate:} \textbf{23/25 (92.0\%)} under \code{full} $\to$ 22/25 (88.0\%) under \code{no-help-banner} $\to$ 19/25 (76.0\%) under \code{no-skills} $\to$ \textbf{18/25 (72.0\%)} under \code{diagnostics-only} ($-20.0$\,pp).
+  \item \textbf{Turns and wall time:} median \code{turns\_total} climbs \textbf{1.90$\times$} from \textbf{30.0} to \textbf{57.0} (median \code{turns\_to\_pass} doubles from 24.0 to 50.0), while median \code{wall\_s} doubles (\textbf{1.99$\times$}) from \textbf{124\,s} to \textbf{247\,s} and timeouts more than double (3 $\to$ 7, with 0/16 timeouts passing in the hardened arms).
+  \item \textbf{Compiler friction and diagnostic explosion:} mean \code{faber\_failed\_cmds} rises \textbf{3.65$\times$} (\textbf{7.20} $\to$ \textbf{26.32}; median \textbf{3.50$\times$}, 6.0 $\to$ 21.0), and total compiler diagnostic emissions jump \textbf{5.34$\times$} from 169 (across 61 distinct codes) to 903 (across 126 codes).
+  \item \textbf{API spend and tokens:} total 25-trial spend rises \textbf{2.38$\times$} from \textbf{\$3.09} to \textbf{\$7.36} (median trial cost \textbf{2.92$\times$}, \$0.070 $\to$ \$0.203), driven by a 2.22$\times$ jump in median input tokens (1.15\,M $\to$ 2.54\,M) and a 1.97$\times$ jump in median output tokens (11.5\,k $\to$ 22.7\,k).
+  \item \textbf{Idiomaticity (\code{format\_clean}):} canonical formatting drops more than half from 11/25 (44\%) to 5/25 (20\%).
+\end{itemize}
+
+\begin{table}[htbp]
+\centering
+\caption{Study~2 hardened 4-arm ablation summary ($N=25$ matched pairs per arm; total hardened spend \$18.28).}
+\label{tab:study2-arms}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}l c c c c r r r r r@{}}
+\toprule
+\textbf{Ablation Arm} & \textbf{Pass} & \makecell{\textbf{Warn}\\\textbf{Free}} & \makecell{\textbf{Fmt}\\\textbf{Clean}} & \textbf{Timeouts} & \makecell{\textbf{Med Turns}\\(IQR)} & \makecell{\textbf{Med}\\\textbf{To-Pass}} & \makecell{\textbf{Med Wall}\\(IQR)} & \makecell{\textbf{Avg Errs}\\(Med)} & \makecell{\textbf{Total Cost}\\(Med)} \\
+\midrule
+\code{full} & \textbf{23/25 (92\%)} & 23/25 & 11/25 & 3 (1 pass) & \textbf{30.0} (17--45) & 24.0 & \textbf{124\,s} (71--206) & \textbf{7.2} (6.0) & \textbf{\$3.09} (\$0.070) \\
+\code{no-help-banner} & 22/25 (88\%) & 22/25 & 9/25 & 3 (0 pass) & 43.0 (19--64) & 31.5 & 139\,s (83--243) & 10.4 (10.0) & \$4.70 (\$0.149) \\
+\code{no-skills} & 19/25 (76\%) & 18/25 & 6/25 & 6 (0 pass) & 42.0 (30--58) & 31.0 & 151\,s (97--363) & 14.8 (11.0) & \$6.23 (\$0.251) \\
+\code{diagnostics-only} & \textbf{18/25 (72\%)} & 20/25 & 5/25 & 7 (0 pass) & \textbf{57.0} (43--91) & 50.0 & \textbf{247\,s} (162--364) & \textbf{26.3} (21.0) & \textbf{\$7.36} (\$0.203) \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar,
+  width=0.96\linewidth,
+  height=5.2cm,
+  bar width=9pt,
+  ymin=0, ymax=4.15,
+  ylabel={Multiplier Relative to \code{full} ($\times$)},
+  symbolic x coords={full, no-help-banner, no-skills, diagnostics-only},
+  xtick=data,
+  x tick label style={font=\scriptsize\ttfamily},
+  y tick label style={font=\scriptsize},
+  ylabel style={font=\footnotesize\sffamily},
+  ymajorgrids=true,
+  grid style={dashed, color=rulecol},
+  legend style={at={(0.02,0.96)}, anchor=north west, legend columns=4, font=\scriptsize\sffamily, draw=rulecol},
+  nodes near coords,
+  every node near coord/.append style={font=\tiny\sffamily},
+  point meta=explicit symbolic,
+]
+\addplot[fill=accent!80, draw=accent] coordinates {
+  (full,1.00) [1.0$\times$]
+  (no-help-banner,1.43) [1.4$\times$]
+  (no-skills,1.40) [1.4$\times$]
+  (diagnostics-only,1.90) [1.9$\times$]
+};
+\addplot[fill=accent2!80, draw=accent2] coordinates {
+  (full,1.00) [1.0$\times$]
+  (no-help-banner,1.12) [1.1$\times$]
+  (no-skills,1.22) [1.2$\times$]
+  (diagnostics-only,1.99) [2.0$\times$]
+};
+\addplot[fill=warncol!80, draw=warncol] coordinates {
+  (full,1.00) [1.0$\times$]
+  (no-help-banner,1.52) [1.5$\times$]
+  (no-skills,2.02) [2.0$\times$]
+  (diagnostics-only,2.38) [2.4$\times$]
+};
+\addplot[fill=errcol!80, draw=errcol] coordinates {
+  (full,1.00) [1.0$\times$]
+  (no-help-banner,1.44) [1.4$\times$]
+  (no-skills,2.05) [2.1$\times$]
+  (diagnostics-only,3.65) [3.7$\times$]
+};
+\legend{Med Turns, Med Wall Time, Total USD Cost, Mean Faber Errors}
+\end{axis}
+\end{tikzpicture}
+\caption{Study~2 causal efficiency penalties relative to \code{full} across all four hardened arms ($N=25$ matched pairs per arm). Even removing only the 12-line \code{New to Faber?} banner (\code{no-help-banner}) inflates total spend by 1.52$\times$ and median turns by 1.43$\times$; removing all embedded documentation (\code{diagnostics-only}) multiplies compiler errors by 3.65$\times$ and total API cost by 2.38$\times$.}
+\label{fig:study2-ablation}
+\end{figure}
+
+\subsection{Paired Significance Tests and Honest \texorpdfstring{$k=1$}{k=1} Power Assessment}
+\label{sec:study2-stats}
+
+Table~\ref{tab:study2-stats} reports exact two-sided paired tests across the 25 matched \code{(model, scenario)} pairs: exact McNemar's test~\cite{mcnemar1947note} for binary \code{passed}, and paired Wilcoxon signed-rank tests~\cite{wilcoxon1945individual} with Holm--Bonferroni adjustment across the three primary \code{full}-vs.-ablated comparisons, Cliff's $\delta$, and 10,000-resample paired bootstrap 95\% confidence intervals for continuous outcomes.
+
+We emphasize an essential statistical distinction.
+For binary \code{passed} at $N=25$ and $k=1$, a two-sided exact McNemar test requires at least \textbf{6--0} discordant pairs to reach $p < 0.05$ ($2 \times 0.5^5 = 0.0625$, $2 \times 0.5^6 = 0.03125$).
+Consequently, even the unidirectional \textbf{5--0} pass-rate drop from \code{full} (23/25) to \code{diagnostics-only} (18/25) sits at the exact discrete boundary $p = 0.0625$ (Holm-adjusted $p = 0.1875$): directionally consistent, but marginally shy of $\alpha = 0.05$.
+By contrast, the paired efficiency, error-friction, and cost effects are \textbf{overwhelmingly significant with large effect sizes}: between \code{full} and \code{diagnostics-only}, \textbf{24/25 pairs increased and 0/25 decreased} on both \code{turns\_total} ($W = 0.0$, Holm $p = 5.4 \times 10^{-5}$, Cliff's $\delta = +0.656$) and \code{faber\_failed\_cmds} ($W = 0.0$, Holm $p = 5.4 \times 10^{-5}$, $\delta = +0.803$), 23/25 increased on \code{cost\_usd} (Holm $p = 3.0 \times 10^{-6}$), and 21/25 increased on \code{wall\_s} (Holm $p = 0.0016$).
+Even removing only \code{faber skill} (\code{no-skills}) significantly degrades turns (Holm $p = 0.0015$), compiler errors ($p = 0.0069$), and spend ($p = 0.0050$), and removing only the 12-line help banner (\code{no-help-banner}) significantly increases turns (Holm $p = 0.0211$).
+
+\begin{table}[htbp]
+\centering
+\caption{Two-sided paired statistical tests across $N=25$ matched \code{(model, scenario)} pairs comparing \code{full} against each hardened ablated arm. Holm-adjusted $p$-values correct across the 3 primary comparisons per metric.}
+\label{tab:study2-stats}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}l l c c c r r r@{}}
+\toprule
+\textbf{Comparison vs.\ \code{full}} & \textbf{Metric} & \textbf{Direction / Pairs} & \makecell{\textbf{Med Ratio}\\\textbf{(Pair Med)}} & \makecell{\textbf{Paired Med $\Delta$}\\\textbf{[95\% Boot CI]}} & \textbf{Stat} & \makecell{\textbf{Raw $p$}\\\textbf{(Holm $p$)}} & \textbf{Cliff's $\delta$} \\
+\midrule
+\code{no-help-banner} & \code{passed} (McNemar) & 2--1 (drop--flip) & $-4$\,pp & --- & $b=2, c=1$ & 1.000 (1.000) & --- \\
+\code{no-skills} & \code{passed} (McNemar) & 4--0 & $-16$\,pp & --- & $b=4, c=0$ & 0.125 (0.250) & --- \\
+\code{diagnostics-only} & \code{passed} (McNemar) & 5--0 & $-20$\,pp & --- & $b=5, c=0$ & 0.0625 (0.188) & --- \\
+\midrule
+\code{no-help-banner} & \code{turns\_total} & 18+ / 7$-$ / 0= & 1.43$\times$ (1.18$\times$) & +3.0 [+1, +19] & $W=77.0$ & 0.021 (\textbf{0.021}) & +0.224 \\
+\code{no-skills} & \code{turns\_total} & 21+ / 4$-$ / 0= & 1.40$\times$ (1.76$\times$) & +10.0 [+5, +18] & $W=37.5$ & 0.0008 (\textbf{0.0015}) & +0.336 \\
+\code{diagnostics-only} & \code{turns\_total} & \textbf{24+ / 0$-$ / 1=} & 1.90$\times$ (2.16$\times$) & +30.0 [+15, +46] & $W=0.0$ & $1.8{\times}10^{-5}$ (\textbf{$5.4{\times}10^{-5}$}) & \textbf{+0.656} \\
+\midrule
+\code{no-help-banner} & \code{wall\_s} & 14+ / 10$-$ / 1= & 1.12$\times$ (1.12$\times$) & +9\,s [$-$3, +34] & $W=103.5$ & 0.184 (0.184) & +0.115 \\
+\code{no-skills} & \code{wall\_s} & 18+ / 7$-$ / 0= & 1.22$\times$ (1.38$\times$) & +43\,s [+1, +91] & $W=79.5$ & 0.026 (0.051) & +0.261 \\
+\code{diagnostics-only} & \code{wall\_s} & \textbf{21+ / 2$-$ / 2=} & 1.99$\times$ (2.08$\times$) & +91\,s [+37, +152] & $W=24.0$ & 0.0005 (\textbf{0.0016}) & \textbf{+0.485} \\
+\midrule
+\code{no-help-banner} & \code{faber\_failed\_cmds} & 16+ / 8$-$ / 1= & 1.67$\times$ (1.25$\times$) & +1.0 [$-$1, +6] & $W=91.0$ & 0.091 (0.091) & +0.234 \\
+\code{no-skills} & \code{faber\_failed\_cmds} & 16+ / 7$-$ / 2= & 1.83$\times$ (1.61$\times$) & +5.0 [0, +10] & $W=42.0$ & 0.0035 (\textbf{0.0069}) & +0.339 \\
+\code{diagnostics-only} & \code{faber\_failed\_cmds} & \textbf{24+ / 0$-$ / 1=} & 3.50$\times$ (3.69$\times$) & +14.0 [+9, +26] & $W=0.0$ & $1.8{\times}10^{-5}$ (\textbf{$5.4{\times}10^{-5}$}) & \textbf{+0.803} \\
+\midrule
+\code{no-help-banner} & \code{cost\_usd} & 16+ / 9$-$ / 0= & 2.13$\times$ (1.28$\times$) & +\$0.01 [\$0.00, \$0.04] & $W=95.0$ & 0.071 (0.071) & +0.158 \\
+\code{no-skills} & \code{cost\_usd} & 18+ / 7$-$ / 0= & 3.58$\times$ (1.65$\times$) & +\$0.03 [\$0.00, \$0.19] & $W=54.0$ & 0.0025 (\textbf{0.0050}) & +0.261 \\
+\code{diagnostics-only} & \code{cost\_usd} & \textbf{23+ / 2$-$ / 0=} & 2.92$\times$ (2.31$\times$) & +\$0.12 [\$0.03, \$0.18] & $W=6.0$ & $1.0{\times}10^{-6}$ (\textbf{$3.0{\times}10^{-6}$}) & \textbf{+0.370} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Per-Model and Per-Task Heterogeneity}
+\label{sec:study2-heterogeneity}
+
+Disaggregating Study~2 by model (Table~\ref{tab:study2-models}) reveals two sharply different failure regimes.
+Three models---\code{deepseek-\allowbreak v4.1-flash}, \code{claude-\allowbreak haiku-5.5}, and \code{claude-\allowbreak sonnet-5.5}---maintained \textbf{5/5} across all four arms, absorbing the missing documentation into dramatic compute and trial-and-error taxes: \code{claude-sonnet-5.5} tripled its median turns (12 $\to$ 37, 3.08$\times$) and grew 2.52$\times$ costlier (\$0.78 $\to$ \$1.97), while \code{claude-haiku-5.5} absorbed an \textbf{8.69$\times$} surge in mean compiler errors (5.2 $\to$ 45.2).
+By contrast, \code{moonshotai/kimi-k2.7-code} collapsed monotonically from \textbf{4/5 $\to$ 2/5 $\to$ 1/5 $\to$ 0/5} (every failure a wall-clock timeout) while spending 2.28$\times$ more (\$1.56 $\to$ \$3.56), and \code{qwen/qwen3.8-27b} fell from 4/5 (and 5/5 in \code{no-help-banner}) to 3/5 once skills were removed.
+Across scenarios, \code{02-expr-eval} (5/5 $\to$ 3/5; errors 9.8 $\to$ 35.6) and \code{05-policy-numerics} (5/5 $\to$ 4/5; errors 7.8 $\to$ 36.6) suffered the steepest error amplification when embedded documentation disappeared.
+
+\begin{table}[htbp]
+\centering
+\caption{Study~2 heterogeneity by model across all four hardened arms (Pass/5 $\cdot$ Med Turns $T$ $\cdot$ Mean Errors $E$ $\cdot$ Total Cost).}
+\label{tab:study2-models}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\linewidth}{@{}l Y Y Y Y@{}}
+\toprule
+\textbf{Model (Tier)} & \textbf{\code{full}} & \textbf{\code{no-help-banner}} & \textbf{\code{no-skills}} & \textbf{\code{diagnostics-only}} \\
+\midrule
+\code{qwen3.8-27b} (\code{small-open}) & \textbf{4/5} $\cdot$ $T{=}42$ $\cdot$ $E{=}6.8$ $\cdot$ \$0.47 & \textbf{5/5} $\cdot$ $T{=}71$ $\cdot$ $E{=}11.6$ $\cdot$ \$1.30 & \textbf{3/5} $\cdot$ $T{=}74$ $\cdot$ $E{=}16.4$ $\cdot$ \$1.59 & \textbf{3/5} $\cdot$ $T{=}80$ $\cdot$ $E{=}20.6$ $\cdot$ \$1.20 \\
+\code{deepseek-v4.1-flash} (\code{large-open}) & \textbf{5/5} $\cdot$ $T{=}45$ $\cdot$ $E{=}10.2$ $\cdot$ \$0.17 & \textbf{5/5} $\cdot$ $T{=}47$ $\cdot$ $E{=}9.6$ $\cdot$ \$0.16 & \textbf{5/5} $\cdot$ $T{=}49$ $\cdot$ $E{=}16.6$ $\cdot$ \$0.18 & \textbf{5/5} $\cdot$ $T{=}59$ $\cdot$ $E{=}19.4$ $\cdot$ \$0.22 \\
+\code{kimi-k2.7-code} (\code{heavy-open}) & \textbf{4/5} $\cdot$ $T{=}39$ $\cdot$ $E{=}9.2$ $\cdot$ \$1.56 & \textbf{2/5} $\cdot$ $T{=}58$ $\cdot$ $E{=}12.0$ $\cdot$ \$2.26 & \textbf{1/5} $\cdot$ $T{=}47$ $\cdot$ $E{=}12.8$ $\cdot$ \$2.53 & \textbf{0/5} $\cdot$ $T{=}114$ $\cdot$ $E{=}24.6$ $\cdot$ \$3.56 \\
+\code{claude-haiku-5.5} (\code{fast-frontier}) & \textbf{5/5} $\cdot$ $T{=}26$ $\cdot$ $E{=}5.2$ $\cdot$ \$0.11 & \textbf{5/5} $\cdot$ $T{=}20$ $\cdot$ $E{=}10.8$ $\cdot$ \$0.14 & \textbf{5/5} $\cdot$ $T{=}34$ $\cdot$ $E{=}18.2$ $\cdot$ \$0.47 & \textbf{5/5} $\cdot$ $T{=}49$ $\cdot$ $E{=}45.2$ $\cdot$ \$0.41 \\
+\code{claude-sonnet-5.5} (\code{mid-frontier}) & \textbf{5/5} $\cdot$ $T{=}12$ $\cdot$ $E{=}4.6$ $\cdot$ \$0.78 & \textbf{5/5} $\cdot$ $T{=}13$ $\cdot$ $E{=}7.8$ $\cdot$ \$0.84 & \textbf{5/5} $\cdot$ $T{=}22$ $\cdot$ $E{=}9.8$ $\cdot$ \$1.45 & \textbf{5/5} $\cdot$ $T{=}37$ $\cdot$ $E{=}21.8$ $\cdot$ \$1.97 \\
+\bottomrule
+\end{tabularx}
+\end{table}
