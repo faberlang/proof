@@ -161,6 +161,14 @@ case "$1" in
   check) exit "${FABER_CHECK_RC:-0}" ;;
   run)
     for arg in "$@"; do last="$arg"; done
+    case "$*" in
+      *"--device metal"*)
+        if [ "${FABER_METAL_RC:-0}" != 0 ]; then
+          printf '%s\\n' "${FABER_METAL_ERR:-metal kernel failed}" >&2
+          exit "${FABER_METAL_RC}"
+        fi
+        ;;
+    esac
     case "$last" in
       *01_hir_mir_pipeline.fab) printf '0\\n0\\n40\\n255\\n0\\n' ;;
       *02_air_autodiff.fab) printf 'val=0.5\\ndx[0]=-0.0 dw[0]=0.0\\ndx[1]=0.0 dw[1]=0.0\\ndx[2]=-2.0 dw[2]=3.0\\ndx[3]=1.0 dw[3]=8.0\\n' ;;
@@ -267,11 +275,30 @@ exit "${{HYGIENE_RC:-0}}"
                 self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
 
     def test_listing_or_hygiene_gate_failure_keeps_published_pdf(self) -> None:
+        override_out = self.tmp / "override-out.pdf"
         for override in ({"VERIFIER_RC": "1"}, {"HYGIENE_RC": "1"}):
             with self.subTest(override=override):
-                result = self.run_build(**override)
+                override_out.write_text(OLD_PDF, encoding="utf-8")
+                result = self.run_build(PAPER_PDF_OUT=str(override_out), **override)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+                self.assertEqual(override_out.read_text(encoding="utf-8"), OLD_PDF)
+
+    def test_darwin_metal_unexpected_error_fails_build_while_unavailable_skips(self) -> None:
+        if os.uname().sysname != "Darwin":
+            self.skipTest("Darwin-only Metal parity gate")
+        failed = self.run_build(FABER_METAL_RC="1", FABER_METAL_ERR="metal kernel trap")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("unexpectedly", failed.stderr)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+
+        skipped = self.run_build(
+            FABER_METAL_RC="1",
+            FABER_METAL_ERR="device operation E_DEVICE_UNAVAILABLE failed: no runtime registered",
+        )
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        self.assertIn("Skipping optional --device metal parity", skipped.stdout)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
 
     def test_missing_log_file_refuses_to_publish(self) -> None:
         self.write_script(

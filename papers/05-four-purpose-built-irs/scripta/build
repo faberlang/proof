@@ -146,30 +146,34 @@ if [ "$MODE" = verified ]; then
   "$FABER" run "$PAPER_DIR/examples/04_multi_target_oracle.fab" > "$BUILD_TMP/out04" 2>/dev/null
   assert_stdout_exact "04_multi_target_oracle.fab" "$expected04" "$BUILD_TMP/out04"
 
-  parity_ran=()
+  parity_note="clif-jit, cpu"
   if command -v go >/dev/null 2>&1; then
     "$FABER" run --target go "$PAPER_DIR/examples/01_hir_mir_pipeline.fab" > "$BUILD_TMP/out01_go" 2>/dev/null
     assert_stdout_exact "01_hir_mir_pipeline.fab (--target go)" "$expected01" "$BUILD_TMP/out01_go"
     "$FABER" run --target go "$PAPER_DIR/examples/04_multi_target_oracle.fab" > "$BUILD_TMP/out04_go" 2>/dev/null
     assert_stdout_exact "04_multi_target_oracle.fab (--target go)" "$expected04" "$BUILD_TMP/out04_go"
-    parity_ran+=("go")
+    parity_note="$parity_note, go"
   fi
   if command -v tsc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
     "$FABER" run --target ts "$PAPER_DIR/examples/01_hir_mir_pipeline.fab" > "$BUILD_TMP/out01_ts" 2>/dev/null
     assert_stdout_exact "01_hir_mir_pipeline.fab (--target ts)" "$expected01" "$BUILD_TMP/out01_ts"
     "$FABER" run --target ts "$PAPER_DIR/examples/04_multi_target_oracle.fab" > "$BUILD_TMP/out04_ts" 2>/dev/null
     assert_stdout_exact "04_multi_target_oracle.fab (--target ts)" "$expected04" "$BUILD_TMP/out04_ts"
-    parity_ran+=("ts")
+    parity_note="$parity_note, ts"
   fi
-  if [ "$(uname -s)" = "Darwin" ] && "$FABER" run --device metal "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" > "$BUILD_TMP/out03_metal" 2>/dev/null; then
-    assert_stdout_exact "03_kir_kernel_profiles.fab (--device metal)" "$expected03" "$BUILD_TMP/out03_metal"
-    parity_ran+=("metal")
+  if [ "$(uname -s)" = "Darwin" ]; then
+    if "$FABER" run --device metal "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" > "$BUILD_TMP/out03_metal" 2> "$BUILD_TMP/err03_metal"; then
+      assert_stdout_exact "03_kir_kernel_profiles.fab (--device metal)" "$expected03" "$BUILD_TMP/out03_metal"
+      parity_note="$parity_note, metal"
+    elif grep -Eq "E_DEVICE_UNAVAILABLE|no runtime registered|E0477" "$BUILD_TMP/err03_metal"; then
+      echo "[build] Skipping optional --device metal parity (no Metal runtime available on host)."
+    else
+      echo "error: --device metal execution failed unexpectedly on Darwin host:" >&2
+      cat "$BUILD_TMP/err03_metal" >&2
+      exit 1
+    fi
   fi
 
-  parity_note="clif-jit, cpu"
-  if [ "${#parity_ran[@]}" -gt 0 ]; then
-    parity_note="$parity_note, ${parity_ran[*]}"
-  fi
   echo "[build] All 4 .fab examples checked, executed, and byte-exact output-asserted (parity: $parity_note)."
   python3 "$PAPER_DIR/scripta/verify-prose-probes.py" --faber "$FABER" --paper-dir "$PAPER_DIR"
 fi
@@ -231,17 +235,23 @@ else
   echo "[build] Skipping PDF listing extraction: pdftotext not found (unverified build)" >&2
 fi
 
-if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
-  cp "$BUILD_TMP/main.pdf" "$PAPER_PDF_OUT"
-fi
-
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
 
-# 7. Publish atomically (only after all gates pass)
+# 7. Publish atomically (only after all verification and hygiene gates pass)
 STAGE_FILE="$(mktemp "$PAPER_DIR/.05-four-purpose-built-irs.XXXXXX")"
 cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
 chmod 0644 "$STAGE_FILE"
 mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
 STAGE_FILE=""
+
+if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
+  out_dir="$(dirname "$PAPER_PDF_OUT")"
+  mkdir -p "$out_dir"
+  STAGE_FILE="$(mktemp "$out_dir/.paper-pdf-out.XXXXXX")"
+  cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
+  chmod 0644 "$STAGE_FILE"
+  mv -f "$STAGE_FILE" "$PAPER_PDF_OUT"
+  STAGE_FILE=""
+fi
 echo "[build] Wrote $PUBLISHED_PDF"

@@ -50,6 +50,11 @@ def assert_res(
             )
 
 
+def check(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
 def write_plugin(bindir: Path, name: str, body: str) -> Path:
     path = bindir / f"faber-emit-{name}"
     path.write_text(body, encoding="utf-8")
@@ -129,7 +134,7 @@ def main() -> int:
         cached = tmp / "cached_ex1.fab"
         shutil.copy2(ex1, cached)
         assert_res("hir-cache", run([faber, "emit", "-t", "hir", "--cache", str(cached)]), rc=0)
-        assert "+++ sexp hir sha256:" in cached.read_text(encoding="utf-8")
+        check("+++ sexp hir sha256:" in cached.read_text(encoding="utf-8"), "cached file missing +++ sexp hir sha256: section")
         pos_probes += 1
         assert_res("verify-hir-fresh", run([faber, "check", "--verify-hir", str(cached)]), rc=0)
         pos_probes += 1
@@ -212,27 +217,73 @@ def main() -> int:
                    must_contain=["E1710"])
         ref_probes += 1
 
-        # 4. KIR 5 target profiles (asserting every Table 5 JSON field!) + --deterministic + metal-text + ptx-text
+        # 4. KIR 5 target profiles (asserting every Table 5 JSON field & fragment descriptor!) + --deterministic + metal-text + ptx-text
         expected_profiles = [
-            ("cranelift", "cranelift", 1, 1024, 32768, False, True, "host-exact", False),
-            ("metal", "metal", 32, 1024, 32768, False, False, "metal-precise-fast", True),
-            ("nvptx", "nvptx-sm80", 32, 1024, 49152, False, True, "libdevice", True),
-            ("amdgcn", "amdgcn-gfx942", 64, 1024, 65536, False, True, "ocml", True),
-            ("wgsl", "wgsl", 1, 256, 16384, True, False, "wgsl-builtins", False),
+            ("cranelift", "cranelift", 1, 1024, 32768, False, True, "host-exact", []),
+            (
+                "metal",
+                "metal",
+                32,
+                1024,
+                32768,
+                False,
+                False,
+                "metal-precise-fast",
+                [
+                    {"elem": "f32", "bits": 32, "acc": "f32", "tier": "default", "shape": {"m": 8, "n": 8, "k": 8}, "precision": "exact"},
+                    {"elem": "f32", "bits": 32, "acc": "f32", "tier": "relaxed", "shape": {"m": 8, "n": 8, "k": 8}, "precision": "exact"},
+                    {"elem": "f16", "bits": 16, "acc": "f32", "tier": "default", "shape": {"m": 8, "n": 8, "k": 8}, "precision": "exact"},
+                ],
+            ),
+            (
+                "nvptx",
+                "nvptx-sm80",
+                32,
+                1024,
+                49152,
+                False,
+                True,
+                "libdevice",
+                [
+                    {"elem": "f32", "bits": 32, "acc": "f32", "tier": "relaxed", "shape": {"m": 16, "n": 8, "k": 8}, "precision": "tf32"},
+                    {"elem": "f16", "bits": 16, "acc": "f32", "tier": "default", "shape": {"m": 16, "n": 8, "k": 16}, "precision": "exact"},
+                    {"elem": "bf16", "bits": 16, "acc": "f32", "tier": "default", "shape": {"m": 16, "n": 8, "k": 16}, "precision": "exact"},
+                    {"elem": "i8", "bits": 8, "acc": "i32", "tier": "default", "shape": {"m": 16, "n": 8, "k": 32}, "precision": "exact"},
+                    {"elem": "u8", "bits": 8, "acc": "i32", "tier": "default", "shape": {"m": 16, "n": 8, "k": 32}, "precision": "exact"},
+                    {"elem": "i8", "bits": 4, "acc": "i32", "tier": "default", "shape": {"m": 16, "n": 8, "k": 64}, "precision": "exact"},
+                    {"elem": "u8", "bits": 4, "acc": "i32", "tier": "default", "shape": {"m": 16, "n": 8, "k": 64}, "precision": "exact"},
+                ],
+            ),
+            (
+                "amdgcn",
+                "amdgcn-gfx942",
+                64,
+                1024,
+                65536,
+                False,
+                True,
+                "ocml",
+                [
+                    {"elem": "f32", "bits": 32, "acc": "f32", "tier": "default", "shape": {"m": 16, "n": 16, "k": 4}, "precision": "exact"},
+                    {"elem": "f32", "bits": 32, "acc": "f32", "tier": "relaxed", "shape": {"m": 16, "n": 16, "k": 8}, "precision": "xf32"},
+                    {"elem": "i8", "bits": 8, "acc": "i32", "tier": "default", "shape": {"m": 16, "n": 16, "k": 32}, "precision": "exact"},
+                ],
+            ),
+            ("wgsl", "wgsl", 1, 256, 16384, True, False, "wgsl-builtins", []),
         ]
-        for profile, tid, subg, max_wg, sh_bytes, unif, has_f64, math_lib, has_mma in expected_profiles:
+        for profile, tid, subg, max_wg, sh_bytes, unif, has_f64, math_lib, exp_frags in expected_profiles:
             res = run([faber, "emit", "-t", "kir", "--kir-target", profile, str(ex3)])
             assert_res(f"kir-profile-{profile}", res, rc=0, must_contain=['("schema" (number 1))', "Bounded"])
             desc = extract_kir_target_json(res.stdout)
-            assert desc["schema"] == 1, desc
-            assert desc["id"] == tid, desc
-            assert desc["subgroup_width"] == subg, desc
-            assert desc["max_workgroup"] == max_wg, desc
-            assert desc["shared_bytes"] == sh_bytes, desc
-            assert desc["uniform_control_required"] is unif, desc
-            assert ("float64" in desc["features"]) is has_f64, desc
-            assert desc["math_library"] == math_lib, desc
-            assert (len(desc["fragments"]) > 0) is has_mma, desc
+            check(desc["schema"] == 1, f"{profile}: schema mismatch: {desc}")
+            check(desc["id"] == tid, f"{profile}: id mismatch: {desc}")
+            check(desc["subgroup_width"] == subg, f"{profile}: subgroup_width mismatch: {desc}")
+            check(desc["max_workgroup"] == max_wg, f"{profile}: max_workgroup mismatch: {desc}")
+            check(desc["shared_bytes"] == sh_bytes, f"{profile}: shared_bytes mismatch: {desc}")
+            check(desc["uniform_control_required"] is unif, f"{profile}: uniform_control_required mismatch: {desc}")
+            check(("float64" in desc["features"]) is has_f64, f"{profile}: float64 mismatch: {desc}")
+            check(desc["math_library"] == math_lib, f"{profile}: math_library mismatch: {desc}")
+            check(desc["fragments"] == exp_frags, f"{profile}: fragments mismatch: {desc['fragments']} != {exp_frags}")
             pos_probes += 1
 
         assert_res(
@@ -486,8 +537,15 @@ exit 65
 """,
         )
 
-        plugin_env = dict(os.environ)
-        plugin_env["PATH"] = f"{bindir}:{plugin_env.get('PATH', '')}"
+        fake_home = tmp / "fake_home"
+        fake_home.mkdir()
+        plugin_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"HOME", "USERPROFILE", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}
+        }
+        plugin_env["HOME"] = str(fake_home)
+        plugin_env["PATH"] = f"{bindir}:/usr/bin:/bin"
 
         assert_res("plugin-hir", run([faber, "emit", "-t", "demo", str(clean_fab)], env=plugin_env), rc=0,
                    must_contain=["; demo verified hir 157"])
@@ -528,7 +586,10 @@ exit 65
         shutil.copy2(ex4, pkg_dir / "src" / "main.fab")
         assert_res("build-fhir", run([faber, "build", "-t", "fhir", str(pkg_dir)]), rc=0)
         manifest = (pkg_dir / "target" / "faber-hir" / "faber-hir.toml").read_text(encoding="utf-8")
-        assert "bundle_schema_version = 1" in manifest and "unit_schema_version = 157" in manifest
+        check(
+            "bundle_schema_version = 1" in manifest and "unit_schema_version = 157" in manifest,
+            f"FHIR manifest missing expected schema versions:\n{manifest}",
+        )
         pos_probes += 1
 
     total = pos_probes + ref_probes
