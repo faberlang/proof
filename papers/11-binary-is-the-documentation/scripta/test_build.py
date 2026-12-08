@@ -78,6 +78,7 @@ class Paper11BuildTest(unittest.TestCase):
 
         self.write_script(self.root / "scripta" / "check-public-hygiene", "#!/bin/sh\nexit 0\n")
         self.write_script(self.paper / "scripta" / "verify-receipts.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+        self.write_script(self.paper / "scripta" / "verify-example-probes.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
         self.write_script(self.paper / "scripta" / "verify-pdf-listings.py", "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
         self.write_script(
             self.bindir / "tectonic",

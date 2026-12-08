@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify that code listings extracted from the compiled PDF match examples/*.fab
-codepoint-for-codepoint per trimmed line (ignoring PDF line-number gutter
-spacing) and re-pass `faber check --deny-warnings --deny-deprecated`.
+codepoint-for-codepoint (preserving relative indentation after removing the
+common line-number gutter prefix) and re-pass `faber check --deny-warnings --deny-deprecated`.
 """
 
 from __future__ import annotations
@@ -29,21 +29,34 @@ def extract_numbered_listings(pdf_text: str) -> list[list[str]]:
     blocks: list[list[str]] = []
     i = 0
     while i < len(lines):
-        m = re.match(r"^\s*1(?:\s{2,}(.*)|\s*)$", lines[i])
+        m = re.match(r"^(\s*1)(?:\s{2,}(.*)|\s*)$", lines[i])
         if m and not re.match(r"^\s*1\.\s", lines[i]):
-            cur = [m.group(1) or ""]
+            raw_block = [(1, lines[i])]
             j = i + 1
             expected = 2
             while j < len(lines):
-                m2 = re.match(rf"^\s*{expected}(?:\s+(.*)|\s*)$", lines[j])
+                m2 = re.match(rf"^(\s*{expected})(?:\s+(.*)|\s*)$", lines[j])
                 if m2:
-                    cur.append(m2.group(1) or "")
+                    raw_block.append((expected, lines[j]))
                     expected += 1
                     j += 1
                 else:
                     break
-            if len(cur) >= 5:
-                blocks.append(cur)
+            if len(raw_block) >= 5:
+                # Find the minimum column offset where code text starts after the line-number gutter
+                code_starts = []
+                for num, raw in raw_block:
+                    m_num = re.match(rf"^(\s*{num})(\s+)(.*)$", raw)
+                    if m_num and m_num.group(3).strip():
+                        code_starts.append(len(m_num.group(1)) + len(m_num.group(2)))
+                gutter_col = min(code_starts) if code_starts else 0
+                cleaned: list[str] = []
+                for num, raw in raw_block:
+                    if len(raw) <= gutter_col:
+                        cleaned.append("")
+                    else:
+                        cleaned.append(raw[gutter_col:].rstrip())
+                blocks.append(cleaned)
                 i = j
                 continue
         i += 1
@@ -70,14 +83,13 @@ def main() -> int:
         print(f"error: no .fab files found in {args.examples_dir}", file=sys.stderr)
         return 1
 
-    remaining = {ex.name: [line.strip() for line in ex.read_text(encoding="utf-8").splitlines()] for ex in examples}
+    remaining = {ex.name: [line.rstrip() for line in ex.read_text(encoding="utf-8").splitlines()] for ex in examples}
     matched_blocks: list[tuple[str, list[str]]] = []
 
     for blk in blocks:
-        blk_stripped = [line.strip() for line in blk]
         hit = None
         for name, expected_lines in remaining.items():
-            if blk_stripped == expected_lines:
+            if blk == expected_lines:
                 hit = name
                 break
         if hit is not None:
@@ -85,7 +97,7 @@ def main() -> int:
             del remaining[hit]
 
     if remaining:
-        print("error: PDF-extracted listings did not match all examples/*.fab verbatim:", file=sys.stderr)
+        print("error: PDF-extracted listings did not match all examples/*.fab verbatim (including indentation):", file=sys.stderr)
         for name, expected_lines in remaining.items():
             print(f"  missing/mismatched: {name} ({len(expected_lines)} lines)", file=sys.stderr)
         return 1
@@ -111,7 +123,7 @@ def main() -> int:
                 tmp_path.unlink(missing_ok=True)
 
     check_note = " and passed `faber check --deny-warnings --deny-deprecated`" if args.faber is not None else ""
-    print(f"[build] Verified all {len(matched_blocks)} PDF-extracted listings match examples/*.fab (codepoint-verbatim per line){check_note}.")
+    print(f"[build] Verified all {len(matched_blocks)} PDF-extracted listings match examples/*.fab verbatim (including indentation){check_note}.")
     return 0
 
 

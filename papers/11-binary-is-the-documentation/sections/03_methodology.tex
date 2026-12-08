@@ -9,8 +9,8 @@ We built a fully reproducible, containerized harness (\code{papers/11-binary-is-
 
 Figure~\ref{fig:harness-arch} illustrates the two-component architecture.
 Every trial runs in an ephemeral Firecracker microVM~\cite{agache2020firecracker} (2 shared vCPUs, 2,048\,MiB RAM, \code{debian:bookworm-slim}, \code{auto\_destroy: true}) with no inbound or outbound internet route.
-Before the agent launches, the container entrypoint locks the ablation mode file (\code{/etc/faber-trial-arm}, \code{0444}), stages only declared scenario fixtures into \code{/workspace}, configures \code{opencode --pure --auto --thinking} with \code{webfetch}, \code{websearch}, \code{external\_directory}, MCP servers, and auto-update disabled, and enters an airgapped Linux network namespace via \code{unshare --net} containing only loopback (\code{lo}).
-A minimal bidirectional TCP-to-Unix-socket bridge (\code{netns-bridge.py}) forwards \code{127.0.0.1:18080} across a mounted Unix domain socket strictly to a private controller VM over an internal IPv6 (\code{6PN}) network.
+Before the agent launches, the root container entrypoint locks the ablation mode file (\code{/etc/faber-trial-arm}, \code{0444}), stages only declared scenario fixtures into \code{/workspace}, configures \code{opencode --pure --auto --thinking} with \code{webfetch}, \code{websearch}, \code{external\_directory}, MCP servers, and auto-update disabled, and enters an airgapped Linux network namespace via \code{unshare --net} containing only loopback (\code{lo}).
+A minimal bidirectional TCP-to-Unix-socket bridge (\code{netns-bridge.py}) forwards \code{127.0.0.1:18080} across a mounted Unix domain socket strictly to a private controller VM over an internal private IPv6 network.
 
 \begin{figure}[htbp]
 \centering
@@ -22,13 +22,13 @@ A minimal bidirectional TCP-to-Unix-socket bridge (\code{netns-bridge.py}) forwa
   arr/.style={-{Stealth[length=2.2mm]}, thick, color=accent}
 ]
   % Trial microVM inner nodes
-  \node[box, text width=3.2cm] (agent) {\textbf{Unprivileged Agent}\\(\code{uid 1000}, \code{opencode 1.18.21})\\\scriptsize\code{--pure}, web/MCP/ext-dir off};
-  \node[secbox, right=8mm of agent, text width=3.4cm] (shim) {\textbf{Execute-Only C Shim}\\\code{/opt/faber/bin/faber}\\\scriptsize\code{chmod 2111 setgid faberexec}};
+  \node[box, text width=3.3cm] (agent) {\textbf{Unprivileged Agent}\\(\code{uid 1000}, \code{opencode 1.18.21})\\\scriptsize\code{--pure}, web/MCP/ext-dir off};
+  \node[secbox, right=10mm of agent, text width=3.4cm] (shim) {\textbf{Execute-Only C Shim}\\\code{/opt/faber/bin/faber}\\\scriptsize\code{chmod 2111 setgid faberexec}};
   \node[secbox, below=6mm of shim, text width=3.4cm] (realbin) {\textbf{Real \code{faber 1.33.0}}\\\code{/opt/faber/bin-real/faber}\\\scriptsize\code{0710} dir, \code{0511} bin (unreadable)};
-  \node[box, below=6mm of agent, text width=3.2cm] (verify) {\textbf{Hidden Verifier}\\\code{/opt/harness/scenarios/}\\\scriptsize\code{0700 root:root}, post-exit only};
+  \node[box, below=6mm of agent, text width=3.3cm] (verify) {\textbf{Root Verifier Entrypoint}\\\code{/opt/harness/scenarios/}\\\scriptsize\code{0700 root:root}, runs post-exit};
 
   % Bridge and Controller
-  \node[ctrlbox, right=11mm of shim, text width=3.1cm] (proxy) {\textbf{Private 6PN Proxy}\\(\code{controller/proxy.py})\\\scriptsize Holds API key, pins model,\\logs USD/tokens, caps \$2.50};
+  \node[ctrlbox, right=11mm of shim, text width=3.1cm] (proxy) {\textbf{Private IPv6 Proxy}\\(\code{controller/proxy.py})\\\scriptsize Holds API key, pins model,\\logs USD/tokens, caps \$2.50};
   \node[box, below=6mm of proxy, text width=3.1cm] (or) {\textbf{OpenRouter API}\\\scriptsize\code{/v1/chat/completions}\\\code{/v1/responses} only};
 
   % Outer Firecracker + unshare frame
@@ -38,17 +38,18 @@ A minimal bidirectional TCP-to-Unix-socket bridge (\code{netns-bridge.py}) forwa
 
   \draw[arr] (agent) -- node[above, font=\scriptsize\sffamily] {CLI} (shim);
   \draw[arr] (shim) -- node[right, font=\scriptsize\sffamily] {\code{execveat}} (realbin);
-  \draw[arr, dashed, color=muted] (agent) -- node[left, font=\scriptsize\sffamily] {post-exit} (verify);
+  \draw[arr, dashed, color=muted] (verify) -- node[left, font=\scriptsize\sffamily] {grades \code{/workspace}} (agent);
+  \draw[arr, dashed, color=muted] (verify) -- node[above, font=\scriptsize\sffamily] {post-exit} (realbin);
   \draw[arr] (agent.north east) to[out=24,in=156] node[above, font=\scriptsize\sffamily] {Unix socket (\code{127.0.0.1:18080})} (proxy.north west);
   \draw[arr] (proxy) -- node[right, font=\scriptsize\sffamily] {HTTPS} (or);
 \end{tikzpicture}
-\caption{Airgapped evaluation architecture. The trial microVM runs \code{opencode} inside a loopback-only \code{unshare --net} namespace bridged solely to a private 6PN proxy holding the OpenRouter API key. Hidden \code{root:root 0700} verifiers run only after the agent exits, and hardened ablation runs enforce an execute-only \code{setgid} C shim over an unreadable \code{0710} binary directory.}
+\caption{Airgapped evaluation architecture. The unprivileged \code{opencode} agent runs inside a loopback-only \code{unshare --net} namespace bridged solely to a private IPv6 proxy holding the OpenRouter API key. Only after the agent exits does the \code{root} entrypoint execute hidden \code{0700} verifiers against \code{/workspace} using the unfiltered real \code{faber} binary; hardened ablation runs enforce an execute-only \code{setgid} C shim over an unreadable \code{0710} directory.}
 \label{fig:harness-arch}
 \end{figure}
 
 Only the private controller proxy holds \code{OPENROUTER\_API\_KEY}.
 It restricts trial endpoints exclusively to \code{/v1/chat/\allowbreak completions} and \code{/v1/responses}, overwrites the requested model field with the wave's pinned \code{model\_id}, forces \code{usage.include = true} and \code{provider: \{require\_parameters: true\}}, streams Server-Sent Events (SSE) verbatim, logs exact OpenRouter token counts, provider name, latency, and USD spend to \code{proxy\_calls.jsonl}, and enforces pre-request trial (\$2.50) and run spend caps.
-Before \code{opencode} executes, an automated 10-probe self-test runs as the unprivileged \code{trial} user inside \code{unshare --net} to confirm that direct IPv4/DNS egress fails, the loopback proxy responds, hidden \code{root:root 0700} verifiers return \code{Permission denied}, and (in hardened runs) both the shim and real binary are unreadable while the active arm filters behave as specified.
+Before \code{opencode} executes, an automated isolation self-test (4 probes in Study~1; 10 probes in hardened Study~2) runs as the unprivileged \code{trial} user inside \code{unshare --net} to verify that direct IPv4/DNS egress fails, the loopback proxy responds, hidden \code{root:root 0700} verifiers return \code{Permission denied}, and (in hardened Study~2) both the shim and real binary are unreadable while the active arm filters behave as specified.
 All \textbf{325/325} trials passed automated isolation verification (\code{isolation\_verified = true}).
 
 \subsection{Metric Definitions and Fairness Protocol}
@@ -57,10 +58,10 @@ All \textbf{325/325} trials passed automated isolation verification (\code{isola
 To avoid metric conflation across models and arms, we lock exact operational definitions directly from \code{analyze.py}, \code{controller/proxy.py}, and \code{scenarios/verify\_lib.py}:
 
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-  \item \textbf{Primary Pass Rate (\code{passed}):} Strict conjunctive boolean pass over every hidden \code{root}-only black-box check in \code{scenarios/<id>/verify.py}, executed inside \code{unshare --net} \emph{after} \code{opencode} exits using the unfiltered real \code{faber} binary. Every verifier checks manifest existence, \code{faber check}, \code{faber test --json} ($\ge 2$ or $\ge 3$ unit tests passing), exact stdout on both public prompt examples and hidden test cases, and non-zero exit codes on invalid inputs. Because \code{verify.py} runs even after a wall-clock timeout, a timed-out trial whose workspace already passes all checks is counted as \code{passed} (disclosed per model in \S\ref{sec:study1}).
-  \item \textbf{Non-Blocking Quality Audits (\code{warnings\_clean}, \code{format\_clean}):} Evaluated independently of \code{passed} in \code{verify\_lib.py} via \code{faber check --deny-warnings} and \code{faber format <file>} (canonical formatting check). Because failing workspaces can still compile cleanly without warnings, aggregate \code{warnings\_clean} can exceed \code{passed}; we report both overall and conditional on passing.
-  \item \textbf{Turns (\code{turns\_total} vs.\ \code{turns\_to\_pass}):} \code{turns\_total} counts total upstream LLM HTTP round-trips recorded by the controller proxy (\code{proxy\_calls.jsonl}; 100\% returned HTTP~200 across all 15,555 requests). \code{turns\_to\_pass} records the final file-mutating OpenCode assistant turn among passing trials only, excluding trailing verification or summary turns (\code{turns\_to\_pass < turns\_total} in 161/163 passing Study~1 trials, median gap 5.0 turns). We never substitute one for the other.
-  \item \textbf{Latency (\code{wall\_s} vs.\ \code{api\_latency\_s}):} \code{wall\_s} is integer UTC wall time bracketing the \code{unshare --net} trial session (including $\approx 2$--$5$\,s of netns bring-up and isolation probes, LLM API time, and local \code{faber} execution, excluding VM boot and post-exit verification). \code{api\_latency\_s} is cumulative monotonic upstream OpenRouter request time ($\le \text{\code{wall\_s}}$ on 325/325 trials).
+  \item \textbf{Primary Pass Rate (\code{passed}) and Trial Status:} \code{passed} is a strict conjunctive boolean pass over every hidden \code{root}-only black-box check in \code{scenarios/<id>/verify.py}, executed inside \code{unshare --net} \emph{after} \code{opencode} exits using the unfiltered real \code{faber} binary. Every verifier checks manifest existence, \code{faber check}, \code{faber test --json} ($\ge 2$ or $\ge 3$ unit tests passing), and exact stdout on both public prompt examples and hidden test cases; 9/10 scenarios (all except \code{00-cold-start}) also assert non-zero exit codes on invalid inputs. Each trial finishes with status \code{ok} (normal exit), \code{timeout} (wall-clock limit), \code{error} (agent/API abort), or \code{budget\_cap} (proxy spend ceiling); because \code{verify.py} runs even after \code{timeout}, a timed-out trial whose workspace already passes all checks counts as \code{passed} (disclosed per model in \S\ref{sec:study1}).
+  \item \textbf{Non-Blocking Quality Audits (\code{warnings\_clean}, \code{format\_clean}):} Evaluated independently of \code{passed} in \code{verify\_lib.py} via \code{faber check --deny-warnings} and \code{faber format <file>} (check-only by default, identical to \code{faber format --check}). Because failing workspaces can still compile warning-free, aggregate \code{warnings\_clean} can exceed \code{passed}; we report both overall and conditional on passing.
+  \item \textbf{Turns and Tool Steps (\code{turns\_total}, \code{turns\_to\_pass}, \code{tool\_steps}, \code{first\_write\_step}):} \code{turns\_total} counts total upstream LLM HTTP round-trips recorded by the controller proxy (\code{proxy\_calls.jsonl}). \code{turns\_to\_pass} records the final file-mutating OpenCode assistant turn among passing trials only, excluding trailing verification or summary turns (\code{turns\_to\_pass < turns\_total} in 161/163 passing Study~1 trials, median gap 5.0 turns, because one multi-tool assistant session can span trailing read/verify turns after the final edit). \code{tool\_steps} counts individual OpenCode tool calls (shell commands, file reads/writes); \code{first\_write\_step} is the 1-indexed tool step of the first workspace file creation/edit (or absent when a trial never writes any file). For workflow analysis (\S\ref{sec:fallback}), \code{analyze.py} classifies each tool step into seven mutually exclusive phases: documentation discovery, package scaffolding, code authoring, compiler/test verification, error-recovery editing, file inspection, and general shell commands.
+  \item \textbf{Latency (\code{wall\_s} vs.\ \code{api\_latency\_s}):} \code{wall\_s} is integer UTC wall time bracketing the \code{unshare --net} trial session (including $\approx 2$--$5$\,s of netns bring-up and isolation probes, LLM API time, and local \code{faber} execution, excluding VM boot and post-exit verification). \code{api\_latency\_s} is the sum of monotonic upstream OpenRouter request durations across all proxied HTTP calls; it satisfies $\text{\code{api\_latency\_s}} \le \text{\code{wall\_s}}$ on \textbf{324/325} trials (one passing trial, \code{05-policy-numerics} $\times$ \code{qwen3.8-27b} under \code{no-help-banner}, overlapped concurrent HTTP calls, yielding 502.6\,s summed across 133 requests in 232.0\,s wall time).
   \item \textbf{Compiler Friction and Cost (\code{faber\_failed\_cmds}, \code{cost\_usd}):} \code{faber\_failed\_cmds} counts non-zero \code{faber} CLI invocations parsed from the session transcript; \code{cost\_usd} is exact OpenRouter USD spend recorded by the out-of-VM proxy.
 \end{itemize}
 
@@ -70,7 +71,7 @@ To avoid metric conflation across models and arms, we lock exact operational def
 Table~\ref{tab:scenarios} lists all 10 scenarios (119 nominal blocking verifier checks across the suite).
 Each trial receives an identical minimal neutral prompt naming only the task specification and zero Faber syntax or CLI hints.
 Four \textbf{calibration} scenarios (\code{00}--\code{03}, tiers T0--T3) test progressive software-engineering mechanics: cold-start CLI flags and unit tests, log parsing and tie-breaking, a multi-file recursive-descent expression evaluator, and a compiled standalone native binary (\code{faber build}) persisting a ledger to disk.
-Six \textbf{held-out} scenarios (\code{04}--\code{09}, tiers T2--T3) are derived from real benchmark workloads and specifically target Faber-distinctive semantics that mainstream pretraining cannot guess: exact \code{d64} decimals (\code{04}), destination-owned \code{saturating<u8>} and \code{wrapping<u32>} store policies (\code{05}), typed \code{norma:json} JSONL decoding/filtering (\code{06}), shaped \code{tf64[16, 16]} matrix multiplication with \code{⋅} (\code{07}), a multi-file stack bytecode VM with typed \code{⇥} error channels and \code{⊥} recovery (\code{08}), and a Latin sealed-locale CLI requiring lossless \code{faber convert} to English with byte-identical stdout parity (\code{09}).
+Six \textbf{held-out} scenarios (\code{04}--\code{09}, tiers T2--T3) are derived from real benchmark workloads and specifically target Faber-distinctive semantics that mainstream ASCII priors do not supply: exact \code{d64} decimals (\code{04}), destination-owned \code{saturating<u8>} and \code{wrapping<u32>} store policies (\code{05}), typed \code{norma:json} JSON Lines (JSONL) decoding/filtering (\code{06}), shaped \code{tf64[16, 16]} matrix multiplication with \code{⋅} (\code{07}), a multi-file stack bytecode VM with typed \code{⇥} error channels and \code{⊥} recovery (\code{08}), and a Latin sealed-locale CLI requiring lossless \code{faber convert} to English with byte-identical stdout parity (\code{09}).
 
 \begin{table}[htbp]
 \centering
@@ -87,7 +88,7 @@ Six \textbf{held-out} scenarios (\code{04}--\code{09}, tiers T2--T3) are derived
 \code{02-expr-eval} & Cal & T2 & 420\,s & 15 & 0/2,068 & Multi-file ($\ge 2$ \code{.fab}) lexer/parser/eval, precedence, unary \code{-}, div-by-0 error. \\
 \code{03-ledger-cli} & Cal & T3 & 420\,s & 17 & 0/2,068 & Compiled native binary (\code{dist/ledger}), disk persistence, 11 exact + 2 error runs. \\
 \midrule
-\code{04-decimal-ledger} & Held & T2 & 360\,s & 11 & 0/2,068 & Exact \code{d64} fixed-point ledger (LCG seed 48271), zero float drift, 4 exact + 3 err. \\
+\code{04-decimal-ledger} & Held & T2 & 360\,s & 11 & 0/2,068 & Exact \code{d64} fixed-point ledger (linear congruential generator, LCG, seed 48271), zero float drift, 4 exact + 3 err. \\
 \code{05-policy-numerics} & Held & T3 & 420\,s & 11 & 0/2,068 & \code{saturating<u8>} blend + \code{wrapping<u32>} FNV-1a hash (2166136261/16777619). \\
 \code{06-json-codec} & Held & T2 & 360\,s & 9 & 0/2,068 & \code{norma:json} typed record JSONL decode/filter, hidden tie-break, malformed JSON err. \\
 \code{07-tensor-matmul} & Held & T3 & 420\,s & 11 & 0/2,068 & Shaped \code{tf64[16, 16]} \code{⋅} matmul + rotation rounds, trace/sum checks, 4 exact + 3 err. \\
@@ -98,21 +99,21 @@ Six \textbf{held-out} scenarios (\code{04}--\code{09}, tiers T2--T3) are derived
 \end{table}
 
 A programmatic scan across all 2,068 embedded \code{faber corpus} entries (including \code{--reject}) and all 8 embedded \code{SKILL.md} files confirmed \textbf{0/2,068 task or solution overlap} with any scenario (\code{48271}, \code{2166136261}, \code{16777619}, \code{fnv}, \code{bytecode}, \code{opcode}, \code{JNZ}, \code{format\_greeting}, \code{top\_service}, \code{converted/main\_en} all return zero matches).
-As intended, the embedded reference teaches individual language primitives (e.g., 6 canonical \code{d64} unit snippets, 11 \code{saturating}, 42 \code{wrapping}, 3 \code{norma:json}, 10 \code{⋅}, and 21 Latin syntax snippets), requiring agents to synthesize full multi-requirement programs from primitive documentation.
+As intended, the embedded reference teaches individual language primitives (e.g., 6 canonical \code{d64} unit snippets, 11 \code{saturating}, 42 \code{wrapping}, 3 \code{norma:json}, 10 \code{⋅}, and 54 canonical Latin-locale entries), requiring agents to synthesize full multi-requirement programs from primitive documentation.
 
 \subsection{Ablation Threat Model: From Python Wrapper Leakage to Execute-Only C Hardening}
 \label{sec:threat-model}
 
-To measure the causal contribution of embedded documentation surfaces (Study~2), we defined four cumulative ablation arms over a 5-model $\times$ 5-scenario factorial slice (Table~\ref{tab:arms}).
+To measure the causal contribution of embedded documentation surfaces (Study~2), we defined a four-arm ablation over a 5-model $\times$ 5-scenario factorial slice: the unmodified \code{full} baseline, two orthogonal single-surface removals (\code{no-help-banner} and \code{no-skills}), and full documentation-subcommand removal (\code{diagnostics-only}; Table~\ref{tab:arms}).
 Crucially, an initial ablation pilot (74 completed trials of 75 launched) implemented arm filtering using a readable Python wrapper script in \code{/opt/faber/bin/faber} delegating to a world-readable \code{/opt/faber/bin-real/faber}.
 Post-run transcript inspection revealed an active \emph{ablation side-channel threat model}: when documentation subcommands returned \code{unrecognized subcommand}, coding agents did not passively accept the error.
-Across that pilot, \textbf{3 trials} (\code{claude-haiku-5.5} on \code{00}, \code{deepseek-v4.1-flash} on \code{05} and \code{07}) inspected \code{which faber} and read the wrapper script or \code{/etc/faber-trial-arm}, \textbf{5 trials} listed \code{/opt/faber/bin-real}, and \textbf{1/75 trial} (\code{deepseek-v4.1-flash} on \code{07-tensor-matmul}, \code{diagnostics-only}, steps~29 and 40--46) executed \code{strings /opt/faber/bin-real/faber} to extract embedded compiler hint strings directly from the binary.
+Across that pilot's archived raw transcripts, \textbf{3 trials} (\code{claude-haiku-5.5} on \code{00}, \code{deepseek-v4.1-flash} on \code{05} and \code{07}) inspected \code{which faber} and read the wrapper script or \code{/etc/faber-trial-arm}, \textbf{5 trials} listed \code{/opt/faber/bin-real}, and \textbf{1/75 trial} (\code{deepseek-v4.1-flash} on \code{07-tensor-matmul}, \code{diagnostics-only}, steps~29 and 40--46) executed \code{strings /opt/faber/bin-real/faber} to extract embedded compiler hint strings directly from the binary.
 
 We therefore discarded the unhardened pilot and replaced the Python wrapper with an execute-only \code{setgid} C shim (\code{trial/faber-shim.c}, compiled with \code{-O2 -Wall -Wextra -Werror}, source deleted from the image).
 The real binary is placed inside \code{/opt/faber/bin-real/} (\code{0710 root:faberexec}, binary \code{0511 root:faberexec}), while the shim sits at \code{/opt/faber/bin/faber} with permissions \code{2111 root:faberexec}.
 On invocation, the shim opens the real binary using \code{O\_PATH | O\_CLOEXEC} under its \code{faberexec} effective group ID, immediately drops \code{egid} and \code{sgid} permanently via \code{setresgid}, and delegates via \code{SYS\_execveat(..., AT\_EMPTY\_PATH)} (piping top-level help output through a line filter according to \code{/etc/faber-trial-arm}).
-Build-time and runtime negative-permission tests prove that the unprivileged \code{trial} user cannot \code{cat} the shim, \code{ls} \code{bin-real}, \code{strings} the real binary, or invoke \code{bin-real/faber} directly.
-Across all \textbf{75/75} hardened ablation trials, automated transcript audits confirmed \textbf{0/75 shim bypasses}, even though agents actively attempted \code{strings}, \code{cat}, or \code{ls /opt/faber/bin-real} in 6+ \code{diagnostics-only} trials (every attempt returned \code{Permission denied} or 0 bytes).
+Build-time and runtime negative-permission tests verify that the unprivileged \code{trial} user cannot \code{cat} the shim, \code{ls} \code{bin-real}, \code{strings} the real binary, or invoke \code{bin-real/faber} directly.
+Across all \textbf{75/75} hardened ablation raw transcripts (archived in companion dataset \code{faberlang/paper-11-llm-binary-discovery}), automated audits confirmed \textbf{0/75 shim bypasses}, even though agents actively attempted \code{strings}, \code{cat}, or \code{ls /opt/faber/bin-real} in 6+ \code{diagnostics-only} trials (every attempt returned \code{Permission denied} or 0 bytes).
 
 \begin{table}[htbp]
 \centering
@@ -125,11 +126,11 @@ Across all \textbf{75/75} hardened ablation trials, automated transcript audits 
 \textbf{Arm} & \textbf{Blocked Subcommands (exit~2)} & \textbf{Banner Stripped} & \textbf{\code{--help} Lines} & \textbf{Visible in \code{--help}} & \textbf{Experimental Role} \\
 \midrule
 \code{full} & None (direct \code{execveat}) & No & 245 & \code{skill, doc, explain, corpus, doctor, init} & Complete self-documenting binary (matched slice from Study~1). \\
-\code{no-help-banner} & None & Yes & 188 & \code{skill, doc, explain, corpus, doctor, init} & Isolates the proactive \code{New to Faber?} and \code{LLM Guidance} discovery prompts. \\
-\code{no-skills} & \code{skill}, \code{help skill} & No* & 234 & \code{doc, explain, corpus, doctor, init} & Isolates curated narrative skill guides while keeping reference tools active. \\
-\code{diagnostics-only} & \code{skill}, \code{doc}, \code{explain}, \code{corpus} (+ \code{help <cmd>}) & Yes & 175 & \code{doctor, init} only (all 4 docs hidden) & Isolates compiler diagnostics + live runtime (\code{init}/\code{doctor}/\code{check}/\code{run}) without doc subcommands. \\
+\code{no-help-banner} & None & Yes & 188 & \code{skill, doc, explain, corpus, doctor, init} & Orthogonal single-surface removal: strips proactive \code{New to Faber?} and \code{LLM Guidance}. \\
+\code{no-skills} & \code{skill}, \code{help skill} & No* & 234 & \code{doc, explain, corpus, doctor, init} & Orthogonal single-surface removal: blocks curated skills while keeping banner for \code{doc}/\code{explain}/\code{corpus}. \\
+\code{diagnostics-only} & \code{skill}, \code{doc}, \code{explain}, \code{corpus} (+ \code{help <cmd>}) & Yes & 175 & \code{doctor, init} only (all 4 docs hidden) & Full doc-subcommand removal: isolates diagnostics + live runtime (\code{init}/\code{doctor}/\code{check}/\code{run}). \\
 \bottomrule
 \end{tabularx}
-\vspace{2pt}
-{\scriptsize *In \code{no-skills}, only lines referencing \code{skill} are stripped; the \code{New to Faber?} banner remains for \code{doc}, \code{explain}, and \code{corpus}. In \code{diagnostics-only}, one output-contract footer line mentioning \code{explain} escaped the line filter; all 36/36 resulting \code{faber explain} attempts were rejected with exit~2 (0 leaks; see \S\ref{sec:threats}).}
+\par\vspace{2pt}
+\noindent\raggedright{\scriptsize *In \code{no-skills}, only lines referencing \code{skill} are stripped. In \code{diagnostics-only}, two secondary \code{--help} lines and unfiltered \code{faber check} \code{stderr} pointers (\code{explain: faber explain <CODE>}) still named \code{explain}; all 36/36 resulting \code{faber explain} attempts were rejected with exit~2 (0 leaks; see \S\ref{sec:threats}).}
 \end{table}

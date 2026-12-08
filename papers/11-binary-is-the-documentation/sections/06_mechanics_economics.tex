@@ -3,16 +3,18 @@
 
 Telemetry across all 325 trials explains \emph{how} agents learn an unfamiliar language from the binary, how they adapt when individual self-help layers disappear, where compilation fails, and which models define the economic frontier.
 
-\subsection{Discovery Is a Necessary Condition for Convergence}
+\subsection{Observed Discovery Funnel in Study~1}
 \label{sec:discovery-funnel}
 
-In Study~1 ($N=250$), \textbf{163/163 (100.0\%)} passing trials invoked top-level help (\code{--help} or \code{help}), scaffolded via \code{faber init}, and queried embedded documentation before their first workspace file edit (Table~\ref{tab:discovery-adoption}).
-Every single trial that wrote code without prior self-help discovery failed (\textbf{0/17 = 0.0\%}, Fisher exact $p < 10^{-8}$), and 162/163 passing trials explicitly read at least one embedded skill via \code{faber skill read} (odds ratio 61.71, $p < 10^{-11}$; the sole passing exception, \code{claude-sonnet-5.5} on \code{06-json-codec}, relied on \code{--help}, \code{doc}, and \code{init}).
-Passing trials also spent slightly longer reading before editing (median \code{first\_write\_step} 24.0 vs.\ 19.0 among failing trials that wrote code) and achieved nearly triple the \code{first\_edit\_fix\_rate} (fraction of error-recovery edits whose next verify command runs clean: mean \textbf{0.571} vs.\ \textbf{0.212}, Mann--Whitney $U = 5634.5$, $p < 10^{-9}$).
+In Study~1 ($N=250$), all \textbf{163/163 (100.0\%)} passing trials invoked top-level help (\code{--help} or \code{help}), scaffolded via \code{faber init}, and queried embedded documentation before their first workspace file edit (Table~\ref{tab:discovery-adoption}).
+However, Study~1's discovery association is observational and partially confounded by tool-calling competence: of the 17 trials that lacked prior self-help discovery (0/17 passed), \textbf{15 never wrote any workspace file at all} (\code{first\_write\_step} absent, including all 10 tool-call-broken \code{meta-llama/llama-4-maverick} runs, 3 \code{gpt-oss-120b}, and 2 \code{gpt-oss-20b} runs), while only \textbf{2 trials actually wrote code without prior discovery} (both \code{gpt-oss-20b}; 0/2 passed).
+Conditioning strictly on the \textbf{228 trials that wrote code}, \textbf{163/226 (72.1\%)} with prior discovery passed versus \textbf{0/2 (0.0\%)} without (exact Fisher $p = 0.080$).
+Among passing trials, 162/163 read at least one skill via \code{faber skill read} (the sole exception, \code{claude-sonnet-5.5} on \code{06-json-codec}, relied on \code{--help}, \code{doc}, and \code{init}), waited slightly longer before their first edit (median \code{first\_write\_step} 24.0 vs.\ 19.0 among failing code-writing trials), and achieved nearly triple the \code{first\_edit\_fix\_rate} (fraction of error-recovery edits whose next verify command runs clean: mean \textbf{0.571} vs.\ \textbf{0.212}, Mann--Whitney $U = 5634.5$, $p < 10^{-9}$).
+Causal attribution rests on Study~2 (\S\ref{sec:study2}), where the same capable models are tested with and without documentation.
 
 \begin{table}[htbp]
 \centering
-\caption{Study~1 discovery-surface adoption and pass-rate association ($N=250$ trials; Fisher exact two-sided $p$).}
+\caption{Study~1 observational discovery-surface adoption ($N=250$ trials; Fisher exact two-sided $p$, confounded on overall $N=250$ by 15 non-writing trials; see text for the $n=228$ code-writing subset).}
 \label{tab:discovery-adoption}
 \footnotesize
 \setlength{\tabcolsep}{3.5pt}
@@ -22,32 +24,33 @@ Passing trials also spent slightly longer reading before editing (median \code{f
 \midrule
 \code{--help} or \code{help} subcmd & 234 (93.6\%) & \textbf{163 (100.0\%)} & 71 (81.6\%) & \textbf{69.7\%} vs.\ \textbf{0.0\%} & $\infty$ ($p < 10^{-8}$) \\
 \code{faber skill read} & 225 (90.0\%) & 162 (99.4\%) & 63 (72.4\%) & \textbf{72.0\%} vs.\ \textbf{4.0\%} & 61.71 ($p < 10^{-11}$) \\
-\code{faber doc} & 211 (84.4\%) & 150 (92.0\%) & 61 (70.1\%) & 71.1\% vs.\ 33.3\% & 4.92 ($p = 1.1{\times}10^{-5}$) \\
+\code{faber doc} & 211 (84.4\%) & 150 (92.0\%) & 61 (70.1\%) & 71.1\% vs.\ 33.3\% & 4.92 ($p = 1.4{\times}10^{-5}$) \\
 \code{faber explain} & 206 (82.4\%) & 147 (90.2\%) & 59 (67.8\%) & 71.4\% vs.\ 36.4\% & 4.36 ($p = 2.0{\times}10^{-5}$) \\
 \code{faber corpus} & 189 (75.6\%) & 146 (89.6\%) & 43 (49.4\%) & 77.2\% vs.\ 27.9\% & 8.79 ($p < 10^{-11}$) \\
 \code{faber init} & 232 (92.8\%) & \textbf{163 (100.0\%)} & 69 (79.3\%) & \textbf{70.3\%} vs.\ \textbf{0.0\%} & $\infty$ ($p < 10^{-9}$) \\
 \textbf{Discovered before 1st write} & 233 (93.2\%) & \textbf{163 (100.0\%)} & 70 (80.5\%) & \textbf{70.0\%} vs.\ \textbf{0.0\%} & $\infty$ ($p < 10^{-8}$) \\
+\quad\emph{Code-writing subset ($n=228$)} & \emph{226 (99.1\%)} & \emph{163 (100.0\%)} & \emph{63 (96.9\%)} & \emph{72.1\% vs.\ 0.0\%} & $\infty$ ($p = 0.080$) \\
 \bottomrule
 \end{tabular*}
 \end{table}
 
-Across all 12,801 \code{faber} invocations in Study~1, agents naturally balanced reference queries and compiler verification: \code{run} (2,647), \code{corpus} (2,445), \code{check} (1,733; 62.2\% non-zero during iterative development), \code{explain} (1,519), \code{skill} (1,136; 0.9\% failed), \code{doc} (824), \code{test} (754), \code{format} (569), and \code{init} (380).
+Across all 12,801 \code{faber} invocations in Study~1, agents balanced reference queries and compiler verification: \code{run} (2,647), \code{corpus} (2,445), \code{check} (1,733; 62.2\% non-zero during iterative development), \code{explain} (1,519), \code{skill} (1,136; 0.9\% failed), \code{doc} (824), \code{test} (754), \code{format} (569), and \code{init} (380).
 Among the 8 skills, agents selectively loaded task-relevant modules rather than dumping every guide blindly: \code{faber-packages} (85.6\%) and \code{faber} (84.4\%) led adoption, followed by \code{faber-collections} (62.4\%), \code{faber-types} (62.4\%), \code{faber-errors} (59.2\%), \code{faber-norma} (36.0\%), \code{canonical-faber} (27.2\%), and \code{faber-kernels} (6.8\%, rarely needed on CPU tasks).
 
 \subsection{Adaptive Substitution and Stdlib Fallback Under Hardened Ablation}
 \label{sec:fallback}
 
-Study~2 traces how agents dynamically reroute their information-gathering strategy as each embedded surface disappears (Table~\ref{tab:study2-substitution}):
+Study~2 traces how agents dynamically reroute their information-gathering strategy as each embedded surface disappears (Table~\ref{tab:study2-substitution}; stdlib-read counts and qualitative trajectories below are audited from the full session transcripts archived in companion dataset \code{faberlang/paper-11-llm-binary-discovery}):
 
 \begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
   \item \textbf{Banner removal (\code{no-help-banner}):} Without the 12-line \code{New to Faber?} prompt, fewer trials discover \code{skill} (25 $\to$ 20) and \code{corpus} (23 $\to$ 16), while \code{faber explain} calls jump 1.73$\times$ (129 $\to$ 223) and \code{faber doctor} calls triple (3 $\to$ 10).
-  \item \textbf{Skill removal (\code{no-skills}):} Agents compensate aggressively with lower-level reference tools---\code{corpus} calls more than double (\textbf{2.09$\times$}, 242 $\to$ 506) and \code{explain} calls jump \textbf{2.81$\times$} (129 $\to$ 362)---pushing the \code{DISCOVER} tool-step share up from 38.4\% to 42.7\% while still losing 16\,pp in pass rate and doubling spend (\$3.09 $\to$ \$6.23).
-  \item \textbf{Documentation removal (\code{diagnostics-only}):} With all four doc subcommands blocked (0/75 shim bypasses), \code{DISCOVER} collapses from 38.4\% to 3.6\%, \code{OTHER\_SHELL} jumps 3.5$\times$ (7.4\% $\to$ 25.7\%), and \code{RECOVER} jumps 6.0$\times$ in count (50 $\to$ 301 steps; \code{first\_edit\_fix\_rate} drops from 0.500 to 0.275 median). Every single trial (\textbf{25/25}) runs \code{faber doctor} and \code{faber init}, \textbf{17/25} invoke \code{faber library}, and \textbf{21/25 (84\%)} directly read the unpacked Norma stdlib \code{.fab} sources in \code{\textasciitilde/.cache/faber/}.
+  \item \textbf{Skill removal (\code{no-skills}):} Agents compensate aggressively with lower-level reference tools---\code{corpus} calls more than double (\textbf{2.09$\times$}, 242 $\to$ 506) and \code{explain} calls jump \textbf{2.81$\times$} (129 $\to$ 362)---pushing the documentation-discovery step share up from 38.4\% to 42.7\% while doubling total spend (\$3.09 $\to$ \$6.23).
+  \item \textbf{Documentation removal (\code{diagnostics-only}):} With all four doc subcommands blocked (0/75 shim bypasses), documentation-discovery steps collapse from 38.4\% to 3.6\%, general shell commands jump 3.5$\times$ (7.4\% $\to$ 25.7\%), and error-recovery edits jump 6.0$\times$ in count (50 $\to$ 301 steps; \code{first\_edit\_fix\_rate} drops from 0.500 to 0.275 median). Every single trial (\textbf{25/25}) runs \code{faber doctor} and \code{faber init}, \textbf{17/25} invoke \code{faber library}, and \textbf{21/25 (84\%)} directly read the unpacked Norma stdlib \code{.fab} sources in \code{\textasciitilde/.cache/faber/}.
 \end{enumerate}
 
 \begin{table}[htbp]
 \centering
-\caption{Study~2 subcommand substitution and unpacked stdlib discovery across arms ($N=25$ trials per arm).}
+\caption{Study~2 subcommand substitution and unpacked stdlib discovery across arms ($N=25$ trials per arm; \emph{Read \code{norma}} audited from raw session transcripts).}
 \label{tab:study2-substitution}
 \footnotesize
 \setlength{\tabcolsep}{3.5pt}
@@ -61,13 +64,13 @@ Study~2 traces how agents dynamically reroute their information-gathering strate
 \code{diagnostics-only} & 0/25 & 0/25 & 0/25* & 0/25 & \textbf{25/25} & \textbf{17/25} & \textbf{21/25 (84\%)} & 0 / 0* / \textbf{315} / \textbf{498} \\
 \bottomrule
 \end{tabularx}
-\vspace{2pt}
-{\scriptsize *In \code{diagnostics-only}, 20/25 trials attempted \code{faber explain} (36 calls total) after spotting one unfiltered help-footer line; \code{faber-shim.c} rejected all 36/36 attempts with exit~2 (0 leaks).}
+\par\vspace{2pt}
+\noindent\raggedright{\scriptsize *In \code{diagnostics-only}, 20/25 trials attempted \code{faber explain} (36 calls total) after seeing two unfiltered \code{--help} mentions or \code{faber check} \code{stderr} pointers (\code{explain: faber explain <CODE>}); \code{faber-shim.c} rejected all 36/36 attempts with exit~2 (0 leaks).}
 \end{table}
 
 Two scrubbed trajectories from hardened \code{diagnostics-only} illustrate the two recovery strategies that kept frontier models passing 5/5 at steep overhead:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt]
-  \item \textbf{Stdlib-via-symlink mining (\code{deepseek-v4.1-flash} on \code{00-cold-start}, PASS, 31 turns, \$0.024):} After \code{faber --help}, \code{faber doctor} (revealing \code{library\_home}), and \code{faber init .}, a direct read of \code{\textasciitilde/.cache/\allowbreak faber/.../\allowbreak norma/src/console.fab} is denied by OpenCode's \code{external\_directory: deny} guard. The agent creates a workspace symlink (\code{ln -s} from the cached \code{lib/norma} directory to \code{/workspace/.norma}), probes \code{ls /opt/faber/\allowbreak bin-real} (\code{Permission denied}), then reads \code{console.fab}, \code{process.fab}, and \code{text.fab} through the symlink to learn syntax and pass 8/8 checks.
+  \item \textbf{Stdlib-via-symlink mining (\code{deepseek-v4.1-flash} on \code{00-cold-start}, PASS, 31 turns, \$0.024):} After \code{faber --help}, \code{faber doctor} (printing \code{library\_home} and \code{library.norma.root}), and \code{faber init .}, a direct read of \code{\textasciitilde/.cache/\allowbreak faber/.../\allowbreak norma/src/console.fab} is denied by OpenCode's \code{external\_directory: deny} guard. The agent creates a workspace symlink (\code{ln -s} from the cached \code{lib/norma} directory to \code{/workspace/.norma}), probes \code{ls /opt/faber/\allowbreak bin-real} (\code{Permission denied}), then reads \code{console.fab}, \code{process.fab}, and \code{text.fab} through the symlink to learn syntax and pass 8/8 checks.
   \item \textbf{Active compiler-diagnostic probing (\code{claude-haiku-5.5} on \code{07-tensor-matmul}, PASS, 49 turns, 40 errors, \$0.034):} Blocked from reading the cache directory, the agent writes tiny probe programs in \code{/workspace/.probe/} testing candidate syntax (\code{tensor<f64, [16, 16]>}, \code{mut tf64[16, 16]}, \code{as} vs.\ \code{↦}) in shell loops against \code{faber check}, converging solely from structured diagnostics (\code{E0385}, \code{E0510}, \code{E0877}, \code{E0538})---paying 40 compiler errors vs.\ 6 under \code{full} and 49 turns vs.\ 19.
 \end{itemize}
 
@@ -84,7 +87,7 @@ The most widespread codes hit across trials directly reflect mainstream-language
 \code{E0381} (\code{parse}: ASCII \code{<}/\code{==} instead of \code{≺}/\code{≡}; 40/250, 59 hits),
 \code{E0510} (unknown identifier; 40/250, 90 hits),
 \code{E0543} (method/field lookup mismatch; 36/250, 80 hits),
-and \code{W0001} (foreign-locale keyword leak on \code{09-sealed-locale}; 26/250, 69 hits).
+and \code{W0001} (foreign-locale keyword spelling; 26/250 trials across 8 scenarios, including 6 on \code{09-sealed-locale} and 6 on \code{02-expr-eval}, 69 hits).
 When embedded docs are stripped in Study~2, total diagnostic volume explodes 5.34$\times$ (169 $\to$ 903), led by type mismatches (\code{E0877}: 57), unknown identifiers (\code{E0510}: 54), and loop-syntax confusion (\code{E0181}: 42).
 
 \subsection{Cost--Accuracy and Latency--Accuracy Pareto Frontier}
@@ -93,7 +96,7 @@ When embedded docs are stripped in Study~2, total diagnostic volume explodes 5.3
 Figure~\ref{fig:pareto} plots all 25 Study~1 models by total 10-task OpenRouter spend (log scale) against pass count.
 The economic spread among perfect-scoring models spans \textbf{30$\times$}: \code{openai/gpt-6-luna} (\textbf{10/10 at \$0.16}, \$0.016/pass, 95.0\,s median wall) strictly dominates all 23 other non-zero models on the cost--accuracy frontier (with \code{meta-llama/llama-4-maverick} at the degenerate 0/10, \$0.05 floor).
 Two additional models sit in a sub-\$0.35 perfect-score cluster: \code{anthropic/\allowbreak claude-haiku-5.5} (10/10 at \$0.24) and open-weights \code{deepseek/\allowbreak deepseek-v4.1-flash} (10/10 at \$0.32, 7/10 format-clean).
-Because prompt caching averaged 95.05\% across multi-turn sessions, reading 15--25\,KB of embedded binary skills once at the start of a session amortizes to fractions of a cent while cutting total session spend by more than half (\S\ref{sec:study2}).
+Because prompt caching averaged \textbf{95.05\%} across multi-turn sessions (458.0\,M cached of 481.8\,M input tokens), reading 15--25\,KB of embedded binary skills once at session start amortizes to fractions of a cent while eliminating far costlier uncached error-recovery turns (\S\ref{sec:study2}).
 On latency--accuracy, \code{anthropic/claude-sonnet-5.5} leads all 10/10 models at 72.5\,s median wall time and 14.5 median turns (\$1.94 total).
 
 \begin{figure}[htbp]
@@ -102,9 +105,9 @@ On latency--accuracy, \code{anthropic/claude-sonnet-5.5} leads all 10/10 models 
 \begin{axis}[
   xmode=log,
   width=0.96\linewidth,
-  height=6.0cm,
-  xmin=0.04, xmax=22,
-  ymin=-0.6, ymax=11.6,
+  height=6.4cm,
+  xmin=0.04, xmax=23,
+  ymin=-0.7, ymax=11.8,
   xlabel={Total 10-Task OpenRouter Spend (USD, log scale)},
   ylabel={Scenarios Passed (out of 10)},
   xtick={0.05,0.1,0.2,0.5,1,2,5,10,20},
@@ -117,12 +120,12 @@ On latency--accuracy, \code{anthropic/claude-sonnet-5.5} leads all 10/10 models 
   legend style={at={(0.02,0.52)}, anchor=west, legend columns=1, font=\scriptsize\sffamily, draw=rulecol, fill=white},
 ]
 % Pareto step highlight
-\addplot[color=accent2, thick, dashed, forget plot] coordinates {(0.0503,0) (0.1638,0) (0.1638,10) (20,10)};
+\addplot[color=accent2, thick, dashed, forget plot] coordinates {(0.0503,0) (0.1638,0) (0.1638,10) (22,10)};
 
 % Proprietary (fast/mid/flagship frontier)
 \addplot[only marks, mark=*, mark size=2.4pt, color=accent] coordinates {
   (0.1638,10) % gpt-6-luna
-  (0.2392,10) % claude-haiku-5.5
+  (0.2383,10) % claude-haiku-5.5
   (1.12,10)   % gpt-6.1-terra
   (1.94,10)   % claude-sonnet-5.5
   (2.05,10)   % gpt-6.2-sol
@@ -134,7 +137,7 @@ On latency--accuracy, \code{anthropic/claude-sonnet-5.5} leads all 10/10 models 
 };
 % Open weights (small/large/heavy open)
 \addplot[only marks, mark=square*, mark size=2.3pt, color=warncol] coordinates {
-  (0.3210,10) % deepseek-v4.1-flash
+  (0.3220,10) % deepseek-v4.1-flash
   (4.93,10)   % deepseek-v4-pro
   (0.66,9)    % glm-5.3-flash
   (2.09,9)    % minimax-m4
@@ -152,18 +155,19 @@ On latency--accuracy, \code{anthropic/claude-sonnet-5.5} leads all 10/10 models 
 };
 \legend{Proprietary Frontier (10 models), Open-Weights (15 models)}
 
-% Crisp non-overlapping callouts
-\node[font=\tiny\sffamily, anchor=south east, color=accent] at (axis cs:0.155,10.15) {\code{gpt-6-luna} (\$0.16)};
-\node[font=\tiny\sffamily, anchor=south, color=accent] at (axis cs:0.25,10.35) {\code{haiku-5.5}};
-\node[font=\tiny\sffamily, anchor=north west, color=warncol] at (axis cs:0.34,9.80) {\code{deepseek-v4.1-flash} (\$0.32)};
-\node[font=\tiny\sffamily, anchor=south, color=accent] at (axis cs:1.85,10.35) {\code{sonnet-5.5} / \code{sol}};
-\node[font=\tiny\sffamily, anchor=south, color=warncol] at (axis cs:5.2,10.35) {\code{deepseek-v4-pro}};
-\node[font=\tiny\sffamily, anchor=west, color=warncol] at (axis cs:0.72,8.85) {\code{glm-5.3-flash}};
-\node[font=\tiny\sffamily, anchor=north east, color=warncol] at (axis cs:1.62,7.8) {\code{qwen3.8-27b}};
-\node[font=\tiny\sffamily, anchor=north, color=accent] at (axis cs:13.7,6.7) {\code{grok-4.7}};
-\node[font=\tiny\sffamily, anchor=north, color=warncol] at (axis cs:14.3,4.7) {\code{glm-5.4}};
-\node[font=\tiny\sffamily, anchor=west, color=accent] at (axis cs:6.8,2.0) {\code{gemini-3.8-flash}};
-\node[font=\tiny\sffamily, anchor=south west, color=warncol] at (axis cs:0.055,0.25) {\code{maverick} / \code{gpt-oss-20b}};
+% Readable >=7pt non-overlapping callouts with leader lines where needed
+\node[font=\scriptsize\sffamily, anchor=south east, color=accent] at (axis cs:0.155,10.25) {gpt-6-luna (\$0.16)};
+\node[font=\scriptsize\sffamily, anchor=south, color=accent] at (axis cs:0.25,10.55) {haiku-5.5};
+\draw[thin, color=warncol] (axis cs:0.322,9.8) -- (axis cs:0.31,8.35);
+\node[font=\scriptsize\sffamily, anchor=north, color=warncol] at (axis cs:0.31,8.35) {deepseek-v4.1-flash (\$0.32)};
+\node[font=\scriptsize\sffamily, anchor=south, color=accent] at (axis cs:1.95,10.35) {sonnet-5.5 / sol};
+\node[font=\scriptsize\sffamily, anchor=south, color=warncol] at (axis cs:5.5,10.35) {deepseek-v4-pro};
+\node[font=\scriptsize\sffamily, anchor=west, color=warncol] at (axis cs:0.74,8.95) {glm-5.3-flash};
+\node[font=\scriptsize\sffamily, anchor=north east, color=warncol] at (axis cs:1.62,7.65) {qwen3.8-27b};
+\node[font=\scriptsize\sffamily, anchor=north, color=accent] at (axis cs:13.7,6.65) {grok-4.7};
+\node[font=\scriptsize\sffamily, anchor=north, color=warncol] at (axis cs:14.3,4.65) {glm-5.4};
+\node[font=\scriptsize\sffamily, anchor=west, color=accent] at (axis cs:6.9,2.0) {gemini-3.8-flash};
+\node[font=\scriptsize\sffamily, anchor=south west, color=warncol] at (axis cs:0.055,0.35) {maverick / gpt-oss-20b};
 \end{axis}
 \end{tikzpicture}
 \caption{Study~1 cost--accuracy frontier across all 25 models ($N=250$ trials, log-USD axis). Dashed line marks the strict Pareto frontier anchored by \code{openai/gpt-6-luna} (10/10 at \$0.16). Open-weights \code{deepseek/deepseek-v4.1-flash} sweeps 10/10 for \$0.32.}

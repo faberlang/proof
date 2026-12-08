@@ -114,6 +114,11 @@ if [ "$MODE" = verified ]; then
     local err_file="$BUILD_TMP/err_${label}.stderr"
     printf '%s\n' "$expected" > "$expected_file"
     "$FABER" run "$file" > "$out_file" 2> "$err_file"
+    if ! grep -Fq "engine: clif-jit" "$err_file"; then
+      echo "error: expected 'engine: clif-jit' on stderr for $label, got:" >&2
+      cat "$err_file" >&2
+      exit 1
+    fi
     if ! cmp -s "$expected_file" "$out_file"; then
       echo "error: byte-exact stdout mismatch for $label" >&2
       echo "  expected:" >&2
@@ -125,7 +130,7 @@ if [ "$MODE" = verified ]; then
   }
 
   assert_run_exact "01_policy_numerics" "$PAPER_DIR/examples/01_policy_numerics.fab" \
-    "$(printf '%s\n%s\n%s\n%s\n%s' 'hi=255 (clamped)' 'lo=0 (clamped)' 'once=220 (in-range)' 'wrapped=6' 'total=0.30 exact=true')"
+    "$(printf '%s\n%s\n%s\n%s\n%s' 'hi=255 (at-bound)' 'lo=0 (at-bound)' 'once=220 (interior)' 'wrapped=6' 'total=0.30 exact=true')"
 
   assert_run_exact "02_tensor_matmul" "$PAPER_DIR/examples/02_tensor_matmul.fab" \
     "$(printf '%s\n%s\n%s' 'y=[9.75, 0.25, 22.5, 2.0]' 'y^T=[9.75, 22.5, 0.25, 2.0]' 'trace=11.75 sum=34.50')"
@@ -148,6 +153,7 @@ if [ "$MODE" = verified ]; then
   fi
 
   echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples checked, formatted, executed, and cross-locale parity asserted."
+  python3 "$PAPER_DIR/scripta/verify-example-probes.py" --faber "$FABER"
 fi
 
 # 4. Compile LaTeX manuscript via Tectonic (XeTeX engine)
