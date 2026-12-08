@@ -1,0 +1,125 @@
+\needspace{5\baselineskip}
+\section{Locale Resolution, Polyglot Packages, and Decoupled Diagnostics}\label{sec:resolution}
+
+Because Faber separates code locale from diagnostic language and scopes sealing per source file rather than per workspace, the toolchain must define unambiguous resolution rules for every command-line entry point.
+
+\subsection{Route-by-Route Precedence}\label{sec:precedence}
+
+Table~\ref{tab:precedence} documents the exact precedence chains verified against \code{faber 1.33.0}. For file-backed package commands, after selecting a locale tag, pack loading checks an explicit \code{faber.toml} manifest \code{[locale].pack} path first, then a package-local \code{locale/<id>.toml} override, and finally the binary-embedded pack. Conversion targets (\code{--to}) and \code{stdin} routes always resolve strictly against the thirteen embedded packs. Note that the product default for every untagged file, package, or \code{stdin} stream is \code{en}; there is no implicit Latin default anywhere in the CLI. Crucially, notice an important subtlety between \emph{session/package} fallback and \emph{per-file} fallback on diagnostics: \code{check}, \code{build}, \code{run}, \code{test}, and \code{check -} fall back to the session/package pack (so a \code{zh-Hans} frontmatter file inside a \code{la}-manifest package prints Latin prose unless \code{--diagnostics-locale} is passed), whereas \code{format} and \code{convert} fall back to the per-file source pack, and \code{doc} defaults to compact diagnostics omitting message/help prose unless \code{--diagnostics-locale} or \code{--locale} is given.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Verified code-locale and diagnostics-locale precedence across \code{faber 1.33.0} CLI routes.}\label{tab:precedence}
+  \footnotesize
+  \begin{tabularx}{\linewidth}{@{}l L L@{}}
+    \toprule
+    \textbf{CLI Route} & \textbf{Code Locale Precedence} & \textbf{Diagnostics Locale} \\
+    \midrule
+    \code{check}, \code{build}, \code{run}, \code{test} & 1.~\code{--locale} (overrides all files, incl.\ frontmatter) $\to$ 2.~file frontmatter \code{locale} $\to$ 3.~manifest \code{[locale].locale} (legacy alias \code{[reader]}) $\to$ 4.~\code{en}. & 1.~\code{--diagnostics-locale} $\to$ 2.~session/package pack (\code{--locale} $\to$ manifest $\to$ \code{en}; per-file frontmatter changes code tokens only). \\
+    Imported libraries (\code{norma:*}, external) & Library's own frontmatter $\to$ library's manifest \code{[locale]} $\to$ \code{en}; the library's \code{<lib>/locale/<id>/pack.toml} matching the consumer's locale \code{<id>} merges at import time. & Consumer's diagnostics pack. \\
+    \code{check -} (\code{stdin}) & 1.~Frontmatter \code{locale} $\to$ 2.~\code{en}. Passing \code{--locale} with \code{-} fails closed (exit~64). & 1.~\code{--diagnostics-locale} $\to$ 2.~\code{en} (frontmatter changes code tokens only). \\
+    \code{format} & 1.~File frontmatter \code{locale} $\to$ 2.~manifest \code{[locale].locale} $\to$ 3.~\code{en} (preserves source locale). & 1.~\code{--diagnostics-locale} $\to$ 2.~per-file source code pack. \\
+    \code{convert} & Source: 1.~\code{--from} $\to$ 2.~frontmatter $\to$ 3.~manifest (files only) $\to$ 4.~\code{en}. Target: mandatory \code{--to <id>} (embedded packs only; unknown tag exits~64). & 1.~\code{--diagnostics-locale} $\to$ 2.~per-file source code pack. \\
+    \code{explain} & Terms: 1.~\code{--locale} $\to$ 2.~current package manifest \code{[locale]} $\to$ 3.~\code{en}. & Codes (\code{E\#\#\#\#}/\code{--codes}): 1.~\code{--diagnostics-locale} $\to$ 2.~\code{en} (independent of \code{--locale}). \\
+    \code{doc} & 1.~\code{--locale} $\to$ 2.~per-file frontmatter / manifest $\to$ 3.~\code{en}. & 1.~\code{--diagnostics-locale} $\to$ 2.~CLI \code{--locale} $\to$ 3.~none (compact records omitting message/help prose). \\
+    \code{shell} / \code{fsh} (JIT script runner) & 1.~\code{-l}/\code{--locale} (for \code{-c}, wraps statements in that pack's entry keyword: \code{main}/\code{incipit}/\code{入口}) $\to$ 2.~script frontmatter $\to$ 3.~\code{en}. & Coupled to resolved shell pack. \\
+    \code{corpus show} & 1.~\code{--locale} $\to$ 2.~current package manifest $\to$ 3.~\code{en}. & Default diagnostics mode. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Verified Mixed-Locale Packages}\label{sec:polyglot}
+
+Because every file lowers into the same canonical HIR, a single Faber package can compose modules authored in different locales and compile them natively in one invocation without foreign-function interfaces, wrapper glue, or separate per-language binaries. Listings~\ref{lst:poly-la}, \ref{lst:poly-zh}, and~\ref{lst:poly-main} show our verified three-module package (\code{examples/polyglot\_pkg/}), whose \code{faber.toml} package manifest sets \code{[locale] locale = "la"}:
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \code{src/latin\_mod.fab} carries no frontmatter and therefore inherits \code{la} from \code{faber.toml}.
+  \item \code{src/zh\_mod.fab} overrides the manifest with \code{locale = "zh-Hans"}.
+  \item \code{src/main.fab} overrides the manifest with \code{locale = "en"}, imports both siblings, and writes to \code{console.out ⇇ "§\textbackslash n"(line)}.
+\end{itemize}
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/polyglot_pkg/src/latin_mod.fab}
+  \caption{Module \code{examples/polyglot\_pkg/src/latin\_mod.fab} inheriting \code{locale = "la"} from \code{faber.toml}.}\label{lst:poly-la}
+\end{listing}
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/polyglot_pkg/src/zh_mod.fab}
+  \caption{Module \code{examples/polyglot\_pkg/src/zh\_mod.fab} declaring \code{locale = "zh-Hans"} in frontmatter.}\label{lst:poly-zh}
+\end{listing}
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/polyglot_pkg/src/main.fab}
+  \caption{Entry module \code{examples/polyglot\_pkg/src/main.fab} in \code{en} calling both Latin and Chinese siblings. Verified \code{faber run}: \code{polyglot: 30}.}\label{lst:poly-main}
+\end{listing}
+
+Running \code{faber check --deny-warnings examples/polyglot\_pkg} exits~0 with zero warnings, and \code{faber run examples/polyglot\_pkg} compiles and executes all three modules natively on the Cranelift JIT to print \code{polyglot: 30}. Conversely, passing \code{faber check --locale en examples/polyglot\_pkg} verifies Tier~1 CLI precedence: \code{--locale en} overrides both manifest and frontmatter across every file in the package, immediately rejecting \code{latin\_mod.fab} (\code{W0001} on \code{publica}, \code{E0355} on \code{@ publica}, \code{E0411} on \code{varia}/\code{itera}/\code{ex}/\code{redde}) and \code{zh\_mod.fab} (\code{E0355} on \code{@ 公开}) with exit~65.
+
+\subsection{Decoupled Diagnostics Across All Thirteen Locales}\label{sec:diagnostics}
+
+Empirical studies of non-native English learners on Python Tutor (840 respondents across 86 countries)~\cite{guo2018nonnative} and surveys of compiler error-message comprehension~\cite{becker2019compiler} document substantial friction from English-only technical prose and error messages. Informed by these barriers, Faber decouples \code{--diagnostics-locale} from the file's code locale so a reader inspecting an English or polyglot repository can receive error explanations in any of the thirteen languages. Unlike mainstream compilers that localize diagnostics against a single fixed English source grammar (Section~\ref{sec:rel-edu}), Faber must bind diagnostic prose to \code{--diagnostics-locale} while keeping suggested source-code fixes pinned to the file's \emph{active code locale}—otherwise a Chinese diagnostic on an English file would suggest writing \code{整数}, which the English file's sealed parser would immediately reject.
+
+To test this invariant across every shipped pack, we ran \code{faber check --diagnostics-locale <L>} for all thirteen tags on one English file (\code{locale = "en"}) containing \code{let numerus x ← 1}. Every invocation exited~65 with \code{error[E0438]}, emitted zero missing-row markers, rendered both \code{message} and \code{help} in the requested diagnostic language—including authentic Latin prose for \code{la}—and kept the suggested code token pinned to \code{`int`} (Table~\ref{tab:diag-decoupled}). Passing an unknown tag (\code{--diagnostics-locale zz}) fails closed with exit~78 and lists all thirteen embedded tags.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Live \code{faber check --diagnostics-locale <L>} output for \code{E0438} on one \code{en} file (\code{let numerus x ← 1}). Every pack translates the prose while keeping suggested source token \code{`int`} pinned to the \code{en} code locale.}\label{tab:diag-decoupled}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\linewidth}{@{}l L L@{}}
+    \toprule
+    \textbf{Diag.\ Locale} & \textbf{Verbatim \code{message:} (7 Scripts)} & \textbf{Code Token in \code{help:}} \\
+    \midrule
+    \code{en}      & type \code{`numerus`} is not declared on this reader surface & \code{... this reader locale: `int`} \\
+    \code{la}      & typus \code{`numerus`} in hac superficie lectoris declaratus non est & \code{... lingua lectoris declarata: `int`} \\
+    \code{zh-Hans} & 类型 \code{`numerus`} 未在当前读取器语法面上声明 & \code{... 声明的类型拼写: `int`} \\
+    \code{zh-Hant} & \cjkTC{型別} \code{`numerus`} \cjkTC{未宣告於此讀取器語法介面上} & \code{... }\cjkTC{所宣告的型別寫法}\code{: `int`} \\
+    \code{hi}      & \deva{प्रकार} \code{`numerus`} \deva{इस रीडर सतह पर घोषित नहीं है} & \code{... }\deva{प्रकार वर्तनी का उपयोग करें}\code{: `int`} \\
+    \code{ar}      & {\arabfont\beginR النوع {\beginL\code{`numerus`}\endL} غير معلن على سطح القارئ هذا\endR} & \code{... }{\arabfont\beginR في لغة القارئ لهذا الملف: {\beginL\code{`int`}\endL}\endR} \\
+    \code{th-TH}   & \thai{ชนิด} \code{`numerus`} \thai{ไม่ได้ประกาศไว้บนพื้นผิวตัวอ่านนี้} & \code{... }\thai{ของตัวอ่านนี้}\code{: `int`} \\
+    \code{vi}      & kiểu \code{`numerus`} không được khai báo trên bề mặt đọc này & \code{... ngôn ngữ đọc này: `int`} \\
+    \code{es}      & el tipo \code{`numerus`} no está declarado en esta superficie de lectura & \code{... configuración regional de lectura: `int`} \\
+    \code{pt-BR}   & o tipo \code{`numerus`} não está declarado nesta superfície de leitura & \code{... localidade de leitura: `int`} \\
+    \code{de}      & Der Typ \code{`numerus`} ist auf dieser Reader-Oberfläche nicht deklariert & \code{... Typschreibweise verwenden: `int`} \\
+    \code{fr}      & le type \code{`numerus`} n'est pas déclaré pour cette surface de lecture & \code{... cette locale de lecture: `int`} \\
+    \code{ru}      & тип \code{`numerus`} не объявлен в текущей раскладке читателя & \code{... читателя этого файла: `int`} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Code-Locale Runtime Display Tokens}\label{sec:display-tokens}
+
+While numeric and string values print identically across locales, four built-in runtime display tokens—\code{true}, \code{false}, \code{none}, and tuple heads—are serialized into the HIR runtime contract from the file's \textbf{code locale} (reading \code{keywords.verum}, \code{keywords.falsum}, \code{types.nihil} rather than \code{keywords.nulla}, and \code{keywords.iuncta}). Listing~\ref{lst:display-tokens} prints all four tokens live; converting it across all thirteen packs and running every copy confirms that all thirteen packs emit native display tokens with zero fallback to Latin (Table~\ref{tab:display-tokens}).
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/05_display_tokens.fab}
+  \caption{Code-locale runtime display probe (\code{examples/05\_display\_tokens.fab}). Verified \code{en} stdout: \code{true | false | none | tuple [1, 2]}.}\label{lst:display-tokens}
+\end{listing}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Verified live \code{faber run} stdout of Listing~\ref{lst:display-tokens} across all thirteen locales (all four display tokens executed live).}\label{tab:display-tokens}
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lll|lll@{}}
+    \toprule
+    \textbf{Locale} & \textbf{Live \code{faber run} Stdout} & \textbf{Check} & \textbf{Locale} & \textbf{Live \code{faber run} Stdout} & \textbf{Check} \\
+    \midrule
+    \code{en}      & \code{true | false | none | tuple [1, 2]} & 0 & \code{vi}      & \code{đúng | sai | hư\_không | bộ [1, 2]} & 0 \\
+    \code{la}      & \code{verum | falsum | nihil | iuncta [1, 2]} & 0 & \code{es}      & \code{verdadero | falso | nada | tupla [1, 2]} & \code{W0027}$^{\dagger}$ \\
+    \code{zh-Hans} & 真 \code{|} 假 \code{|} 无 \code{|} 元组 \code{[1, 2]} & 0 & \code{pt-BR}   & \code{verdadeiro | falso | nenhum | tupla [1, 2]} & \code{W0027}$^{\dagger}$ \\
+    \code{zh-Hant} & \cjkTC{真} \code{|} \cjkTC{假} \code{|} \cjkTC{無} \code{|} \cjkTC{元組} \code{[1, 2]} & 0 & \code{de}      & \code{wahr | falsch | nichts | tupel [1, 2]} & \code{W0027}$^{\dagger}$ \\
+    \code{hi}      & \deva{सत्य} \code{|} \deva{असत्य} \code{|} \deva{कुछनहीं} \code{|} \deva{टपल} \code{[1, 2]} & 0 & \code{fr}      & \code{vrai | faux | rien | tuple [1, 2]} & \code{W0027}$^{\dagger}$ \\
+    \code{ar}      & \arab{صواب} \code{|} \arab{خطأ} \code{|} \arab{لاشيء} \code{|} \arab{توبل} \code{[1, 2]} & 0 & \code{ru}      & \code{истина | ложь | ничто | кортеж [1, 2]} & \code{W0027}$^{\dagger}$ \\
+    \code{th-TH}   & \thai{จริง} \code{|} \thai{เท็จ} \code{|} \thai{ไม่มี} \code{|} \thai{ทูเพิล} \code{[1, 2]} & 0 & & & \\
+    \bottomrule
+  \end{tabular}
+  \vspace{2pt}
+  \begin{flushleft}
+    \scriptsize $^{\dagger}$Plain \code{faber check} and \code{faber run} exit~0; \code{--deny-warnings} exits~65 solely due to the two \code{W0027} \code{norma:sink} warnings documented in Section~\ref{sec:sink-defect}.
+  \end{flushleft}
+\end{table}
+
+This design carries a practical consequence for cross-locale testing: two converted versions of the same program produce byte-identical stdout whenever they format strings, numbers, or explicitly constructed tags (Section~\ref{sec:conversion}), whereas directly printing bare booleans, \code{none}, or tuples intentionally renders in the source file's code locale.
+
+\FloatBarrier

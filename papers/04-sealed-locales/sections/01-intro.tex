@@ -1,0 +1,58 @@
+\section{Introduction}\label{sec:intro}
+
+Programming languages have treated English keywords as an immutable substrate for more than six decades. Whenever teams have attempted to localize textual source code for non-English readers, they have usually reached for one of three brittle mechanisms: forking the parser or interpreter (as in early localized Python variants), layering lexical preprocessor macros over a host syntax (as in source-to-source translators~\cite{lin2007zhpy} or compile-time header swaps~\cite{demooij_citrine}), or permitting bilingual aliases where English and localized keywords coexist inside the same file. Each approach carries a predictable failure mode. Parser forks drift from upstream releases; lexical preprocessors corrupt user identifiers and fail to resolve receiver-typed methods; and permissive bilingual surfaces create silent keyword collisions across languages, inconsistent error recovery, and half-translated files.
+
+Even well-funded industrial efforts stumbled on these boundaries. In Excel~5.0 and Excel~95, Microsoft localized Visual Basic for Applications (VBA) keywords across regional releases, only to abandon localized VBA in Excel~97 because workbooks broke across international installations~\cite{vick2006localized}. AppleScript's Open Scripting Architecture (OSA) pioneered a dialect-independent intermediate representation that decompiled scripts into English, French, or Japanese, yet Apple eventually retired non-English dialects under the weight of natural-language phrasing grammars, Japanese word segmentation, and unlocalized third-party application dictionaries~\cite{cook2007applescript}. Meanwhile, Excel \emph{worksheet formulas} succeeded globally for three decades for the opposite reason: the stored Office Open XML (OOXML) representation persists canonical function tokens~\cite{ecma376_2016} while the interface projects localized names~\cite{msdocs_excel_formulalocal}.
+
+\textbf{Faber} (\code{faber 1.33.0}) revisits multilingual textual programming from a post-keyboard premise introduced in companion Paper~00 (\emph{Introducing Faber}) and detailed lexically in Paper~03 (\emph{One Sign, One Job: Lexical Semiotics, Mathematical Glyphs, and Positional Keywords in Faber}).\footnote{Published reports in the Faber Technical Papers series are hosted at \url{https://faberlang.github.io/proof/}.} When large language models (LLMs) and automated tools generate an increasing share of source code while humans serve as readers and diff reviewers, a language need not couple concrete vocabulary to a single human language or to 7-bit ASCII keystrokes. Paper~03 documented Faber's lexical sign partition---universal mathematical glyphs for structural operators paired with strictly positional keywords that reserve zero global lexer tokens. This report (\textbf{Paper~04}) examines the architectural layer built atop that partition: how a single parser, canonical abstract syntax tree (AST), and typed high-level intermediate representation (HIR) project cleanly across \textbf{thirteen sealed, non-inheriting locale packs} spanning seven writing scripts without grammar forks or semantic drift.
+
+We draw an explicit line between \emph{architectural invariance} and \emph{\code{1.33.0} implementation completeness}: the front-end enforces a single grammar and canonical HIR across all complete packs with fail-closed re-analysis verification, while our live audit candidly documents five incomplete standard-library pack fragments, four converter coverage gaps, and four explicitly code-locale-bound runtime display tokens. Throughout this report, CLI exit codes follow BSD \code{sysexits.h} conventions: exit~0 denotes success, 64 bad CLI usage, 65 compile/data error, and 78 configuration or locale-pack load failure.
+
+\subsection{Contributions}\label{sec:contributions}
+
+Pinned to the \code{faber 1.33.0} release (\PaperDate{}), this report makes five concrete contributions:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=3pt]
+  \item \textbf{Canonical identity registry and vocabulary partition (Section~\ref{sec:registry}).} We specify how Faber's stable Latin-keyed semantic identity registry separates sealed pack tables (keywords, built-in types, receiver-typed intrinsics, identity-scoped member projections for \code{norma}, Faber's standard library, and diagnostic templates) from compiler-enforced invariant tokens and pack-uniform technical stems, while showing that \code{via} conversion, reduction, and sort policy words remain locale-sealed keywords.
+  \item \textbf{Exhaustive 13-pack census and sealing refusal semantics (Section~\ref{sec:census}).} We audit all thirteen shipped packs (\code{ar}, \code{de}, \code{en}, \code{es}, \code{fr}, \code{hi}, \code{la}, \code{pt-BR}, \code{ru}, \code{th-TH}, \code{vi}, \code{zh-Hans}, \code{zh-Hant}), reporting exact row counts (229--231 keywords, 59 types, 16--204 intrinsics, 1,982 diagnostic entries per pack with zero absent rows, and 10--364 \code{norma} library-member rows), live refusal diagnostics (\code{E0355}, \code{E0411}, \code{E0438}, \code{E0450}, \code{E0470}, \code{E1834}), non-blocking advisories (\code{W0001}--\code{W0003}), and a live \code{1.33.0} defect in five translated \code{norma} packs that breaks \code{console.out ⇇} with \code{W0027} and \code{E1180}.
+  \item \textbf{Precedence, polyglot packages, and decoupled diagnostics (Section~\ref{sec:resolution}).} We document exact route-by-route locale resolution (including session-vs.-file diagnostic fallback), verify a three-locale package (\code{la} manifest, \code{en} entry, \code{la} and \code{zh-Hans} modules) executing natively under one compiler invocation, and demonstrate orthogonal \code{--diagnostics-locale} rendering across all thirteen languages alongside live code-locale runtime display tokens.
+  \item \textbf{HIR-backed conversion and 13-locale round-trip evaluation (Section~\ref{sec:conversion}).} We evaluate \code{faber convert} across all thirteen locales, verifying byte-identical execution, idempotency, canonical HIR structural equivalence, an exhaustive 281-word Latin target-collision sweep, and four candid \code{1.33.0} conversion limits (\code{+++ faber test} sections, one-way library-member canonicalization, deprecated \code{print} \code{E0049}, and typed discard bindings \code{E0044}).
+  \item \textbf{Single-source localized EBNF and tooling projection (Section~\ref{sec:ebnf}).} We detail how one authoritative grammar source (344 productions) and eleven per-locale glossaries (166 keyword-spine keys each) generate canonical \code{EBNF.md} plus eleven localized \code{EBNF.<id>.md} specifications under automated drift gates, alongside \code{faber explain} and embedded LLM pack metadata.
+\end{enumerate}
+
+\subsection{Scope and Explicit Non-Claims}\label{sec:nonclaims}
+
+Credible systems evaluation requires naming what a paper does \emph{not} establish:
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{No human or LLM productivity claims.} Prior studies document barriers faced by non-native English learners~\cite{dasgupta2017localized,guo2018nonnative,becker2019compiler}, but we do not measure human comprehension speed or LLM pass@1 across locales; empirical authoring studies are deferred to planned future reports (Papers~11 and~12).
+  \item \textbf{No automatic translation of user-authored text.} User identifiers, module paths, string contents, and comments are never translated by \code{faber convert}. In practice, native-language teams author both code and identifiers in their own locale, while international teams share one committed repository locale and rely on \code{--diagnostics-locale} or read-only local views.
+  \item \textbf{No claim of uniform standard-library localization.} Core keywords, types, intrinsics, and diagnostic catalogs are nearly complete across all thirteen packs, whereas \code{norma} library-member tables range from 364 rows (\code{la}) down to 10 rows in five European packs (with a verified defect reported in Section~\ref{sec:sink-defect}).
+  \item \textbf{No bidirectional rendering or IDE input guarantees.} Arabic (\code{ar}) compiles cleanly in logical Unicode order, but visual bidirectional (BiDi) layout remains governed by host editors and terminals under Unicode UAX~\#9~\cite{unicode_uax9}. Furthermore, \code{faber 1.33.0} ships no IDE input-method plugins for its mathematical glyphs: it optimizes today for LLM/tool authoring plus human reading and review, while ergonomic manual entry awaits editor tooling.
+  \item \textbf{No runtime benchmark study.} This report evaluates front-end architecture, semantic equivalence, and verification properties rather than execution speed.
+\end{itemize}
+
+\subsection{Notation Primer for Cold Readers}\label{sec:notation}
+
+To make every listing self-contained without consulting Paper~03, Table~\ref{tab:notation} summarizes the Faber glyphs, annotations, and file markers appearing in our examples.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Faber surface glyphs, annotations, and file markers used in this report (all locale-invariant).}\label{tab:notation}
+  \footnotesize
+  \begin{tabularx}{\linewidth}{@{}l L@{}}
+    \toprule
+    \textbf{Token / Form} & \textbf{Meaning in \code{faber 1.33.0}} \\
+    \midrule
+    \code{+++ toml} / \code{+++ faber} & Multi-section file headers splitting TOML frontmatter (\code{locale = "en"}) from Faber source, inline tests (\code{+++ faber test}), and expected outputs (\code{+++ text stdout}). \\
+    \code{←} (\code{U+2190}) & Runtime binding initialization or assignment (distinct from \code{=}, reserved for compile-time constants and TOML metadata). \\
+    \code{→} (\code{U+2192}) / \code{⇥} (\code{U+21E5}) & Function return-type arrow (\code{fn f(...) → T}) and typed error-channel suffix (\code{→ T ⇥ E}). \\
+    \code{↦} (\code{U+21A6}) / \code{⊥} (\code{U+22A5}) & Explicit type conversion (\code{x ↦ T via hint}) and error-channel fallback (\code{expr ⊥ default} catches failures on \code{⇥}). \\
+    \code{⇇} (\code{U+21C7}) / \code{§} (\code{U+00A7}) & Copy-into sink write (\code{console.out ⇇ "§\textbackslash n"(x)}) and positional format hole inside string templates (\code{"§: §"(a, b)}). \\
+    \code{∪} (\code{U+222A}) / \code{x!.m()} & Union type constructor (\code{string ∪ none} is optional string; literal \code{null}) and checked non-null member call. \\
+    \code{≡} / \code{≢} / \code{≻} & Exact equality (\code{U+2261}), exact inequality (\code{U+2262}), and strict greater-than (\code{U+227B}). \\
+    \code{∑} / \code{exclusive} / \code{∴} & Summation reduction glyph (\code{U+2211}), half-open zero-based range \code{0 ..< n} (\code{ante} in \code{la}, \code{迄} in \code{zh-Hans}), and single-expression return shorthand (\code{U+2234}, \code{let k ∴ k + 1}). \\
+    \code{@ name} / \code{\#} / \code{\#\#} & Declaration annotation prefix (\code{@ public}, \code{@ kernel}), line comment (\code{\#}, no \code{//} syntax), and doc comment (\code{\#\#}). \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
