@@ -1,0 +1,76 @@
+\needspace{5\baselineskip}
+\section{Target Routing and Backend Stratification}\label{sec:routing}
+
+Positioning each backend on the lowest IR that preserves its required abstractions avoids both redundant lowering and abstraction loss. Table~\ref{tab:routing} maps every \code{faber 1.33.0} built-in target, emit-only document sink, and execution engine to its source IR and distribution boundary.
+
+\begin{table}[htbp]
+\centering
+\caption{Complete target-to-IR routing map in \code{faber 1.33.0}. ``Open'' denotes components enabled by default in the open-source compiler build; ``Open\textsuperscript{\textdagger}'' denotes open-source components requiring opt-in feature flags (\code{hir-c}, \code{kir}) in source builds (enabled in release binaries); ``Open*'' denotes open-source components omitted from official release binaries; ``Prebuilt'' denotes backends or device runtimes in the prebuilt release binary.}
+\label{tab:routing}
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabularx}{\linewidth}{@{}L{2.05cm}L{0.7cm}L{1.1cm}L{2.85cm}Y@{}}
+\toprule
+\textbf{Target / Route} & \textbf{IR} & \textbf{Dist.} & \textbf{Supported Verbs} & \textbf{Lowering Route \& Current Status} \\
+\midrule
+\code{rust} & HIR & Prebuilt & \code{check} (default), \code{emit}, \code{build} (pkg) & Primary source backend; default \code{faber check} target; \code{build} emits a Cargo project and invokes \code{cargo}. \\
+\code{faber} & HIR & Open & \code{check}, \code{emit}, \code{build} (file) & Canonical Faber re-emission via presentation sidecar; powers \code{format} and \code{convert}. \\
+\code{ts}, \code{go} & HIR & Prebuilt & \code{check}, \code{emit}, \code{build}, \code{run} (pkg) & File emission + self-contained Node (\code{tsc}/\code{node}) or Go (\code{go}) package builds. \\
+\code{python}, \code{swift} & HIR & Prebuilt & \code{check}, \code{emit}, \code{build}, \code{run} (file) & Single-file emission and execution; multi-module package builds not yet supported. \\
+\code{c} & HIR & Open\textsuperscript{\textdagger} & \code{check}, \code{emit}, \code{build}, \code{run} (pkg) & Preview readable C11 backend targeting well-defined C (checked arithmetic; refuses unsupported constructs by name). \\
+\code{hir} & HIR & Open & \code{emit} only (\code{--cache}) & Canonical single-unit HIR S-expression document (schema~157); \code{check}/\code{build} refused. \\
+\code{fhir} & HIR & Open & \code{check}, \code{build} (pkg) & Portable FHIR package bundle (\code{faber-hir.toml}, bundle v1 / unit 157); single-unit \code{emit -t fhir} retired (\code{E0002}). \\
+\midrule
+\code{stablehlo} & AIR & Prebuilt & \code{check}, \code{emit} only & Direct AIR-to-StableHLO MLIR export (zero MIR dep); refuses host \code{main} blocks (\code{E1765}). \\
+\midrule
+\code{clif} & MIR & Open & \code{check}, \code{emit}, \code{build} (pkg) & Cranelift native host object linked against host runtime archive; default \code{faber build} target. \\
+\code{clif-jit} & MIR & Open & \code{run}, \code{test} (default) & Hidden in-process Cranelift JIT execution engine; powers default \code{faber run} and \code{faber test}. \\
+\code{wasm-text}, \code{wasm} & MIR & Prebuilt & \code{check}, \code{emit}, \code{build} (pkg) & \code{.wat} text and package-aware module set + link manifest; executed by external \code{wat2wasm}/host. \\
+\code{sexp} & MIR & Prebuilt & \code{check}, \code{emit}, \code{build} (file) & MIR-backed Racket CFG validation target (fail-closed subset); executed via external \code{racket}. \\
+\code{mir} & MIR & Open & \code{emit} only & Canonical single-unit MIR S-expression document (schema~2); \code{check}/\code{build} refused. \\
+\code{interpreter} & MIR & Open* & Source builds only & Sequential MIR oracle (\code{--device interpreter}, \code{-c}, \code{repl}); omitted from official release binaries (exit~\code{69}). \\
+\midrule
+\code{kir} & KIR & Open\textsuperscript{\textdagger} & \code{emit} only (\code{--kir-target}) & Canonical KIR S-expression (schema~1) for 5 profiles; \code{check}/\code{build} refused (exit~\code{64}). \\
+\code{--device cpu} & KIR & Prebuilt & \code{run} (pkg/file) & Cranelift CPU kernel printer lowering the same KIR programs as GPUs across \code{--threads}/\code{--partitions}. \\
+\code{metal-text} / \code{metal} & KIR & Prebuilt & \code{check}/\code{emit}/\code{build} (\code{metal-text}), \code{run} (\code{metal}) & Emits MSL via the KIR Metal printer; \code{--device metal} compiles and executes in-process on Apple GPUs. \\
+\code{ptx-text} / \code{cuda} & KIR & Prebuilt & \code{emit} (\code{ptx-text}), \code{run} (\code{cuda}) & Direct KIR-to-PTX printer (\code{.version 7.8}, \code{.target sm\_80}, zero LLVM/\code{clang}); \code{--device cuda} JIT-loads via \code{libcuda}. \\
+\code{--device amd} & KIR & Prebuilt & \code{run} (pkg/file) & KIR-to-LLVM-IR printer $\to$ external \code{clang} + \code{ld.lld} (+ ROCm \code{ocml} math library) $\to$ HIP runtime (1 partition max). \\
+\code{wgsl-text} & KIR & Plugin & External \code{faber-emit-wgsl} & Retired in-tree spelling routed to external plugin; \code{--kir-target wgsl} stages KIR capability validation. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Key Routing Realities and Observed CLI Drift}
+
+Four concrete routing details in Table~\ref{tab:routing} merit highlight because they depart from common multi-target assumptions (or from stale CLI help text in \code{1.33.0}):
+\begin{enumerate}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{HIR vs.\ MIR split:} Readable source targets stay on HIR without CFG relooping, while native Cranelift, WebAssembly, Racket \code{sexp}, and the MIR interpreter share one validated MIR spine. (Note that \code{faber targets} prints \code{package=no} for \code{clif} and \emph{``emit-only''} for \code{metal-text} even though \code{faber build -t clif} and \code{faber build -t metal-text} succeed live.)
+  \item \textbf{Direct KIR-to-PTX without LLVM/\code{clang}:} Whereas AMD ROCm/HIP execution (\code{--device amd}) lowers KIR to LLVM~IR and invokes external \code{clang} and \code{ld.lld} against ROCm's \code{ocml} math library, NVIDIA CUDA (\code{--device cuda}) and \code{emit -t ptx-text} print PTX directly from KIR (\code{.version 7.8}, \code{.target sm\_80}) and JIT-load through \code{libcuda}, contradicting an outdated \code{clang} note in \code{faber run --help}.
+  \item \textbf{KIR-backed Metal and externalized WGSL:} Live \code{emit -t metal-text} on Listing~\ref{lst:kir} outputs 47 lines of MSL headed \code{// Generated from KIR by the Metal printer}, confirming Apple GPUs share KIR with CPU, CUDA, and AMD; meanwhile \code{wgsl-text} dispatches to external \code{faber-emit-wgsl} while \code{--kir-target wgsl} validates WebGPU capabilities in-tree.
+  \item \textbf{Unshipped \code{--reflection} and omitted \code{interpreter}:} No shipped built-in target populates GPU reflection JSON in \code{1.33.0} (\code{emit --reflection} exits~\code{64} across all built-in targets), and official release binaries omit the source-build-only \code{interpreter} engine (exiting~\code{69} on \code{--device interpreter}, \code{-c}, and \code{faber repl}).
+\end{enumerate}
+
+\subsection{The Five Built-in KIR Hardware Capability Profiles}
+
+KIR separates hardware capability metadata from kernel lowering via five immutable target profiles (Table~\ref{tab:kir-profiles}). Emitting Listing~\ref{lst:kir} across all five \code{--kir-target} profiles yields the same structured kernel body and launch geometry (workgroup \code{[64, 1, 1]}, grid $[\lceil 5/64 \rceil, 1, 1]$) parameterized by the embedded target JSON descriptor; \code{--deterministic} switches the KIR determinism contract from \code{"Bounded"} to \code{"Deterministic"} across all five profiles. Every numeric column and capability flag in Table~\ref{tab:kir-profiles} is parsed and asserted live from the emitted KIR JSON by \code{scripta/verify-prose-probes.py}.
+
+\begin{table}[htbp]
+\centering
+\caption{Five built-in KIR target profiles verified live from emitted target JSON on Listing~\ref{lst:kir} (\code{faber 1.33.0}). \emph{Max WG} is maximum threads per workgroup; \code{TF32} denotes NVIDIA's 19-bit TensorFloat-32 matrix-core format (distinct from Faber's \code{tf32} IEEE binary32 tensor shorthand); \code{bf16} is brain float16; \code{xf32} is AMD's 19-bit matrix-core float32.}
+\label{tab:kir-profiles}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabularx}{\linewidth}{@{}L{1.4cm}L{2.0cm}rrrL{1.15cm}L{0.85cm}Y@{}}
+\toprule
+\textbf{Profile} & \textbf{Target ID} & \textbf{\makecell[r]{Sub-\\group}} & \textbf{\makecell[r]{Max\\WG}} & \textbf{\makecell[r]{Shared\\(KiB)}} & \textbf{\makecell[l]{Uniform\\Ctrl}} & \textbf{\code{f64}?} & \textbf{Tile-MMA Fragments \& Math Library} \\
+\midrule
+\code{cranelift} & \code{cranelift} & 1 & 1024 & 32 & No & Yes & None; \code{host-exact} \\
+\code{metal} & \code{metal} & 32 & 1024 & 32 & No & \textbf{No} & \code{f32}/\code{f16} $8{\times}8{\times}8$; \code{metal-precise-fast} \\
+\code{nvptx} & \code{nvptx-sm80} & 32 & 1024 & 48 & No & Yes & \code{TF32} $16{\times}8{\times}8$ (relaxed), \code{f16}/\code{bf16} $16{\times}8{\times}16$, \code{i8}/\code{u8} $16{\times}8{\times}32$, \code{i4}/\code{u4} $16{\times}8{\times}64$; \code{libdevice} \\
+\code{amdgcn} & \code{amdgcn-gfx942} & 64 & 1024 & 64 & No & Yes & \code{f32} $16{\times}16{\times}4$ / \code{xf32} $16{\times}16{\times}8$ (relaxed), \code{i8} $16{\times}16{\times}32$; \code{ocml} \\
+\code{wgsl} & \code{wgsl} & 1 & 256 & 16 & \textbf{Yes} & \textbf{No} & None; \code{wgsl-builtins} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Table~\ref{tab:kir-profiles} mirrors real GPU specification asymmetry: PTX supports native binary64~\cite{nvidia2026ptx}, Apple MSL omits \code{double}~\cite{apple2026msl}, and W3C WGSL provides compile-time binary64 \code{AbstractFloat} constants but no runtime \code{f64} type~\cite{w3c2026wgsl} while requiring statically uniform control flow around barriers. Notably, although user-facing docs state AMD currently refuses \code{f64} pending a verified native path, the \code{amdgcn-gfx942} KIR profile in \code{1.33.0} lists the \code{f64} capability flag and admits \code{emit -t kir --kir-target amdgcn} on \code{f64} kernels (exit~\code{0}).

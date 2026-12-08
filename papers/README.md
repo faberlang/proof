@@ -20,15 +20,15 @@ PDFs are built automatically from LaTeX sources and published inline via [GitHub
 | `01` | [Single-Source GPU Computing from Laptop to 8× B300](01-single-source-gpu-scaling/README.md) | Pinned empirical report | Rev 2 (`faber 1.33.0`, `2026-12-07`) | [01-single-source-gpu-scaling.pdf](https://faberlang.github.io/proof/papers/01-single-source-gpu-scaling.pdf) |
 | `03` | [One Sign, One Job: Lexical Semiotics, Mathematical Glyphs, and Positional Keywords in Faber](03-lexical-semiotics/README.md) | Pinned language & front-end report | `faber 1.33.0` (`2026-12-07`) | [03-lexical-semiotics.pdf](https://faberlang.github.io/proof/papers/03-lexical-semiotics.pdf) |
 | `04` | [One Canonical AST, Thirteen Sealed Locales: Multilingual Programming Without Semantic Drift](04-sealed-locales/README.md) | Pinned language & front-end report | `faber 1.33.0` (`2026-12-07`) | [04-sealed-locales.pdf](https://faberlang.github.io/proof/papers/04-sealed-locales.pdf) |
+| `05` | [Four Purpose-Built IRs: Composing HIR, AIR, MIR, and KIR with Canonical S-Expression Boundaries](05-four-purpose-built-irs/README.md) | Pinned compiler architecture report | `faber 1.33.0` (`2026-12-07`) | [05-four-purpose-built-irs.pdf](https://faberlang.github.io/proof/papers/05-four-purpose-built-irs.pdf) |
 
-## Reserved Roadmap (`02`, `05`–`12`)
+## Reserved Roadmap (`02`, `06`–`12`)
 
 Working titles and reserved numbers for upcoming companion reports (directories are added when each paper enters verified LaTeX builds):
 
 | # | Working Title | Reserved Scope |
 | :---: | --- | --- |
 | `02` | *Multi-Node GPU Cluster Scaling (16–256 GPUs)* | Single-source scaling beyond a single 8-GPU node across 16, 32, 64, 128, and 256 GPUs. |
-| `05` | *Four Purpose-Built IRs: Composing HIR, AIR, MIR, and KIR with Canonical S-Expression Boundaries* | Layer responsibilities and invariants across `HIR`, `AIR` (above `MIR`), `MIR`, and `KIR` (below `MIR`), canonical `faber emit` S-expression exports, external `faber-emit-*` plugins, fail-closed named refusals, and oracle isolation. |
 | `06` | *One Source, Many Targets: Cross-Target Performance, Codegen Complexity, and Semantic Fidelity* | Umbrella methodology and cross-target study across `bench/`: runtime speed, cold startup, generated-code complexity, semantic wrapper cost, and capability refusal matrices (branches into `06-XX` below). |
 | `07` | *Destination-Owned Numerics: Exact Intermediates, Store Policies, and Parameterized Floating Point* | Arbitrary-width host integer intermediates vs. the 64-bit kernel envelope, single-application store policies (`trapping`/`saturating`/`wrapping`) with interval refinements, host-vs.-kernel float semantics, `float[S, E, M]` & OCP `UE8M0`, `decimal[W, S]`, `bits[W]`, and `complex<T>`. |
 | `08` | *Local Static Facts Without an SMT Solver: Unified Narrowing, Proven Indexing, and Policy Generics* | Deterministic intraprocedural range/null narrowing with versioned container lengths (`LiveLen`), three-way indexing & contracts, `<via P>` compile-time policy generics, stratified generics, and unified clause-based `for`/`∑`/`scan`/`sort`. |

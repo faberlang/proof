@@ -1,0 +1,114 @@
+\needspace{5\baselineskip}
+\section{The Four Purpose-Built IRs and Their Placement}\label{sec:four-irs}
+
+Each IR in Radix holds a distinct set of invariants that would be destroyed by a lower tier or polluted by a higher tier. Table~\ref{tab:four-irs} summarizes the four layers side by side. Radix intentionally does \emph{not} force every tier into global phi-node SSA: HIR is a typed syntax-aligned tree, AIR is a pure-functional ANF let-binding graph, MIR is a hybrid CFG with block-local SSA values and mutable storage places, and KIR is a structured non-SSA statement/expression IR.
+
+\begin{table}[htbp]
+\centering
+\caption{Architectural contract of the four fixed IR layers in \code{faber 1.33.0}.}
+\label{tab:four-irs}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\linewidth}{@{}L{1.8cm}YYYY@{}}
+\toprule
+\textbf{Dimension} & \textbf{HIR} & \textbf{AIR (\emph{above} MIR)} & \textbf{MIR (Central Spine)} & \textbf{KIR (\emph{below} MIR)} \\
+\midrule
+\textbf{Primary Role} & Canonical typed tree for source targets, format/convert, and portable caches & Compile-time reverse-mode AD synthesis, fusion, and StableHLO export & Host execution, monomorphization, error channels, closures, and lowering spine & Validated SIMT GPU/CPU device-kernel lowering across target profiles \\
+\addlinespace[2.5pt]
+\textbf{Control Flow} & Structured source constructs (\code{if}, \code{for}, \code{match}, \code{do}/\code{catch}, \code{async}) & Structured functional blocks (\code{if}, \code{match}); bounded loops unrolled prior to AIR & Explicit basic-block CFG (entry \code{bb0}, 8 terminator kinds incl.\ fallible call and error return) & Structured, non-SSA (\code{if}, \code{for}, \code{loop}, \code{break}, \code{return}, \code{barrier}, \code{fold}, \code{scan}, \code{fault}) \\
+\addlinespace[2.5pt]
+\textbf{Mutability \& SSA} & Preserves \code{let}/\code{mut}/\code{ref}, value-ownership markers (\code{copy}/\code{own}), presentation sidecar & Pure functional, immutable single-assignment let-bindings & Hybrid: block-local single-assignment values + mutable storage places across CFG edges & Pure expressions + effectful statements (\code{let}, \code{var}, \code{assign}, \code{store}) \\
+\addlinespace[2.5pt]
+\textbf{Types \& Layout} & Resolved semantic types, generics, policies, inferred holes, semantic side tables & Static and symbolic tensor types, tuples, records, symbolic shape-size terms & Concrete monomorphized layouts, closures, runtime checks, arbitrary-width host ints & Device scalars, vectors, packed bits, and records; 4 memory spaces, alignment, matrix fragments \\
+\addlinespace[2.5pt]
+\textbf{Validation Gate} & Semantic analysis + load-time schema/integrity walk & Single-assignment and lexical def-before-use validator & Full CFG, type, and block-local SSA validator yielding a proof token & 16 named static checks (uniformity, launch/array fit, determinism, store ownership, capabilities) \\
+\addlinespace[2.5pt]
+\textbf{CLI S-Exp Boundary} & \code{-t hir} (schema 157), \code{build -t fhir} (bundle v1) & None at CLI (exports StableHLO MLIR via \code{-t stablehlo}) & \code{-t mir} (unit schema 2; plugin pkg schema 4) & \code{-t kir --kir-target <p>} (schema 1 + embedded target JSON) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{HIR: Preserving Structure for Source Targets and Tooling}
+
+HIR is produced immediately after parsing, locale resolution, type checking, and flow-range analysis. Every expression and declaration carries resolved module-local definition and type identities, inferred type holes (\code{\_}) are filled, and semantic side tables record resolved numeric widening, store policies, and proven bounds. HIR retains two properties that lower tiers erase: (1)~\textbf{structured source control flow} (\code{if}/\code{elif}/\code{else}, \code{for}, closed \code{match}, \code{do}/\code{catch}, and \code{async}/generator bodies remain nested trees), and (2)~\textbf{a presentation sidecar} carrying comments and formatting hints so canonical Faber re-emission (\code{faber format} and cross-locale \code{faber convert}) operates directly on checked HIR.
+
+Because seven targets lower directly from HIR (\code{rust}, \code{ts}, \code{go}, \code{python}, \code{swift}, \code{c}, and \code{faber}), none of them must implement CFG relooping or variable recovery. Listing~\ref{lst:hir-mir} shows a host program combining structured branching, iteration, and a \code{saturating<u8>} store policy (clamping once at the store site after exact host integer arithmetic).
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/01_hir_mir_pipeline.fab}
+\caption{Host program (\code{examples/01\_hir\_mir\_pipeline.fab}) exercising structured \code{if}/\code{elif} branching, \code{for} iteration, and \code{saturating<u8>} store semantics. Passes \code{faber check --deny-warnings} and produces identical output (\code{0}, \code{0}, \code{40}, \code{255}, \code{0}) under \code{faber run}, \code{--target go}, and \code{--target ts}.}
+\label{lst:hir-mir}
+\end{listing}
+
+\subsection{Why AIR Sits \emph{Above} MIR}\label{sec:air-above-mir}
+
+Automatic differentiation is sensitive to IR placement. Performing reverse-mode AD below CFG and memory lowering (as Enzyme does on LLVM~IR~\cite{moses2020enzyme,moses2021enzymegpu}) differentiates arbitrary legacy languages after scalar optimization, but requires alias analysis, type recovery, shadow-memory allocation, and runtime tapes to invert in-place mutations. Conversely, tracing frameworks such as JAX~\cite{frostig2018jax,bradbury2018jax} capture a clean functional \code{jaxpr} graph, but only dynamically at runtime.
+
+Faber places \textbf{AIR strictly above MIR}—between typed HIR and MIR—to build a pure functional graph statically at compile time. An AIR program is a single-assignment ANF let-binding value graph spanning 19 expression forms (literals, unary/binary ops, field/index/range, aggregates, structured \code{if}/\code{match} blocks, calls, tensor ops, quantized block-scaled matrix contractions, and symbolic shape-size terms). Bounded loops unroll prior to AIR construction, and AIR's validator enforces single assignment and lexical def-before-use ordering with zero mutable storage places and zero arbitrary CFG jumps.
+
+Because AIR has no mutation or basic-block aliasing, reverse-mode VJP companion synthesis and fusion reduce to direct graph transformations over typed tensor expressions. Once synthesized, AIR has two exits: (1)~\textbf{direct StableHLO export (\code{-t stablehlo})}, emitting StableHLO MLIR~\cite{openxla2026stablehlo} straight from AIR with zero MIR dependency, and (2)~\textbf{AIR-to-MIR lowering}, lowering both primal and synthesized backward companions \emph{into MIR} (not back into HIR) for execution on MIR-backed host and device engines.
+
+Listing~\ref{lst:air} demonstrates AIR's placement live in \code{faber 1.33.0}. Annotating \code{relu\_dot} with \code{@ faber \{ lane = "air" \}} and \code{@ faber backward "relu\_dot\_backward"} instructs AIR to synthesize a VJP companion following the calling convention \code{(primals..., residual, upstream\_cotangent)}. Because \code{relu\_dot} recomputes \code{relu(x)} rather than storing an intermediate residual, its residual slot has type \code{void} (emitted as \code{tuple<>} in StableHLO), supplied at the Faber call site by \code{nil()}. Because AIR lowers forward into MIR rather than back into HIR, running default HIR-direct \code{faber check} on Listing~\ref{lst:air} intentionally fails closed with \code{E1667} (\emph{``lane execution requires a MIR-backed target''}), whereas checking against a MIR-backed target (\code{faber check --deny-warnings -t clif}) and running via \code{faber run} succeed.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/02_air_autodiff.fab}
+\caption{AIR-lane differentiable function (\code{examples/02\_air\_autodiff.fab}). Fails closed (\code{E1667}) under default HIR-direct \code{faber check}; passes \code{faber check --deny-warnings -t clif} and executes via \code{faber run} with verbatim output \code{val=0.5}, \code{dx[0]=-0.0 dw[0]=0.0}, \code{dx[1]=0.0 dw[1]=0.0}, \code{dx[2]=-2.0 dw[2]=3.0}, \code{dx[3]=1.0 dw[3]=8.0}.}
+\label{lst:air}
+\end{listing}
+
+Exporting the same \code{relu\_dot} function as an entryless module (since \code{-t stablehlo} refuses host \code{main} blocks, Section~\ref{sec:refusals}) via \code{faber emit -t stablehlo} exposes the synthesized VJP directly from AIR (Figure~\ref{fig:stablehlo-excerpt}). The backward pass uses explicit \code{f32 -> f64} accumulation in \code{stablehlo.reduce} and computes the ReLU subgradient via the branch-free quotient \code{relu(x) / (x + 1e-30f32)} (\code{0x0DA24260}), which produces IEEE \code{-0.0} (\code{-0.0 = 0.0}) at \code{x[0] = -2.0}. As an honest numerical trade-off in \code{faber 1.33.0}, this branch-free division avoids synthesizing comparison/select nodes in AIR at the cost of bias near \code{+1e-30f32} and \code{NaN} singularities at \code{x = -1e-30f32} and \code{x = +∞} (even when upstream cotangent \code{dy = 0.0}); refinement of AD primitive rules belongs to Paper~10.
+
+\begin{figure}[htbp]
+\begin{Snippet}
+module @"main" {
+  func.func public @"relu_dot"(%v0: tensor<4xf32>, %v1: tensor<4xf32>) -> tensor<f32> {
+    %v2 = stablehlo.constant dense<0x00000000> : tensor<4xf32>
+    %v3 = stablehlo.maximum %v0, %v2 : tensor<4xf32>
+    %v4 = stablehlo.multiply %v3, %v1 : tensor<4xf32>
+    %wide5 = stablehlo.convert %v4 : (tensor<4xf32>) -> tensor<4xf64>
+    ... // stablehlo.reduce over f64, then convert back to tensor<f32>
+  }
+  func.func public @"relu_dot_backward"(%v0: tensor<4xf32>, %v1: tensor<4xf32>,
+      %v2: tuple<>, %v3: tensor<f32>) -> tuple<tensor<4xf32>, tensor<4xf32>> {
+    ... // forward recomputation (%v5 = relu(x)) and upstream broadcast %v8
+    %v9  = stablehlo.multiply %v8, %v1 : tensor<4xf32>   // dy * w
+    %v10 = stablehlo.multiply %v8, %v5 : tensor<4xf32>   // dy * relu(x)
+    %v11 = stablehlo.constant dense<0x0DA24260> : tensor<f32> // 1e-30f32
+    %v12 = "stablehlo.broadcast_in_dim"(%v11) <{broadcast_dimensions = array<i64>}>
+           : (tensor<f32>) -> tensor<4xf32>
+    %v13 = stablehlo.add %v0, %v12 : tensor<4xf32>       // x + eps
+    %v14 = stablehlo.divide %v5, %v13 : tensor<4xf32>    // relu(x)/(x+eps)
+    %v15 = stablehlo.multiply %v9, %v14 : tensor<4xf32>  // dx
+    %v16 = "stablehlo.tuple"(%v15, %v10) : (tensor<4xf32>, tensor<4xf32>) -> ...
+    return %v16 : tuple<tensor<4xf32>, tensor<4xf32>>
+  }
+}
+\end{Snippet}
+\caption{Annotated excerpt from live 39-line \code{faber emit -t stablehlo} output on the entryless \code{relu\_dot} module. AIR emits both primal and synthesized VJP functions directly to StableHLO MLIR without traversing MIR.}
+\label{fig:stablehlo-excerpt}
+\end{figure}
+
+\subsection{MIR: Hybrid CFG/Place Execution Spine}
+
+MIR is the central execution-shaped IR, receiving both HIR-to-MIR lowering and AIR-to-MIR lowering. Crucially, MIR is \textbf{not} a global phi-node SSA representation; it uses a \textbf{hybrid CFG/place model} reminiscent of Rust's MIR~\cite{matsakis2016mir}:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Explicit basic blocks and terminators:} Every function body is a vector of basic blocks starting at \code{bb0}. Each block holds flat statements across 4 statement kinds (assignment, direct call, runtime call, aggregate construction) and ends in one of 8 terminator kinds: normal return, lane-exit return, error return, fallible call, unconditional jump, conditional branch, multi-way switch, and unreachable.
+  \item \textbf{Block-local single-assignment values + mutable places:} Temporary SSA value IDs are single-assignment and valid strictly after definition within the \emph{same} basic block. Cross-block values live in explicit typed local or temporary storage places, avoiding phi-node insertion and edge splitting while giving Cranelift and WebAssembly clean per-block expression trees.
+  \item \textbf{Explicit error channels and validation gate:} Fallible calls and error returns are first-class CFG edges rather than hidden unwinding tables. Before any backend or oracle consumes MIR, a structural validator checks CFG reachability, block-local def-before-use, place types, and terminator well-formedness, issuing a validated MIR boundary token.
+\end{itemize}
+
+\subsection{Why KIR Sits \emph{Below} MIR}\label{sec:kir-below-mir}
+
+Compute kernels obey a fundamentally different execution model from host code: bounded integer widths, explicit memory hierarchies, lockstep subgroup operations, barrier uniformity across divergent branches, hardware-specific matrix fragments, and asymmetric floating-point capabilities across GPU vendors. Placing these constructs in host MIR would burden every host backend with GPU concepts they never execute; lowering kernels directly from HIR would duplicate monomorphization, capture analysis, shape resolution, and AIR backward-kernel fusion.
+
+Radix therefore places \textbf{KIR strictly below MIR} with a strictly forward edge: KIR has zero dependency on MIR and never re-enters MIR. Unlike MIR's flat CFG, \textbf{KIR is a structured, non-SSA typed IR} governed by the discipline \emph{``every expression is pure; every effect is a statement.''} Expressions compute typed scalar, vector, or matrix-fragment values without side effects (including explicit fused multiply-add, FMA); statements express immutable bindings, mutable locals, buffer stores, structured control flow (\code{if}, \code{for}, \code{loop}, \code{break}, \code{return}), workgroup barriers, cooperative folds and scans (carrying explicit defined-order vs.\ target-reordered metadata), and device fault traps.
+
+Structured non-SSA control flow aligns directly with Metal Shading Language (MSL)~\cite{apple2026msl}, WebGPU Shading Language (WGSL)~\cite{w3c2026wgsl}, and the isolated host KIR oracle, while lowering cleanly to flat blocks inside Cranelift CPU, NVIDIA PTX~\cite{nvidia2026ptx}, and AMDGCN LLVM~IR printers. KIR models four memory spaces (\code{global}, \code{shared}, \code{private}, \code{scratch}), symbolic launch geometry (\code{workgroup} and \code{grid}), alignment facts, tiled matrix multiply-accumulate (tile-MMA) fragment shapes, 19 named hardware capability flags, and 16 named static validator checks spanning twelve domains: target identity, buffer/array bounds, scoping, barrier and subgroup uniformity, launch limits, fold order, determinism, capability admission, type checking, store ownership, parameter ordering, and multi-stage kernel spans (sequences of stages communicating via scratch buffers).
+
+Listing~\ref{lst:kir} shows a single-source generic compute kernel (\code{saxpy\_clamp<size N>}, requiring positive launch extent \code{N > 0}; zero-length launches fail closed with \code{E0478}). The exact same source runs identically under \code{faber run --device cpu}, deterministic multi-partition CPU execution (\code{--deterministic --partitions 2}, splitting logical work across two device partitions), and live Apple GPU execution (\code{--device metal} on Apple Silicon), while lowering through KIR to all five built-in profiles, Metal MSL (\code{-t metal-text}), and NVIDIA PTX (\code{-t ptx-text}).
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/03_kir_kernel_profiles.fab}
+\caption{Single-source compute kernel (\code{examples/03\_kir\_kernel\_profiles.fab}) dispatched via \code{--device cpu} (and \code{--device metal} on Apple Silicon) and emitted across all five KIR target profiles. Passes \code{faber check --deny-warnings} and produces verbatim output \code{0.0}, \code{0.0}, \code{0.25}, \code{0.75}, \code{1.0} under default CPU, \code{--deterministic --partitions 2} CPU, and Metal runs.}
+\label{lst:kir}
+\end{listing}

@@ -1,0 +1,116 @@
+\needspace{5\baselineskip}
+\section{Canonical S-Expression Boundaries and External Plugins}\label{sec:sexp}
+
+In many multi-IR compilers, internal IR boundaries remain opaque in-memory graphs coupled to a single compiler binary's application binary interface (ABI). External backend authors must link against unstable internal crates, golden tests rely on ad-hoc debug dumps that cannot round-trip, and caching relies on fragile binary formats. Inspired by the Nanopass framework~\cite{sarkar2004nanopass,keep2013nanopass} and WebAssembly's pairing of binary execution with canonical S-expression text (WAT)~\cite{haas2017wasm}, Radix elevates HIR, MIR, and KIR into \textbf{canonical, schema-versioned S-expression documents} exposed directly at the command-line interface (CLI).
+
+\subsection{Schema Versions and Canonical Textual Wire Shapes}
+
+Every S-expression boundary in \code{faber 1.33.0} carries an explicit integer schema version inside its serialized envelope (Table~\ref{tab:schemas}). Internal compiler passes run on native in-memory structures, so S-expression serialization is paid only at explicit CLI emission, in-file cache refresh, or out-of-process plugin seams. Separately, multi-module package builds and host-to-device images use versioned envelopes: \textbf{FHIR} (Faber HIR package bundle, unrelated to the HL7 healthcare standard) groups per-module HIR units under a bundle manifest (version~1), while internal \textbf{FMIR} (Faber MIR) binary wire schemas frame compiled host/device payloads without displacing canonical S-expressions as the normative inspection and plugin surface. AIR intentionally omits a fourth S-expression CLI schema and delegates external serialization to StableHLO MLIR, while \code{faber check --air --json} emits a schema-v2 JSON Lines eligibility report classifying functions by AIR/kernel admissibility.
+
+\begin{table}[htbp]
+\centering
+\caption{Verified IR wire schema versions and integrity contracts in \code{faber 1.33.0}.}
+\label{tab:schemas}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\linewidth}{@{}L{3.3cm}L{1.15cm}L{3.15cm}Y@{}}
+\toprule
+\textbf{Boundary / Artifact} & \textbf{Ver.} & \textbf{CLI Surface} & \textbf{Integrity \& Decoding Contract} \\
+\midrule
+HIR single-unit S-exp & \code{157} & \code{faber emit -t hir} & Embeds derived structural wire-shape hash (\code{7637414796451477971}); rejects any version or shape mismatch on decode. \\
+FHIR package bundle & \code{1} & \code{faber build -t fhir} & Manifest (\code{faber-hir.toml}) lists ordered module units (\code{unit\_schema\_version = 157}), \code{source\_hash}, and \code{freshness\_stamp}; single-unit \code{emit -t fhir} retired (\code{E0002}). \\
+MIR single-unit S-exp & \code{2} & \code{faber emit -t mir} & Canonical \code{+++ sexp mir} section opening with \code{(mir (schema 2) (program ...))}. \\
+MIR package arena S-exp & \code{4} & Plugin \code{mir} pkg route & Package-level MIR arena document delivered on multi-module package plugin routes (documented from compiler route; Table~\ref{tab:plugins} probes single-unit schema~2). \\
+KIR program S-exp & \code{1} & \code{faber emit -t kir --kir-target <p>} & Self-verifies by round-trip decoding before returning; enforces recursion bound (depth 1024); embeds target profile JSON (schema~\code{1}). \\
+External plugin protocol & \code{1} & \code{faber-emit-<name>} & JSON capabilities handshake declaring exact per-tier schema versions; fails closed on any protocol or schema skew. \\
+AIR advisory report & \code{2} & \code{faber check --air --json} & JSON Lines admissibility report (four verdicts from kernel-admissible to non-target); AIR itself exports StableHLO MLIR rather than CLI S-exp. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+To compare HIR, MIR, and Racket \code{sexp} on one self-contained pure function without console I/O, consider the pure \code{clamp\_step(i16 base, i16 delta) → i32} probe (\code{clamp\_step.fab}, shown compactly below; 202 bytes in canonical nine-line form):
+\begin{Snippet}
+@ public
+fn clamp_step(i16 base, i16 delta) → i32 {
+    let i32 raw ← base + delta * 2 ∷ i16
+    if raw ≺ 0 { return 0 } elif raw ≻ 255 { return 255 }
+    return raw
+}
+\end{Snippet}
+Here \code{2 ∷ i16} ascribes width \code{i16} to the literal \code{2}. Figure~\ref{fig:hir-vs-mir-sexp} shows live \code{faber 1.33.0} canonical S-expressions emitted from that exact 202-byte \code{clamp\_step.fab} file. In HIR (top), the nested \code{(if ... (block ...) \#nil (block ... (if ...)))} tree, source spans, and compiler-assigned local definition handles (\code{def hir-synthetic 2}) remain intact beside the \code{(header 157 7637414796451477971)} wire-shape guard. In MIR (bottom), the same branch lowers into flat basic blocks (\code{id 0}--\code{5}, function span \code{52..201}) ending in explicit conditional-branch terminators over typed temporary storage slots (\code{Temp (newtype 4)}, serialized via tagged wire wrappers).
+
+\begin{figure}[htbp]
+\begin{Snippet}
+;;; (A) Structured HIR S-expression (`faber emit -t hir clamp_step.fab`, schema 157)
++++ toml
+locale = "en"
+
++++ sexp hir sha256:91dfd6e8fd406638effe311b80488d52d70552117df909b2fe6f39b411b3d772
+(artifact
+  (header 157 7637414796451477971)
+  (source "373477f49f8ac11b..." "clamp_step.fab")
+  ...
+  (if (expression 8 (span 106 115) 3
+        (binary lt (expression 9 ... (path (def hir-synthetic 2)))
+                   (expression 10 ... (literal (int 0)))))
+      (block (statements (statement 11 ... (return ... (literal (int 0))))) ...)
+      #nil
+      (block (statements) (expression 18 ... (if ...)))))
+
+;;; (B) Flat CFG MIR S-expression (`faber emit -t mir clamp_step.fab`, schema 2)
++++ sexp mir
+(mir (schema 2)
+  (program ((functions
+    (((blocks (((id 0) (span ((end 201) (start 52)))
+                (statements (...))
+                (terminator ((kind (Branch (struct
+                  ((condition (Temp (newtype 4)))
+                   (else_block 2) (then_block 1))))) ...))))))))))
+\end{Snippet}
+\caption{Live \code{faber 1.33.0} canonical S-expression excerpts emitted from the same 202-byte \code{clamp\_step.fab} file across HIR (schema~157, preserving structured blocks and wire-shape hash) and MIR (schema~2, lowered to flat basic blocks with span \code{52..201} and explicit conditional-branch terminators).}
+\label{fig:hir-vs-mir-sexp}
+\end{figure}
+
+Notice a concrete defense-in-depth guarantee on KIR's codec: before \code{faber emit -t kir} returns a serialized KIR document, the encoder immediately round-trip decodes its own output while enforcing a bounded nesting depth (1024), ensuring that no emitted KIR S-expression can ever violate the canonical parser.
+
+\subsection{Dual-Source HIR Freshness Caching and \code{--verify-hir}}
+
+Faber files support pre-lexed \code{+++} multi-section layouts (detailed in \emph{Paper~03} of this series), allowing a source file to embed its own compiled HIR cache in a \code{+++ sexp hir sha256:<hex>} section alongside \code{+++ faber} source. The section digest has two distinct meanings:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{IR-only document (\code{faber emit -t hir <file>}):} Emits \code{+++ toml} plus \code{+++ sexp hir sha256:<payload>}, hashing the exact UTF-8 S-expression payload bytes for transport integrity while \code{(source "<freshness>" "<basename>")} records source provenance.
+  \item \textbf{Dual-source cached file (\code{faber emit -t hir --cache <file>}):} Forces fresh source analysis, computes a \emph{freshness stamp} over (1)~the big-endian 4-byte HIR schema version (\code{157}), (2)~the length-prefixed verbatim authored source body bytes, and (3)~the sorted, length-prefixed digests of direct imported interfaces—with byte spans and local definition IDs scrubbed so body-only edits in imports that preserve public signatures do not invalidate downstream caches—and splices \code{+++ sexp hir sha256:<stamp>} in place (refusing \code{-o}/\code{--output} with exit~\code{64}).
+\end{itemize}
+
+Independent verification is provided by \code{faber check --verify-hir <file>}, which bypasses the cache, re-analyzes source from scratch, and fails closed (exit~\code{65}) on either a stale freshness stamp (\emph{stale portable HIR cache}) or byte-for-byte payload drift (\emph{cached payload bytes differ}). Both failure paths are verified live on Listing~\ref{lst:hir-mir}.
+
+\subsection{Out-of-Process \code{faber-emit-<name>} Plugin Protocol}\label{sec:plugins}
+
+Because HIR, MIR, and KIR serialize to canonical S-expressions, external backends need not link against internal compiler libraries or even be written in Rust. When the user passes a non-built-in \code{--target <name>} (or the retired built-in spelling \code{wgsl-text}, routed automatically to \code{wgsl}), \code{faber} executes a three-step out-of-process protocol:
+\begin{enumerate}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Discovery:} Searches \code{\textasciitilde/.faber/emitters} then \code{PATH} for \code{faber-emit-<name>} (\code{.exe} first on Windows); \code{faber targets} scans the same directories and probes every non-built-in plugin.
+  \item \textbf{Protocol-v1 capabilities handshake:} Runs \code{<plugin> capabilities} and parses JSON from stdout requiring \code{protocol\_version}~\code{1}, matching \code{target} name, and non-empty \code{input\_tiers} where each tier (\code{hir}, \code{mir}, or \code{kir}) declares an \emph{explicit} \code{schema\_version}. Optional fields specify extensions, package/build/run verbs, known MIR lowering options (unknown options fail closed), and mandatory \code{kir\_target} when requesting \code{kir}.
+  \item \textbf{Bundled S-expression dispatch and fail-closed refusal:} For single files, \code{faber} prepares each requested tier, bundles them into \code{+++ toml} + \code{+++ sexp hir|mir|kir}, and pipes the bundle to \code{<plugin> emit} on stdin while draining stdout and stderr concurrently (package routes pass a temporary transport directory). Protocol skew (exit~\code{70}), schema skew (exit~\code{70}), missing executable (exit~\code{69}), non-zero exit, or structured JSON refusal records on stderr (\code{\{"kind":"refusal","category":"...","message":"..."\}}) all abort without publishing partial output.
+\end{enumerate}
+
+We verified all three tiers and all refusal paths live on \code{faber 1.33.0} using six minimal POSIX shell mock plugins on \code{PATH} plus an absent-plugin check (Table~\ref{tab:plugins}). Valid HIR (schema~157), MIR (schema~2), and KIR (schema~1, \code{metal}) plugins inspect stdin and assert the exact canonical S-expression headers before succeeding (exit~\code{0}); \code{refuser} returns a structured JSON refusal on stderr (exit~\code{65}); and \code{stale} (schema~153 vs.\ 157) and \code{badproto} (protocol~2 vs.\ 1) fail closed with exit~\code{70} during \code{faber emit} and surface as \code{available=no} rows in \code{faber targets}.
+
+\begin{table}[htbp]
+\centering
+\caption{Live external \code{faber-emit-*} plugin probes verified on \code{faber 1.33.0}. Valid tier plugins assert the delivered stdin S-expression headers before exiting~\code{0}.}
+\label{tab:plugins}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\linewidth}{@{}L{1.75cm}L{3.85cm}cY@{}}
+\toprule
+\textbf{Plugin} & \textbf{Declared Capabilities} & \textbf{Exit} & \textbf{Observed Behavior / Verbatim Diagnostic} \\
+\midrule
+\code{demo} & \code{v1}, \code{hir} schema \code{157} & \code{0} & Verified stdin \code{+++ sexp hir} and \code{(header 157 7637414796451477971)}. \\
+\code{mirdemo} & \code{v1}, \code{mir} schema \code{2} & \code{0} & Verified stdin \code{+++ sexp mir} and \code{(schema 2)}. \\
+\code{kirdemo} & \code{v1}, \code{kir} schema \code{1}, \code{metal} & \code{0} & Verified stdin \code{+++ sexp kir} and \code{("schema" (number 1))}. \\
+\code{stale} & \code{v1}, \code{hir} schema \code{153} & \code{70} & \code{plugin expects hir schema version 153, this faber emits 157 on the single-input route} (also \code{available=no} in \code{faber targets}). \\
+\code{badproto} & \code{v2}, \code{hir} schema \code{157} & \code{70} & \code{protocol version 2 is unsupported; this faber speaks 1} (also \code{available=no} in \code{faber targets}). \\
+\code{refuser} & \code{v1}, \code{hir} schema \code{157} (JSON err) & \code{65} & Structured stderr refusal rendered as \code{[unsupported\_type] target does not support this feature}. \\
+\emph{(absent)} & \code{-t wgsl-text} / unknown & \code{69} & \code{unknown target `wgsl`: no executable `faber-emit-wgsl` in \textasciitilde/.faber/emitters or PATH} \\
+\bottomrule
+\end{tabularx}
+\end{table}
