@@ -1,0 +1,409 @@
+% !TEX program = xelatex
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=0.92in]{geometry}
+\usepackage{libertinus}
+\usepackage{fontspec}
+\usepackage{booktabs}
+\usepackage{fancyvrb}
+\usepackage{newfloat}
+\usepackage{flafter}
+\usepackage{placeins}
+\usepackage{needspace}
+\usepackage{pgfplots}
+\usepgfplotslibrary{groupplots}
+\usepackage{xurl}
+\usepackage{hyperref}
+
+\setmonofont{JuliaMono-Regular.ttf}[Path=./,Scale=0.83,RawFeature={-calt,-liga}]
+\DeclareFloatingEnvironment[placement=htbp,name=Listing]{listing}
+\RecustomVerbatimCommand{\VerbatimInput}{VerbatimInput}{
+  fontsize=\small,frame=lines,numbers=left,numbersep=6pt}
+\raggedbottom
+\setlength{\emergencystretch}{2em}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.82}
+\definecolor{inkblue}{HTML}{14527B}
+\definecolor{ochre}{HTML}{AD5718}
+\hypersetup{colorlinks,allcolors=inkblue,pdftitle={The Binary Is the Documentation},
+  pdfauthor={Faber Language Project}}
+\pgfplotsset{compat=1.18,
+  paperaxis/.style={font=\small,tick label style={font=\footnotesize},
+    axis line style={draw=black!65},tick style={draw=black!65},
+    major grid style={draw=black!14},legend style={draw=none,font=\footnotesize}},
+  horizontal/.style={paperaxis,xbar,xmin=0,bar width=8pt,
+    y dir=reverse,xmajorgrids,ytick=data,tick align=outside,enlarge y limits=0.16},
+  armplot/.style={paperaxis,ybar,bar width=11pt,xmin=-0.55,xmax=3.55,ymin=0,
+    xtick={0,1,2,3},xticklabels={Full,Banner,Skills,Diag.},ymajorgrids,
+    enlarge x limits=false,width=0.44\linewidth,height=3.6cm},
+}
+% pgfplots' coordinate scanner expects literal parentheses, not a data macro.
+\newcommand{\plotcoords}[2]{%
+  \edef\plotdata{\noexpand\addplot[\unexpanded{#1}] coordinates {#2};}\plotdata}
+\input{results.tex}
+
+\title{The Binary Is the Documentation\\[4pt]
+  \large Self-Guided Programming with a Versioned Compiler Reference}
+\author{Faber Language Project}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Can a coding agent use a compiler's own reference material to write programs
+without a separate documentation site? We evaluate Faber\ 1.33.0 with task
+specifications and local tooling, but no agent web access. Hidden checks
+passed in \MainPass{} trials (\MainRate{}) across 25 models and ten tasks.
+In a matched five-model, five-task subset, \MatchedFull{} passed with the
+full interface and \MatchedDiag{} with the documentation commands restricted.
+The full rows came from the main run; the restricted rows came from a separate
+run with tighter controls on binary access. The differences do not isolate
+a causal effect. The study measures what agents built with the release and
+its local resources, not whether they learned a language from scratch.
+\end{abstract}
+
+\section{A reference shipped with the compiler}
+\label{sec:interface}
+A compiler can tell an agent that a program is wrong. It can also tell the
+agent where to look before it writes the program. Faber's release puts both
+capabilities behind the same command-line interface~\cite{faber-release-133}.
+Its top-level help directs an unfamiliar reader to embedded guides
+(\texttt{skill read}), standard-library signatures (\texttt{doc}),
+language terms and diagnostics (\texttt{explain}), and runnable examples
+(\texttt{corpus}). This separates entry-point discovery from reference
+lookup and from checking or executing a program. It also makes it possible to
+remove parts of the interface without changing the language being compiled.
+
+The title describes this interface design, not a claim that the executable
+is the only source of information. Task text and fixtures are inputs; package
+scaffolding, local library files, and compiler feedback can also inform an
+agent. We ask whether agents complete tasks under those conditions, how often
+recorded lookup commands co-occur, and how results differ when some routes
+to the reference are restricted.
+
+\subsection{What a lookup supplies}
+The cold-start task requires a greeting program that accepts arguments. A
+relevant example is the embedded \texttt{argumenta-raw.fab} case:
+Listing~\ref{lst:args} names the arguments with \texttt{main args args}
+without including the program name in the list. With the arguments
+\texttt{a b}, the output is \verb|["a", "b"]|. In the output expression,
+\texttt{⇇} sends formatted text to the console sink, \texttt{§} marks a
+substitution hole, and \verb|\n| ends the line.
+
+\begin{listing}[!htbp]
+\VerbatimInput{examples/argumenta-raw.fab}
+\caption{Raw argument binding from the embedded reference. The first
+  \texttt{args} is a keyword; the second is the binding name.}
+\label{lst:args}
+\end{listing}
+
+Listing~\ref{lst:sum} illustrates a distinction relevant to the numeric
+policy task: a sum of narrow integers need not have the value stored in a
+narrow destination. Here \texttt{←} binds a value and \texttt{u8} means an
+unsigned eight-bit integer. The unstored sums print \texttt{300} in both
+cases; binding into the wrapping destination gives \texttt{44} and binding
+into the saturating destination gives \texttt{255}. These are runnable
+excerpts from the release's embedded examples, not solutions recovered
+from model transcripts. The paper build compares the excerpts against the
+release, runs them, and checks their extracted PDF text.
+
+\begin{listing}[!htbp]
+\VerbatimInput{examples/word-list-sum.fab}
+\caption{The \texttt{word-list-sum.fab} reference case distinguishes an
+  exact sum from a policy applied at the destination. In order, the lines of
+  output are \texttt{300}, \texttt{44}, \texttt{300}, and \texttt{255}.}
+\label{lst:sum}
+\end{listing}
+
+\needspace{5\baselineskip}
+\section{Study design}
+\subsection{Tasks and evaluation}
+The archived trials used Faber 1.33.0 on x86-64 Linux and the OpenCode
+1.18.21 agent runner~\cite{binary-doc-receipts}. The release, source
+commit, and Linux binary digest are recorded in the receipt archive.
+Each trial presented the agent with a task in a fresh workspace and told it to
+use Faber to learn what it needed. Scenario fixtures, when supplied, were
+local. The harness restricted network access to a relay for model requests
+and ran the hidden scenario checks after the agent process ended. All
+\MainTotal{} main receipts and all \HardenedTotal{} restricted receipts
+recorded a successful isolation check; this is a harness measurement, not
+a general security guarantee.
+
+The main matrix contains one trial for each of 25 roster entries on each of
+ten tasks. The archive calls tasks 00--03 \emph{calibration} and tasks
+04--09 \emph{held-out} (Table~\ref{tab:tasks}). Held-out is a task label,
+not a claim that the model providers did not train on related material.
+The five tasks selected for the matched analysis span both splits.
+
+\begin{table}[!htbp]
+\centering\small
+\begin{tabular}{@{}rlcc@{}}
+\toprule
+ID & Task & Time limit (s) & Matched subset \\
+\midrule
+\multicolumn{4}{@{}l}{\emph{Calibration}} \\
+00 & Greeter with unit tests & 300 & Yes \\
+01 & Structured log analyzer & 360 & \\
+02 & Arithmetic expression evaluator & 420 & Yes \\
+03 & Compiled persistent ledger & 420 & \\
+\addlinespace
+\multicolumn{4}{@{}l}{\emph{Held-out}} \\
+04 & Fixed-point decimal ledger & 360 & \\
+05 & Saturating blend and wrapping hash & 420 & Yes \\
+06 & Typed JSON record codec and filter & 360 & \\
+07 & Tensor matrix multiplication and rotation & 420 & Yes \\
+08 & Stack bytecode virtual machine & 420 & \\
+09 & Latin-locale statistics and English conversion & 360 & Yes \\
+\bottomrule
+\end{tabular}
+\caption{Scenario prompts and agent time limits. JSON is JavaScript Object
+  Notation. The time limit is not a measurement of compiler performance.}
+\label{tab:tasks}
+\end{table}
+
+\subsection{Documentation conditions}
+The matched dataset pairs the same five model identifiers and five tasks
+across four conditions (Table~\ref{tab:arms}). It combines 25 unrestricted
+trials already in the main matrix with 75 new restricted trials; it is not
+an independent set of 100 additional trials. The restricted trials ran
+with a hardened wrapper that filtered the specified commands and help
+text. This is not a factorial experiment with all feature combinations:
+for example, the last condition removes multiple surfaces at once.
+
+\begin{table}[!htbp]
+\centering\small
+\begin{tabular}{@{}lp{0.64\linewidth}@{}}
+\toprule
+Condition & Interface change relative to \texttt{full} \\
+\midrule
+\texttt{full} & Unrestricted Faber help and embedded reference. \\
+\texttt{no-help-banner} & Removes the guidance blocks from top-level help;
+  reference commands remain available. \\
+\texttt{no-skills} & Disables the embedded guide command and filters related
+  help entries; other reference commands remain available. \\
+\texttt{diagnostics-only} & Removes the help guidance and disables the
+  guide, API documentation, explanation, and example commands. Ordinary
+  compiler diagnostics and package tooling remain. \\
+\bottomrule
+\end{tabular}
+\caption{Interventions of the matched analysis. API means application
+  programming interface. None of the conditions removes task text or all
+  local hints.}
+\label{tab:arms}
+\end{table}
+
+\subsection{Outcomes}
+A trial passes when its final workspace passes every check in its scenario's
+verifier. An agent's exit status and the verifier's result are separate:
+work left by a timed-out agent can pass. The warning audit records whether
+\texttt{faber check --deny-warnings} succeeds and is not a requirement for
+counting the trial as a pass. A turn is a request counted by the model relay.
+Failed Faber invocations are counted by the harness from tool events; they
+are not a count of distinct compiler error codes. Wall time is elapsed trial
+time recorded by the harness, not compiler runtime. Cost is recorded model
+request spend in US dollars; it excludes trial infrastructure.
+
+\needspace{5\baselineskip}
+\section{Full-interface results}
+\label{sec:main}
+The main run passed \MainPass{} trials. The separate warning audit succeeded
+in \MainWarn{} of \MainTotal{}. The receipts record \MainTimeouts{} timeouts
+(of which \MainTimeoutPass{} still passed the final checks) and
+\MainErrors{} agent error. All trials remain in the denominator. Model
+request spend was \$\MainCost{}.
+
+Calibration tasks passed in \Calibration{} trials; held-out tasks passed
+in \HeldOut{}. These are different collections of tasks, not the same task
+under different prompts. The greeter passed \ColdStart{}; the bytecode and
+Latin-locale tasks passed \Bytecode{} and \SealedLocale{}, respectively.
+Figure~\ref{fig:split} shows why a pooled rate is not a reliable prediction
+for a given roster group. The roster tiers are sampling labels, not a ranking
+of model capability.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[horizontal,width=0.78\linewidth,height=5.75cm,xmax=108,
+  xtick={0,25,50,75,100},xlabel={Pass rate (\%)},
+  yticklabels={Flagship frontier,Mid frontier,Fast frontier,Heavy open,Large open,Small open},
+  legend style={at={(0.98,0.03)},anchor=south east,fill=white}]
+  \plotcoords{fill=inkblue,draw=inkblue}{\CalBars}
+  \plotcoords{fill=ochre!25,draw=ochre}{\HeldBars}
+  \legend{Calibration,Held-out}
+\end{axis}
+\end{tikzpicture}
+\caption{Full-interface pass rates by model roster tier and task split.
+  Each model contributes four calibration and six held-out trials. The
+  categories contain different numbers of models.}
+\label{fig:split}
+\end{figure}
+
+\subsection{Discovery without a forced sequence}
+The funnel in Figure~\ref{fig:discovery} is a sequence of nested filters on
+recorded command use, not a timeline. Of the \MainTotal{} main trials,
+\DiscoveryAll{} recorded each of the help flag, an embedded guide read,
+and a documentation lookup. Of these, \DiscoveryPass{} passed. The presence
+of a command in the receipt is evidence of an invocation, not of successful
+retrieval or comprehension. Agents need not use these surfaces in the
+figure's order, or use all of them to pass.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[horizontal,width=0.73\linewidth,height=4.7cm,bar width=11pt,xmax=280,
+  xtick={0,50,100,150,200,250},xlabel={Trials},
+  yticklabels={All trials,Help flag,+ guide read,+ documentation lookup,+ verifier pass},
+  nodes near coords,nodes near coords style={font=\footnotesize,anchor=west}]
+  \plotcoords{fill=inkblue!25,draw=inkblue}{\DiscoveryPlot}
+\end{axis}
+\end{tikzpicture}
+\caption{Nested discovery filters in the full run. A plus sign means the
+  row requires every condition above it as well as the newly listed one.}
+\label{fig:discovery}
+\end{figure}
+
+\subsection{Cost and task completion}
+Figure~\ref{fig:cost} relates recorded model request spend to completed
+tasks across the full roster. The observed frontier consists of models for
+which no other roster entry had both equal or lower mean cost and equal or
+higher pass count, with at least one strict improvement. The lowest-cost
+point passed no tasks; the other frontier point passed all ten at a higher
+cost. This is a comparison of observed prices and outcomes on a fixed
+matrix, not an extrapolation to other tasks or pricing schedules.
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{semilogxaxis}[paperaxis,width=0.80\linewidth,height=5.25cm,
+  xmin=0.003,xmax=2.0,ymin=-0.6,ymax=10.6,ytick={0,2,4,6,8,10},
+  xtick={0.005,0.01,0.05,0.10,0.5,1},xticklabels={0.005,0.01,0.05,0.10,0.50,1.00},
+  ymajorgrids,xlabel={Mean request spend per trial (US dollars, log scale)},
+  ylabel={Tasks passed (out of ten)},
+  legend style={at={(0.03,0.55)},anchor=west,fill=white}]
+  \plotcoords{only marks,mark=*,mark size=1.8pt,inkblue}{\RosterCostPlot}
+  \plotcoords{only marks,mark=diamond*,mark size=3.2pt,ochre}{\FrontierCostPlot}
+  \legend{Roster,Observed frontier}
+\end{semilogxaxis}
+\end{tikzpicture}
+\caption{One point per model identifier. Mean spend includes failed trials.
+  Diamonds mark the nondominated points; unobserved intermediate trade-offs
+  are not implied.}
+\label{fig:cost}
+\end{figure}
+
+\needspace{5\baselineskip}
+\section{Matched documentation restrictions}
+\label{sec:matched}
+Table~\ref{tab:matched} reports all outcomes on the matched subset. The
+full condition passed \MatchedFull{}, compared with \MatchedDiag{} for
+\texttt{diagnostics-only}; the latter also had the highest median request
+count, median wall time, and mean number of failed Faber invocations
+(Figure~\ref{fig:ablation}). The other arms do not follow a single order
+across metrics. The \texttt{no-skills} arm passed fewer tasks than the
+\texttt{no-help-banner} arm despite a slightly lower median turn count.
+\texttt{diagnostics-only} passed fewer tasks than \texttt{no-skills} but
+had more warning-free trials. The three restricted arms together cost
+\$\HardenedCost{} in model requests.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Condition & Pass & Warn-free & Turns & Wall (s) & Failed calls & Cost (\$) \\
+\midrule
+\ArmTable
+\bottomrule
+\end{tabular}
+\caption{Matched outcomes over 25 trials per condition. Turns and wall
+  time are medians; failed Faber calls are means; cost is total model
+  request spend in US dollars. Counts include timeouts.}
+\label{tab:matched}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{groupplot}[group style={group size=2 by 2,horizontal sep=1.0cm,vertical sep=1.12cm},
+  armplot,title style={font=\small}]
+\nextgroupplot[title={Pass rate (\%)},ymax=100,ytick={0,25,50,75,100}]
+  \plotcoords{fill=inkblue!60,draw=inkblue}{\ArmPassPlot}
+\nextgroupplot[title={Median requests (turns)},ymax=65,ytick={0,20,40,60}]
+  \plotcoords{fill=inkblue!60,draw=inkblue}{\ArmTurnPlot}
+\nextgroupplot[title={Median wall time (seconds)},ymax=270,ytick={0,80,160,240}]
+  \plotcoords{fill=inkblue!60,draw=inkblue}{\ArmWallPlot}
+\nextgroupplot[title={Mean failed Faber calls},ymax=30,ytick={0,10,20,30}]
+  \plotcoords{fill=inkblue!60,draw=inkblue}{\ArmFailPlot}
+\end{groupplot}
+\end{tikzpicture}
+\caption{The same model--task pairs under each of the four conditions.
+  Banner means \texttt{no-help-banner}; Skills means \texttt{no-skills};
+  Diag. means \texttt{diagnostics-only}. The vertical scales differ.}
+\label{fig:ablation}
+\end{figure}
+
+Pairing discloses a difference hidden by the totals: restricting the help
+banner lost some passes but also gained one on a pair that failed with the
+full interface (Table~\ref{tab:flips}). The provider field lists the model
+serving routes observed by the relay; for every restricted condition that
+field differs from its full counterpart on some matched pairs. Model
+identifiers, rather than complete serving configurations, are the matching
+unit. These comparisons do not remove run-time, provider, or wrapper
+confounds.
+
+\begin{table}[htbp]
+\centering\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Restriction & Pass $\to$ fail & Fail $\to$ pass & Provider field differs \\
+\midrule
+\FlipTable
+\bottomrule
+\end{tabular}
+\caption{Changes relative to the original full trial in each of 25 pairs
+  per restriction. Pairs with unchanged outcomes are omitted from the
+  two outcome columns.}
+\label{tab:flips}
+\end{table}
+
+\needspace{5\baselineskip}
+\section{Limits and implications}
+The unrestricted and restricted runs differ in when and how they were run.
+There is one trial per cell, no estimate of within-cell variation, and no
+comparison with a matched external-reference condition. The observations are
+compatible with the documentation surface helping agents, but do not
+identify the independent effect of any one command or feature. They do not
+show an advantage over a separate manual or over another language.
+
+Even the most restricted arm was not a diagnostics-only information
+channel. In addition to the task prompts, locally available material could
+provide examples. The archive's run summary reports no observed bypass of
+the hardened wrapper and notes use of local standard-library source by
+agents in the most restricted arm~\cite{binary-doc-receipts}. The permanent
+receipts contain parsed command summaries rather than full transcripts;
+an invocation of a restricted command, for instance, is not proof that it
+returned documentation.
+
+The archived scenarios sample a narrow set of tasks. Hidden checks give a
+reproducible success criterion, not a complete specification of correctness
+for every input. Completion and cost are conditional on the selected
+models, time limits, and relay prices. The public artifact supplies the
+harness and receipts, not locally runnable copies of the hosted models.
+A repeat that interleaves all conditions in the same wrapper and controls
+provider routing would better isolate the contribution of each lookup route.
+
+\needspace{5\baselineskip}
+\section{Conclusion}
+The pinned release made a reference usable from within the same environment
+where agents wrote and checked their programs. Most trials passed, but the
+success rate varied substantially with the task and model roster. The
+matched comparisons motivate a controlled follow-up; they are not a causal
+ranking of documentation features. The immediate design lesson is narrower:
+a release can give agents an inspectable route from help to examples and
+from examples to execution, and that route can be measured without relying
+on access to a separate documentation site.
+
+\FloatBarrier
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

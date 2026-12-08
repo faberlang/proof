@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Build Paper 11, verifying the evidence, compiler, and typeset listings."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+PAPER = Path(__file__).resolve().parents[1]
+EXAMPLES = {
+    "argumenta-raw.fab": (("a", "b"), b'["a", "b"]\n'),
+    "word-list-sum.fab": ((), b"300\n44\n300\n255\n"),
+}
+# From the release's x86_64 Linux and aarch64 macOS identity documents.
+RELEASE_BINARIES = {
+    "f92663900a79bc00452a36d4e73a9ca196f7c4e500d410c5324787e4e3d0d111",
+    "a09584143da1babce1c5965cc3cf9a5d3922b5c58369846925a28b7179f8153c",
+}
+FONT = "JuliaMono-Regular.ttf"
+FONT_URL = "https://github.com/cormullion/juliamono/releases/download/v0.059/JuliaMono-ttf.tar.gz"
+LOG_DEFECT = re.compile(
+    r"Missing character|Overfull \\[hv]box|(?:Citation|Reference) .*undefined"
+    r"|undefined (?:references|citations)|Token not allowed in a PDF string"
+    r"|PDF annotation.*(?:out of bounds|outside)|Label\(s\) may have changed",
+    re.IGNORECASE,
+)
+
+
+def resolve_faber():
+    command = os.environ.get("FABER_BIN") or "faber"
+    found = shutil.which(command)
+    if not found:
+        raise ValueError("verified build needs faber (set FABER_BIN or put it on PATH)")
+    path = Path(found).absolute()
+    release = (PAPER / "faber-version").read_text(encoding="ascii").strip()
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest not in RELEASE_BINARIES:
+        raise ValueError(f"not an approved {release} release binary (SHA-256 {digest})")
+    version = subprocess.check_output([path, "--version"], text=True).strip()
+    expected = release.replace("faber-v", "faber ", 1)
+    if version != expected:
+        raise ValueError(f"verified build requires {expected}, got {version}")
+    return path
+
+
+def check_source(faber, path):
+    subprocess.run([faber, "check", "-t", "clif", "--deny-warnings", "--deny-deprecated", path], check=True)
+
+
+def verify_examples(faber, examples):
+    for name, (args, expected) in EXAMPLES.items():
+        path = examples / name
+        case = json.loads(subprocess.check_output([faber, "corpus", "show", "--locale", "en", "--json", name]))
+        body, stdout = case["source"].split("\n+++ faber\n", 1)[1].split("\n+++ text stdout\n", 1)
+        code = [line for line in body.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        source = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        if source != code or expected != stdout.encode("utf-8"):
+            raise ValueError(f"{name}: listing or stdout differs from the pinned corpus")
+        check_source(faber, path)
+        result = subprocess.run([faber, "run", path, *(["--", *args] if args else [])], check=True,
+                                stdout=subprocess.PIPE)
+        if result.stdout != expected:
+            raise ValueError(f"{name}: expected stdout {expected!r}, got {result.stdout!r}")
+
+
+def numbered_blocks(text):
+    """Extract consecutive, numbered verbatim lines without a page break."""
+    for page in text.split("\f"):
+        block = []
+        for line in page.splitlines():
+            match = re.fullmatch(r"\s*(\d+)(?: {2,}(.*)|\s*)", line)
+            if match and int(match[1]) == 1:
+                if block:
+                    yield block
+                block = [match[2] or ""]
+            elif block and match and int(match[1]) == len(block) + 1:
+                block.append(match[2] or "")
+            elif block and not line.strip():
+                # Poppler can insert a physical empty line around a numbered
+                # blank source line. Only line numbers advance the block.
+                continue
+            elif block:
+                yield block
+                block = []
+        if block:
+            yield block
+
+
+def match_listings(text, sources):
+    blocks = list(numbered_blocks(text))
+    found = {}
+    for name, source in sources.items():
+        expected = [line.strip() for line in source.splitlines()]
+        matches = [b for b in blocks if [line.strip() for line in b] == expected]
+        if len(matches) != 1:
+            raise ValueError(f"{name}: expected one verbatim PDF listing, found {len(matches)}")
+        found[name] = "\n".join(matches[0]) + "\n"
+    return found
+
+
+def audit_log(log):
+    defects = [line.strip() for line in log.splitlines() if LOG_DEFECT.search(line)]
+    if defects:
+        raise ValueError("LaTeX log check failed:\n" + "\n".join(defects))
+
+
+def stage_font(stage):
+    cache = PAPER.parent / ".cache/fonts" / FONT
+    if not cache.is_file():
+        archive = stage / "julia.tar.gz"
+        subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", archive, FONT_URL], check=True)
+        with tarfile.open(archive) as tar:
+            regular = tar.extractfile(FONT)
+            if regular is None:
+                raise ValueError(f"{FONT} missing from release archive")
+            with regular, (stage / FONT).open("wb") as out:
+                shutil.copyfileobj(regular, out)
+        publish(stage / FONT, cache)
+    else:
+        shutil.copyfile(cache, stage / FONT)
+
+
+def compile_tex(stage):
+    if shutil.which("tectonic"):
+        subprocess.run(["tectonic", "-X", "compile", "--keep-logs", "main.tex"], cwd=stage, check=True)
+    elif shutil.which("xelatex") and shutil.which("bibtex"):
+        tex = ["xelatex", "-interaction=nonstopmode", "-halt-on-error", "main.tex"]
+        for command in (tex, ["bibtex", "main"], tex, tex):
+            subprocess.run(command, cwd=stage, check=True)
+    else:
+        raise ValueError("install tectonic or both xelatex and bibtex")
+
+
+def publish(src, dest):
+    """Replace only with a complete file, even across filesystems."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".paper11-", delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        shutil.copyfile(src, staged)
+        staged.chmod(0o644)
+        staged.replace(dest)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def pdf_outputs():
+    canonical = PAPER / f"{PAPER.name}.pdf"
+    outputs = [canonical]
+    if os.environ.get("PAPER_PDF_OUT"):
+        out = Path(os.environ["PAPER_PDF_OUT"]).absolute()
+        out = out / "main.pdf" if out.is_dir() else out
+        out = out.parent.resolve() / out.name
+        if out.suffix != ".pdf" or canonical in out.parents:
+            raise ValueError("PAPER_PDF_OUT must name a PDF or an existing output directory")
+        if out != canonical:
+            outputs.append(out)
+    for dest in outputs:
+        if dest.is_dir():
+            raise ValueError(f"PDF output is an existing directory: {dest}")
+    return outputs
+
+
+def build(skip_faber):
+    outputs = pdf_outputs()
+    if not shutil.which("pdftotext"):
+        raise ValueError("pdftotext is required (poppler-utils)")
+    faber = None if skip_faber else resolve_faber()
+    print("[build] Mode: verified" if faber else "[build] Mode: UNVERIFIED (live Faber checks skipped)", flush=True)
+    examples = PAPER / "examples"
+    sources = {p.name: p.read_text(encoding="utf-8") for p in sorted(examples.glob("*.fab"))}
+    if sources.keys() != EXAMPLES.keys():
+        raise ValueError("examples/*.fab does not match the verified listing inventory")
+    log_out = os.environ.get("PAPER_BUILD_LOG")
+    if log_out and (Path(log_out).suffix != ".log" or Path(log_out).is_dir()):
+        raise ValueError("PAPER_BUILD_LOG must name a .log file")
+    with tempfile.TemporaryDirectory(prefix="paper11-") as tmp:
+        stage = Path(tmp)
+        subprocess.run([sys.executable, PAPER / "scripta/verify_receipts.py", "--tex-out", stage / "results.tex"],
+                       check=True)
+        shutil.copytree(examples, stage / "examples")
+        if faber:
+            verify_examples(faber, stage / "examples")
+            print(f"[build] Checked and ran {len(sources)} pinned corpus listings; stdout matched exactly.", flush=True)
+        for filename in ("main.tex", "references.bib"):
+            shutil.copyfile(PAPER / filename, stage / filename)
+        stage_font(stage)
+        log = stage / "main.log"
+        try:
+            compile_tex(stage)
+        finally:
+            if log_out and log.is_file():
+                publish(log, Path(log_out))
+        audit_log(log.read_text(encoding="utf-8"))
+        pdf = stage / "main.pdf"
+        text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], encoding="utf-8")
+        extracted = match_listings(text, sources)
+        if faber:
+            for name, listing in extracted.items():
+                src = stage / name
+                src.write_text(listing, encoding="utf-8")
+                check_source(faber, src)
+        print(f"[build] PDF round-trip matched {len(extracted)} listings; LaTeX log checks passed.", flush=True)
+        subprocess.run([PAPER.parents[1] / "scripta/check-public-hygiene"], check=True)
+        for dest in outputs:
+            publish(pdf, dest)
+            print(f"[build] Wrote {dest}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--unverified", "--skip-faber", action="store_true", help="skip live Faber checks only")
+    args = parser.parse_args()
+    try:
+        build(args.unverified)
+    except (ValueError, OSError, subprocess.CalledProcessError, tarfile.TarError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
