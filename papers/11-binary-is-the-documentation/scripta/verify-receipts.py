@@ -682,8 +682,8 @@ def main() -> int:
     s7_tex = (sections_dir / "07_related_threats_conclusion.tex").read_text(encoding="utf-8")
     t8_full_blk = parse_tex_block(sections_dir / "05_study2.tex", r"\label{tab:study2-models}", r"\end{table}")
 
-    assert f"finished {gap_approx_tex}\\,h earlier than the three hardened arms" in main_tex
-    assert f"finishing {gap_approx_tex}\\,h earlier per matched cell than the three hardened arms" in s1_tex
+    assert f"unshimmed \\code{{full}} cells finishing {gap_approx_tex}\\,h before matched cells across the three hardened arms" in main_tex
+    assert f"under the unshimmed image, finishing {gap_approx_tex}\\,h before matched cells across the three hardened arms" in s1_tex
     assert f"finishing {gap_approx_tex} hours before each matched hardened cell" in s7_tex
     assert f"finished {full_win}~UTC under \\code{{linux\\_netns\\_unshare}}" in s5_tex
     assert (
