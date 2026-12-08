@@ -247,8 +247,8 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                     json.dumps({"trial_slug": "t_mixed_grep_h", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_mixed_grep_regexp", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_grep_pattern_notes", "ablation_arm": "diagnostics-only"}),
-                    json.dumps({"trial_slug": "t_mixed_grep_attributed", "ablation_arm": "diagnostics-only"}),
-                    json.dumps({"trial_slug": "t_rg_compound_norma_line", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_mixed_grep_h_norma_text", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_single_norma_rg", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_real_read", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_real_bash_cat", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_full_matched", "ablation_arm": "full"}),
@@ -392,37 +392,37 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 8. Mixed-input `grep -n` with explicit Norma-file-attributed output line (MUST count)
+        # 7d. Mixed-input `grep -h` over Norma + notes where notes line mimics a Norma prefix (must NOT count)
         self._write_export(
-            "t_mixed_grep_attributed",
+            "t_mixed_grep_h_norma_text",
             [
                 {
                     "type": "tool",
                     "tool": "bash",
                     "state": {
                         "status": "completed",
-                        "input": {"command": "grep -n 'pub fn' /workspace/.norma/src/console.fab /workspace/src/main.fab"},
-                        "output": "/workspace/.norma/src/console.fab:1:pub fn println(string s)",
+                        "input": {"command": "grep -h 'pub fn' /workspace/.norma/src/console.fab /workspace/notes.txt"},
+                        "output": "/workspace/.norma/src/console.fab: pub fn println(string s)",
                     },
                 }
             ],
         )
-        # 9. Compound shell command where `rg` actually returns a Norma-file-attributed source line
+        # 8. Strictly single-target Norma `rg` returning Faber source lines (MUST count)
         self._write_export(
-            "t_rg_compound_norma_line",
+            "t_single_norma_rg",
             [
                 {
                     "type": "tool",
                     "tool": "bash",
                     "state": {
                         "status": "completed",
-                        "input": {"command": "rg -n 'pub fn' /workspace/.norma/src && cat /workspace/src/main.fab"},
-                        "output": "/workspace/.norma/src/console.fab:1:pub fn println(string s)\npub fn helper() -> int { return 1 }",
+                        "input": {"command": "rg -n 'pub fn' /workspace/.norma/src"},
+                        "output": "1:pub fn println(string s)",
                     },
                 }
             ],
         )
-        # 10. Genuine non-denied read of unpacked norma source via symlink
+        # 9. Genuine non-denied read of unpacked norma source via symlink
         self._write_export(
             "t_real_read",
             [
@@ -437,7 +437,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 11. Genuine shell cat of unpacked norma .fab source file piped to head
+        # 10. Genuine shell cat of unpacked norma .fab source file piped to head
         self._write_export(
             "t_real_bash_cat",
             [
@@ -452,7 +452,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 12. Unpinned extra trial outside factorial.jsonl must be ignored
+        # 11. Unpinned extra trial outside factorial.jsonl must be ignored
         self._write_export(
             "t_unpinned_extra",
             [
@@ -467,7 +467,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 13. Matched full trial without norma read
+        # 12. Matched full trial without norma read
         self._write_export("t_full_matched", [])
 
         res = subprocess.run(
@@ -476,7 +476,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("diagnostics-only  : n=13/25  read_norma= 4/13", res.stdout)
+        self.assertIn("diagnostics-only  : n=13/25  read_norma= 3/13", res.stdout)
         self.assertIn("full              : n= 1/25  read_norma= 0/1", res.stdout)
 
 
