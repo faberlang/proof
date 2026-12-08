@@ -238,6 +238,12 @@ def _worker(
                 checked, mm, max_err = local_checked, local_mm, local_err
 
             peak_gb = torch.cuda.max_memory_allocated(dev) / 1e9
+            if world_size > 1:
+                pk = torch.tensor([peak_gb], dtype=torch.float64, device=dev)
+                dist.all_reduce(pk, op=dist.ReduceOp.SUM)
+                peak_gb_total = float(pk[0].item())
+            else:
+                peak_gb_total = peak_gb
             if rank == 0:
                 med_gpu = statistics.median(gpu_samples)
                 med_wall = statistics.median(wall_samples)
@@ -246,7 +252,7 @@ def _worker(
                 eff_gpu = (cells * 16.0 / (med_gpu / 1e3)) / 1e9
                 print(
                     f"  {label:12s} P={world_size} ({tag}): gpu={med_gpu:7.3f} ms [{min(gpu_samples):.3f}..{max(gpu_samples):.3f}] "
-                    f"({gcells:6.2f} Gcells/s | {eff_gpu:7.1f} GB/s) | wall={med_wall:7.3f} ms | peak={peak_gb:.2f} GB/GPU | seams={checked} mm={mm} err={max_err:.1e}",
+                    f"({gcells:6.2f} Gcells/s | {eff_gpu:7.1f} GB/s) | wall={med_wall:7.3f} ms | peak={peak_gb:.2f} GB/GPU ({peak_gb_total:.2f} GB total) | seams={checked} mm={mm} err={max_err:.1e}",
                     flush=True,
                 )
                 records.append({
@@ -255,7 +261,8 @@ def _worker(
                     "gpu_ms_median": round(med_gpu, 4), "gpu_ms_samples": [round(x, 4) for x in gpu_samples],
                     "wall_ms_median": round(med_wall, 4), "wall_ms_samples": [round(x, 4) for x in wall_samples],
                     "gcells_per_s": round(gcells, 3), "eff_gb_per_s": round(eff_gpu, 2),
-                    "peak_gb_per_gpu": round(peak_gb, 3), "seams": checked, "mismatches": mm, "max_err": max_err,
+                    "peak_gb_per_gpu": round(peak_gb, 3), "peak_gb_total": round(peak_gb_total, 3),
+                    "seams": checked, "mismatches": mm, "max_err": max_err,
                     **runtime_meta,
                 })
         except torch.cuda.OutOfMemoryError:

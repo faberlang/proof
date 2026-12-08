@@ -276,7 +276,7 @@ def build_workload_rungs(
                 "label": "rows=256",
                 "rows": 256,
                 "n_lo": 4,
-                "n_hi": 12,
+                "n_hi": 16,
                 "reps": _reps(2),
             })
         if "exl3-trellis-slab" in workloads:
@@ -286,8 +286,8 @@ def build_workload_rungs(
                 "label": "16Kx2L",
                 "rows": 16384,
                 "layers": 2,
-                "n_lo": 1,
-                "n_hi": 3,
+                "n_lo": 2,
+                "n_hi": 10,
                 "reps": _reps(2),
             })
         if "fusion-containment" in workloads:
@@ -360,8 +360,8 @@ def build_workload_rungs(
                     "label": label,
                     "rows": rows,
                     "layers": layers,
-                    "n_lo": 1,
-                    "n_hi": 4,
+                    "n_lo": 2,
+                    "n_hi": 10,
                     "reps": _reps(3),
                 })
         if inc_weak:
@@ -375,8 +375,8 @@ def build_workload_rungs(
                 "label": f"weak_{gb}GB_{weak_layers}L",
                 "rows": 1048320,
                 "layers": weak_layers,
-                "n_lo": 1,
-                "n_hi": 4,
+                "n_lo": 2,
+                "n_hi": 10,
                 "reps": _reps(3),
             })
 
@@ -1500,7 +1500,17 @@ def _aggregate_iterative_case(
 
     last_ver = (ok_reps[-1] if ok_reps else last).get("verification") or {}
     last_span = (ok_reps[-1]["slope"]["span"] if ok_reps else {})
-    prov_note = "" if status == "ok" else str(last.get("error_note") or "")
+    notes: list[str] = []
+    if status != "ok" and last.get("error_note"):
+        notes.append(str(last.get("error_note")))
+    if status == "ok":
+        if exec_ms is not None and exec_ms <= 0:
+            notes.append("cross-process two-point exec_ms <= 0 (startup/network jitter exceeded delta work)")
+        elif exec_ms is not None and loop_ms is not None and exec_ms < loop_ms:
+            notes.append("cross-process two-point exec_ms < loop_gpu_ms (short-run subtraction variance)")
+        if wall_ms is not None and wall_ms <= 0:
+            notes.append("cross-process two-point wall_ms <= 0 (startup/network jitter exceeded delta work)")
+    prov_note = "; ".join(notes)
 
     timing_scope = "exec" if backend == "cpu" else "loop_gpu"
     rec: dict[str, Any] = {
@@ -2153,7 +2163,16 @@ def _cloud_run_pytorch_baselines(
                     "wall_ms_median": r0.get("wall_ms_median"),
                     "gcells_loop": r0.get("gcells_per_s"),
                     "eff_gb_s_loop": r0.get("eff_gb_per_s"),
-                    "peak_gb": r0.get("peak_gb_per_gpu"),
+                    "peak_gb_per_gpu": r0.get("peak_gb_per_gpu"),
+                    "peak_gb": (
+                        r0.get("peak_gb_total")
+                        if r0.get("peak_gb_total") is not None
+                        else (
+                            round(float(r0["peak_gb_per_gpu"]) * total_gpus, 4)
+                            if r0.get("peak_gb_per_gpu") is not None
+                            else None
+                        )
+                    ),
                     "verification": {
                         "seams": seams,
                         "mismatches": mm,
@@ -2279,7 +2298,15 @@ def _cloud_run_pytorch_baselines(
                     "real_gb_s_loop": real_gbs,
                     "fp16_equiv_gb_s_loop": round(float(real_gbs) * 4.0, 2) if real_gbs is not None else None,
                     "vram_per_gpu_gb": r0.get("vram_gb_per_gpu"),
-                    "peak_gb": r0.get("vram_gb_per_gpu"),
+                    "peak_gb": (
+                        r0.get("vram_gb_total")
+                        if r0.get("vram_gb_total") is not None
+                        else (
+                            round(float(r0["vram_gb_per_gpu"]) * total_gpus, 4)
+                            if r0.get("vram_gb_per_gpu") is not None
+                            else None
+                        )
+                    ),
                     "provenance_note": r0.get("error", ""),
                 })
 

@@ -156,6 +156,12 @@ def _worker(
 
         rb_gb = (layers * (total_rows * K * 0.5 + total_rows * 4.0) + K * 4.0) / 1e9
         vram_gb = torch.cuda.max_memory_allocated(dev) / 1e9
+        if world_size > 1:
+            vt = torch.tensor([vram_gb], dtype=torch.float64, device=dev)
+            dist.all_reduce(vt, op=dist.ReduceOp.SUM)
+            vram_gb_total = float(vt[0].item())
+        else:
+            vram_gb_total = vram_gb
 
         for shape in shapes:
             try:
@@ -209,6 +215,7 @@ def _worker(
                         "gpu_ms_median": round(med_gpu, 4), "gpu_ms_samples": [round(x, 4) for x in gpu_s],
                         "wall_ms_median": round(med_wall, 4), "wall_ms_samples": [round(x, 4) for x in wall_s],
                         "real_gb_per_s": round(gbs, 2), "vram_gb_per_gpu": round(vram_gb, 3),
+                        "vram_gb_total": round(vram_gb_total, 3),
                         **runtime_meta,
                     })
             except Exception as ex:

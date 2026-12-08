@@ -134,8 +134,8 @@ class TestTierAndRungs(unittest.TestCase):
         rungs = cb.build_workload_rungs("smoke", partitions=4, study="dry-run-smoke")
         by_wl = {r["workload"]: r for r in rungs}
         self.assertEqual(set(by_wl.keys()), {"nvlink-stencil", "exl3-trellis-slab", "fusion-containment"})
-        self.assertEqual((by_wl["nvlink-stencil"]["rows"], by_wl["nvlink-stencil"]["n_lo"], by_wl["nvlink-stencil"]["n_hi"], by_wl["nvlink-stencil"]["reps"]), (256, 4, 12, 2))
-        self.assertEqual((by_wl["exl3-trellis-slab"]["rows"], by_wl["exl3-trellis-slab"]["layers"], by_wl["exl3-trellis-slab"]["n_lo"], by_wl["exl3-trellis-slab"]["n_hi"]), (16384, 2, 1, 3))
+        self.assertEqual((by_wl["nvlink-stencil"]["rows"], by_wl["nvlink-stencil"]["n_lo"], by_wl["nvlink-stencil"]["n_hi"], by_wl["nvlink-stencil"]["reps"]), (256, 4, 16, 2))
+        self.assertEqual((by_wl["exl3-trellis-slab"]["rows"], by_wl["exl3-trellis-slab"]["layers"], by_wl["exl3-trellis-slab"]["n_lo"], by_wl["exl3-trellis-slab"]["n_hi"]), (16384, 2, 2, 10))
         self.assertEqual((by_wl["fusion-containment"]["particles"], by_wl["fusion-containment"]["banks"], by_wl["fusion-containment"]["steps"], by_wl["fusion-containment"]["epochs"]), (65536, 4, 16, 2))
 
     def test_24gb_48gb_80gb_weak_scaling_proportional_to_p(self) -> None:
