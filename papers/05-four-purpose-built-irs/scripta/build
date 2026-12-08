@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PAPER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PAPERS_ROOT="$(cd "$PAPER_DIR/.." && pwd)"
+PROOF_DIR="$(cd "$PAPERS_ROOT/.." && pwd)"
+ORIG_PWD="$(pwd)"
+EXPECTED_FABER_VERSION="faber 1.33.0"
+
+if [ -n "${PAPER_BUILD_LOG:-}" ] && [[ "${PAPER_BUILD_LOG}" != /* ]]; then
+  PAPER_BUILD_LOG="$ORIG_PWD/$PAPER_BUILD_LOG"
+fi
+if [ -n "${PAPER_PDF_OUT:-}" ] && [[ "${PAPER_PDF_OUT}" != /* ]]; then
+  PAPER_PDF_OUT="$ORIG_PWD/$PAPER_PDF_OUT"
+fi
+
+MODE=verified
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --unverified|--skip-faber)
+      MODE=unverified
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--unverified|--skip-faber]" >&2
+      exit 64
+      ;;
+  esac
+done
+
+resolve_faber() {
+  FABER=""
+  local cand=""
+  if [ -n "${FABER_BIN:-}" ]; then
+    cand="$FABER_BIN"
+    if [[ "$cand" != */* ]]; then
+      cand="$(command -v "$cand" 2>/dev/null || true)"
+    fi
+  else
+    cand="$(command -v faber 2>/dev/null || true)"
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    FABER="$(cd "$(dirname "$cand")" && pwd)/$(basename "$cand")"
+    return 0
+  fi
+  return 1
+}
+
+if [ "$MODE" = verified ]; then
+  echo "[build] Mode: verified (faber compiler and pdftotext required)"
+  if ! command -v pdftotext >/dev/null 2>&1; then
+    echo "error: verified build requires pdftotext (poppler-utils); pass --unverified for an explicitly unverified build" >&2
+    exit 69
+  fi
+  if ! resolve_faber; then
+    echo "error: verified build requires a usable faber compiler (set FABER_BIN or put faber on PATH); pass --unverified for an explicitly unverified build" >&2
+    exit 69
+  fi
+  if ! RAW_VERSION="$("$FABER" --version 2>&1)"; then
+    echo "error: faber at $FABER is not usable (faber --version failed)" >&2
+    exit 69
+  fi
+  ACTUAL_VERSION="$(printf '%s\n' "$RAW_VERSION" | head -n 1)"
+  if [ "$ACTUAL_VERSION" != "$EXPECTED_FABER_VERSION" ]; then
+    echo "error: verified build requires $EXPECTED_FABER_VERSION, but $FABER reported '$ACTUAL_VERSION'" >&2
+    exit 69
+  fi
+else
+  echo "[build] Mode: UNVERIFIED (no faber compiler verification)"
+fi
+
+# 1. Ensure JuliaMono fonts are cached in proof/papers/.cache/fonts/
+FONT_DIR="$PAPERS_ROOT/.cache/fonts"
+mkdir -p "$FONT_DIR"
+
+if [ ! -f "$FONT_DIR/JuliaMono-Regular.ttf" ]; then
+  echo "[build] Downloading JuliaMono v0.059..."
+  tmp_tar="$(mktemp -t juliamono.XXXXXX.tar.gz)"
+  trap 'rm -f "$tmp_tar"' EXIT
+  curl -fsSL -o "$tmp_tar" "https://github.com/cormullion/juliamono/releases/download/v0.059/JuliaMono-ttf.tar.gz"
+  tar -xzf "$tmp_tar" -C "$FONT_DIR" \
+    JuliaMono-Regular.ttf \
+    JuliaMono-Bold.ttf \
+    JuliaMono-RegularItalic.ttf \
+    JuliaMono-BoldItalic.ttf
+  rm -f "$tmp_tar"
+  trap - EXIT
+fi
+
+BUILD_TMP="$(mktemp -d -t faber-paper05-build.XXXXXX)"
+PUBLISHED_PDF="$PAPER_DIR/05-four-purpose-built-irs.pdf"
+STAGE_FILE=""
+trap 'rm -rf "$BUILD_TMP"; if [ -n "$STAGE_FILE" ]; then rm -f "$STAGE_FILE"; fi' EXIT
+
+# 2. Live-verify every .fab example, assert byte-exact stdout + cross-target parity, and run probes
+if [ "$MODE" = verified ]; then
+  echo "[build] Verifying examples/*.fab with $FABER ($ACTUAL_VERSION)..."
+
+  expected_examples=$'01_hir_mir_pipeline.fab\n02_air_autodiff.fab\n03_kir_kernel_profiles.fab\n04_multi_target_oracle.fab'
+  actual_examples="$(for f in "$PAPER_DIR"/examples/*.fab; do basename "$f"; done | sort)"
+  if [ "$actual_examples" != "$expected_examples" ]; then
+    echo "error: examples/*.fab set does not match verified manifest" >&2
+    echo "  expected: $expected_examples" >&2
+    echo "  actual:   $actual_examples" >&2
+    exit 1
+  fi
+
+  "$FABER" check --deny-warnings "$PAPER_DIR/examples/01_hir_mir_pipeline.fab" >/dev/null
+  "$FABER" check --deny-warnings -t clif "$PAPER_DIR/examples/02_air_autodiff.fab" >/dev/null
+  "$FABER" check --deny-warnings "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" >/dev/null
+  "$FABER" check --deny-warnings "$PAPER_DIR/examples/04_multi_target_oracle.fab" >/dev/null
+
+  assert_stdout_exact() {
+    local label="$1"
+    local expected="$2"
+    local actual_file="$3"
+    local expected_file="$BUILD_TMP/expected.stdout"
+    printf '%s\n' "$expected" > "$expected_file"
+    if ! cmp -s "$expected_file" "$actual_file"; then
+      echo "error: byte-exact stdout mismatch for $label" >&2
+      echo "  expected:" >&2
+      cat "$expected_file" >&2
+      echo "  actual:" >&2
+      cat "$actual_file" >&2
+      exit 1
+    fi
+  }
+
+  expected01=$'0\n0\n40\n255\n0'
+  "$FABER" run "$PAPER_DIR/examples/01_hir_mir_pipeline.fab" > "$BUILD_TMP/out01" 2>/dev/null
+  assert_stdout_exact "01_hir_mir_pipeline.fab" "$expected01" "$BUILD_TMP/out01"
+
+  expected02=$'val=0.5\ndx[0]=-0.0 dw[0]=0.0\ndx[1]=0.0 dw[1]=0.0\ndx[2]=-2.0 dw[2]=3.0\ndx[3]=1.0 dw[3]=8.0'
+  "$FABER" run "$PAPER_DIR/examples/02_air_autodiff.fab" > "$BUILD_TMP/out02" 2>/dev/null
+  assert_stdout_exact "02_air_autodiff.fab" "$expected02" "$BUILD_TMP/out02"
+
+  expected03=$'0.0\n0.0\n0.25\n0.75\n1.0'
+  "$FABER" run --device cpu "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" > "$BUILD_TMP/out03" 2>/dev/null
+  assert_stdout_exact "03_kir_kernel_profiles.fab (--device cpu)" "$expected03" "$BUILD_TMP/out03"
+
+  "$FABER" run --device cpu --deterministic --partitions 2 "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" > "$BUILD_TMP/out03_det" 2>/dev/null
+  assert_stdout_exact "03_kir_kernel_profiles.fab (--deterministic --partitions 2)" "$expected03" "$BUILD_TMP/out03_det"
+
+  expected04=$'15\n10\n-10\n0'
+  "$FABER" run "$PAPER_DIR/examples/04_multi_target_oracle.fab" > "$BUILD_TMP/out04" 2>/dev/null
+  assert_stdout_exact "04_multi_target_oracle.fab" "$expected04" "$BUILD_TMP/out04"
+
+  parity_note="clif-jit, cpu"
+  if command -v go >/dev/null 2>&1; then
+    "$FABER" run --target go "$PAPER_DIR/examples/01_hir_mir_pipeline.fab" > "$BUILD_TMP/out01_go" 2>/dev/null
+    assert_stdout_exact "01_hir_mir_pipeline.fab (--target go)" "$expected01" "$BUILD_TMP/out01_go"
+    "$FABER" run --target go "$PAPER_DIR/examples/04_multi_target_oracle.fab" > "$BUILD_TMP/out04_go" 2>/dev/null
+    assert_stdout_exact "04_multi_target_oracle.fab (--target go)" "$expected04" "$BUILD_TMP/out04_go"
+    parity_note="$parity_note, go"
+  fi
+  if command -v tsc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
+    "$FABER" run --target ts "$PAPER_DIR/examples/01_hir_mir_pipeline.fab" > "$BUILD_TMP/out01_ts" 2>/dev/null
+    assert_stdout_exact "01_hir_mir_pipeline.fab (--target ts)" "$expected01" "$BUILD_TMP/out01_ts"
+    "$FABER" run --target ts "$PAPER_DIR/examples/04_multi_target_oracle.fab" > "$BUILD_TMP/out04_ts" 2>/dev/null
+    assert_stdout_exact "04_multi_target_oracle.fab (--target ts)" "$expected04" "$BUILD_TMP/out04_ts"
+    parity_note="$parity_note, ts"
+  fi
+  if [ "$(uname -s)" = "Darwin" ]; then
+    metal_available=0
+    if "$FABER" targets 2>/dev/null | grep -Eq '^device-runtime[[:space:]]+available=yes([[:space:]]|$)' \
+      && command -v system_profiler >/dev/null 2>&1 \
+      && system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "Metal Support"; then
+      metal_available=1
+    fi
+    if [ "$metal_available" -eq 1 ]; then
+      "$FABER" run --device metal "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" > "$BUILD_TMP/out03_metal" 2>/dev/null
+      assert_stdout_exact "03_kir_kernel_profiles.fab (--device metal)" "$expected03" "$BUILD_TMP/out03_metal"
+      parity_note="$parity_note, metal"
+    else
+      echo "[build] Skipping optional --device metal parity (device-runtime or Apple Metal GPU unavailable on host)."
+    fi
+  fi
+
+  echo "[build] All 4 .fab examples checked, executed, and byte-exact output-asserted (parity: $parity_note)."
+  python3 "$PAPER_DIR/scripta/verify-prose-probes.py" --faber "$FABER" --paper-dir "$PAPER_DIR"
+fi
+
+# 3. Compile LaTeX manuscript via Tectonic (XeTeX engine)
+cd "$PAPER_DIR"
+
+if command -v tectonic >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with tectonic..."
+  tectonic -X compile main.tex --keep-logs --outdir "$BUILD_TMP"
+elif command -v xelatex >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with xelatex + bibtex..."
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  (cd "$BUILD_TMP" && BIBINPUTS="$PAPER_DIR:${BIBINPUTS:-}" bibtex main)
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+else
+  echo "error: tectonic or xelatex is required" >&2
+  exit 69
+fi
+
+# 4. Audit log (fail closed if missing) for missing Unicode glyphs, undefined refs/citations, or Overfull \hbox
+LOG_FILE="$BUILD_TMP/main.log"
+if [ ! -f "$LOG_FILE" ]; then
+  echo "error: expected LaTeX log file missing: $LOG_FILE" >&2
+  exit 1
+fi
+if [ -n "${PAPER_BUILD_LOG:-}" ]; then
+  cp "$LOG_FILE" "$PAPER_BUILD_LOG"
+fi
+if grep -E "Missing character: There is no" "$LOG_FILE" >&2; then
+  echo "error: missing Unicode glyph detected in main.log" >&2
+  exit 1
+fi
+if grep -E "LaTeX Warning: (Citation|Reference) .* undefined" "$LOG_FILE" >&2; then
+  echo "error: undefined citation or cross-reference detected in main.log" >&2
+  exit 1
+fi
+if grep -E "^Overfull \\\\hbox" "$LOG_FILE" >&2; then
+  echo "error: Overfull \\hbox detected in main.log" >&2
+  exit 1
+fi
+
+# 5. Verify the candidate PDF text extraction matches every listing codepoint-verbatim
+if [ "$MODE" = verified ]; then
+  if ! command -v pdftotext >/dev/null 2>&1; then
+    echo "error: verified build requires pdftotext to verify PDF listings before publication" >&2
+    exit 69
+  fi
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$BUILD_TMP/main.pdf" \
+    "$PAPER_DIR/examples" \
+    --faber "$FABER"
+elif command -v pdftotext >/dev/null 2>&1; then
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$BUILD_TMP/main.pdf" \
+    "$PAPER_DIR/examples"
+else
+  echo "[build] Skipping PDF listing extraction: pdftotext not found (unverified build)" >&2
+fi
+
+# 6. Public repository hygiene gate
+"$PROOF_DIR/scripta/check-public-hygiene"
+
+# 7. Publish atomically (only after all verification and hygiene gates pass)
+STAGE_FILE="$(mktemp "$PAPER_DIR/.05-four-purpose-built-irs.XXXXXX")"
+cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
+chmod 0644 "$STAGE_FILE"
+mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
+STAGE_FILE=""
+
+if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
+  dest_pdf="$PAPER_PDF_OUT"
+  if [ -d "$dest_pdf" ]; then
+    dest_pdf="${dest_pdf%/}/main.pdf"
+  fi
+  out_dir="$(dirname "$dest_pdf")"
+  mkdir -p "$out_dir"
+  STAGE_FILE="$(mktemp "$out_dir/.paper-pdf-out.XXXXXX")"
+  cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
+  chmod 0644 "$STAGE_FILE"
+  mv -f "$STAGE_FILE" "$dest_pdf"
+  STAGE_FILE=""
+fi
+echo "[build] Wrote $PUBLISHED_PDF"

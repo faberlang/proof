@@ -1,0 +1,74 @@
+\needspace{5\baselineskip}
+\section{Oracle Isolation and Cross-Layer Verification}\label{sec:oracles}
+
+Differential testing against a second whole compiler (as in Csmith~\cite{yang2011csmith}) detects end-to-end miscompilations, but does not localize \emph{which} lowering edge introduced a defect. Conversely, an internal self-check sharing lowering helpers or printers with the backend under test risks circular validation. Radix pairs its four IR boundaries with \textbf{compile-time dependency-isolated per-layer oracles} (Table~\ref{tab:oracles}), explicitly distinguishing release-binary-reproducible oracles from source-build-only compiler oracles.
+
+\begin{table}[htbp]
+\centering
+\caption{Per-layer oracle isolation enforced by the compiler's build dependency graph in \code{faber 1.33.0}. Oracles marked ``Release'' run directly on the prebuilt \code{faber 1.33.0} binary; those marked ``Source'' run in compiler source builds.}
+\label{tab:oracles}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabularx}{\linewidth}{@{}L{1.1cm}L{3.55cm}L{4.15cm}Y@{}}
+\toprule
+\textbf{Tier} & \textbf{Independent Oracle(s)} & \textbf{Compile-Time Isolation Mechanism} & \textbf{Verification Contract} \\
+\midrule
+\textbf{HIR} & Canonical Faber re-emitter, \code{--verify-hir}, cross-target \code{faber corpus} runs (\emph{Release}) & Portable HIR codec validates schema version, wire-shape hash, and structural integrity without invoking target emitters. & Lossless formatting/locale round-trips; byte-exact cache verification; cross-target stdout parity across HIR and MIR targets. \\
+\addlinespace[2.5pt]
+\textbf{AIR} & (1)~MIR-free forward evaluator; (2)~isolated device-path equivalence oracle; (3)~finite-difference/analytical gradient suites (\emph{Source}) & Core AIR nodes have zero MIR or AIR-to-MIR dependency; the device-path oracle cannot import production AIR lowering or the AIR-to-MIR bridge (compile error to cross). & Validates primal evaluation, analytical and finite-difference gradients, and preservation of source-level value origins across fusion outside the production bridge. \\
+\addlinespace[2.5pt]
+\textbf{MIR} & (1)~External-process Racket \code{sexp} target (\emph{Release}); (2)~sequential MIR interpreter (\code{--device interpreter}) and reduction-order parity harness (\emph{Source}) & Interpreter and Racket \code{sexp} emitter consume validated MIR independently of Cranelift and WebAssembly; Racket runs emitted \code{\#lang racket} in a separate OS process with zero shared runtime code. & Exact integer, control-flow, and trap parity (with optional randomized map/set seeds); multi-chunk reduction parity within absolute and relative tolerances $\mathrm{atol}=\mathrm{rtol}=10^{-6}$ (NaN/Inf fail). \\
+\addlinespace[2.5pt]
+\textbf{KIR} & Dual-mode KIR host reference executor (\emph{Source}); live CPU vs.\ Metal GPU runs (\emph{Release}) & Host KIR oracle depends \emph{solely} on KIR IR definitions—zero dependency on MIR, MIR-to-KIR lowering, or any CPU/Metal/PTX/LLVM printer. & \emph{Exact mode}: stored precision, explicit FMA, declared fold order, lowest faulting lane wins (predicts \code{Deterministic} bits). \emph{Reference mode}: \code{f64} arithmetic/folds (checks \code{Bounded} tolerances). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Structural Isolation Rather Than Convention}
+
+Oracle independence in Table~\ref{tab:oracles} is enforced by the build dependency graph rather than code-review discipline. The KIR host reference oracle cannot accidentally invoke MIR-to-KIR lowering, Metal printing, or PTX printing because those modules lie outside its dependency closure; adding such an edge fails compilation. Similarly, the AIR device-path equivalence oracle has no build edge to production AIR synthesis or the AIR-to-MIR bridge, preventing circular testing of gradient lowering.
+
+At the KIR tier, the isolated host oracle provides two modes aligned with Faber's device-numerics contracts: \textbf{Exact mode} evaluates every operation at declared kernel width with explicit single-rounding FMA, respects declared cooperative fold ordering, and resolves multi-lane faults deterministically (lowest faulting lane wins) to predict exact bit patterns for \code{--deterministic} runs; \textbf{Reference mode} evaluates floating-point arithmetic and folds in \code{f64} as ground truth for default \code{Bounded}-tier runs.
+
+\subsection{Cross-Target Parity and the External-Process Racket Oracle}
+
+At the HIR and MIR tiers, cross-target execution checks semantic parity across independent code generators and runtimes. Listing~\ref{lst:multi-oracle} implements a checked-integer (\code{i64}) clamped dot product (\code{clamped\_dot}) exercising equal lengths, unequal lengths (\code{left.length() ⊓ right.length()}), negative caps (\code{cap.abs()}), negative-bound clamping (\code{elif acc ≺ -bound}), and empty inputs. Our build script verifies byte-identical four-line output (\code{15}, \code{10}, \code{-10}, \code{0}) across the MIR-backed Cranelift JIT (\code{faber run}), HIR-backed Go (\code{--target go}), and HIR-backed TypeScript (\code{--target ts}) whenever those toolchains are installed, while also building a portable FHIR package bundle (bundle schema~1, unit schema~157). Notably, adversarial testing with \code{cap = -9223372036854775808} (\code{i64} minimum) confirms that checked-integer overflow traps identically with exit~\code{70} and the same error message across all three backends—a stronger cross-layer parity check than happy-path values alone.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/04_multi_target_oracle.fab}
+\caption{Checked-integer (\code{i64}) clamped dot product (\code{examples/04\_multi\_target\_oracle.fab}) exercising positive and negative caps, unequal lengths, negative-bound clamping, and empty inputs. Passes \code{faber check --deny-warnings} and produces byte-identical output (\code{15}, \code{10}, \code{-10}, \code{0}) under \code{faber run} (MIR Cranelift JIT), \code{--target go} (HIR), and \code{--target ts} (HIR).}
+\label{lst:multi-oracle}
+\end{listing}
+
+For MIR-level external-process verification, \code{faber emit -t sexp} lowers validated MIR directly into an executable \code{\#lang racket} program~\cite{flatt2010racket} sharing zero runtime code with Cranelift, WebAssembly, or host C/Rust runtimes. Figure~\ref{fig:racket-oracle} shows the live \code{faber emit -t sexp} trampoline emitted for the same \code{clamp\_step.fab} file whose HIR and MIR appeared in Figure~\ref{fig:hir-vs-mir-sexp}: MIR basic blocks \code{b0}--\code{b5} map 1-to-1 onto a tail-recursive state machine with explicit exact-integer narrowing checks and named trap handlers.
+
+\begin{figure}[htbp]
+\begin{Snippet}
+(call/ec (lambda (faber-return)
+  (let loop ((p0 'b0))
+    (cond
+      ((eq? p0 'b0)
+        (begin
+          (set! t0 2)
+          (set! t1 (faber-int-cap (* l1 t0)))
+          (set! t2 (faber-int-cap (+ l0 t1)))
+          (set! t3 (let ([v t2])
+            (if (<= -2147483648 v 2147483647) v
+              (faber-trap (string-append
+                (format "~a does not fit in `i32` (declaration of `raw`)" v))))))
+          (set! l2 t3)  (set! t4 (< l2 0))
+          (if t4 (loop 'b1) (loop 'b2))))
+      ((eq? p0 'b1) (begin (set! t5 0) (faber-return t5)))
+      ((eq? p0 'b2) (begin (set! t6 (> l2 255)) (if t6 (loop 'b4) (loop 'b5))))
+      ((eq? p0 'b3) (begin (faber-return l2)))
+      ((eq? p0 'b4) (begin (set! t7 255) (faber-return t7)))
+      ((eq? p0 'b5) (begin (loop 'b3)))
+      (else (error 'faber-mir "bad block" p0))))))
+\end{Snippet}
+\caption{Live excerpt of \code{faber emit -t sexp clamp\_step.fab}. Validated MIR basic blocks \code{b0}--\code{b5} lower 1-to-1 into an executable Racket CFG trampoline with explicit checked integer arithmetic and \code{faber-trap} guards.}
+\label{fig:racket-oracle}
+\end{figure}
+
+\subsection{Honest Scope of Oracle Isolation}
+
+Per-layer oracle isolation is \emph{layered dynamic cross-checking}, not end-to-end formal verification, and carries two explicit boundaries: (1)~\textbf{shared front-end blind spot}—because all four IRs descend from one lexer, parser, type checker, and HIR lowerer, a defect introduced at or before HIR propagates across all downstream oracles alike; and (2)~\textbf{test-coverage dependence}—unlike bounded satisfiability modulo theories (SMT) translation validation in Alive2~\cite{lopes2021alive2} or mechanized proofs in CompCert~\cite{leroy2009compcert}, dynamic oracles verify exercised inputs rather than universally quantifying over all program states.

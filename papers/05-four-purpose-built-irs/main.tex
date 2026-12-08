@@ -1,0 +1,152 @@
+% !TEX program = xelatex
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[margin=0.90in,headheight=18pt]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{libertinus}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{makecell}
+\usepackage{enumitem}
+\usepackage{fancyvrb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{newfloat}
+\usepackage{flafter}
+\usepackage{placeins}
+\usepackage{fancyhdr}
+\usepackage{xurl}
+\usepackage{hyperref}
+
+\raggedbottom
+
+\DeclareFloatingEnvironment[fileext=lol,placement=htbp,name=Listing]{listing}
+
+% Monospace font from shared reproducible cache (full Faber Unicode coverage)
+\setmonofont{JuliaMono-Regular}[
+  Path = ../.cache/fonts/,
+  Extension = .ttf,
+  BoldFont = JuliaMono-Bold,
+  ItalicFont = JuliaMono-RegularItalic,
+  BoldItalicFont = JuliaMono-BoldItalic,
+  Scale = 0.78,
+  RawFeature = {-calt,-liga}
+]
+
+% Color palette (aligned with Papers 00, 01, and 03)
+\definecolor{ink}{HTML}{1B1F23}
+\definecolor{muted}{HTML}{57606A}
+\definecolor{rulecol}{HTML}{D0D7DE}
+\definecolor{codebg}{HTML}{F7F8FA}
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{tintbox}{HTML}{F2F6FA}
+\definecolor{tintair}{HTML}{F5F3FA}
+\definecolor{tintkir}{HTML}{F2F8F4}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  citecolor=accent,
+  urlcolor=accent,
+  pdftitle={Paper 05: Four Purpose-Built IRs: Composing HIR, AIR, MIR, and KIR with Canonical S-Expression Boundaries},
+  pdfauthor={Faber Language Project}
+}
+
+% Section styling (aligned with Papers 00, 01, and 03)
+\titleformat{\section}
+  {\large\bfseries\sffamily\color{ink}}
+  {\thesection}{0.6em}{}[\vspace{2pt}{\color{rulecol}\titlerule[0.6pt]}]
+\titleformat{\subsection}
+  {\normalsize\bfseries\sffamily\color{ink}}
+  {\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{12pt}{5pt}
+\titlespacing*{\subsection}{0pt}{9pt}{3.5pt}
+
+% Running header/footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{muted} Faber Technical Papers $\cdot$ Paper 05}
+\fancyhead[R]{\footnotesize\sffamily\color{muted} Four Purpose-Built IRs (\texttt{faber 1.33.0})}
+\fancyfoot[C]{\footnotesize\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulecol}\leaders\hrule height \headrulewidth\hfill}}
+
+% Helpers
+\setlength{\emergencystretch}{2.5em}
+\newcommand{\breakableus}{\textunderscore\penalty\exhyphenpenalty}
+\newcommand{\code}[1]{{\let\_\breakableus\texttt{#1}}}
+\pdfstringdefDisableCommands{\def\code#1{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\RecustomVerbatimCommand{\VerbatimInput}{VerbatimInput}{
+  fontsize=\footnotesize,
+  frame=lines,
+  framesep=3.5pt,
+  rulecolor=\color{rulecol},
+  numbers=left,
+  numbersep=6pt,
+  formatcom=\normalfont\ttfamily
+}
+
+\DefineVerbatimEnvironment{Snippet}{Verbatim}{
+  fontsize=\footnotesize,
+  frame=lines,
+  framesep=3.5pt,
+  rulecolor=\color{rulecol},
+  formatcom=\normalfont\ttfamily
+}
+
+\newcommand{\PaperDate}{2026-12-07}
+\newcommand{\PaperRev}{Pinned Compiler Architecture Report --- \texttt{faber 1.33.0} (\PaperDate{})}
+
+\begin{document}
+
+% Clean Technical Report Title Block
+\thispagestyle{plain}
+\begin{flushleft}
+  {\footnotesize\sffamily\bfseries\color{accent} FABER TECHNICAL PAPERS \quad$\cdot$\quad PAPER 05}\\[6pt]
+  {\LARGE\bfseries\sffamily\color{ink} Four Purpose-Built IRs:\\[2pt]
+  Composing HIR, AIR, MIR, and KIR with Canonical S-Expression Boundaries}\\[8pt]
+  {\normalsize\color{ink} Faber Language Project}\\[3pt]
+  {\footnotesize\sffamily\color{muted} \PaperRev{}}
+\end{flushleft}
+\vspace{2pt}
+{\color{rulecol}\hrule height 0.8pt}
+\vspace{8pt}
+
+\begin{quote}
+\small\noindent\textbf{Abstract.}\;
+Compilers that target high-level host languages, native execution, reverse-mode automatic differentiation (AD), and heterogeneous GPUs face conflicting intermediate-representation (IR) demands. Lowering early to flat static single assignment (SSA) forces source backends to reconstruct structured control flow, whereas open multi-dialect meta-frameworks trade closed-world simplicity for dialect-conversion complexity. We present the four-IR architecture of Faber's Radix compiler (\code{faber 1.33.0}): typed structured \textbf{HIR}, pure-functional \textbf{AIR} positioned \emph{above} MIR for compile-time reverse-mode AD and direct StableHLO export, hybrid basic-block/place \textbf{MIR}, and structured non-SSA \textbf{KIR} positioned \emph{below} MIR for validated single-instruction multiple-thread GPU and CPU kernels.
+
+HIR (schema~157), MIR (unit schema~2, package schema~4), and KIR (schema~1, self-verifying on encode across five hardware profiles) expose canonical, schema-versioned S-expression boundaries at the CLI, enabling freshness-hashed in-file HIR caches (\code{+++ sexp hir sha256:...}) and protocol-v1 \code{faber-emit-<name>} plugins. Across every IR edge, printer, and plugin seam, unsupported types, missing hardware features, or schema skew fail closed with named diagnostics. Compile-time dependency isolation separates per-layer reference oracles from the lowering pipelines they check. We substantiate externally observable IR boundaries, cross-target parity, and refusal contracts with four runnable programs and 62 automated \code{faber 1.33.0} probes (39 fail-closed refusals), while stating our boundaries plainly: no runtime benchmarks (Paper~06), no mechanized soundness proofs, and explicit separation of release-binary probes from source-build-only internals.
+\end{quote}
+
+\vspace{2pt}
+
+\input{sections/01-intro}
+\FloatBarrier
+\input{sections/02-four-irs}
+\FloatBarrier
+\input{sections/03-sexp-and-plugins}
+\FloatBarrier
+\input{sections/04-target-routing}
+\FloatBarrier
+\input{sections/05-fail-closed-refusals}
+\FloatBarrier
+\input{sections/06-oracle-isolation}
+\FloatBarrier
+\input{sections/07-related-work}
+\FloatBarrier
+\input{sections/08-conclusion}
+
+\FloatBarrier
+\vspace{4pt}
+\bibliographystyle{plainurl}
+\bibliography{references}
+
+\end{document}
