@@ -22,8 +22,9 @@ PDFs are built automatically from LaTeX sources and published inline via [GitHub
 | `04` | [One Canonical AST, Thirteen Sealed Locales: Multilingual Programming Without Semantic Drift](04-sealed-locales/README.md) | Pinned language & front-end report | `faber 1.33.0` (`2026-12-07`) | [04-sealed-locales.pdf](https://faberlang.github.io/proof/papers/04-sealed-locales.pdf) |
 | `05` | [Four Purpose-Built IRs: Composing HIR, AIR, MIR, and KIR with Canonical S-Expression Boundaries](05-four-purpose-built-irs/README.md) | Pinned compiler architecture report | `faber 1.33.0` (`2026-12-07`) | [05-four-purpose-built-irs.pdf](https://faberlang.github.io/proof/papers/05-four-purpose-built-irs.pdf) |
 | `07` | [Destination-Owned Numerics: Exact Intermediates, Store Policies, and Parameterized Floating Point](07-destination-owned-numerics/README.md) | Pinned language & numeric-semantics report | `faber 1.33.0` (`2026-12-07`) | [07-destination-owned-numerics.pdf](https://faberlang.github.io/proof/papers/07-destination-owned-numerics.pdf) |
+| `08` | [Local Static Facts Without an SMT Solver: Unified Narrowing, Proven Indexing, and Policy Generics](08-local-static-facts/README.md) | Pinned language & static-analysis report | `faber 1.33.0` (`2026-12-07`) | [08-local-static-facts.pdf](https://faberlang.github.io/proof/papers/08-local-static-facts.pdf) |
 
-## Reserved Roadmap (`02`, `06`, `08`–`12`)
+## Reserved Roadmap (`02`, `06`, `09`–`12`)
 
 Working titles and reserved numbers for upcoming companion reports (directories are added when each paper enters verified LaTeX builds):
 
@@ -31,7 +32,6 @@ Working titles and reserved numbers for upcoming companion reports (directories 
 | :---: | --- | --- |
 | `02` | *Multi-Node GPU Cluster Scaling (16–256 GPUs)* | Single-source scaling beyond a single 8-GPU node across 16, 32, 64, 128, and 256 GPUs. |
 | `06` | *One Source, Many Targets: Cross-Target Performance, Codegen Complexity, and Semantic Fidelity* | Umbrella methodology and cross-target study across `bench/`: runtime speed, cold startup, generated-code complexity, semantic wrapper cost, and capability refusal matrices (branches into `06-XX` below). |
-| `08` | *Local Static Facts Without an SMT Solver: Unified Narrowing, Proven Indexing, and Policy Generics* | Deterministic intraprocedural range/null narrowing with versioned container lengths (`LiveLen`), three-way indexing & contracts, `<via P>` compile-time policy generics, stratified generics, and unified clause-based `for`/`∑`/`scan`/`sort`. |
 | `09` | *Values, Arenas, and Conversations: Memory Without Lifetimes and Effects Without Shared State* | Three-tier value acquisition, explicit root arenas and frame-scoped tensor recycling, postfix callable discipline (`pure`/`static`/`readonly`/`capture`), statement-boundary `async`, and typed `call`/`@ answer` route conversations. |
 | `10` | *Compile-Time Reverse-Mode Autodiff (`AIR`) and Pure-Faber Quantized ML (`Gradus`)* | Tape-free VJP companion synthesis in `AIR`, validated StableHLO export, and the compiler-vs.-library boundary across pure-Faber low-bit quantization formats in Gradus. |
 | `11` | *The Binary Is the Documentation: Self-Guided LLM Language Discovery and Ramp-Up* | Empirical multi-model study giving LLMs only the standalone `faber` binary (embedded skills, reference corpus, `explain`, `doc`, structured diagnostics, and compiler loop) with zero external documentation, measuring convergence and ablations across model tiers. |

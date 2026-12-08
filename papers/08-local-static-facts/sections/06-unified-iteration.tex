@@ -1,0 +1,63 @@
+\needspace{6\baselineskip}
+\section{Unified Clause-Based Iteration (\code{for}, \code{reduce}, \code{scan}, \code{sort})}
+\label{sec:iteration}
+
+In many languages, imperative loops (\code{for}), reductions (\code{fold}/\code{sum}), prefix scans (\code{scanl}/\code{accumulate}), and sorting (\code{sort\_by}) have unrelated syntactic forms, forcing programmers to learn separate conventions and preventing static analyzers from sharing one bounds-seeding rule across them. Faber unifies these constructs around a single clause-based head architecture organized into three clause groups:
+
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Source clauses:} collection iteration (\code{from xs} across lists, sets, maps, ordered maps (\code{ledger}), queues, stacks, text, tensors, vectors, matrices, and struct fields), explicit bidirectional ranges (\code{from a ‥ b} or \code{from a … b}), ascending zero-based ranges (\code{exclusive n} for $\{0, \dots, n-1\}$; \code{inclusive n} for $\{0, \dots, n\}$; negative \code{n} executes zero iterations), lockstep pairing (\code{from xs with ys}), and comma-separated nested heads in \code{for} and carried \code{reduce}.
+  \item \textbf{Coordinate, execution, and binder clauses:} explicit index coordinates (\code{at [i, j]}), parallel execution directives (\code{thread lane}, \code{thread group}, \code{thread ordered}), and \code{let}/\code{mut} binders (with optional per-binder conversion tails \code{let j ↦ f32}; prefixing a type as \code{let f32 j} fails with \code{E0367}).
+  \item \textbf{Termination and filter guards:} a single optional \code{while <cond>} (continue while true) or \code{until <cond>} (stop when true) termination guard on single-clause and lockstep \code{for} heads---mutually exclusive (\code{E1825}), forbidden on comma multi-heads (\code{E1827}), \code{thread} loops (\code{E1828}), and \code{reduce} heads (\code{E1769})---followed by an optional \code{if <cond>} filter guard.
+\end{itemize}
+
+\subsection{Direct Static-Fact Seeding from Loop Heads}
+
+The defining technical property of Faber's clause-based heads---setting them apart from untyped macro loops such as Common Lisp \code{loop}~\cite{steele1990cltl2}---is that loop and reduction heads \emph{directly seed} the intraprocedural interval and narrowing pass of \S\ref{sec:narrowing}:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \code{for exclusive n let i} seeds $0 \le \code{i} < \code{n}$ (and directly $0 \le \code{i} < \text{len}(\code{xs})$ when \code{n} is \code{xs.length()}).
+  \item \code{for from xs at [i]} seeds $0 \le \code{i} < \text{len}(\code{xs})$ on lists and $0 \le c_k < \text{axis}_k$ on shaped tensors and matrices, immediately proving tensor coordinate writes such as \code{y[[i]]} in GPU kernels (\S\ref{sec:indexing}).
+  \item \code{while cond} seeds \code{cond} into the loop body (narrowing \code{while a ≢ null} so \code{a} is non-null inside the body); \code{until cond} seeds $\neg\code{cond}$ (so \code{until i ≽ xs.length()} seeds $\code{i} < \text{len}(\code{xs})$, discharging \code{xs.at(i)} in both the subsequent \code{if} filter and the loop body); and \code{if filter} seeds \code{filter} into body entry.
+  \item Lockstep \code{with} clauses prove equal source lengths statically from identical immutable bindings, dominating \code{xs.length() ≡ ys.length()} guards, or adjacent half-open slices (\code{0 ‥ n - 1} with \code{1 ‥ n}). Statically unequal ranges fail with \code{E0924}, and unproven list lockstep pairs fail with \code{E0925}.
+\end{itemize}
+Explicit two-bound ranges \code{a ‥ b} are bidirectional; the analyzer selects an ascending or descending interval only when constant bounds prove direction, and otherwise joins both directions via hull.
+
+\subsection{Reductions (\code{reduce} / \code{∑}), Carried State, \code{scan}, and \code{sort}}
+
+Faber exposes two complementary reduction forms alongside \code{scan} and \code{sort}, with an important source-family distinction in \code{faber 1.33.0} summarized in Table~\ref{tab:iteration-matrix}:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Operator reductions (\code{reduce via <op>} and glyphs \code{∑}, \code{∏}, \code{∀}, \code{∃}):} ten built-in operators (\code{sum}, \code{product}, \code{max}, \code{min}, \code{argmax}, \code{argmin}, \code{all}, \code{any}, \code{count}, \code{first}) plus policy-parameterized \code{reduce via Op} (\S\ref{sec:policy}). Four Unicode mathematical glyphs act as live first-class head shorthands: \code{∑} (\code{sum}), \code{∏} (\code{product}), \code{∀} (\code{all}), and \code{∃} (\code{any}) (they are head shorthands, never bare policy arguments). Operator reductions operate over \textbf{shaped iterables (\code{tensor}, \code{matrix}) and ranges only}; passing a \code{list<T>} is rejected with \code{E1027}. Empty reductions yield the algebraic identity---\code{0} for \code{sum}/\code{count}, \code{1} for \code{product}, \code{true} for \code{all}, \code{false} for \code{any}---and \code{none} for \code{max}, \code{min}, \code{argmax}, \code{argmin}, and \code{first}; grouped \code{per} reductions produce one bucket per key.
+  \item \textbf{Carried-state reductions (\code{reduce <head> carry <init> as <acc>}):} fold an immutable state accumulator across \emph{any} \code{for}-head shape---including \code{list<T>}, lockstep \code{with}, and comma-nested heads---with \code{return <next>} to advance and \code{stop} to terminate early with the last accepted state. Combining \code{via} and \code{carry} is a parse error (\code{E0225}), and carrying a record containing an unbounded \code{list<T>} field is rejected with \code{E1835} so carried collection history remains statically bounded.
+  \item \textbf{Ordered prefix scans (\code{scan via <op>}):} operate over shaped \code{tensor}/\code{matrix} sources with explicit \code{at [...]} coordinates and \code{thread} directive (\code{lane} inside GPU kernels); \code{total exclusive} denotes a full-tensor exclusive prefix scan. Scans refuse positional operators (\code{first}, \code{argmax}, \code{argmin}) and exclusive \code{max}/\code{min} (\code{E1043}, lacking an identity seed).
+  \item \textbf{Stable sorting (\code{sort via asc|desc}):} operates over lists, sets, maps, and ordered maps (\code{ledger}), refusing tensors; accepts scalar or nonempty tuple key selectors over numeric/text/boolean fields; preserves input order on ties; and always returns an unbounded \code{list<T>}.
+\end{enumerate}
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabularx}{\linewidth}{L{0.19\linewidth} L{0.21\linewidth} L{0.19\linewidth} Y}
+    \toprule
+    \textbf{Construct} & \textbf{Admitted Sources} & \textbf{Policy / Guards} & \textbf{Purity \& Backend Boundaries (\code{1.33.0})} \\
+    \midrule
+    \code{for} & Lists, sets, maps, ledgers, queues, stacks, text, tensors, ranges, fields & \code{while}/\code{until} + \code{if}; \code{E1825}, \code{E1827}, \code{E1828} & Bars 16 direct shape-changing methods on walked binding (\code{E1192}; \code{insert}/\code{swap}, aliases, and map bracket stores unchecked). \\
+    \code{reduce via} / \code{∑}, \code{∏}, \code{∀}, \code{∃} & \code{tensor}, \code{matrix}, ranges (\code{list} is \code{E1027}) & \code{via <op>}/\code{via P}; \code{if} only (\code{while}/\code{until} \code{E1769}) & Pure fold body: external writes/effects \code{E0992}; host calls \code{E0991}; \code{catch}/\code{yield} \code{E0993}/\code{E0994}. \\
+    \code{reduce ... carry} & Any \code{for}-head (incl.\ \code{list<T>}, \code{with}) & No \code{via} (\code{E0225}); \code{if} filter + \code{stop} & Pure body (\code{E0992}; admits \code{pure static} helpers); unbounded carried list \code{E1835}; general forms ok on MIR/Cranelift, C, Go; Rust/TS/Swift/Python \code{E0019}. \\
+    \code{scan via} & \code{tensor}, \code{matrix} (requires \code{at} + \code{thread}) & \code{via <op>}/\code{via P}; \code{order asc|desc} & Refuses positional ops and exclusive \code{max}/\code{min} (\code{E1043}); runs on Metal and CPU device backends. \\
+    \code{sort via} & Lists, sets, maps, ledgers (no tensors) & \code{via asc|desc}/\code{via Dir} & Stable, returns unbounded \code{list<T>}; rejected inside reverse-mode AD pure regions. \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Unified clause-based iteration family, source admissions, static guards, and verified lowering boundaries in \code{faber 1.33.0}.}
+  \label{tab:iteration-matrix}
+\end{table}
+
+\paragraph{Purity and In-Loop Mutation Rules.}
+Reduction and scan bodies are checked as pure fold expressions: mutating outer state or performing host I/O fails with \code{E0992}, calling host callables inside \code{reduce via} fails with \code{E0991}, and \code{catch}/\code{yield} inside fold bodies fail with \code{E0993}/\code{E0994} (carried reductions permit side-effect-free, capture-free \code{pure static} host helpers while still refusing effects with \code{E0992}). Inside imperative \code{for from xs} loops, Faber statically rejects \textbf{16} direct shape- or order-changing \code{(receiver, method)} pairs on the walked binding (\code{E1192}: seven on lists, three on sets, two on maps/ledgers, two on queues, and two on stacks), while leaving newer checked-mutation methods (\code{insert}, \code{swap}), aliased mutations, and map bracket-store growth outside that 16-pair check.
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/05_unified_iteration.fab}
+  \caption{Unified clause-based iteration (\code{examples/05\_unified\_iteration.fab}). Verified \code{stdout} (byte-identical on Metal and \code{--device cpu}): \code{8}, \code{80}, \code{0 none -2}, \code{50}, \code{10.0 [0.0, 1.0, 3.0, 6.0]}, \code{[-5, 4, 2, -1]}.}
+  \label{lst:iteration}
+\end{listing}
+
+Listing~\ref{lst:iteration} shows every member of the family working together. In \code{positive\_prefix}, \code{for exclusive limit let i until i ≽ xs.length() if xs.at(i) ≻ 0} seeds $0 \le \code{i} < \text{len}(\code{xs})$, discharging both \code{xs.at(i)} calls with zero handlers even when \code{limit} exceeds \code{xs.length()} or is negative. In \code{pair\_until\_null}, the guard \code{if xs.length() ≢ ys.length() ∴ -1} discharges lockstep equal-length checking (\code{E0925}), and \code{while a ≢ null} narrows \code{a} from \code{int ∪ none} to \code{int}. The entry block exercises \code{∑ exclusive 0} (\code{0}), \code{reduce via max exclusive 0} (\code{none}), \code{reduce via max from -5 … -2} (\code{-2}, unbiased by zero), a lockstep carried reduction over two lists terminating at \code{i ≡ 2} via \code{stop} (\code{50}), \code{∑ from vec} (\code{10.0}) beside a kernel exclusive prefix scan (\code{[0.0, 1.0, 3.0, 6.0]}, byte-identical across Metal and \code{--device cpu}), and stable keyed descending sort by \code{abs()}.

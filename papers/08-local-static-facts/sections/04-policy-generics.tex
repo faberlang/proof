@@ -1,0 +1,60 @@
+\needspace{6\baselineskip}
+\section{First-Class Policy Generics (\code{<via P>})}
+\label{sec:policy}
+
+Numerical, container, and systems libraries repeatedly parameterize algorithms over a small, finite behavioral choice: rounding mode (\code{floor}, \code{ceil}, \code{trunc}), sort direction (\code{asc}, \code{desc}), reduction operator (\code{sum}, \code{max}), attention mask (\code{full}, \code{causal}), or rotary embedding layout (\code{interleaved}, \code{half}). Mainstream languages force awkward trade-offs: runtime enum flags leave branches inside hot loops; C++ non-type template parameters (NTTPs) and Zig \code{comptime} values defer checking unselected branches until instantiation; and stable Rust encodes compile-time choices as parallel zero-sized type (ZST) marker structs and sealed traits~\cite{rust2026constgenerics} (since algebraic data type (ADT) \code{const} parameters remain unstable).
+
+Faber addresses this directly with \textbf{policy generics}: a dedicated trailing generic parameter stratum marked by \code{via}. A policy parameter is declared as \code{via P} (unbounded), \code{via P ∈ MyEnum} (bounded by a named \code{enum}), or \code{via P ∈ [a, b]} (bounded by an inline member list), with an optional bare-member default (\code{= a}). Call sites pass policy arguments inside angle brackets (\code{f<via double>(x)}), forward an enclosing policy parameter (\code{g<via P>(x)}), omit defaulted arguments, or write the explicit policy inference hole \code{via \_} (\code{read\_signed<via \_>(box)}). Placing a trailing \code{via} clause after a call (\code{f(x) via sum}) is a parse error (\code{E0377}), keeping trailing \code{via} unambiguous for conversions and iteration heads.
+
+\subsection{Definition-Time Validation, Unbounded Policies, and Inference Holes}
+
+Unlike template systems that check branches only when instantiated, Faber validates closed policy domains at \textbf{definition time} (exhaustive diagnostic rules appear in Table~\ref{tab:policy-diags}):
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Domain integrity and subset forwarding:} Inline domains forbid duplicate members; defaults, concrete arguments, and dispatch comparands must belong to the declared domain; and forwarding an outer policy parameter to a bounded callee requires a literal subset domain.
+  \item \textbf{Exhaustive compile-time dispatch:} Inside a generic body, a bounded policy parameter supports statement dispatch (\code{match P \{ case a \{ ... \} \}}) and compile-time predicates (\code{P ≡ a} / \code{P ≢ a}, usable in \code{if} and \code{when ... then ... else}). Patterns must be bare member names or \code{\_} (never qualified \code{Scale.half}), arms must cover every domain member without duplicates, and reading \code{P} as a runtime value is forbidden.
+  \item \textbf{Role of unbounded \code{via P}:} Because unbounded \code{via P} has no closed member list, it cannot drive \code{match P} or \code{P ≡ a} (\code{E1707}) and cannot forward into a bounded parameter (\code{E1230}). Instead, programmers use unbounded \code{via P} as a phantom compile-time tag on generic containers or to forward arbitrary policy words into another unbounded wrapper or built-in \code{reduce}/\code{scan}/\code{sort}/conversion \code{via} clause, where concrete legality is checked at specialization.
+  \item \textbf{Explicit \code{via \_} inference holes:} At call and type-construction sites, \code{via \_} solves \code{P} from argument or expected types (such as \code{SignedBox<via Sign>}). Holes are forbidden in function signatures, bare \code{\_} without \code{via} is rejected, an unsolved \code{via \_} fails rather than silently adopting a default, and conflicting witnesses fail.
+\end{itemize}
+
+\subsection{Built-In \code{via} Forwarding and Branch-Free Monomorphization}
+
+Policy parameters forward directly into Faber's built-in \code{via} surface slots---\code{reduce via Op}, \code{scan via Op}, \code{sort via Dir}, numeric/endian conversions \code{x ↦ T via R}, and parameterized library methods (\code{softmax<via full|causal>}, \code{rope<size D, via interleaved|half>}, \code{attention<via full|causal>}, \code{bisect<via lower|upper>}, \code{argsort<via asc|desc>}, and \code{topk<via asc|desc>}).
+
+Because operator-specific result or error types in a generic \code{reduce via Op} or \code{x ↦ T via R} depend on the concrete policy word, Faber enforces an explicit boundary between definition time and specialization time: generic \code{reduce via Op} and \code{scan via Op} require an explicit expected result type (\code{E1791} when omitted or inferred via \code{let \_}), and policy-parameterized conversions forbid inferred local error sinks (\code{E1788}, requiring an explicit \code{⊥} fallback or \code{⇥ E} signature). Upon specialization, each concrete binding resolves in the active reader locale and runs the full concrete operator, term-type, nullability, and conversion-row checks.
+
+During HIR specialization, \code{match P}, \code{if P ≡ a}, \code{when P ≡ a}, and compound boolean predicates over \code{P} are \emph{folded before walking dead arms}. Dead arms never reach MIR, target codegen, or trigger unnecessary nested specialization, and any unspecialized policy dispatch node reaching MIR lowering is rejected. Inspecting live \code{faber emit --target ts} output for a \code{via P ∈ Agg} function (\code{enum Agg \{ Sum, Prod \}}) confirms two branch-free specialized clones (\mbox{\code{combine\_\_Sum}} and \mbox{\code{combine\_\_Prod}}) containing zero runtime conditionals. Because localized keywords normalize to canonical Latin core identifiers during specialization, forwarded specializations emit \mbox{\code{forward\_reduce\_\_summa}} (for \code{sum}), \mbox{\code{forward\_sort\_\_descendens}} (for \code{desc}), and \mbox{\code{forward\_round\_\_ceil}}, each calling the resolved built-in operation directly.
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/03_policy_generics.fab}
+  \caption{First-class \code{<via P>} policy generics (\code{examples/03\_policy\_generics.fab}). Verified \code{stdout} (\code{faber 1.33.0}): \code{3.0 12.0}, \code{-7}, \code{-16.5 -2.5}, \code{[1, 2, 3] [3, 2, 1]}, \code{-3 -2 -2}.}
+  \label{lst:policy}
+\end{listing}
+
+Listing~\ref{lst:policy} demonstrates all five call-site and body forms: \code{rescale} uses a named \code{enum Scale} domain with default \code{half} and definition-time exhaustive \code{match S}; \code{read\_signed} folds \code{when Sign ≡ pos} and solves \code{Sign} via \code{read\_signed<via \_>(box)}; and \code{fold\_with}, \code{order\_with}, and \code{round\_with} forward bounded policy parameters directly into \code{reduce}, \code{sort}, and \code{↦ i64 via R ⊥ 0} (so non-finite inputs such as \code{NaN} and \code{∞} recover onto \code{0}). Table~\ref{tab:policy-diags} summarizes the live-verified diagnostic contract.
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabularx}{\linewidth}{L{0.10\linewidth} L{0.13\linewidth} L{0.26\linewidth} Y}
+    \toprule
+    \textbf{Code} & \textbf{Stage} & \textbf{Trigger} & \textbf{Enforced Invariant} \\
+    \midrule
+    \code{E0377} & Parse & \code{f(x) via sum} & Call policies belong inside \code{<via ...>}, never trailing a call. \\
+    \code{E1229} & Def-time & \code{via P ∈ [a, a]} & Inline policy domains cannot repeat members. \\
+    \code{E1228} & Def/Call & Default, arg, or arm $\notin$ domain & Every policy word must belong to the declared domain. \\
+    \code{E1230} & Def-time & Unbounded/superset forwarding & Forwarded policy domain must be a subset of callee's domain. \\
+    \code{E1707} & Def-time & \code{match P} on unbounded \code{P} & Compile-time dispatch/predicates require a bounded domain. \\
+    \code{E1708} & Def-time & \code{case Scale.half} & Policy patterns must be bare member names or \code{\_}. \\
+    \code{E1515} & Def-time & Missing arm in \code{match P} & Bounded policy \code{match} must cover every domain member. \\
+    \code{E1521} & Def-time & Duplicate arm in \code{match P} & Policy dispatch arms cannot repeat members. \\
+    \code{E0505} & Def-time & \code{let \_ y ← P} & Policy parameters exist only at compile time, never as values. \\
+    \code{E0704}--\code{E0706} & Def/Call & Sig hole / bare \code{\_} / unsolved & \code{via \_} is call-site only, requires \code{via}, never uses default. \\
+    \code{E1719} & Call-site & Conflicting \code{via \_} witnesses & All inferred witnesses for one \code{via \_} hole must agree. \\
+    \code{E1791} & Def-time & Inferred \code{reduce}/\code{scan via P} & Policy-generic reductions/scans require an explicit result type. \\
+    \code{E1788} & Def-time & \code{↦ T via R} in inferred sink & Policy-generic conversions require \code{⊥} or explicit \code{⇥ E}. \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Live-verified diagnostic contract for first-class \code{<via P>} policy generics (\code{faber 1.33.0}).}
+  \label{tab:policy-diags}
+\end{table}

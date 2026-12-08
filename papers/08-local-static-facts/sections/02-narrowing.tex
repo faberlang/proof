@@ -1,0 +1,83 @@
+\section{Unified Flow-Sensitive Narrowing and Versioned Lengths}
+\label{sec:narrowing}
+
+Flow-sensitive type checkers typically solve either null/union narrowing~\cite{tobin-hochstadt2010logical,typescript2026narrowing} or numerical range analysis~\cite{cousot1977abstract,mine2006octagon}, leaving programmers to bridge the two manually. In Faber, both share a single intraprocedural control-flow pass during type checking. Every control-flow edge snapshots four static-fact tables:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Per-binding integer intervals:} at most one lower endpoint and at most one upper endpoint per integer binding.
+  \item \textbf{Container-length mutation versions:} a monotonic \code{u32} version per tracked container binding (implicit version~0 while unmodified).
+  \item \textbf{Pairwise versioned length equalities:} facts of the form \code{xs.length() ≡ ys.length()} stamped with both containers' current versions (discharging lockstep equality, \S\ref{sec:iteration}).
+  \item \textbf{Symbolic size-product equalities:} normalized products of immutable \code{size} parameters such as \code{H * DH ≡ QD} (discharging symbolic tensor reshapes, \S\ref{sec:indexing}).
+\end{enumerate}
+
+\subsection{Single-Endpoint Integer Intervals and Deterministic Meets}
+
+Rather than maintaining an $O(n^2)$ difference-bound matrix with $O(n^3)$ closure~\cite{mine2006octagon}, Faber restricts each binding's interval to at most one lower bound and at most one upper bound. Each endpoint records a strictness bit (\code{≺}/\code{≼} or \code{≻}/\code{≽}) paired with one of \emph{four} endpoint key kinds: (i)~a compile-time signed 128-bit integer constant, (ii)~a symbolic tensor-axis extent (declared parameter, runtime extent, constant-shifted affine extent, or exact division), (iii)~a versioned container length \code{(binding, version)}, or (iv)~an immutable integer binding identity.
+
+Strict literal endpoints normalize immediately over the integers (\code{≻ 5} becomes \code{≽ 6}; \code{≺ 5} becomes \code{≼ 4} via checked 128-bit arithmetic), whereas strict symbolic endpoints preserve strictness so \code{i ≺ xs.length()} remains distinct from \code{i ≼ xs.length()}. Finite binary addition and multiplication (\code{a + b}, \code{a * b} via four-corner products) and literal range endpoints operate inside an inclusive $[-2^{62}, 2^{62}]$ analysis envelope; values outside that envelope drop interval facts soundly without altering language arithmetic semantics.
+
+Because each side stores only one endpoint, conjoining two incomparable bounds (a meet) must pick one deterministically without invoking a solver. Faber resolves incomparable meets using an asymmetric priority rule tailored to bounds-checking consumers:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \emph{Lower bounds} prefer constants (priority~3) over tensor-axis or live-length bounds (2) over immutable binding identities (1), retaining floors such as \code{0 ≼ i}.
+  \item \emph{Upper bounds} prefer tensor-axis or live-length bounds (priority~3) over constants (2) over immutable binding identities (1), retaining ceilings such as \code{i ≺ xs.length()}.
+\end{itemize}
+Ties keep the pre-existing left endpoint. Consequently, conjoining two equal-priority upper bounds such as \code{i ≺ xs.length() and i ≺ ys.length()} retains only the first ceiling, so an access \code{ys.at(i)} fails unless the programmer either establishes \code{xs.length() ≡ ys.length()} or re-checks \code{i ≺ ys.length()} before the second access. At control-flow joins (hull), incomparable endpoints on one side are dropped conservatively while independent bounds on the opposite side survive.
+
+The interval producer partitions expressions cleanly into tracked and untracked forms:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Tracked forms (8):} binding reads (inheriting immutable \code{let} plain-integer initializers), declared ranged or witness-ranged integer cells, \code{xs.length()} (producing $[0, \text{len}(\code{xs})]$), integer \code{minimum}/\code{maximum} (glyphs \code{⊓}/\code{⊔}), positive-divisor floor remainder \code{\%} (producing $[0, d)$ whenever $d \ge 1$ is proven, always non-negative even for negative dividends), constant shifts \code{e + c} and \code{e - c} (with \code{e ≺ K} implying \code{e + 1 ≼ K}, and \code{e ≼ K} implying \code{e - c ≺ K} for $c \ge 1$), finite-envelope trapping \code{+} and \code{*}, and value-preserving trapping conversions \code{↦ T} (joining an inline \code{⊥} recovery value via hull).
+  \item \textbf{Dropped forms:} \code{wrapping} and \code{saturating} store targets, non-literal subtraction \code{a - b}, integer division \code{/}, nonlinear symbolic products, and \code{mut} local initializers intentionally drop interval tracking.
+\end{itemize}
+
+\subsection{Versioned Container Lengths and Conservative Invalidation}
+
+A classic failure mode of flow-sensitive length facts is stale bounds after mutation: if \code{idx ≺ xs.length()} is checked and a later statement shrinks or replaces \code{xs}, the earlier upper bound becomes unsound. Faber prevents stale proofs with an edge-independent monotonic version counter stored \emph{outside} control-flow snapshots. Restoring an earlier branch snapshot never rewinds or recycles a version number.
+
+Whenever a container binding \code{xs} is mutated (such as \code{xs.append(...)}) or rebound, the analyzer drops facts referencing \code{xs} and mints a fresh version for \code{xs}---treating all mutating methods uniformly rather than modeling per-method growth monotonicity. At a branch join where \code{xs} has different versions on incoming edges, the join mints a new version and prunes any endpoint referencing an older version of \code{xs}, while preserving unaffected bounds (for example, keeping \code{0 ≼ idx} even after \code{idx ≺ xs.length()} is invalidated).
+
+Across function calls, Faber chooses conservative soundness over optimistic ergonomics (contrasting directly with TypeScript~2.0+'s optimistic call assumption~\cite{typescript2026narrowing}). Any call other than a registry-classified read-only non-closure intrinsic---including calls to \code{pure} user functions in \code{faber 1.33.0}, because the invalidation hook consults only the intrinsic registry rather than user-function purity summaries---invalidates mutable bindings' intervals and \emph{every} list's live-length version, even for immutable \code{let} list bindings (which may alias a mutable list elsewhere). By contrast, immutable text values (\code{string} and \code{ascii}) cannot be mutated in place, so their live-length facts survive arbitrary calls.
+
+\subsection{Null, Union, Guard, and Loop-Entry Narrowing}
+
+Null probes (\code{x ≢ null}, \code{x ≡ null}, \code{x is not none}, \code{x is none}, in either operand order) narrow both immutable and mutable bindings as well as rooted struct-field paths (\code{p.a.b}), preserving read-only reference wrappers such as \code{ref Node ∪ none} to \code{ref Node}. Range-membership guards (\code{if i ∈ 0 ‥ xs.length()}) likewise install both lower and upper endpoints in a single expression. By contrast, nominal and union member tests (\code{r is M} and \code{r is not M}) narrow \emph{only} immutable bare bindings; mutable bindings fail with \code{E0545} when accessed as the tested variant, and field paths are excluded.
+
+Diverging guards (\code{if x ≡ null ∴ -1} or \code{if a ≡ null or b ≡ null ∴ -1}) omit the diverging branch from the post-statement join so the fallthrough continuation inherits the negated condition (applying De~Morgan's law to negated disjunctions). For struct fields, persistent post-guard field narrowings are armed only when every hop is an immutable \code{let} field rooted at an immutable binding, and are cleared by any subsequent call (even a read-only intrinsic) or projected store. Four further analyzer boundaries complement Table~\ref{tab:narrowing-matrix}:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item Short-circuit \code{and} narrows its right operand with the left operand's taken binding types and intervals (excluding field and equal-length facts), whereas short-circuit \code{or} does \emph{not} narrow its right operand (\code{s ≡ null or s.length() ≡ 0} fails with \code{E0539}).
+  \item \code{assert} installs binding types, intervals, equal-length facts, and size-product equalities for the remainder of its block, but intentionally ignores struct-field path facts (\code{E0539}).
+  \item Loop entry uses a single-pass syntactic effect pre-scan rather than fixpoint iteration: any binding syntactically assigned in the loop body loses pre-loop facts before body checking, and any non-read-only call or projected store invalidates mutable bindings and list lengths. A \code{while} loop re-seeds its guard condition on body entry, but does \emph{not} propagate the negated condition after loop exit.
+  \item Symbolic size-product equalities (\code{assert H * DH ≡ QD}, \code{if H * DH ≡ QD}) recognize multiplication chains of bare \code{size} parameters only; literal factors (\code{2 * H ≡ QD}) and computed expressions are declined (\code{E1274}). Because \code{size} parameters are immutable, product-equality facts are never invalidated by mutations.
+\end{itemize}
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/01_narrowing_and_lengths.fab}
+  \caption{Unified null/range narrowing and versioned container-length invalidation (\code{examples/01\_narrowing\_and\_lengths.fab}). Verified \code{stdout} (\code{faber 1.33.0}): \code{-1}, \code{-1}, \code{-1}, \code{10}, \code{30}, \code{-1}, \code{30}, \code{40}, \code{[10, 20, 30, 40]}.}
+  \label{lst:narrowing}
+\end{listing}
+
+Listing~\ref{lst:narrowing} exercises all three interactions in one verified program. In \code{read\_at}, lines~4--5 eliminate \code{null} and out-of-range indices via diverging early returns (\code{∴ -1}), allowing line~6 to call \code{xs.at(maybe\_idx)} with no error handler. In \code{last\_or}, naming \code{let int n ← xs.length()} establishes $[0, \text{len}(\code{xs})]$, the guard \code{n ≻ 0} lifts the lower bound to \code{1}, and the constant shift \code{n - 1} establishes $0 \le \code{last} < \text{len}(\code{xs})$ (in fact \code{xs.at(n - 1)} also discharges directly without binding \code{last}). In \code{peek\_and\_grow}, line~20 calls \code{xs.at(idx)} cleanly before \code{xs.append(...)}; line~21 bumps \code{xs}'s length version, so line~22 must supply \code{⊥ -1} (omitting it fails compilation with \code{E1137}).
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabularx}{\linewidth}{L{0.35\linewidth} L{0.17\linewidth} Y}
+    \toprule
+    \textbf{Pattern / Boundary} & \textbf{Outcome} & \textbf{Verified Rule in \code{faber 1.33.0}} \\
+    \midrule
+    \code{if x ≡ null ∴ -1; xs.at(x)} (guarded) & Proven (ok) & Diverging guard narrows \code{int ∪ none} to \code{int}; De~Morgan range guard proves bounds. \\
+    \code{if i ∈ 0 ‥ xs.length() \{ xs.at(i) \}} & Proven (ok) & Range-membership guard installs lower and upper interval endpoints in one test. \\
+    \code{if i ≺ xs.length()} then \code{xs.append(...); xs.at(i)} & Refused (\code{E1137}) & Uniform mutation invalidation mints fresh length version, pruning prior \code{xs.length()} bound. \\
+    Unrelated list \code{other.append(1)} or \code{pure} call before \code{xs.at(i)} & Refused (\code{E1137}) & No interprocedural alias/purity summary; any non-read-only call invalidates all list live lengths. \\
+    Call before \code{s.at(i)} on \code{string s} & Proven (ok) & Text values are immutable; \code{string}/\code{ascii} live lengths survive arbitrary calls. \\
+    \code{if xs.length() ≻ 0 \{ \mbox{xs.at(0)} \}} or \code{if i + 1 ≺ xs.length() \{ \mbox{xs.at(i + 1)} \}} & Refused (\code{E1137}) & Guard refinement needs a bare binding path on one side, and keys lack \code{len - c} offsets (\code{xs.at(n - 1)} discharges directly). \\
+    \code{if i ≽ 0 and i * i ≺ xs.length() \{ \mbox{xs.at(i * i)} \}} & Refused (\code{E1137}) & Nonlinear symbolic products are outside the solver-free interval domain. \\
+    \code{if valid(xs, i) \{ xs.at(i) \}} & Refused (\code{E1137}) & Strictly intraprocedural; helper predicates export no postcondition facts. \\
+    \code{s ≢ null and s.length() ≻ 0} vs.\ \code{s ≡ null or s.length() ≡ 0} & Ok / \code{E0539} & Short-circuit \code{and} narrows right operand; short-circuit \code{or} does not. \\
+    \code{if v is string} on \code{let} vs.\ \code{mut} union & Ok / \code{E0545} & Union \code{is} tests narrow immutable bare bindings only (null probes narrow \code{mut} too). \\
+    \code{assert b.field ≢ null; b.field.length()} & Refused (\code{E0539}) & \code{assert} tracks bindings, intervals, and shape products, not struct-field paths. \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Capability and deliberate-incompleteness matrix for Faber's intraprocedural narrowing and versioned-length analyzer (all rows live-probed on \code{faber 1.33.0}).}
+  \label{tab:narrowing-matrix}
+\end{table}
