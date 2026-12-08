@@ -5,8 +5,13 @@ from __future__ import annotations
 import argparse
 import http.client
 import importlib.util
+import os
 from pathlib import Path
+import secrets
 import socket
+import stat
+import subprocess
+import tempfile
 import threading
 import time
 import unittest
@@ -74,9 +79,65 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
         def pair_ok(i: int, j: int) -> bool:
             return (min(i, j), max(i, j)) not in bad_edges
 
-        costs = {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: 1.0}
+        # Make node 2 more expensive than node 3 so cost-ordered greedy picks 0 -> 3 and gets stuck at size 2.
+        costs = {0: 1.0, 1: 1.0, 2: 5.0, 3: 1.0, 4: 1.0}
+        ordered = sorted(costs, key=lambda i: (costs[i], i))
+        greedy: list[int] = []
+        for node in ordered:
+            if all(pair_ok(node, chosen) for chosen in greedy):
+                greedy.append(node)
+        self.assertEqual(greedy, [0, 3])
+        self.assertNotEqual(sorted(greedy), [0, 2, 4])
+
         clique = mod.select_full_mesh_clique([0, 1, 2, 3, 4], pair_ok, costs, required_size=3)
         self.assertEqual(clique, [0, 2, 4])
+
+        # Multiple valid 3-cliques: {0, 1, 2} (cost 11.0, contains cheapest single node 0)
+        # vs {3, 4, 5} (cost 6.0). Must select the lowest total hourly cost clique.
+        valid_pairs = {
+            (0, 1), (0, 2), (1, 2),  # clique A: total cost 11.0
+            (3, 4), (3, 5), (4, 5),  # clique B: total cost 6.0
+            (0, 3),                  # cross-edge that does not form a cheaper 3-clique
+        }
+
+        def multi_pair_ok(i: int, j: int) -> bool:
+            return (min(i, j), max(i, j)) in valid_pairs
+
+        multi_costs = {0: 1.0, 1: 5.0, 2: 5.0, 3: 2.0, 4: 2.0, 5: 2.0}
+        cheapest_clique = mod.select_full_mesh_clique(
+            [0, 1, 2, 3, 4, 5], multi_pair_ok, multi_costs, required_size=3
+        )
+        self.assertEqual(cheapest_clique, [3, 4, 5])
+
+    def test_elect_coordinator_uses_true_median_not_upper_middle(self) -> None:
+        mod = load_module()
+        # Symmetric 5-pod cluster (4 peer RTTs per pod):
+        #   Pod 0 peers: [10, 10, 50, 50] -> true median 30.0, upper-middle 50.0
+        #   Pod 1 peers: [35, 35, 40, 50] -> true median 37.5, upper-middle 40.0
+        #   Pods 2, 3:   [10, 35, 80, 80] -> true median 57.5, upper-middle 80.0
+        #   Pod 4 peers: [40, 50, 80, 80] -> true median 65.0, upper-middle 80.0
+        mesh_rows = {
+            0: ["self", "50.0ms", "10.0ms", "10.0ms", "50.0ms"],
+            1: ["50.0ms", "self", "35.0ms", "35.0ms", "40.0ms"],
+            2: ["10.0ms", "35.0ms", "self", "80.0ms", "80.0ms"],
+            3: ["10.0ms", "35.0ms", "80.0ms", "self", "80.0ms"],
+            4: ["50.0ms", "40.0ms", "80.0ms", "80.0ms", "self"],
+        }
+        active = [0, 1, 2, 3, 4]
+
+        def old_upper_middle(idx: int) -> float:
+            vals = sorted(
+                float(mesh_rows[idx][j][:-2])
+                for j in active
+                if j != idx and mesh_rows[idx][j].endswith("ms")
+            )
+            return vals[len(vals) // 2]
+
+        self.assertEqual(min(active, key=lambda i: (old_upper_middle(i), i)), 1)
+        self.assertEqual(mod.median_rtt(0, active, mesh_rows), 30.0)
+        self.assertEqual(mod.median_rtt(1, active, mesh_rows), 37.5)
+        self.assertEqual(mod.elect_coordinator_index(active, mesh_rows), 0)
+        self.assertEqual(mod.rank_active_by_median_rtt(active, mesh_rows), [0, 1, 2, 3, 4])
 
     def test_https_transport_blocks_redirects_downgrades_and_mutation_replays(self) -> None:
         mod = load_module()
@@ -145,8 +206,10 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
             )
 
         # 2. A blocked connect/DNS that unblocks AFTER timeout must NEVER send the POST request
+        connect_entered = threading.Event()
         release_connect = threading.Event()
         connect_finished = threading.Event()
+        closed = threading.Event()
         sent_requests: list[tuple[str, str]] = []
 
         class _BlockedConnectConnection:
@@ -154,6 +217,7 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
                 self.sock = None
 
             def connect(self) -> None:
+                connect_entered.set()
                 release_connect.wait(timeout=2.0)
                 connect_finished.set()
 
@@ -161,7 +225,7 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
                 sent_requests.append((method, target))
 
             def close(self) -> None:
-                pass
+                closed.set()
 
         with self.assertRaises(TimeoutError):
             mod.https_request_bounded(
@@ -171,9 +235,10 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
                 deadline=time.monotonic() + 0.1,
                 connection_cls=_BlockedConnectConnection,
             )
+        self.assertTrue(connect_entered.wait(timeout=1.0), "fake connection never entered connect()")
         release_connect.set()
-        connect_finished.wait(timeout=1.0)
-        time.sleep(0.05)
+        self.assertTrue(connect_finished.wait(timeout=1.0), "connect() did not finish after release")
+        self.assertTrue(closed.wait(timeout=1.0), "worker did not invoke close() before exiting")
         self.assertEqual(sent_requests, [])
 
         # 3. Real socket server that actively trickles header bytes every 20ms (defeating inactivity timeouts)
@@ -216,6 +281,62 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
         finally:
             stop_evt.set()
             t.join(timeout=1.0)
+
+        # 4. Real loopback persistent keep-alive chunked response that sends complete headers
+        #    and then trickles a chunk-size line slowly while staying open past the deadline.
+        srv_chunked = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_chunked.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_chunked.bind(("127.0.0.1", 0))
+        srv_chunked.listen(1)
+        chunked_port = srv_chunked.getsockname()[1]
+        stop_chunked = threading.Event()
+        trickle_started = threading.Event()
+        trickled_bytes = [0]
+
+        def trickling_chunked_server() -> None:
+            try:
+                srv_chunked.settimeout(2.0)
+                conn, _ = srv_chunked.accept()
+                try:
+                    conn.recv(4096)
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Connection: keep-alive\r\n"
+                        b"Transfer-Encoding: chunked\r\n"
+                        b"\r\n"
+                    )
+                    # Trickle valid leading hex digits of a chunk-size line without CRLF.
+                    while not stop_chunked.is_set():
+                        conn.sendall(b"0")
+                        trickled_bytes[0] += 1
+                        trickle_started.set()
+                        time.sleep(0.02)
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+            finally:
+                srv_chunked.close()
+
+        t_chunked = threading.Thread(target=trickling_chunked_server, daemon=True)
+        t_chunked.start()
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                mod.https_request_bounded(
+                    f"https://127.0.0.1:{chunked_port}/v2/pods",
+                    expected_origin=("https", "127.0.0.1", chunked_port),
+                    deadline=t0 + 0.25,
+                    connection_cls=_LoopbackHTTPConnection,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.8)
+            self.assertTrue(trickle_started.is_set(), "server never started trickling chunk-size bytes")
+            self.assertGreaterEqual(trickled_bytes[0], 2)
+            self.assertFalse(stop_chunked.is_set())
+        finally:
+            stop_chunked.set()
+            t_chunked.join(timeout=1.0)
 
     def test_non_finite_limits_and_rate_validation(self) -> None:
         mod = load_module()
@@ -359,6 +480,112 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
         with mock.patch.object(mod, "api_req", return_value={"pods": [{"name": "no-id"}]}):
             with self.assertRaises(ValueError):
                 mod.list_pods("https://api.example.com", origin, "tok")
+
+    def test_start_bg_markers_and_recovery_reject_claimed_or_prep_err(self) -> None:
+        mod = load_module()
+        origin = ("https", "api.example.com", 443)
+
+        # 1. Direct non-zero exitCode from launcher must raise immediately without false recovery
+        with mock.patch.object(mod, "exec_short", return_value={"exitCode": 1, "stdout": "", "stderr": "decode failed"}) as m_exec:
+            with self.assertRaises(RuntimeError):
+                mod.start_bg("https://api.example.com", origin, "tok", "pod-1", "job_fail", "#!/bin/sh\necho hi\n")
+            self.assertEqual(m_exec.call_count, 1)
+
+        # 2. Transport error + remote state LAUNCHED -> idempotent success
+        with mock.patch.object(
+            mod,
+            "exec_short",
+            side_effect=[RuntimeError("lost response"), {"exitCode": 0, "stdout": "LAUNCHED\n"}],
+        ):
+            mod.start_bg("https://api.example.com", origin, "tok", "pod-1", "job_ok", "#!/bin/sh\necho hi\n")
+
+        # 3. Transport error + CLAIMED_UNLAUNCHED or PREP_ERR -> must raise RuntimeError (never false success)
+        for bad_state in ("CLAIMED_UNLAUNCHED\n", "PREP_ERR:decode_failed\n", "MISSING\n"):
+            with mock.patch.object(
+                mod,
+                "exec_short",
+                side_effect=[RuntimeError("lost response"), {"exitCode": 0, "stdout": bad_state}],
+            ):
+                with self.assertRaises(RuntimeError):
+                    mod.start_bg("https://api.example.com", origin, "tok", "pod-1", "job_bad", "#!/bin/sh\necho hi\n")
+
+        # 4. Real POSIX shell check: failing base64 leaves .claimed + .prep_err and NO .launched
+        job_fail_real = f"test_bg_fail_{secrets.token_hex(4)}"
+        job_ok_real = f"test_bg_ok_{secrets.token_hex(4)}"
+        captured_cmds: list[list[str]] = []
+
+        def capture_exec(_base, _origin, _key, _pod_id, cmd, **_kwargs):
+            captured_cmds.append(cmd)
+            return {"exitCode": 0, "stdout": ""}
+
+        try:
+            with mock.patch.object(mod, "exec_short", side_effect=capture_exec):
+                mod.start_bg("https://api.example.com", origin, "tok", "pod-1", job_fail_real, "#!/bin/sh\necho ok\n")
+                mod.start_bg("https://api.example.com", origin, "tok", "pod-1", job_ok_real, "#!/bin/sh\necho ok\n")
+
+            fail_cmd = captured_cmds[0]
+            ok_cmd = captured_cmds[1]
+
+            with tempfile.TemporaryDirectory() as fake_bin:
+                bad_b64 = Path(fake_bin) / "base64"
+                bad_b64.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                bad_b64.chmod(0o755)
+                env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+                proc = subprocess.run(fail_cmd, env=env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertTrue(Path(f"/tmp/{job_fail_real}.claimed").exists())
+                self.assertTrue(Path(f"/tmp/{job_fail_real}.prep_err").exists())
+                self.assertFalse(Path(f"/tmp/{job_fail_real}.launched").exists())
+                # Repeat call must also fail (never report success on a prep-failed claim)
+                proc_repeat = subprocess.run(fail_cmd, env=env, capture_output=True, text=True, check=False)
+                self.assertNotEqual(proc_repeat.returncode, 0)
+
+            proc_ok = subprocess.run(ok_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc_ok.returncode, 0)
+            self.assertTrue(Path(f"/tmp/{job_ok_real}.claimed").exists())
+            self.assertTrue(Path(f"/tmp/{job_ok_real}.launched").exists())
+            self.assertFalse(Path(f"/tmp/{job_ok_real}.prep_err").exists())
+            # Wait briefly for the spawned trivial echo script to finish writing .rc so cleanup is spotless
+            deadline_rc = time.monotonic() + 2.0
+            while time.monotonic() < deadline_rc and not Path(f"/tmp/{job_ok_real}.rc").exists():
+                time.sleep(0.02)
+            # Repeat call on launched job is idempotent (exit 0)
+            proc_ok_repeat = subprocess.run(ok_cmd, capture_output=True, text=True, check=False)
+            self.assertEqual(proc_ok_repeat.returncode, 0)
+        finally:
+            for job in (job_fail_real, job_ok_real):
+                for suffix in ("claimed", "launched", "prep_err", "sh", "out", "err", "rc"):
+                    Path(f"/tmp/{job}.{suffix}").unlink(missing_ok=True)
+
+    def test_write_secret_file_enforces_umask_077_and_chmod_600(self) -> None:
+        mod = load_module()
+        origin = ("https", "api.example.com", 443)
+        captured: list[list[str]] = []
+
+        def fake_exec(_base, _origin, _key, _pod_id, cmd, **_kwargs):
+            captured.append(cmd)
+            return {"exitCode": 0, "stdout": ""}
+
+        with tempfile.TemporaryDirectory() as td:
+            secret_path = Path(td) / "cluster.token"
+            # Pre-create with overly permissive mode to ensure replacement still ends up 0600
+            secret_path.write_text("stale\n", encoding="utf-8")
+            secret_path.chmod(0o644)
+
+            token_val = "0123456789abcdef" * 4 + "\n"
+            with mock.patch.object(mod, "exec_short", side_effect=fake_exec):
+                mod.write_secret_file("https://api.example.com", origin, "tok", "pod-1", str(secret_path), token_val)
+
+            self.assertEqual(len(captured), 1)
+            shell_cmd = captured[0][2]
+            self.assertIn("umask 077", shell_cmd)
+            self.assertIn("chmod 600", shell_cmd)
+            self.assertLess(shell_cmd.index("umask 077"), shell_cmd.index("base64 -d"))
+
+            proc = subprocess.run(captured[0], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(secret_path.read_text(encoding="utf-8"), token_val)
+            self.assertEqual(stat.S_IMODE(secret_path.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

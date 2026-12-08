@@ -33,17 +33,67 @@ def step_into(src, dst_int) -> None:
     dst_int.copy_(cur + (avg - cur) * 0.25)
 
 
-def _worker(rank: int, world_size: int, port: int, cases: list[tuple], compiled: bool, reps: int, json_out: str | None) -> None:
+def _collect_runtime_metadata(torch_mod, world_size: int, distributed_mode: bool) -> dict:
+    nccl_version = None
+    try:
+        ver = torch_mod.cuda.nccl.version()
+        if isinstance(ver, (tuple, list)):
+            nccl_version = ".".join(str(x) for x in ver)
+        elif ver is not None:
+            nccl_version = str(ver)
+    except Exception:
+        nccl_version = None
+
+    triton_version = None
+    try:
+        import triton
+        triton_version = getattr(triton, "__version__", None)
+    except Exception:
+        triton_version = None
+
+    local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", str(world_size)))
+    return {
+        "pytorch_version": getattr(torch_mod, "__version__", None),
+        "cuda_version": getattr(getattr(torch_mod, "version", None), "cuda", None),
+        "nccl_version": nccl_version,
+        "triton_version": triton_version,
+        "world_size": world_size,
+        "local_world_size": local_world_size,
+        "distributed_mode": distributed_mode,
+        "nccl_ib_disable": os.environ.get("NCCL_IB_DISABLE"),
+        "nccl_socket_ifname": os.environ.get("NCCL_SOCKET_IFNAME"),
+    }
+
+
+def _worker(
+    rank: int,
+    world_size: int,
+    port: int,
+    cases: list[tuple],
+    compiled: bool,
+    reps: int,
+    json_out: str | None,
+    local_rank: int | None = None,
+    distributed_mode: bool = False,
+) -> None:
     import torch
     import torch.distributed as dist
 
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    torch.cuda.set_device(rank)
-    dev = torch.device(f"cuda:{rank}")
+    if not distributed_mode:
+        os.environ["MASTER_ADDR"] = "127.0.0.1"
+        os.environ["MASTER_PORT"] = str(port)
+    dev_idx = rank if local_rank is None else local_rank
+    torch.cuda.set_device(dev_idx)
+    dev = torch.device(f"cuda:{dev_idx}")
     if world_size > 1:
-        dist.init_process_group("nccl", rank=rank, world_size=world_size, device_id=dev)
+        try:
+            dist.init_process_group(
+                "nccl", init_method="env://", rank=rank, world_size=world_size, device_id=dev
+            )
+        except TypeError:
+            dist.init_process_group("nccl", init_method="env://", rank=rank, world_size=world_size)
 
+    runtime_meta = _collect_runtime_metadata(torch, world_size, distributed_mode)
     tag = "PyTorch compile" if compiled else "PyTorch eager  "
     records = []
 
@@ -73,7 +123,10 @@ def _worker(rank: int, world_size: int, port: int, cases: list[tuple], compiled:
         if alloc_ok == 0:
             if rank == 0:
                 print(f"  {label:12s} P={world_size} ({tag}): OOM (alloc)", flush=True)
-                records.append({"label": label, "rows": total_rows, "partitions": world_size, "compiled": compiled, "status": "OOM"})
+                records.append({
+                    "label": label, "rows": total_rows, "partitions": world_size,
+                    "compiled": compiled, "status": "OOM", **runtime_meta,
+                })
             del a, b
             torch.cuda.empty_cache()
             continue
@@ -203,23 +256,32 @@ def _worker(rank: int, world_size: int, port: int, cases: list[tuple], compiled:
                     "wall_ms_median": round(med_wall, 4), "wall_ms_samples": [round(x, 4) for x in wall_samples],
                     "gcells_per_s": round(gcells, 3), "eff_gb_per_s": round(eff_gpu, 2),
                     "peak_gb_per_gpu": round(peak_gb, 3), "seams": checked, "mismatches": mm, "max_err": max_err,
+                    **runtime_meta,
                 })
         except torch.cuda.OutOfMemoryError:
             if rank == 0:
                 print(f"  {label:12s} P={world_size} ({tag}): OOM", flush=True)
-                records.append({"label": label, "rows": total_rows, "partitions": world_size, "compiled": compiled, "status": "OOM"})
+                records.append({
+                    "label": label, "rows": total_rows, "partitions": world_size,
+                    "compiled": compiled, "status": "OOM", **runtime_meta,
+                })
             if world_size > 1:
                 if rank == 0 and json_out:
                     _append_json(json_out, records)
+                sys.stdout.flush()
                 os._exit(0)
         except Exception as ex:
             msg = str(ex).splitlines()[0]
             if rank == 0:
                 print(f"  {label:12s} P={world_size} ({tag}): ERR {msg}", flush=True)
-                records.append({"label": label, "rows": total_rows, "partitions": world_size, "compiled": compiled, "status": "ERR", "error": msg})
+                records.append({
+                    "label": label, "rows": total_rows, "partitions": world_size,
+                    "compiled": compiled, "status": "ERR", "error": msg, **runtime_meta,
+                })
             if world_size > 1:
                 if rank == 0 and json_out:
                     _append_json(json_out, records)
+                sys.stdout.flush()
                 os._exit(0)
         finally:
             del a, b
@@ -235,21 +297,41 @@ def _append_json(path: str, records: list[dict]) -> None:
     existing = []
     if os.path.exists(path):
         try:
-            existing = json.load(open(path))
+            with open(path, encoding="utf-8") as f:
+                existing = json.load(f)
         except Exception:
             existing = []
     existing.extend(records)
-    with open(path, "w") as f:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(existing, f, indent=2)
 
 
-def run_isolated(mode: str, p: int, port: int, compiled: bool, reps: int, json_out: str | None) -> None:
+def run_isolated(
+    mode: str,
+    p: int,
+    port: int,
+    compiled: bool,
+    reps: int,
+    json_out: str | None,
+    rows: str | None = None,
+    warmup: int | None = None,
+    steps: int | None = None,
+) -> None:
     cmd = [
         sys.executable, os.path.abspath(__file__),
         "--mode", mode, "--single-p", str(p), "--port", str(port), "--reps", str(reps),
     ]
     if compiled:
         cmd.append("--compiled")
+    if rows is not None:
+        cmd += ["--rows", rows]
+    if warmup is not None:
+        cmd += ["--warmup", str(warmup)]
+    if steps is not None:
+        cmd += ["--steps", str(steps)]
     if json_out:
         cmd += ["--json-out", json_out]
     try:
@@ -267,40 +349,110 @@ def get_cases(mode: str) -> list[tuple]:
     return [("rows=32760", 32760, 5, 60)]
 
 
+def build_cases(args: argparse.Namespace, ap: argparse.ArgumentParser) -> list[tuple]:
+    if args.rows is not None:
+        try:
+            row_list = [int(x.strip()) for x in args.rows.split(",") if x.strip()]
+        except ValueError as exc:
+            ap.error(f"invalid --rows value {args.rows!r}: {exc}")
+        if not row_list or any(r <= 0 for r in row_list):
+            ap.error("--rows must list one or more positive integers")
+        warmup = args.warmup if args.warmup is not None else 5
+        steps = args.steps if args.steps is not None else 40
+        return [(f"rows={r}", r, warmup, steps) for r in row_list]
+    if args.mode == "custom":
+        ap.error("--mode custom requires --rows")
+    base_cases = get_cases(args.mode)
+    if args.warmup is None and args.steps is None:
+        return base_cases
+    return [
+        (
+            label,
+            rows,
+            args.warmup if args.warmup is not None else default_warmup,
+            args.steps if args.steps is not None else default_steps,
+        )
+        for label, rows, default_warmup, default_steps in base_cases
+    ]
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["rtx5070", "2x", "b300"], default="rtx5070")
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--mode", choices=["rtx5070", "2x", "b300", "custom"], default="rtx5070")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--single-p", type=int, default=0)
     ap.add_argument("--port", type=int, default=29601)
-    ap.add_argument("--compiled", action="store_true")
+    ap.add_argument("--compiled", action="store_true", help="Use torch.compile(step_into)")
+    ap.add_argument("--eager", action="store_true", help="Use eager PyTorch step_into (mutually exclusive with --compiled)")
+    ap.add_argument(
+        "--distributed",
+        action="store_true",
+        help="Multi-node distributed mode (reads RANK, LOCAL_RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT from env)",
+    )
+    ap.add_argument(
+        "--rows",
+        type=str,
+        default=None,
+        help="Comma-separated grid row count(s) overriding mode defaults, e.g. '4096' or '4096,16384,32760'",
+    )
+    ap.add_argument("--warmup", type=int, default=None, help="Override warmup steps per case (default: 5 in custom mode)")
+    ap.add_argument("--steps", type=int, default=None, help="Override timed steps per repetition (default: 40 in custom mode)")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
 
+    if args.compiled and args.eager:
+        ap.error("--compiled and --eager are mutually exclusive")
+
+    if args.distributed:
+        cases = build_cases(args, ap)
+        rank = int(os.environ.get("RANK", "0"))
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+        if world_size > 1:
+            missing = [var for var in ("MASTER_ADDR", "MASTER_PORT") if not os.environ.get(var)]
+            if missing:
+                ap.error(f"--distributed with WORLD_SIZE={world_size} requires env var(s): {', '.join(missing)}")
+        _worker(
+            rank=rank,
+            world_size=world_size,
+            port=args.port,
+            cases=cases,
+            compiled=bool(args.compiled),
+            reps=args.reps,
+            json_out=args.json_out,
+            local_rank=local_rank,
+            distributed_mode=True,
+        )
+        return
+
     if args.single_p > 0:
         import torch.multiprocessing as mp
-        cases = get_cases(args.mode)
+        cases = build_cases(args, ap)
         if args.single_p == 1:
             _worker(0, 1, args.port, cases, args.compiled, args.reps, args.json_out)
         else:
             mp.spawn(_worker, args=(args.single_p, args.port, cases, args.compiled, args.reps, args.json_out), nprocs=args.single_p, join=True)
         return
 
+    # Validate custom args before touching nvidia-smi or json_out
+    build_cases(args, ap)
+
     if args.json_out and os.path.exists(args.json_out):
         os.unlink(args.json_out)
     out = subprocess.check_output(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], text=True)
     n_gpus = len([line for line in out.splitlines() if line.strip()])
+    compiled_variants = [True] if args.compiled else ([False] if args.eager else [False, True])
     if args.mode == "rtx5070":
-        run_isolated("rtx5070", 1, 29601, False, args.reps, args.json_out)
-        run_isolated("rtx5070", 1, 29602, True, args.reps, args.json_out)
+        for idx, is_comp in enumerate(compiled_variants):
+            run_isolated("rtx5070", 1, 29601 + idx, is_comp, args.reps, args.json_out, args.rows, args.warmup, args.steps)
     elif args.mode == "2x":
         for p in ([1, 2] if n_gpus >= 2 else [1]):
-            run_isolated("2x", p, 29610 + p, False, args.reps, args.json_out)
-            run_isolated("2x", p, 29620 + p, True, args.reps, args.json_out)
+            for idx, is_comp in enumerate(compiled_variants):
+                run_isolated("2x", p, 29610 + 10 * idx + p, is_comp, args.reps, args.json_out, args.rows, args.warmup, args.steps)
     else:
         for p in [x for x in (1, 2, 4, 8) if x <= n_gpus]:
-            run_isolated("b300", p, 29630 + p, False, args.reps, args.json_out)
-            run_isolated("b300", p, 29640 + p, True, args.reps, args.json_out)
+            for idx, is_comp in enumerate(compiled_variants):
+                run_isolated(args.mode, p, 29630 + 10 * idx + p, is_comp, args.reps, args.json_out, args.rows, args.warmup, args.steps)
 
 
 if __name__ == "__main__":
