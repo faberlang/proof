@@ -209,6 +209,17 @@ class Paper08BuildTest(unittest.TestCase):
         self.assertEqual(list(child_dir.iterdir()), [])
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
+    def test_pdf_out_beneath_canonical_pdf_rejected_without_blocking_next_build(self) -> None:
+        self.published.unlink()
+        res = self.run_build("--unverified", extra_env={"PAPER_PDF_OUT": "08-local-static-facts.pdf/copy.pdf"})
+        self.assertEqual(res.returncode, 73)
+        self.assertIn("beneath the canonical PDF path", res.stderr)
+        self.assertFalse(self.published.exists())
+
+        res_ok = self.run_build("--unverified")
+        self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+
 
 if __name__ == "__main__":
     unittest.main()
