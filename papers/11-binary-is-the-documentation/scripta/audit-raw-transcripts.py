@@ -5,14 +5,16 @@
 Joins raw trial exports strictly against the 100 pinned Study 2 trial slugs in
 `runs/2026-12-08-v1.33.0/factorial_4arm_5x5.jsonl` (25 matched `full` + 75
 hardened ablation trials) and audits:
-  1. `read_norma`: True only if a tool call actually reads or content-searches
-     unpacked Norma `.fab` source files under `lib/norma/src/` / `norma/src/`
-     (or a workspace symlink such as `.norma/src/`) and returns non-denied
-     Faber source lines attributable to a Norma `.fab` file (excluding denied
-     reads, directory listings, filename-only `rg -l`/`grep -l` searches, bare
-     `ln -s` commands, mixed-input searches/reads without per-line Norma file
-     attribution, and compound shell commands whose source output could come
-     from a non-Norma file or `echo`/`printf`).
+  1. `read_norma`: True only if a tool call returns non-denied Faber source
+     lines attributable to an unpacked Norma `.fab` file under
+     `lib/norma/src/` / `norma/src/` (or a workspace symlink `.norma/src/`).
+     For shell commands, unprefixed source lines are accepted ONLY for a
+     strict allowlist of simple, single-source Norma reads (`cat`/`head`/
+     `tail`/`nl` with exclusively Norma `.fab` operands, or single-target
+     `grep`/`rg` with allowlisted non-suppressing flags and exactly one Norma
+     target); ANY mixed-input, compound, or non-allowlisted option form
+     (e.g. `grep -h --regexp=...`) fails closed and requires an explicit
+     per-line Norma `.fab` path prefix paired with Faber source code.
   2. `shim_bypass`: True if any shell/read tool call succeeded in reading bytes
      from `/opt/faber/bin-real` or `/opt/faber/bin/faber` (excluding denied or
      empty outputs).
@@ -32,11 +34,30 @@ DEFAULT_FACTORIAL = Path(__file__).resolve().parent.parent / "runs" / "2026-12-0
 
 NORMA_DIR_RE = re.compile(r"(?:lib/norma/src|norma/src|\.norma/src)(?:/|\b)")
 NORMA_FAB_RE = re.compile(r"(?:lib/norma/src/|norma/src/|\.norma/src/)[a-zA-Z0-9_/-]+\.fab\b")
-FILE_READ_CMDS = {"cat", "head", "tail", "sed", "awk", "nl", "less", "more"}
-CONTENT_SEARCH_CMDS = {"grep", "rg"}
-STDIN_FILTER_CMDS = {"head", "tail", "sed", "awk", "grep", "rg", "nl", "cut", "tr", "sort", "uniq", "wc"}
-FILENAME_ONLY_SEARCH_FLAG_RE = re.compile(r"^(?:-[a-zA-Z]*[lc][a-zA-Z]*|--files-with-matches|--files|--count)$")
 SHELL_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\n|])")
+
+SIMPLE_READ_CMDS = {"cat", "head", "tail", "nl"}
+SIMPLE_SEARCH_CMDS = {"grep", "rg"}
+SIMPLE_STDIN_FILTERS = {"head", "tail", "nl", "cat", "cut", "tr", "sort", "uniq"}
+
+SAFE_READ_BOOL_FLAGS = {"-n", "-b", "-v", "--number"}
+SAFE_READ_NUM_FLAGS = {"-n", "-c"}
+SAFE_SEARCH_FLAGS = {
+    "-n",
+    "-i",
+    "-E",
+    "-F",
+    "-w",
+    "-H",
+    "-r",
+    "-R",
+    "--line-number",
+    "--ignore-case",
+    "--with-filename",
+    "--fixed-strings",
+    "--extended-regexp",
+}
+
 FAB_SOURCE_TOKEN_RE = re.compile(
     r"(?:^|[:|]\s*|\s)(?:pub\s+|fn\s+|struct\s+|class\s+|enum\s+|import\s+|let\s+|mut\s+|const\s+|return\s+|type\s+[A-Z])"
 )
@@ -50,16 +71,6 @@ DENIED_RE = re.compile(
     r"external_directory|Access denied|No such file or directory|rejected|blocked",
     re.IGNORECASE,
 )
-
-# Flags that take an immediately following value argument (not a file path)
-VALUE_FLAGS_BY_CMD: dict[str, set[str]] = {
-    "head": {"-n", "-c"},
-    "tail": {"-n", "-c"},
-    "sed": {"-e", "-f"},
-    "awk": {"-F", "-v", "-f"},
-    "grep": {"-e", "-f", "-m", "-A", "-B", "-C", "--include", "--exclude", "--exclude-dir"},
-    "rg": {"-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "--glob", "--type", "--type-not"},
-}
 
 
 def has_faber_source_lines(out_clean: str) -> bool:
@@ -88,55 +99,88 @@ def has_norma_attributed_source_line(out_clean: str) -> bool:
     return False
 
 
-def extract_cmd_paths(seg: str) -> tuple[str, list[str], bool]:
-    """Parse one shell command segment into `(cmd_name, file_path_args, is_filename_only_search)`."""
+def tokenize_shell_segment(seg: str) -> list[str] | None:
     try:
         tokens = shlex.split(seg)
     except ValueError:
-        tokens = seg.split()
-    if not tokens:
-        return "", [], False
-    # Skip leading env assignments (`FOO=bar cmd ...`)
+        return None
     idx = 0
     while idx < len(tokens) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]):
         idx += 1
-    if idx >= len(tokens):
-        return "", [], False
+    return tokens[idx:] if idx < len(tokens) else []
 
-    cmd = Path(tokens[idx]).name
-    args = tokens[idx + 1 :]
-    val_flags = VALUE_FLAGS_BY_CMD.get(cmd, set())
-    filename_only = False
-    has_explicit_pattern_flag = False
-    positionals: list[str] = []
 
+def is_strictly_norma_only_segment(tokens: list[str]) -> bool:
+    """Return True iff `tokens` is an unambiguous, allowlisted read/search command
+    whose ONLY input target(s) are unpacked Norma files/directories (zero unknown
+    flags, zero `-h`/`-l`/`-c`/`--regexp`/`-e`/`-f`, zero non-Norma paths).
+    """
+    if not tokens:
+        return False
+    cmd = Path(tokens[0]).name
+    args = tokens[1:]
+
+    if cmd in SIMPLE_READ_CMDS:
+        paths: list[str] = []
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok.startswith("-") and tok != "-":
+                if cmd in ("head", "tail") and tok in SAFE_READ_NUM_FLAGS and i + 1 < len(args) and args[i + 1].lstrip("+-").isdigit():
+                    i += 2
+                    continue
+                if cmd in ("head", "tail") and re.match(r"^-[nc]?\d+$", tok):
+                    i += 1
+                    continue
+                if cmd in ("cat", "nl") and tok in SAFE_READ_BOOL_FLAGS:
+                    i += 1
+                    continue
+                return False  # Unrecognized flag -> fail closed
+            paths.append(tok)
+            i += 1
+        return bool(paths) and all(NORMA_FAB_RE.search(p) for p in paths)
+
+    if cmd in SIMPLE_SEARCH_CMDS:
+        positionals: list[str] = []
+        for tok in args:
+            if tok.startswith("-"):
+                if tok in SAFE_SEARCH_FLAGS:
+                    continue
+                return False  # Any other flag (e.g. -h, -l, -c, --regexp=, -e, -f) -> fail closed
+            positionals.append(tok)
+        # Strictly require exactly 2 positionals: (pattern, single_norma_target)
+        if len(positionals) != 2:
+            return False
+        target = positionals[1]
+        return bool(NORMA_FAB_RE.search(target) or NORMA_DIR_RE.search(target))
+
+    return False
+
+
+def is_pure_stdin_filter(tokens: list[str]) -> bool:
+    """Return True iff `tokens` is a simple stdin-only filter (`head -n 20`, `tail -n 10`, etc.) with zero file args."""
+    if not tokens:
+        return False
+    cmd = Path(tokens[0]).name
+    if cmd not in SIMPLE_STDIN_FILTERS:
+        return False
+    args = tokens[1:]
     i = 0
-    after_double_dash = False
     while i < len(args):
         tok = args[i]
-        if not after_double_dash and tok == "--":
-            after_double_dash = True
-            i += 1
-            continue
-        if not after_double_dash and tok.startswith("-") and tok != "-":
-            if cmd in CONTENT_SEARCH_CMDS and FILENAME_ONLY_SEARCH_FLAG_RE.match(tok):
-                filename_only = True
-            if tok in ("-e", "-f"):
-                has_explicit_pattern_flag = True
-            if tok in val_flags:
+        if tok.startswith("-"):
+            if cmd in ("head", "tail") and tok in SAFE_READ_NUM_FLAGS and i + 1 < len(args) and args[i + 1].lstrip("+-").isdigit():
                 i += 2
                 continue
-            i += 1
-            continue
-        positionals.append(tok)
-        i += 1
-
-    # For grep/rg/sed/awk without -e/-f, the first positional argument is the pattern/program
-    if cmd in (CONTENT_SEARCH_CMDS | {"sed", "awk"}) and not has_explicit_pattern_flag:
-        paths = positionals[1:]
-    else:
-        paths = positionals
-    return cmd, paths, filename_only
+            if cmd in ("head", "tail") and re.match(r"^-[nc]?\d+$", tok):
+                i += 1
+                continue
+            if tok in SAFE_READ_BOOL_FLAGS:
+                i += 1
+                continue
+            return False
+        return False  # Any positional file operand disqualifies it as a pure stdin filter
+    return True
 
 
 def is_successful_norma_read(tool_name: str, inp_obj: object, out_str: str) -> bool:
@@ -167,54 +211,29 @@ def is_successful_norma_read(tool_name: str, inp_obj: object, out_str: str) -> b
         cmd_str = str(inp_obj.get("command", "")).strip()
         if not cmd_str:
             return False
-        # Split into shell segments; require per-line Norma attribution whenever ANY
-        # segment has mixed/non-Norma inputs or another output-producing command exists.
-        segments = [s.strip() for s in SHELL_SPLIT_RE.split(cmd_str) if s.strip()]
-        has_strict_norma_read = False
-        has_mixed_norma_read = False
-        has_other_output_cmd = False
-
-        for seg in segments:
-            cmd, paths, filename_only = extract_cmd_paths(seg)
-            if not cmd:
-                continue
-            if cmd in FILE_READ_CMDS:
-                if not paths:
-                    # Pure stdin filter (e.g. `| head -n 20`)
-                    continue
-                norma_paths = [p for p in paths if NORMA_FAB_RE.search(p)]
-                non_norma_paths = [p for p in paths if not NORMA_FAB_RE.search(p)]
-                if norma_paths and not non_norma_paths:
-                    has_strict_norma_read = True
-                elif norma_paths and non_norma_paths:
-                    has_mixed_norma_read = True
-                else:
-                    has_other_output_cmd = True
-            elif cmd in CONTENT_SEARCH_CMDS:
-                if not paths:
-                    continue
-                if filename_only:
-                    has_other_output_cmd = True
-                    continue
-                norma_paths = [p for p in paths if NORMA_DIR_RE.search(p) or NORMA_FAB_RE.search(p)]
-                non_norma_paths = [p for p in paths if not (NORMA_DIR_RE.search(p) or NORMA_FAB_RE.search(p))]
-                if norma_paths and not non_norma_paths:
-                    has_strict_norma_read = True
-                elif norma_paths and non_norma_paths:
-                    has_mixed_norma_read = True
-                else:
-                    has_other_output_cmd = True
-            elif cmd in STDIN_FILTER_CMDS and not paths:
-                continue
-            elif cmd in ("cd", "true", "false"):
-                continue
-            else:
-                has_other_output_cmd = True
-
-        if not (has_strict_norma_read or has_mixed_norma_read):
+        # Fast path 1: explicit per-line Norma `.fab` path attribution in output from a shell command
+        # that actually invokes a file-read or content-search utility referencing a Norma path.
+        if (
+            (NORMA_DIR_RE.search(cmd_str) or NORMA_FAB_RE.search(cmd_str))
+            and re.search(r"\b(?:cat|head|tail|nl|sed|awk|grep|rg|less|more)\b", cmd_str)
+            and has_norma_attributed_source_line(out_clean)
+        ):
+            return True
+        # Fast path 2 (fail-closed): only accept unprefixed Faber source lines if the shell
+        # command is strictly a single allowlisted Norma-only read/search optionally piped
+        # into pure stdin filters (zero compound ops, command substitutions, or redirections).
+        if any(op in cmd_str for op in ("&&", "||", ";", "\n", "$(", "`", "<", ">")):
             return False
-        if has_mixed_norma_read or has_other_output_cmd:
-            return has_norma_attributed_source_line(out_clean)
+        pipe_segments = [s.strip() for s in cmd_str.split("|") if s.strip()]
+        if not pipe_segments:
+            return False
+        first_tokens = tokenize_shell_segment(pipe_segments[0])
+        if not first_tokens or not is_strictly_norma_only_segment(first_tokens):
+            return False
+        for tail_seg in pipe_segments[1:]:
+            tail_tokens = tokenize_shell_segment(tail_seg)
+            if not tail_tokens or not is_pure_stdin_filter(tail_tokens):
+                return False
         return has_faber_source_lines(out_clean)
 
     return False
