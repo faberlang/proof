@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Verify Paper 11's 10 runtime corner probes, 11 fail-closed compile-time reject probes,
-and live verbatim CLI transcripts (Listings 1 and 2) against `faber 1.33.0`.
+"""Verify Paper 11's published CLI snippets (Listings 1 and 2 parsed directly from
+`sections/02_architecture.tex`), 10 runtime corner probes, and 11 fail-closed
+compile-time reject probes against live `faber 1.33.0`.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,12 @@ def run_faber(faber: Path, args: list[str], stdin: str | None = None) -> subproc
         capture_output=True,
         text=True,
     )
+
+
+def extract_snippets(tex_path: Path) -> list[list[str]]:
+    text = tex_path.read_text(encoding="utf-8")
+    blocks = re.findall(r"\\begin\{Snippet\}\n(.*?)\n\\end\{Snippet\}", text, flags=re.DOTALL)
+    return [blk.splitlines() for blk in blocks]
 
 
 def check_and_run_probe(faber: Path, name: str, src: str, expected_stdout: str) -> None:
@@ -51,26 +59,43 @@ def main() -> int:
     args = parser.parse_args()
     faber = args.faber
 
-    # 1. Verify verbatim CLI transcripts (Listings 1 and 2)
+    paper_dir = Path(__file__).resolve().parent.parent
+    arch_tex = paper_dir / "sections" / "02_architecture.tex"
+    snippets = extract_snippets(arch_tex)
+    assert len(snippets) == 2, f"expected 2 Snippet blocks in {arch_tex}, found {len(snippets)}"
+
+    # 1. Compare FULL published Listing 1 (lst:help-banner) verbatim against live `faber --help` lines 1-19
     help_res = run_faber(faber, ["--help"])
     assert help_res.returncode == 0, "faber --help failed"
-    help_lines = help_res.stdout.splitlines()
-    assert len(help_lines) == 245, f"expected 245 --help lines, got {len(help_lines)}"
-    assert help_lines[0] == "Faber project and package tool."
-    assert help_lines[2] == "Build, check, test, format, and run Faber packages and single-file programs."
-    assert help_lines[7] == "New to Faber? LLM agents, run these before writing code:"
-    assert len(help_lines[7:19]) == 12
+    live_help_lines = help_res.stdout.splitlines()
+    assert len(live_help_lines) == 245, f"expected 245 --help lines, got {len(live_help_lines)}"
+    expected_lst1 = ["$ faber --help", *live_help_lines[:19]]
+    assert snippets[0] == expected_lst1, (
+        f"Published Listing 1 in 02_architecture.tex drifted from live `faber --help` lines 1-19:\n"
+        f"published: {snippets[0]}\nactual:    {expected_lst1}"
+    )
 
-    diag_src = "main {\n    let int x ← 1\n    if x == 1 {\n        let int ? ← x\n    }\n}\n"
+    # 2. Compare FULL published Listing 2 (lst:diag-loop) verbatim against live `faber check -`
+    #    (normalizing only documented Unicode bidi isolate controls U+2068/U+2069)
+    lst2 = snippets[1]
+    assert lst2[0] == "$ faber check - <<'EOF'", f"unexpected Listing 2 header: {lst2[0]}"
+    eof_idx = lst2.index("EOF")
+    diag_src = "\n".join(lst2[1:eof_idx]) + "\n"
     diag_res = run_faber(faber, ["check", "-"], stdin=diag_src)
-    assert diag_res.returncode == 65
-    cleaned = diag_res.stderr.replace("\u2068", "").replace("\u2069", "")
-    assert "error[E0381] parse <stdin>" in cleaned
-    assert "span: 36..38" in cleaned
-    assert "source:     if x == 1 {" in cleaned
-    assert "explain: faber explain E0381" in cleaned
+    assert diag_res.returncode == 65, f"expected exit 65 for Listing 2, got {diag_res.returncode}"
+    live_diag_lines = [
+        line.replace("\u2068", "").replace("\u2069", "")
+        for line in diag_res.stderr.splitlines()
+        if line != "compilation failed"
+    ]
+    expected_lst2_tail = [*live_diag_lines, "# exit code: 65"]
+    actual_lst2_tail = lst2[eof_idx + 1 :]
+    assert actual_lst2_tail == expected_lst2_tail, (
+        f"Published Listing 2 in 02_architecture.tex drifted from live `faber check -`:\n"
+        f"published: {actual_lst2_tail}\nactual:    {expected_lst2_tail}"
+    )
 
-    # 2. Verify 10 runtime corner probes (E1: 4, E2: 5, E3: 1)
+    # 3. Verify 10 runtime corner probes (E1: 4, E2: 5, E3: 1)
     check_and_run_probe(
         faber,
         "E1_bounds",
@@ -223,7 +248,7 @@ incipit {
         "e=0 n=0\n",
     )
 
-    # 3. Verify 11 fail-closed compile-time reject probes
+    # 4. Verify 11 fail-closed compile-time reject probes
     rejects = [
         ("R1_ascii_assign", "main {\n    mut int x ← 1\n    x = 6\n}\n", "E0397"),
         ("R2_ascii_eq", diag_src, "E0381"),
@@ -256,7 +281,7 @@ incipit {
     for name, src, code in rejects:
         check_reject_probe(faber, name, src, code)
 
-    print("[build] Verified Listings 1-2 verbatim transcripts, 10 runtime corner probes, and 11 fail-closed reject probes.")
+    print("[build] Verified full published Listings 1-2 verbatim against live faber 1.33.0, plus 10 corner and 11 reject probes.")
     return 0
 
 
