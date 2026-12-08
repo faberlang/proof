@@ -199,6 +199,15 @@ class Paper08BuildTest(unittest.TestCase):
         self.assertEqual((out_dir / "main.pdf").read_text(encoding="utf-8"), NEW_PDF)
         self.assertEqual([p.name for p in out_dir.iterdir()], ["main.pdf"])
 
+    def test_pdf_out_directory_colliding_with_main_pdf_dir_fails_cleanly(self) -> None:
+        out_dir = self.tmp / "pdf-dir-collision"
+        child_dir = out_dir / "main.pdf"
+        child_dir.mkdir(parents=True)
+        res = self.run_build("--unverified", extra_env={"PAPER_PDF_OUT": str(out_dir)})
+        self.assertEqual(res.returncode, 73)
+        self.assertIn("existing directory", res.stderr)
+        self.assertEqual(list(child_dir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

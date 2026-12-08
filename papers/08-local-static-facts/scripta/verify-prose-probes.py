@@ -807,28 +807,31 @@ def verify_metal_proven_elision(faber: str, td: Path) -> None:
 
         # Verify indexed input read flows directly into an indexed output assignment store.
         m_flow = re.search(
-            r"const\s+float\s+(\w+)\s*=\s*b_b0\[[^\]]+\];\s*b_b1\[[^\]]+\]\s*=\s*\1;",
+            r"const\s+float\s+(\w+)\s*=\s*b_b0\[([^\]]+)\];\s*b_b1\[[^\]]+\]\s*=\s*\1;",
             kernel_body,
         )
         if not m_flow:
             raise RuntimeError(
                 f"{name} Metal kernel body missing indexed read-to-store flow (`const float v = b_b0[...]; b_b1[...] = v;`):\n{kernel_body}"
             )
+        read_idx = m_flow.group(2).strip()
 
         has_fault = "kir_fault" in metal_src
         has_lo = "< 0l" in metal_src
         has_hi = ">= 8l" in metal_src
         if name == "unproven":
             lo_guard = re.search(
-                r"if\s*\(\s*\(\s*(\w+)\s*<\s*0l\s*\)\s*\)\s*\{\s*\{[^}]*kir_fault_write\(",
+                r"if\s*\(\s*\(\s*(\w+)\s*<\s*0l\s*\)\s*\)\s*\{(?:\s*\{)?[^}]*kir_fault_write\(",
                 kernel_body,
             )
             hi_guard = re.search(
-                r"if\s*\(\s*\(\s*(\w+)\s*>=\s*8l\s*\)\s*\)\s*\{\s*\{[^}]*kir_fault_write\(",
+                r"if\s*\(\s*\(\s*(\w+)\s*>=\s*8l\s*\)\s*\)\s*\{(?:\s*\{)?[^}]*kir_fault_write\(",
                 kernel_body,
             )
-            if not (has_fault and lo_guard and hi_guard and lo_guard.group(1) == hi_guard.group(1)):
-                raise RuntimeError(f"unproven Metal kernel missing guarded kir_fault_write bounds checks:\n{kernel_body}")
+            if not (has_fault and lo_guard and hi_guard and lo_guard.group(1) == hi_guard.group(1) == read_idx):
+                raise RuntimeError(
+                    f"unproven Metal kernel missing guarded kir_fault_write bounds checks on read index `{read_idx}`:\n{kernel_body}"
+                )
         else:
             if name == "proven":
                 proven_guarded = re.search(
@@ -917,14 +920,13 @@ def verify_ts_policy_and_carried_targets(faber: str, td: Path) -> set[str]:
         raise RuntimeError(f"`forward_reduce__summa` body missing direct sum accumulation:\n{red_body}")
     if not re.search(r"return\s+\(\(__src\)\s*=>\s*\[\.\.\.__src\]\.sort\(\(a,\s*b\)\s*=>\s*order\.compare\(b,\s*a\)\)\)\(p_xs\)\s*;", sort_body):
         raise RuntimeError(f"`forward_sort__descendens` body missing direct descending sort:\n{sort_body}")
-    if (
-        "switch" in round_body
-        or "if (" in round_body
-        or "if(" in round_body
-        or not re.search(r"\)\s*\(\s*Math\.ceil\(\s*p_x\s*\)\s*\)\s*;", round_body)
-        or any(bad in round_body for bad in ("Math.floor", "Math.trunc", '"floor"', '"ceil"', '"trunc"'))
+    if not re.fullmatch(
+        r"return\s+\(\(__v:\s*number\):\s*number\s*\|\s*bigint\s*=>\s*"
+        r"\(!Number\.isFinite\(__v\)\s*\|\|\s*__v\s*<\s*-9223372036854775808\s*\|\|\s*__v\s*>=\s*9223372036854775808\)"
+        r"\s*\?\s*0\s*:\s*\(Number\.isSafeInteger\(__v\)\s*\?\s*__v\s*:\s*BigInt\(__v\)\)\)\(Math\.ceil\(p_x\)\);",
+        round_body.strip(),
     ):
-        raise RuntimeError(f"`forward_round__ceil` body does not pass Math.ceil(p_x) directly without policy dispatch:\n{round_body}")
+        raise RuntimeError(f"`forward_round__ceil` body does not match direct Math.ceil conversion without policy dispatch:\n{round_body}")
 
     # Verify Table 5 carried-reduce targets:
     # (a) General list carried reduce: C & Go succeed; Rust, TS, Swift, Python refuse with E0019.
