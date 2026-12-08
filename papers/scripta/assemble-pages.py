@@ -47,7 +47,11 @@ def main() -> int:
     series_entries: list[tuple[str, str, str]] = []
     papers_root = repo_root / "papers"
     paper_dirs = sorted(
-        (p for p in papers_root.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name != "scripta"),
+        (
+            p
+            for p in papers_root.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and p.name != "scripta" and (p / "scripta" / "build").is_file()
+        ),
         key=series_sort_key,
     )
     for paper_dir in paper_dirs:

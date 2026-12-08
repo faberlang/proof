@@ -33,7 +33,7 @@ Working titles and reserved numbers for upcoming companion reports (directories 
 
 | # | Working Title | Reserved Scope |
 | :---: | --- | --- |
-| `02` | *Multi-Node GPU Cluster Scaling (16–256 GPUs)* | Single-source scaling beyond a single 8-GPU node across 16, 32, 64, 128, and 256 GPUs. |
+| `02` | *Multi-Node GPU Cluster Scaling (16–256 GPUs)* | Single-source scaling beyond a single 8-GPU node across 16, 32, 64, 128, and 256 GPUs ([pre-work smoke verification](02-multi-node-gpu-cluster-scaling/pre-work/README.md)). |
 | `06` | *One Source, Many Targets: Cross-Target Performance, Codegen Complexity, and Semantic Fidelity* | Umbrella methodology and cross-target study across `bench/`: runtime speed, cold startup, generated-code complexity, semantic wrapper cost, and capability refusal matrices (branches into `06-XX` below). |
 | `12` | *Programming After the Keyboard: Comparative LLM Authoring and Human Diff-Review Evaluation* | Controlled cross-language evaluation of Faber against Rust, Python, and Mojo on pass@1, token budgets, sealed-locale accuracy, and human diff-review comprehension. |
 | `13` | *One Year, 44,000+ Commits: Architectural Pivots in the Evolution of Faber* | Historical archaeology of the language and Radix compiler from inception (`2025-12`) through `v1.33+`: commit-graph topology, reversed bets vs. durable invariants, and the pivots across compiler foundations, surface syntax, IRs, targets, semantics, and GPU computing (branches into `13-XX` below). |
