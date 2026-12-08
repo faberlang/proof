@@ -1,0 +1,122 @@
+\needspace{5\baselineskip}
+\section{Cross-Target Capability Matrix, Live Defects, and Trade-Offs}
+\label{sec:targets}
+
+A destination-owned numeric system is only as trustworthy as its cross-target enforcement: if a backend silently drops an overflow trap, caps an inferred 128-bit sum at 64 bits, narrows \code{f64} to \code{f32}, or emits uncompilable math calls, the language contract breaks. To audit \code{faber 1.33.0} empirically rather than trusting documentation, we ran an emission-admission and emitted-code audit (\code{faber emit -t <target>}) across all 10 host targets and 22 numeric features (Table~\ref{tab:host-matrix}), plus live kernel IR admission (\code{faber emit -t kir --kir-target <profile>}) and \code{--device cpu} execution probes across all 5 kernel profiles and 15 feature rows (Table~\ref{tab:kernel-matrix}). Every refusal cell and disclosed defect is automated in \code{scripta/verify-prose-probes.py}.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{2.7pt}
+\begin{tabular}{@{}L{3.55cm}cccccccccc@{}}
+\toprule
+\textbf{Host Feature Probe} & \textbf{clif} & \textbf{rust} & \textbf{go} & \textbf{c} & \textbf{ts} & \textbf{py} & \textbf{swf} & \textbf{wasm} & \textbf{sexp} & \textbf{fab} \\
+\midrule
+\code{u64 + u64} (inferred \code{u128}) & \okcell & \bugcell{OK$^\ddagger$} & \bugcell{OK$^\ddagger$} & \bugcell{OK$^\ddagger$} & \bugcell{OK$^\ddagger$} & \okcell & \bugcell{OK$^\ddagger$} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Explicit \code{i128} & \okcell & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Explicit \code{i256} (stack limbs) & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Non-native \code{signed[24]} (param) & \refcell{E1765} & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Unbounded \code{inf} (arith) & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell \\
+Ranged int (static \code{lo ‥ hi}) & \okcell & \okcell & \okcell & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Ranged int (runtime \code{size}) & \okcell & \okcell & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Bare \code{trapping<f32>} & \okcell & \okcell & \okcell & \refcell{E1765} & \okcell & \okcell & \okcell & \refcell{E1765} & \okcell & \okcell \\
+Bare \code{saturating<f32>} & \okcell & \okcell & \okcell & \refcell{E1765} & \okcell & \okcell & \bugcell{OK*} & \refcell{E1765} & \okcell & \okcell \\
+Ranged \code{saturating<f32, 0…1>} & \okcell & \okcell & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Parameterized \code{float[4, 3]} & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+OCP scale \code{float[0, 8, 0]} & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+\code{d64} arithmetic & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell \\
+\code{d64} square root \code{√} & \okcell & \refcell{E0002} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell & \refcell{E1765} & \okcell \\
+Parameterized \code{decimal[32, 4]} & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Native \code{b32} & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell & \okcell \\
+Wide \code{b128} & \okcell & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Wide \code{b256} & \okcell & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \refcell{E1765} & \okcell \\
+Non-byte \code{bits[12]} & \okcell & \refcell{E1800} & \refcell{E1800} & \refcell{E1800} & \refcell{E1800} & \refcell{E1800} & \refcell{E1800} & \refcell{E1800} & \refcell{E1800} & \okcell \\
+\code{complex<f32>} (\code{cf32}) & \okcell & \refcell{E0005} & \refcell{E0005} & \refcell{E0005} & \refcell{E0005} & \refcell{E0005} & \refcell{E0005} & \refcell{E0005} & \refcell{E0005} & \okcell \\
+\code{fma} (\code{f64.fma}) & \okcell & \okcell & \bugcell{OK$^\dagger$} & \okcell & \refcell{E1765} & \refcell{E1765} & \bugcell{OK$^\dagger$} & \refcell{E1765} & \refcell{E0002} & \okcell \\
+\code{ldexp} (\code{f64.ldexp}) & \okcell & \bugcell{OK$^\dagger$} & \bugcell{OK$^\dagger$} & \refcell{E1765} & \bugcell{OK$^\dagger$} & \refcell{E1765} & \bugcell{OK$^\dagger$} & \refcell{E1765} & \refcell{E0002} & \okcell \\
+\bottomrule
+\end{tabular}
+\caption{Live-verified host emission-admission and code-inspection matrix (\code{faber emit -t <target>}, \code{faber 1.33.0}). Targets: \code{clif} (Cranelift), \code{rust}, \code{go}, \code{c}, \code{ts} (TypeScript), \code{py} (Python), \code{swf} (Swift), \code{wasm}, \code{sexp} (S-expression IR), \code{fab} (Faber source). Refusal families: \code{E1765} (unsupported target numeric/policy feature), \code{E1800} (non-byte \code{bits[W]}), \code{E0005} (unsupported \code{complex<T>}), \code{E0002} (unsupported lowering op). Caveats on \code{rc=0} cells: \textbf{OK*} = Bug~\#2 (Swift omits \code{saturating<f32>} check); \textbf{OK$^\dagger$} = Bug~\#6 (emits uncompilable target method call); \textbf{OK$^\ddagger$} = emitted exact-integer runtime caps intermediates at $[-2^{63}, 2^{64}-1]$ and traps on \code{u64.MAX + u64.MAX}.}
+\label{tab:host-matrix}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}L{4.3cm}cccccc@{}}
+\toprule
+\textbf{Kernel Feature Probe} & \textbf{CPU} & \textbf{Metal} & \textbf{NVPTX} & \textbf{AMDGCN} & \textbf{WGSL} & \textbf{\code{--device cpu} Run} \\
+\midrule
+\code{f32}, \code{i32/u32} & \okcell & \okcell & \okcell & \okcell & \okcell & PASS \\
+\code{i64/u64} (in $\mathcal{E}_{64}$) & \okcell & \okcell & \okcell & \okcell & \bugcell{OK$^\ddagger$} & PASS \\
+\code{f64} & \okcell & \refcell{E0478} & \okcell & \bugcell{OK$^\dagger$} & \refcell{E0478} & PASS \\
+\code{f16} / \code{bf16} & \okcell & \okcell & \okcell & \okcell & \refcell{E0478} & PASS \\
+\code{fma} (\code{x.fma(b, c)}) & \okcell & \okcell & \okcell & \okcell & \okcell & PASS \\
+\code{d64} arithmetic \& \code{√} & \okcell & \okcell & \okcell & \okcell & \refcell{E0478} & PASS \\
+\code{wrapping<u64> + wrapping<u64>} & \okcell & \okcell & \okcell & \okcell & \bugcell{OK$^\ddagger$} & PASS \\
+Ranged ints (\code{sat}/\code{wrap}/\code{trap}) & \okcell & \okcell & \okcell & \okcell & \okcell & PASS (traps \code{E0474}) \\
+Bare \code{trapping<f32>} & \okcell & \okcell & \okcell & \okcell & \okcell & \bugcell{FAIL E0478 (Bug \#3)} \\
+Read-only \code{tensor<signed[24], [N]>} & \okcell & \okcell & \okcell & \okcell & \okcell & \bugcell{FAIL E0478 (Bug \#3)} \\
+\code{mut tensor<signed[24], [N]>} & \refcell{E0682} & \refcell{E0682} & \refcell{E0682} & \refcell{E0682} & \refcell{E0682} & Refused at check \\
+\code{i128} tensor & \refcell{E1747} & \refcell{E1747} & \refcell{E1747} & \refcell{E1747} & \refcell{E1747} & Refused (\code{E0478}) \\
+\code{float[4, 3]} / \code{float[0, 8, 0]} & \refcell{E0478} & \refcell{E0478} & \refcell{E0478} & \refcell{E0478} & \refcell{E0478} & Refused (\code{E0478}) \\
+\code{u64 + u64} / \code{saturating<u64> + ...} & \refcell{E0696} & \refcell{E0696} & \refcell{E0696} & \refcell{E0696} & \refcell{E0696} & Refused at check \\
+\code{saturating<f32>} / ranged float & \refcell{E0691/84} & \refcell{E0691/84} & \refcell{E0691/84} & \refcell{E0691/84} & \refcell{E0691/84} & Refused at check \\
+\bottomrule
+\end{tabular}
+\caption{Live-verified kernel IR admission matrix (\code{faber emit -t kir --kir-target <profile>}, \code{faber 1.33.0}) and \code{--device cpu} execution. Profiles: Cranelift CPU, Apple Metal, NVIDIA PTX (NVPTX, \code{sm80}), AMD GPU (AMDGCN, \code{gfx942}), and WGSL. \code{E0474} is the device runtime trap diagnostic (analogous to host exit \code{70}). $^\dagger$AMDGCN admits \code{f64} in kernel IR emission, though downstream per-op LLVM printer coverage remains unverified. $^\ddagger$Core WGSL omits runtime 64-bit integers~\cite{w3c:wgsl}, yet \code{emit -t kir --kir-target wgsl} lacks a 64-bit-integer capability gate (and emits IR without a WGSL shader printer). \code{E0691/84} abbreviates \code{E0691} (\code{saturating<f32>}) and \code{E0684} (ranged float).}
+\label{tab:kernel-matrix}
+\end{table}
+
+\FloatBarrier
+\subsection{Reading the Capability Census}
+\label{sec:census-reading}
+
+Three structural patterns stand out across Tables~\ref{tab:host-matrix} and~\ref{tab:kernel-matrix}:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Tiered host execution vs.\ 64-bit-capped text runtimes:} Every host target emits unbounded \code{inf}, \code{d64} arithmetic, and native \code{b8}--\code{b64}. However, inspecting emitted code for Row~1 (\code{u64 + u64}) shows that only \code{clif} and \code{python} (plus source-preserving \code{faber}) execute inferred \code{u128} widening past $2^{64}-1$: the checked exact-integer helpers emitted for \code{rust}, \code{go}, \code{c}, \code{ts}, and \code{swift} cap intermediates at $[-2^{63}, 2^{64}-1]$ and trap on \code{u64.MAX + u64.MAX} (marked \textbf{OK$^\ddagger$}). Native Cranelift (\code{clif}) is the primary execution carrier for stack-limb wide types (\code{i256+}, \code{b256+}), non-byte \code{bits[W]}, parameterized \code{float[S, E, M]}, \code{decimal[W, S]}, and \code{complex<T>}—with one inversion: non-constant \code{signed[24]} parameters/arithmetic are accepted on \code{rust} and \code{faber} while refused on \code{clif} (\code{E1765}; constant-folded locals pass).
+  \item \textbf{Broader ranged-policy lowering than stale diagnostics imply:} Static ranged integers emit cleanly on \code{clif}, \code{rust}, \code{go}, and \code{c}, and runtime witness ranged integers plus ranged floats emit cleanly on \code{clif}, \code{rust}, and \code{go} (even though the \code{E1765} refusal string on \code{ts}/\code{python}/\code{swift}/\code{wasm} still mentions only Faber, the mid-level intermediate representation (MIR) runner, and Rust). Official prebuilt \code{faber 1.33.0} binaries omit the optional MIR reference interpreter feature (\code{--device interpreter} exits cleanly with a build-feature message).
+  \item \textbf{GPU kernel admission vs.\ downstream printing:} Metal and WGSL refuse \code{f64} kernels (\code{E0478}) rather than silently narrowing to \code{f32}; WGSL additionally refuses \code{f16}/\code{bf16} and \code{d64} (\code{E0478}); and \code{ts}, \code{python}, \code{wasm}, and \code{sexp} refuse \code{fma} rather than emitting double-rounded \code{a * b + c}. Conversely, \code{emit -t kir} admits \code{i64}/\code{u64} on WGSL (\textbf{OK$^\ddagger$}) and \code{f64} on AMDGCN (\textbf{OK$^\dagger$}) without downstream shader-printer verification.
+\end{enumerate}
+
+\subsection{Six Live Compiler Defects Disclosed in \code{faber 1.33.0}}
+\label{sec:defects}
+
+Live adversarial probing and emitted-code inspection uncovered six genuine defects in \code{faber 1.33.0} that contradict the language specification (Table~\ref{tab:defects}). Disclosing them explicitly establishes the exact boundary of the pinned release.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\linewidth}{@{}L{1.15cm}L{3.15cm}X@{}}
+\toprule
+\textbf{ID} & \textbf{Defect} & \textbf{Live \code{faber 1.33.0} Reproducer \& Contrast} \\
+\midrule
+\textbf{Bug \#1} & Float literal policy bypass on runtime \code{←} & \code{let trapping<f32> x ← ∞}\, and \code{let saturating<f32> y ← NaN} compile and store raw \code{inf}/\code{NaN} on \code{clif-jit}, bypassing traps/clamping. Non-literal runtime values (\code{0.0 / 0.0}) trap exit \code{70} and \code{const} declarations enforce \code{E1069} or clamping properly. \\
+\textbf{Bug \#2} & Swift drops bare \code{saturating<f32>} check & \code{faber emit -t swift} lowers \code{fn f(f32 a) → saturating<f32>} to \code{return Float(p\_a)} (where \code{p\_} is the emitter's parameter prefix) with neither NaN trap nor finite clamp, whereas Swift traps on \code{trapping<f32>}, and \code{clif}, \code{rust}, \code{go}, \code{ts}, and \code{python} enforce both checks. \\
+\textbf{Bug \#3} & Kernel \code{trapping<f32>} \& packed \code{signed[24]} fail CPU launch & \code{kernel k(tf32[2] a, mut tensor<trapping<f32>, [2]> o)} (storing \code{x ↦ trapping<f32>}) and read-only \code{tensor<signed[24], [2]>} kernels pass \code{faber check} and emit kernel IR on all 5 profiles, yet \code{faber run --device cpu} fails with \code{E0478} (dispatcher buffer-binding mismatch). \\
+\textbf{Bug \#4} & \code{f32} literal double-rounding pass order & A lone \code{f32} literal $1 + 3\cdot 2^{-24} - 2^{-53}$ and a 3-op literal tree both double-round via \code{f64} to \code{0x3f800002} (lone literals skip rational folding; $\ge 2$-op trees widen to \code{f64} before folding), whereas the 1-op tree \code{lit + 0.0} folds directly to exact \code{0x3f800001}. \\
+\textbf{Bug \#5} & Runtime \code{size} witness \code{ERR017} crash & Storing into a witness-ranged cell (\code{saturating<u32, 0 ‥ N>}) on \code{clif-jit} crashes with \code{rc=65: error[ERR017]: float to integer conversion out of range} for all 512 top \code{int} values $N \in [2^{63}-512, 2^{63}-1]$ (the exact \code{f64} round-to-$2^{63}$ threshold), while $N = 2^{63}-513$ succeeds. \\
+\textbf{Bug \#6} & Uncompilable \code{ldexp}/\code{fma} pass-through calls & \code{faber emit} exits \code{0} while emitting non-existent target methods for \code{f64.ldexp} on \code{rust} (\code{p\_a.ldexp}), \code{go} (\code{p\_a.Ldexp}), \code{ts} (\code{p\_a.ldexp}), and \code{swift} (\code{p\_a.ldexp}), and for \code{f64.fma} on \code{go} (\code{p\_a.Fma}) and \code{swift} (\code{p\_a.fma}). (Only \code{clif}, \code{rust} \code{mul\_add}, and \code{c} \code{fma} emit valid \code{fma}.) \\
+\bottomrule
+\end{tabularx}
+\caption{Six live defects in \code{faber 1.33.0} uncovered during Paper 07's verification audit (all automated in \code{scripta/verify-prose-probes.py}).}
+\label{tab:defects}
+\end{table}
+
+\subsection{Honest Engineering Trade-Offs}
+\label{sec:tradeoffs}
+
+Destination-owned numerics eliminates intermediate overflow bugs at five concrete costs that prospective adopters should weigh:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Refactoring across typed temporaries:} Splitting an expression into a policy-typed or narrow-float local changes the value when intermediates exit the local's domain (Section~\ref{sec:single-store}). Only unannotated \code{let \_} extraction preserves exact integer intermediates.
+  \item \textbf{Implicit wide-limb promotion on host:} Chaining multiplications over 64-bit host integers can silently widen intermediates to 128-bit or multi-word stack limbs without emitting a performance warning; performance-critical loops use explicit intermediate destinations or kernels' fail-closed $\mathcal{E}_{64}$ envelope.
+  \item \textbf{Host vs.\ kernel float non-identity:} Identical narrow-float expressions evaluate in \code{f64} on the host and at lane width in kernels—and in \code{faber 1.33.0}, shared helpers called by a kernel adopt per-op rounding even for host callers (Section~\ref{sec:kernel-fp}). Testing bit-level kernel behavior requires running via \code{--device cpu} (with \code{--deterministic} when needed).
+  \item \textbf{Explicit family crossings:} Isolating \code{bits[W]}, \code{decimal[W, S]}, integers, and binary floats adds \code{↤}/\code{↦} and \code{via} ceremony whenever bit-packing code interacts with arithmetic.
+  \item \textbf{Asymmetric backend maturity:} Full parameterized, complex, and wide-limb numerics currently require the native Cranelift host backend; text emitters either fail closed (Table~\ref{tab:host-matrix}) or cap inferred wide intermediates at 64 bits (\textbf{OK$^\ddagger$}).
+\end{enumerate}
+\FloatBarrier

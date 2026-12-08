@@ -1,0 +1,52 @@
+\needspace{5\baselineskip}
+\section{Exact Integer Intermediates and the Host/Kernel Envelope}
+\label{sec:intermediates}
+
+Faber separates \emph{storage width} from \emph{intermediate evaluation width}. Integer storage cells declare parameterized widths \code{signed[W]} for $W \in [2, 65535]$ and \code{unsigned[W]} for $W \in [1, 65535]$; any width outside those bounds is rejected at compile time with \code{E0703}. Power-of-two shorthands span \code{i8} through \code{i512} and \code{u8} through \code{u512} (larger shorthands such as \code{i1024} do not exist and fail with \code{E1172}, while widths $513 \le W \le 65535$ remain written as \code{signed[W]} or \code{unsigned[W]}). On the host, bare \code{int} and \code{signed} default to \code{i64}, and bare \code{unsigned} defaults to \code{u64}.
+
+Unbounded exact finite integers ($\mathbb{Z}$) are opt-in via the width marker \code{inf}, never inferred silently. An untyped integer literal exceeding $2^{64}-1$ (such as \code{let \_ x ← 18446744073709551616}) is rejected with \code{E0972}; the same literal succeeds immediately when given a wide static destination (\code{u128}, \code{signed[200]}) or explicit \code{inf}. Because \code{inf} denotes arbitrary-precision finite integers rather than floating-point infinity, initializing \code{let inf x ← ∞} is rejected (\code{E0877}).
+
+\subsection{Static Interval Widening and Stack Limb Lowering on the Host}
+\label{sec:host-widening}
+
+Whenever an integer cell is read inside a host expression, the compiler starts from its exact static interval—for example, $[0, 255]$ for \code{u8} or $[-2^{63}, 2^{63}-1]$ for \code{i64}—and propagates exact arbitrary-precision bounds bottom-up through every arithmetic operator. Each sub-expression is assigned the smallest power-of-two container width ($8, 16, 32, 64, 128, 256, \ldots, 32768$, capped at $65535$ bits) whose signed or unsigned range encloses its computed interval:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \code{u8 + u8} has interval $[0, 510]$ and widens to \code{u16}; \code{u8 - u8} has interval $[-255, 255]$ and widens to \code{i16}.
+  \item \code{u64 + u64} has interval $[0, 2^{65}-2]$ and widens to \code{u128}, so \code{(u64\_max + u64\_max) / 2} computes the exact midpoint \code{18446744073709551615} without overflow.
+  \item \code{u64 - u64} and \code{u64 + i8} both span negative values above $2^{63}-1$ and widen to \code{i128}; \code{u128 + u128} widens to \code{u256}.
+  \item Only when an expression's static interval requires more than $65535$ bits (or involves an unbounded dynamic shift/power) does the host widen into heap-allocated \code{inf}.
+\end{itemize}
+
+Loop-carried mutable variables reset their static interval to their declared cell domain at every store boundary, preventing unbounded width growth across loop iterations. Crucially, widening past 64 bits on the native Cranelift host backend (\code{clif} ahead-of-time codegen and \code{clif-jit} just-in-time execution) does \emph{not} silently fall back to boxed heap big-integers like Python~\cite{python:pep237} or GNAT's \code{pragma Overflow\_Mode (General => Eliminated)}~\cite{gnat:rm}: static widths $65 \le W \le 65535$ (for both integers and \code{bits[W]}) lower into caller-owned stack-allocated limb slots of $8 + 8\lceil W/64 \rceil$ bytes (an 8-byte header word plus $\lceil W/64 \rceil$ 64-bit limbs, e.g., 24\,B for \code{i128}, 40\,B for \code{i256}, 72\,B for \code{i512}), with zero heap allocation for locals, intermediates, mutable write-backs, and aggregate returns. Dynamic heap allocation is reserved strictly for explicit or overflowed \code{inf}. Performance-sensitive host loops can pin widths below 64 bits via explicit intermediate destinations (or move hot loops into a kernel under $\mathcal{E}_{64}$); a host-side opt-in widening lint is not yet shipped in \code{faber 1.33.0}.
+
+\subsection{Floor Division, True Division, Unmasked Shifts, and Exact Comparisons}
+\label{sec:floor-div}
+
+To keep integer expressions algebraically uniform across sign boundaries, Faber adopts Knuth's floored division (the \emph{F-definition} in Boute's taxonomy~\cite{boute1992}), matching Python's \code{//} and \code{\%}~\cite{python:pep238} while assigning dedicated signs to integer and floating-point quotients:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Floor division \code{/} and divisor-signed \code{\%}:} $a / b = \lfloor a/b \rfloor$ and $a \bmod b = a - b\lfloor a/b \rfloor$, so \code{-7 / 2 = -4}, \code{7 / -2 = -4}, \code{-7 \% 2 = 1}, and \code{7 \% -2 = -1}. Dividing \code{i64.MIN} by \code{-1} widens to $2^{63}$ instead of triggering a hardware division fault.
+  \item \textbf{True division \code{÷}:} Always yields a binary float on integer operands. It infers \code{f32} \emph{if and only if} at least one operand carries a typed integer width, all typed operands have width $\le 16$ bits, and all constant operands fit in signed or unsigned 16 bits ($[-32768, 65535]$, e.g., \code{u8 ÷ 3} yields \code{f32}); otherwise—including any 32/64/>64-bit operand, \code{inf}, a wide constant such as \code{i16 ÷ 100000}, or two untyped integer literals such as \code{7 ÷ 2}—it infers \code{f64}.
+  \item \textbf{Unmasked shifts \code{⇐}, \code{⇒} and bitwise ops \code{¬}, \code{∧}, \code{∨}, \code{⊻}:} On integers, $x \mathrel{\code{⇐}} n = x \cdot 2^n$, $x \mathrel{\code{⇒}} n = \lfloor x / 2^n \rfloor$, and $\code{¬}\,x = -x - 1$ in infinite two's complement (with bitwise AND/OR/XOR written \code{∧}, \code{∨}, \code{⊻}). Shifting by $n \ge W$ widens the intermediate rather than masking the count modulo word size (e.g., \code{1 ⇐ 100} evaluates exactly to $2^{100}$).
+  \item \textbf{Exact cross-family comparisons:} Relational operators (\code{≡}, \code{≢}, \code{≺}, \code{≻}, \code{≼}, \code{≽}) compare integers, binary floats, and decimals by exact mathematical value without lossy conversion: in Listing~\ref{lst:exact}, storing \code{9007199254740993.0} into \code{f64} rounds to \code{9007199254740992.0} ($2^{53}$), so \code{n ≻ f} compares $2^{53}+1 > 2^{53}$ exactly as \code{true}, and binary \code{f64} \code{0.1} compares strictly greater than decimal \code{d64} \code{0.1} because binary64 stores $0.10000000000000000555\ldots > \frac{1}{10}$.
+\end{itemize}
+
+Listing~\ref{lst:exact} exercises each of these host integer rules end-to-end and passes \code{faber check --deny-warnings} with zero warnings.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/01_exact_intermediates.fab}
+\caption{Live-verified host integer intermediates (\code{examples/01\_exact\_intermediates.fab}). Verbatim \code{faber run} output: \code{sum8=400 avg64=18446744073709551615 diff64=-7} / \code{wide=680564733841876926926749214863536422910} / \code{floor=-4 rem=1,-1 true=66.666664} / \code{shifts=3200,-4 cmp=true,true}.}
+\label{lst:exact}
+\end{listing}
+
+\subsection{The Device Kernel 64-Bit Envelope (\texorpdfstring{$\mathcal{E}_{64}$}{E64})}
+\label{sec:kernel-envelope}
+
+GPU warp and wave registers cannot synthesize arbitrary-width multi-word intermediates on the fly without crippling occupancy. Inside a \code{kernel} declaration, Faber therefore bounds exact integer intermediates to a 64-bit hardware envelope $\mathcal{E}_{64} = [-2^{63},\, 2^{64}-1]$ (the union of signed \code{i64} and unsigned \code{u64}; the compiler also defines a narrower 32-bit portability sub-envelope $[-2^{31}, 2^{32}-1]$ internally, though all five target profiles in Table~\ref{tab:kernel-matrix} currently gate at $\mathcal{E}_{64}$).
+
+This boundary is enforced statically and fails closed with exact diagnostics:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Envelope exit (\code{E0696}):} Any kernel expression whose static interval exits $\mathcal{E}_{64}$—including \code{u64 + u64}, \code{(m + 1) - 1} for \code{u64} \code{m}, \code{u64 - u64}, \code{i64 + i64}, and \code{saturating<u64> + saturating<u64>}—is rejected at analysis time with \code{E0696} (\emph{kernel intermediate extent \dots{} exceeds the integer intermediate range}). Where host code accepts \code{(m + 1) - 1} on \code{u64.MAX} seamlessly, kernel authors must reassociate or convert explicitly.
+  \item \textbf{The \code{wrapping<u64>} ring exception:} By contrast, unranged \code{wrapping<u64> + wrapping<u64>} stays closed inside the 64-bit modular word ring ($\mathbb{Z}/2^{64}\mathbb{Z}$) without requiring a 65-bit intermediate, so it passes analysis and executes cleanly in device kernels (verified on \code{--device cpu}: \code{[u64.MAX + 1, 10 + 20]} produces \code{[0, 30]}).
+  \item \textbf{Width and layout legality:} Kernels reject bare \code{int} (\code{E0680}), bare \code{signed}/\code{unsigned}, \code{inf}, and symbolic \code{signed[W]} (\code{E0679}—note a minor wording defect in \code{faber 1.33.0} where \code{E0679} says ``it needs the host heap'' even for bare \code{signed}/\code{unsigned}), mixed integer operand types (\code{u64 + i8} $\to$ \code{E1203}), and writable sub-32-bit packed tensors such as \code{mut tensor<signed[24], [4]>} (\code{E0682}, because parallel lanes would race on shared 32-bit packed words; read-only \code{tensor<signed[24], [4]>} is admitted in kernel IR across all five profiles, though \code{--device cpu} launch hits Bug~\#3, \code{E0478}). Wide \code{i128} tensors pass front-end typechecking when unused in arithmetic but fail closed at kernel IR emission (\code{E1747}) and CPU device launch (\code{E0478}).
+\end{itemize}
+\FloatBarrier

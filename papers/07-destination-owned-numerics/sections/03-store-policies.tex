@@ -1,0 +1,64 @@
+\needspace{5\baselineskip}
+\section{Destination-Owned Store Policies and Interval Refinements}
+\label{sec:policies}
+
+A Faber numeric destination—a variable declaration, assignment target, struct field, return slot, or explicit conversion—may carry a \emph{store policy} wrapping an underlying width carrier $W$ and an optional interval refinement $[L, U]$ (or half-open $[L, U)$):
+\[
+  \code{trapping<}W[, R]\code{>}, \qquad
+  \code{saturating<}W[, R]\code{>}, \qquad
+  \code{wrapping<}W[, R]\code{>}.
+\]
+Unwrapped integer carriers (\code{u8}, \code{i32}, \code{int}) default to \code{trapping}. Writing a range without a policy word (\code{u8<0 ‥ 8>}) is a compile-time error (\code{E0730}), preventing ambiguity over what happens when a value falls outside the interval.
+
+\subsection{Single-Application Semantics and the Temporary-Splitting Law}
+\label{sec:single-store}
+
+Let $v \in \mathbb{Z}$ be the exact mathematical value of an integer expression, and let a destination cell have effective inclusive bounds $[L, U]$ (for a half-open integer range \code{lo ‥ hi}, $U = \text{hi} - 1$). Storing $v$ into that destination applies the policy \emph{once}:
+\begin{align*}
+  \mathrm{trap}_{[L,U]}(v) &= \begin{cases} v & \text{if } L \le v \le U, \\ \mathsf{trap} & \text{otherwise (host runtime exit 70)}, \end{cases} \\
+  \mathrm{sat}_{[L,U]}(v)  &= \min(\max(v, L), U), \\
+  \mathrm{wrap}_{[L,U]}(v) &= L + \bigl((v - L) \bmod_{\mathrm{floor}} (U - L + 1)\bigr).
+\end{align*}
+Crucially, reading a policy-typed cell strips its policy and yields an exact value in $[L, U]$. Cross-policy integer stores therefore require no explicit \code{↦} conversion—storing a \code{wrapping<u8>} into a \code{saturating<i16>} applies the destination's policy directly to the exact integer value. To prevent mutable cells from silently dropping a policy under type inference, \code{let \_ a ← sat\_u8} strips the policy and infers plain \code{u8}, whereas \code{mut \_ b ← sat\_u8} is rejected at compile time (\code{E1807}).
+
+This design yields a sharp, predictable algebraic law for refactoring:
+\begin{quote}
+\small\textbf{Temporary-splitting law.}
+Factoring a sub-expression into a policy-typed or narrower destination cell introduces a new store boundary and \emph{intentionally} changes the result when the intermediate exits $[L, U]$. Factoring into an unannotated \code{let \_} binding preserves exact mathematical evaluation.
+\end{quote}
+For \code{u8} values $a = 200$ and $b = 200$, storing \code{a + b - 50} directly into \code{saturating<u8>} evaluates $350$ and clamps once to \code{255}. Splitting the intermediate into \code{let saturating<u8> mid ← a + b} followed by \code{let saturating<u8> split ← mid - 50} clamps $400 \to 255$ at \code{mid} and stores \code{205} (Listing~\ref{lst:policies}).
+
+For unranged \code{wrapping<W>} destinations whose right-hand side contains only ring operations (\code{+}, \code{-}, \code{*}, bitwise \code{∧}, \code{∨}, \code{⊻}, unary \code{-}, unary \code{¬}, and on the native Cranelift path the left value operand of \code{⇐}, zeroing shifts by $\ge W$ rather than using raw hardware masked shifts), the compiler applies a sound word-ring optimization that evaluates directly modulo $2^W$ without allocating wider intermediates (the Rust emitter conservatively excludes shifts from word-ring trees). Integer \code{/}, \code{\%}, right shift \code{⇒} on the host, and \emph{all ranged} \code{wrapping<W, L … U>} expressions bypass this optimization and stay exact until the final store.
+
+\subsection{Compile-Time Fact Bindings (\code{=}) vs.\ Policy Stores (\code{←})}
+\label{sec:fact-vs-store}
+
+Faber distinguishes compile-time fact assertions (\code{=}) from runtime policy stores (\code{←}). In class or record construction literals, writing \code{Box \{ val = 300 \}} for a \code{saturating<u8>} or \code{wrapping<u8>} field is rejected at compile time with \code{E1069} (\emph{constant 300 does not fit saturating<u8>}): \code{=} asserts that the literal already belongs to the field's domain, whereas \code{Box \{ val ← 300 \}} invokes the policy store and yields \code{255} (or \code{44} for \code{wrapping<u8>}).
+
+Live probing of \code{faber 1.33.0} reveals an important scoping nuance in how \code{=} behaves outside construction literals: module-level \code{const saturating<u8> X = 300} and class field default \code{let saturating<u8> val = 300} evaluate \emph{through} the destination policy at compile time and produce \code{255} rather than firing \code{E1069} (likewise \code{const saturating<f32> C = ∞} clamps to \code{f32.MAX}, while \code{const trapping<f32> C = ∞} and \code{const saturating<f32> C = NaN} fail with \code{E1069}). We document this exact boundary rather than overstating \code{E1069} as universal for every \code{=} site.
+
+\subsection{Static Bounds, Runtime \code{size} Witnesses, and Float Policies}
+\label{sec:intervals-floats}
+
+Interval refinements support closed endpoints (\code{lo … hi}), half-open endpoints (\code{lo ‥ hi}), IEEE infinity endpoints (\code{-∞}, \code{∞}) on floats, compile-time \code{const size} bounds, and runtime \code{let size N} witnesses (where \code{size} is Faber's non-negative dimension/bound type). Integer bounds reject float literals (\code{E0725}), and ranged refinements are disallowed on \code{inf} and \code{decimal[W, S]} (\code{E0729}).
+
+\paragraph{Witness intersection staging.}
+A witness interval such as \code{saturating<u32, 0 ‥ N>} intersects the witness range $[0, N-1]$ with the underlying width carrier $[0, 2^{32}-1]$. When the witness bounds are compile-time constants, an empty interval (\code{10 … 5}) is rejected statically with \code{E0726} and an interval disjoint from the carrier width (\code{300 … 400} on \code{u8}) with \code{E0727}. When $N$ is known only at runtime (e.g., \code{let size N ← cap}), an empty intersection ($N \le 0$) or out-of-width intersection traps at runtime with exit status \code{70} on every store into that cell. Listing~\ref{lst:policies} guards \code{clamp\_witness} with \code{if cap ≼ 0 ∴ 0} so non-positive bounds return \code{0} cleanly (and $N = 5 \times 10^9$ intersects cleanly to \code{u32.MAX}). Note, however, that \code{clamp\_witness} is \emph{not} total across all \code{int} inputs in \code{faber 1.33.0}: all 512 top values $N \in [2^{63}-512, 2^{63}-1]$ trigger a live Cranelift witness-lowering crash (\code{ERR017}), disclosed as Bug~\#5 in Section~\ref{sec:defects}.
+
+\paragraph{Binary float policies.}
+Only \code{trapping} and \code{saturating} compose with binary float widths (\code{f16}, \code{bf16}, \code{f32}, \code{f64}, and \code{float[S, E, M]}); \code{wrapping<f32>} is rejected (\code{E0666}). Four subtle IEEE-754 corner cases are specified and live-verified:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Open upper bound \code{‥ hi}:} Clamps values $\ge \text{hi}$ to $\mathrm{next\_below}(\text{hi})$ in the destination width: storing \code{1.0} into \code{saturating<f32, 0.0 ‥ 1.0>} yields \code{0.99999994} (\code{0x3f7fffff}), and storing \code{0.0} into \code{saturating<f32, -1.0 ‥ 0.0>} yields the smallest negative subnormal \code{-1.4e-45} (\code{0x80000001}).
+  \item \textbf{Signed zero preservation:} Storing \code{-0.0} into \code{saturating<f32, 0.0 ‥ 1.0>} preserves \code{-0.0} (\code{0x80000000}) because $-0.0 \in [0.0, 1.0)$, whereas out-of-range \code{-1.0} clamps to \code{+0.0} (\code{0x00000000}).
+  \item \textbf{Infinity, \code{NaN}, and conversion asymmetry:} Bare \code{saturating<f32>} clamps runtime $\pm\infty$ to $\pm\text{f32.MAX}$ ($3.4028235 \times 10^{38}$), while an explicit \code{0.0 … ∞} bound admits IEEE $+\infty$. Both \code{trapping} and \code{saturating} floats \emph{trap on runtime \code{NaN}} (exit status \code{70} on \code{clif-jit}; note Python exits \code{65} for bare \code{trapping<f32>}); callers wanting a fallback value use explicit conversion \code{(0.0 / 0.0) ↦ saturating<f32> ⊥ 7.5}, which yields \code{7.5}. Unlike cross-policy integers, unwrapping \emph{any} policy-wrapped float (bare or ranged) into bare \code{f32} requires explicit \code{↦ f32} (\code{E0877}), and storing bare \code{f32} into bare \code{trapping<f32>} likewise requires explicit \code{↦ trapping<f32>} (\code{E0877}), whereas bare \code{f32} stores into \code{saturating<f32>} directly.
+  \item \textbf{Kernel policy boundary:} Device kernels admit and execute all three ranged integer policies (\code{saturating}, \code{wrapping}, \code{trapping}, verified on \code{--device cpu}), while rejecting \code{saturating<f32>} (\code{E0691}) and ranged float cells (\code{E0684}) at compile time.
+\end{enumerate}
+
+Two live \code{faber 1.33.0} defects affect float store policies and are documented in Section~\ref{sec:defects}: literal \code{∞}/\code{NaN} stored directly via runtime \code{←} into bare \code{trapping<f32>} or \code{saturating<f32>} bypasses the runtime check on \code{clif-jit} (Bug~\#1), and bare \code{trapping<f32>} in a kernel passes checking and kernel IR emission yet fails \code{--device cpu} launch with \code{E0478} (Bug~\#3).
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/02_store_policies_intervals.fab}
+\caption{Live-verified store policies and intervals (\code{examples/02\_store\_policies\_intervals.fab}). Verbatim \code{faber run} output: \code{single=255 split=205} / \code{wrap=15,19 witness=7,0} / \code{nz=-0.0 (0x80000000) open\_hi=0.99999994 (0x3f7fffff)}.}
+\label{lst:policies}
+\end{listing}
+\FloatBarrier

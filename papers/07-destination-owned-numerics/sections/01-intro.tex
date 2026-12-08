@@ -1,0 +1,54 @@
+\section{Introduction and the Destination-Owned Thesis}
+\label{sec:intro}
+
+In mainstream compiled languages, storage widths and overflow rules govern every intermediate operator inside an expression. In ISO C~\cite{iso9899:2024} and CUDA~\cite{nvidia:nvcc}, values narrower than \code{int} promote to \code{int}, yet arithmetic at \code{int}, \mbox{\code{uint32\_t}}, or \mbox{\code{uint64\_t}} silently wraps modulo $2^N$ (unsigned) or exhibits undefined behavior (signed) at each sub-expression. Rust~\cite{rust:rfc560,rust:174} eliminates undefined behavior by panicking in debug builds and wrapping in release builds, and offers explicit \code{checked\_*}, \code{saturating\_*}, and \code{wrapping\_*} methods alongside \code{Wrapping<T>} and \code{Saturating<T>} wrappers—yet every wrapper still applies its policy \emph{per operator} at fixed width \code{T}. Evaluating \code{Saturating(250u8) + Saturating(20) - Saturating(30)} in Rust saturates the intermediate sum to \code{255} and returns \code{225} even though the exact mathematical value \code{240} lies comfortably inside \code{u8}. Computing the midpoint \code{(a + b) / 2} of two \code{u64} indices overflows unless the author manually rewrites it as \code{a + (b - a) / 2}.
+
+Forcing every intermediate operator to respect the register width of its inputs entangles two independent concerns: the \emph{mathematical expression} being computed and the \emph{storage representation} where the final value will reside. That coupling imposes defensive mid-formula casts on both human authors and automated code generators, obscures algebraic identities, and forces languages to pick between silent wrap hazards (C, WebGPU Shading Language (WGSL)), pervasive heap-boxed big integers (Python~\cite{python:pep237}), or verbose operator proliferation (Zig's \code{+}, \code{+\%}, \code{+|}).
+
+\paragraph{The destination-owned inversion.}
+\textbf{Faber} (\code{faber 1.33.0}) separates expression evaluation from storage semantics. Reading an integer cell strips any overflow policy and yields a mathematical integer within the cell's static interval. On the host, integer expressions compute exact mathematical values by statically widening intermediates into the narrowest power-of-two container (capped at 65,535 bits in stack-allocated limb slots, overflowing to unbounded heap \code{inf} only past 65,535 bits) that encloses the expression's exact interval. Width checks, saturation clamping, modular wrap-around, and interval bounds apply \emph{once} when the expression reaches a destination cell or explicit conversion. Inside device \code{kernel} functions, where GPU hardware cannot cheaply synthesize arbitrary-width limbs, Faber enforces an explicit 64-bit hardware envelope $\mathcal{E}_{64} = [-2^{63}, 2^{64}-1]$ and rejects wider intermediates at compile time (\code{E0696}) rather than silently truncating them.
+
+Floating-point evaluation applies the same architectural candor to the hardware gap between CPUs and Single Instruction, Multiple Threads (SIMT) GPUs. On the host, multi-operation trees over narrow binary floats (\code{f16}, \code{bf16}, \code{f32}, and parameterized \code{float[S, E, M]}) widen leaves to IEEE binary64 (\code{f64}) and round once at the destination store, while literal-only arithmetic trees fold in exact rational arithmetic. Inside device kernels—including the CPU device backend—unfused floating-point operations round at their authored lane width to match SIMT hardware (with default-tier FMA contraction and reduction reordering pinned by \code{--deterministic}, and \code{relaxed}/\code{unsafe} tiers clamped by \code{--safe}; Apple Metal and W3C WGSL omit native \code{f64} altogether~\cite{apple:msl,w3c:wgsl}). Rather than concealing this divergence, Faber specifies it as a first-class language contract paired with explicit kernel math tiers and a \code{--deterministic} flag.
+
+\paragraph{Five disjoint scalar families and notation primer.}
+Faber partitions machine scalars into five disjoint families that never implicitly coerce into one another: exact integers (\code{signed[W]}, \code{unsigned[W]}, \code{int}, \code{inf}), parameterized binary floats (\code{float[S, E, M]} including Open Compute Project (OCP) Microscaling unsigned 8-bit exponent-only \code{float[0, 8, 0]}, \code{UE8M0}), fixed-scale decimals (\code{decimal[W, S]}, \code{d64}), non-numeric raw bit-vectors (\code{bits[W]}), and complex floats (\code{complex<T>}). To keep the paper self-contained for readers encountering Faber for the first time, Table~\ref{tab:notation} defines every non-ASCII operator, literal, and shorthand used in this report.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.1}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\linewidth}{@{}L{2.5cm}L{3.0cm}X@{}}
+\toprule
+\textbf{Form} & \textbf{Role} & \textbf{Meaning in \code{faber 1.33.0}} \\
+\midrule
+\code{←} / \code{=} & Store vs.\ fact & \code{←} is a runtime policy store; \code{=} states a compile-time fact (field literals, \code{const}). \\
+\code{↦} / \code{↤} / \code{⊥} & Conversion / fallback & \code{expr ↦ T} converts a value; \code{let T x ↤ expr} converts into \code{T}; \code{⊥ v} recovers a fallible conversion. \\
+\code{↠} / \code{↞} & Elementwise cast & \code{t ↠ Elem} casts tensor elements; \code{let T dst ↞ src} casts into declared tensor \code{T}. \\
+\code{⇇} / \code{§} / \code{norma:*} & Sink / hole / stdlib & \code{console.out ⇇ "a=§\textbackslash n"(x)} writes formatted text to stdout (\code{norma:*} is Faber's standard library). \\
+\code{let \_} / \code{→} / \code{∴} & Infer / return & \code{let \_ x ← e} infers \code{x}'s type; \code{fn f(...) → T} declares return type; \code{if c ∴ e} returns \code{e}. \\
+\code{/} / \code{\%} / \code{÷} & Division family & \code{/} is floor division on ints and standard division on floats/complex; \code{\%} takes divisor's sign; \code{÷} forces float division on ints. \\
+\code{⇐} / \code{⇒} / \code{¬} / \code{∧ ∨ ⊻} & Shifts / bitwise & Unmasked shifts, $-x-1$, and bitwise AND/OR/XOR on ints; fixed-$W$ bit ops on \code{bits[W]}. \\
+\code{…} / \code{‥} / \code{∞} & Ranges / infinity & Closed \code{lo … hi} ($[\text{lo}, \text{hi}]$), half-open \code{lo ‥ hi} ($[\text{lo}, \text{hi})$), and IEEE float infinity literal \code{∞}. \\
+\code{≺ ≻ ≼ ≽ ≡ ≢} & Comparisons & Ordering (\code{< > <= >=}) and exact equality (\code{== !=}); ASCII \code{< >} delimit generics. \\
+\code{≅} / \code{≈} & Aggregate equality & Exact whole-value equality (\code{≅}) and tolerance-based approximate equality (\code{≈}). \\
+\code{√} / \code{π} / \code{ⅈ} & Math atoms & Prefix square root, exact $\pi$ rounded at store, and imaginary suffix \code{a + b ⅈ}. \\
+\code{tf32[N]}, \code{[[i]]} & Tensor shorthands & \code{tf32[N]} $\equiv$ \code{tensor<f32, [N]>} (not NVIDIA TF32); \code{t[[i]]} indexes coordinates. \\
+\code{d64}, \code{b8}, \code{cf32} & Scalar aliases & \code{decimal[64, 8]}, \code{bits[8]}, \code{complex<f32>} (also \code{b32}, \code{cf64}, \code{i8}--\code{i512}, \code{u8}--\code{u512}). \\
+\bottomrule
+\end{tabularx}
+\caption{First-use notation and shorthand glossary for all Faber operators, literals, and types appearing in Paper 07.}
+\label{tab:notation}
+\end{table}
+
+\paragraph{Contributions and explicit non-claims.}
+Pinned to the installed \code{faber 1.33.0} release (\code{2026-12-07}), this report makes four concrete contributions:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Operational specification of integer widening and the kernel boundary} (Section~\ref{sec:intermediates}), contrasting host arbitrary-width interval widening and stack limb slots against the kernel $\mathcal{E}_{64}$ envelope and its exact \code{E0696} / \code{wrapping<u64>} split.
+  \item \textbf{Algebraic specification of store policies and interval refinements} (Section~\ref{sec:policies}), covering single-application vs.\ temporary-splitting laws, static and runtime \code{size} witnesses, float open upper bounds, \code{-0.0} preservation, NaN trapping, and compile-time \code{=} vs.\ runtime \code{←} rules.
+  \item \textbf{Analysis of host vs.\ kernel floats, \code{float[S, E, M]}, and orthogonal families} (Sections~\ref{sec:floats}--\ref{sec:families}), including empirical host/device divergence, double-rounding bounds, IEEE-style \code{float[4, 3]} vs.\ finite-only OCP \code{E4M3FN}, OCP \code{UE8M0}, \code{decimal[W, S]}, \code{bits[W]}, and \code{complex<T>}.
+  \item \textbf{Exhaustive cross-target capability census and defect disclosure} (Section~\ref{sec:targets}), auditing all 10 host emitters across 22 numeric features (emission admission plus emitted-code inspection) and all 5 kernel target profiles across 15 feature rows, and disclosing six live \code{faber 1.33.0} bugs without softening them.
+\end{enumerate}
+
+Four explicit non-claims bound our scope: (1) we report \emph{zero wall-clock or throughput benchmarks}—runtime overhead, cold startup, and generated-code cost belong to companion report Paper 06 in this series; (2) host \code{f64} widening is \emph{not} exact real arithmetic—double rounding and \code{f64} cancellation remain real and are witnessed explicitly; (3) Faber makes \emph{no promise of bit-identical host and GPU float results}; and (4) finite-only ML quantization encodings (\code{E4M3FN}, 4-bit block-scaled \code{MXFP4} and \code{NVFP4}) are implemented in pure-Faber library code (Gradus, companion Paper 10) over \code{bits[W]} and \code{float[S, E, M]}, not baked into compiler primitives. Intraprocedural narrowing and proven bounds-check elision belong to companion Paper 08.
+\FloatBarrier

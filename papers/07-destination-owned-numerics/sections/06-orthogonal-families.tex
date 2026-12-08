@@ -1,0 +1,55 @@
+\needspace{5\baselineskip}
+\section{Orthogonal Numeric Families: \code{decimal[W, S]}, \code{bits[W]}, and \code{complex<T>}}
+\label{sec:families}
+
+Faber's five disjoint scalar families—integers, binary floats, fixed-scale decimals, raw bit-vectors, and complex floats—never coerce implicitly into one another. Attempting an implicit store from integer to binary float (\code{let f64 f ← n}) fails with \code{E0905} (accompanied by initializer mismatch \code{E0900}); mixed-family arithmetic (\code{n + f}) fails with \code{E1204}; and all other implicit cross-family stores (\code{float} to \code{int}, \code{int} to \code{d64}, \code{d64} to \code{float}) fail with \code{E0877}. Explicit conversions use \code{↤} or \code{↦}, and converting a binary float or decimal into an integer requires an explicit rounding policy (\code{via floor}, \code{via ceil}, \code{via half\_even}, or \code{via trunc}); omitting \code{via} is rejected with \code{E1367}. Table~\ref{tab:families} summarizes the parameter domains and compile-time rejection codes across all five families.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.12}
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\linewidth}{@{}L{2.3cm}L{3.75cm}L{2.65cm}X@{}}
+\toprule
+\textbf{Family} & \textbf{Parameter Domain} & \textbf{Shorthands} & \textbf{Primary Refusal Codes} \\
+\midrule
+\code{signed[W]} / \code{unsigned[W]} & $W \in [2, 65535]$ signed; $W \in [1, 65535]$ unsigned; \code{inf} ($\mathbb{Z}$) & \code{i8}--\code{i512}, \code{u8}--\code{u512}, \code{int} & \code{E0703} (width), \code{E1172} (\code{i1024}), \code{E0972} (literal $> 2^{64}-1$), \code{E0696} (kernel $\mathcal{E}_{64}$) \\
+\code{float[S, E, M]} & $S \in \{0,1\}$, $E \in [1,11]$ ($E\ge 2$ if $M\ge 1$), $M \in [0,52]$, $S+E+M \le 64$ & \code{f16}, \code{bf16}, \code{f32}, \code{f64}, \code{float[E, M]} & \code{E0701} (tuple), \code{E0666} (\code{wrapping}), \code{E0691}/\code{E0684} (kernel sat/ranged) \\
+\code{decimal[W, S]} & $W \in [2, 64]$, $S \ge 0$, $10^S \le 2^{W-1}-1$ ($S \le 18$ at $W=64$) & \code{decimal[S]} ($W=64$), \code{d64} (\code{[64, 8]}) & \code{E1804} (bounds), \code{E0866} (literal $> S$ or out of bounds), \code{E0547} (non-\code{d64} \code{√}), \code{E0729} (ranged) \\
+\code{bits[W]} & $W \in [1, 65535]$ & \code{b8}--\code{b512} & \code{E1798} (width), \code{E1799} (bare \code{bits}), \code{E1107} (arith), \code{E1057} (neg shift), \code{E1347} (bitcast) \\
+\code{complex<T>} & Bare signed IEEE float $T$ ($S=1, M\ge 1$) & \code{cf32}, \code{cf64} & \code{E0600} ($S=0$), \code{E0597} ($M=0$), \code{E0599} (policy), \code{E0598} (non-float), \code{E1121} (\code{≺}) \\
+\bottomrule
+\end{tabularx}
+\caption{Parameter domains, built-in shorthands, and compile-time refusal codes across Faber's five disjoint scalar families (\code{faber 1.33.0}).}
+\label{tab:families}
+\end{table}
+
+\subsection{Fixed-Scale Decimals (\code{decimal[W, S]} and \code{d64})}
+\label{sec:decimal}
+
+Faber's \code{decimal[W, S]} represents fixed-point base-10 quantities as a signed $W$-bit scaled integer $m \cdot 10^{-S}$, where $W \in [2, 64]$, $S \ge 0$, and $10^S \le 2^{W-1}-1$ (so at $W = 64$, the maximum scale is $S = 18$; violations such as \code{decimal[1, 0]}, \code{decimal[65, 0]}, \code{decimal[8, 3]}, or \code{decimal[19]} fail with \code{E1804}). Shorthand \code{decimal[S]} means \code{decimal[64, S]}, and \code{d64} means \code{decimal[64, 8]}. Bare \code{decimal} defaults to \code{d64} on the host and is rejected in kernels (\code{E0679}).
+
+Unlike IEEE 754 \code{decimal64} (floating base-10 exponent with $\pm\infty$ and \code{NaN}~\cite{cowlishaw2003decimal,ieee754:2019}) and C\# \code{decimal} (128-bit finite floating-scale $0$--$28$~\cite{ecma334:2023}), \code{decimal[W, S]} belongs to the fixed-scale lineage of SQL \code{NUMERIC}/\code{DECIMAL}~\cite{iso9075:2023}, COBOL~\cite{iso1989:2023}, and Ada decimal fixed point~\cite{iso8652:2023}. Fixing $S$ statically sacrifices dynamic exponent range in exchange for zero runtime scale tags, exact intermediate widening past 64 bits before the store (e.g., for \code{d64} $a = 5 \times 10^{10}$, \code{(a + a) - a} succeeds with $5 \times 10^{10}$ even though $a + a = 10^{11}$ exceeds \code{d64.MAX} $\approx 9.22 \times 10^{10}$), deterministic half-even rounding once at the store (in Listing~\ref{lst:families}, $0.00005 \times 0.0001 = 5 \times 10^{-9}$ ties to even \code{0}, while $0.00005 \times 0.0003 = 1.5 \times 10^{-8}$ ties to even \code{0.00000002}), and direct integer lowering on CPUs and GPUs. Out-of-range decimal stores trap at runtime (exit status \code{70}; bare \code{trapping<d64>} is admitted, whereas \code{saturating<d64>} fails with \code{E0781}, \code{wrapping<d64>} fails with \code{E0780}, and ranged decimal policies fail with \code{E0729}). Literals carrying more fractional digits than $S$ (such as \code{10.005} into \code{decimal[2]}) or exceeding the carrier range fail statically with \code{E0866} rather than rounding silently. Bidirectional same-width \code{↤}/\code{↦} bitcasts ($\code{decimal[W, S]} \leftrightarrow \code{bits[W]}$) expose the raw scaled two's-complement integer (e.g., \code{decimal[32, 4]} \code{12.3456} bitcasts to \code{b32} \code{0x0001e240}).
+
+Square root \code{√} is defined on \code{d64} with exact half-even rounding at scale $8$ (\code{√ 2.0 = 1.41421356}), trapping on negative operands (exit \code{70}), and executes on both host and four kernel profiles (CPU, Metal, NVPTX, AMDGCN; WGSL refuses with \code{E0478}). Applying \code{√} to non-\code{d64} decimal widths such as \code{decimal[64, 4]} is rejected at compile time (\code{E0547}).
+
+\subsection{Non-Numeric Raw Bit-Vectors (\code{bits[W]})}
+\label{sec:bits}
+
+In C, Rust, and Zig, conflating arithmetic integers with raw bitstrings forces one type to serve contradictory goals: arithmetic wants unmasked mathematical shifts and exact intermediates, while bit packing, hashing, and quantization codecs want fixed-width bit lanes that drop high bits cleanly. Faber isolates raw bit-vectors in a non-numeric family \code{bits[W]} for $W \in [1, 65535]$ (shorthands \code{b8}--\code{b512}; invalid widths fail with \code{E1798} and bare \code{bits} fails with \code{E1799}).
+
+Values of \code{bits[W]} refuse arithmetic operators (\code{b8 + b8} $\to$ \code{E1107}) and negative shift counts (compile-time \code{E1057}, runtime exit \code{70}), and perform every bitwise operation at exact width $W$: \code{0xab ⇐ 4} drops the upper nibble to \code{0xb0}, shifting by $\ge W$ yields all zeros (\code{0xff ⇐ 8 = 0x00}), and \code{¬ 0xab} flips exactly 8 bits to \code{0x54} (and \code{¬ 0xabc} on \code{bits[12]} yields \code{0x543}). Bidirectional exact-width \code{↤}/\code{↦} bitcasts connect \code{bits[W]} with \code{signed[W]}, \code{unsigned[W]}, \code{float[S, E, M]}, and \code{decimal[W, S]} of equal bit width $W$ (e.g., $\code{f32 1.0} \leftrightarrow \code{b32 0x3f800000}$); mismatched widths fail at compile time (\code{E1347}). Tensors of sub-32-bit \code{bits[W]} pack tightly into 32-bit storage words, with mutable kernel tensors governed by the same shared-word race guard (\code{E0682}) as sub-32-bit integers.
+
+\subsection{First-Class Complex Numbers (\code{complex<T>})}
+\label{sec:complex}
+
+Faber provides first-class \code{complex<T>} (\code{cf32} $\equiv$ \code{complex<f32>}, \code{cf64} $\equiv$ \code{complex<f64>}) over bare signed binary floats with $M \ge 1$ (carried in contiguous \code{[re, im]} component-width layout when serialized to bytes, and in a uniform host runtime cell on Cranelift). Each illegal component constraint carries a dedicated diagnostic: unsigned floats (\code{E0600}), exponent-only $M=0$ formats (\code{E0597}), policy/ranged wrappers (\code{E0599}), and non-float types (\code{E0598}). Ordering comparisons (\code{≺}) are rejected (\code{E1121}), while exact (\code{≡}, \code{≢}, \code{≅}) and approximate (\code{≈}) equality are supported.
+
+Values are constructed either via record syntax (\code{cf32 \{ re ← a, im ← b \}}) or the postfix imaginary-unit suffix (\code{a + b ⅈ}), support \code{+}, \code{-}, \code{*}, \code{/}, \code{÷}, unary \code{-}, \code{.conj()}, \code{.abs()}, \code{.norm()} (returning Euclidean modulus $|z|$, matching \code{.abs()} rather than C++ \code{std::norm}'s $|z|^2$), \code{.exp()}, \code{.ln()}, \code{.sqrt()}, \code{.sin()}, and \code{.cos()}, and serialize cleanly to and from \code{list<b8>} with little-endian (\code{via le}) or big-endian (\code{via be}) byte order. Complex division uses Smith's scaled algorithm~\cite{smith1962complex} rather than the naive $(ac+bd)/(c^2+d^2)$ formula, avoiding spurious squaring overflow on large inputs—verified live at $10^{20}$ in \code{cf32} (Listing~\ref{lst:families}) and at $10^{300}$ in \code{cf64} (yielding \code{1.0 + 0.0i} instead of \code{NaN})—alongside scaled multiplication, prescaled \code{sqrt}/\code{ln}, and triple-split \code{exp}/\code{sin}/\code{cos}. We note honestly, following Stewart~\cite{stewart1985complex}, Priest~\cite{priest2004complex}, and Baudin and Smith~\cite{baudin2012complex}, that raw Smith scaling still has extreme-exponent underflow corner cases near subnormal/overflow boundaries, and that in \code{faber 1.33.0}, \code{complex<T>} executes on host Cranelift (\code{clif}/\code{clif-jit}) and fails closed with \code{E0005} on the remaining transpiled host emitters.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/05_orthogonal_families.fab}
+\caption{Live-verified \code{d64}, \code{bits[W]}, \code{complex<T>}, and \code{via} rounding (\code{examples/05\_orthogonal\_families.fab}). Verbatim \code{faber run} output: \code{dec=0,0.00000002 sqrt2=1.41421356} / \code{bits=0xb0,0x54 f32=0x3f800000->1.0} / \code{smith=1.0 + 1.0i abs=5.0} / \code{via=2,4,-3}.}
+\label{lst:families}
+\end{listing}
+\FloatBarrier
