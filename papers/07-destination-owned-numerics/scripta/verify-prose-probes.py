@@ -449,8 +449,9 @@ def main() -> int:
                     return f"{label}: expected rc={want_rc}, got rc={res.returncode}: {combined.strip()[:140]}"
                 if needle is not None:
                     if want_rc == 0:
-                        if res.stdout.strip() != needle:
-                            return f"{label}: expected exact stdout '{needle}', got '{res.stdout.strip()[:140]}'"
+                        expected_stdout = f"{needle}\n"
+                        if res.stdout != expected_stdout:
+                            return f"{label}: expected exact stdout {expected_stdout!r}, got {res.stdout[:140]!r}"
                     elif needle not in combined:
                         return f"{label}: expected '{needle}' in output, got: {combined.strip()[:140]}"
                 return None

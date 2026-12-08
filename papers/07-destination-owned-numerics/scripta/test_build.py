@@ -273,7 +273,9 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertNotEqual(res_bad_out.returncode, 0)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
-        # Aliasing PAPER_PDF_OUT to the canonical PDF must publish in a single copy/rename.
+        # Aliasing PAPER_PDF_OUT to the canonical PDF (including via a directory symlink)
+        # must publish in a single copy/rename, while a symlinked parent resolving elsewhere
+        # must still export distinctly.
         real_cp = shutil.which("cp")
         cp_log = self.tmp / "cp.log"
         (self.bindir / "cp").unlink()
@@ -281,11 +283,23 @@ exit "${{HYGIENE_RC:-0}}"
             self.bindir / "cp",
             f'#!/bin/sh\nprintf "%s\\n" "$2" >> "{cp_log}"\nexec "{real_cp}" "$@"\n',
         )
-        alias_path = str(self.paper / ".." / "07-destination-owned-numerics" / "07-destination-owned-numerics.pdf")
-        res_single = self.run_build(PAPER_PDF_OUT=alias_path)
+        paper_link = self.tmp / "paper-link"
+        os.symlink(self.paper, paper_link)
+        res_single = self.run_build(PAPER_PDF_OUT=str(paper_link / "07-destination-owned-numerics.pdf"))
         self.assertEqual(res_single.returncode, 0, res_single.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
         self.assertEqual(len(cp_log.read_text(encoding="utf-8").splitlines()), 1)
+
+        other_child = self.tmp / "other" / "child"
+        other_child.mkdir(parents=True)
+        os.symlink(other_child, self.paper / "link")
+        cp_log.unlink()
+        res_sym_distinct = self.run_build(
+            PAPER_PDF_OUT=str(self.paper / "link" / ".." / "07-destination-owned-numerics.pdf")
+        )
+        self.assertEqual(res_sym_distinct.returncode, 0, res_sym_distinct.stderr)
+        self.assertEqual((self.tmp / "other" / "07-destination-owned-numerics.pdf").read_text(encoding="utf-8"), NEW_PDF)
+        self.assertEqual(len(cp_log.read_text(encoding="utf-8").splitlines()), 2)
 
         out_copy = self.tmp / "export" / "paper07.pdf"
         res_ok = self.run_build(PAPER_PDF_OUT=str(out_copy))
