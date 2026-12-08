@@ -125,7 +125,7 @@ ORDER BY mcells_loop DESC;
 
 All figures below are read directly from the exported `test.jsonl` tables:
 
-| Workload | Tier & Case | Faber (`v1.33.0`, `loop_gpu` / `exec`) | Hand-written `nvcc` | Domain / Framework Baseline |
+| Workload | Tier & Case | Faber (`v1.33.0`, `loop_gpu` or `gpu_busy_per_part` / `exec`) | Hand-written `nvcc` | Domain / Framework Baseline |
 | --- | --- | --- | --- | --- |
 | **EXL3 Trellis Slab** | Apple M1 (`2.15GB_4.3B`, P=1) | `35.70` / `30.70 GB/s` | — | Metal STREAM Copy `61.3 GB/s` |
 | **EXL3 Trellis Slab** | Apple M5 Max (`17.2GB_34.4B`, P=1) | `403.92` / `399.94 GB/s` | — | Metal STREAM Copy `415.5 GB/s` peak |
