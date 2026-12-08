@@ -1,0 +1,52 @@
+\needspace{5\baselineskip}
+\section{Related Work}\label{sec:related}
+
+Faber's sealed multi-locale architecture intersects four distinct research and engineering lineages: classical separation of language core from representation, historical and industrial multilingual textual languages, multilingual educational environments and diagnostic localization, and AST-centric editors or codebases. Table~\ref{tab:related} compares representative systems across five architectural dimensions.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Architectural comparison across multilingual programming systems and AST-backed editors.}\label{tab:related}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabularx}{\linewidth}{@{}l l l l l L@{}}
+    \toprule
+    \textbf{System} & \textbf{Storage} & \textbf{Canonical Core} & \textbf{Scope} & \textbf{Sealing} & \textbf{Primary Trade-Off vs.\ Faber} \\
+    \midrule
+    ALGOL~60/68~\cite{naur1963algol60,vanwijngaarden1975algol68} & Plain text & Strict lang.\ (68) & Typographic / charset & Per-rep & Character-set representations, not natural-language packs or automated conversion. \\
+    AppleScript OSA~\cite{cook2007applescript} & Bytecode & OSA Apple Events & 3 dialects (retired) & Mixed app dicts & Natural-language grammar and unlocalized 3rd-party dictionaries caused dialect retirement. \\
+    Excel Formulas~\cite{ecma376_2016,msdocs_excel_formulalocal} & OOXML & English tokens & UI-localized & Single UI & Works globally, but limited to spreadsheet formulas inside an XML container. \\
+    Excel~5/95 VBA~\cite{vick2006localized} & Workbook & Localized source & Regional (retired) & Regional & Broke cross-locale workbook portability; dropped in Excel~97. \\
+    1C:Enterprise / WLanguage & IDE / text & Bilingual parser & 2 languages each & Permissive & Production-proven RU/EN or FR/EN bilingualism, but tightly bound to fixed pairs and vendor IDEs. \\
+    Citrine~\cite{demooij_citrine} & Plain text & C macro dicts & Dozens of langs & Per-binary & Builds per-language binaries (\code{-I i18n/\$\{ISO\}}) plus separate translator tool. \\
+    Qalb~\cite{nasser2013qalb} / Wenyan~\cite{huang2019wenyan} & Plain text & Single culture & 1 language each & Single & Purpose-built Arabic Lisp / Classical Chinese literary languages; not multi-locale projections. \\
+    \code{zhpy}~\cite{lin2007zhpy} & Plain text & Python target & Chinese $\to$ EN & Permissive & Source-to-source preprocessor lacks full typing and sealed multi-locale packages. \\
+    Scratch / Blockly / Snap!~\cite{resnick2009scratch,pasternak2017blockly,harvey2010snap} & JSON/XML AST & Block opcodes & 70+ languages & UI-wide & Instant AST-backed translation, but requires block GUI rather than plain-text VCS files. \\
+    Hedy~\cite{hermans2020hedy,gilsing2022hedy} & Plain text & Gradual levels & 47+ languages & Per-session & K--12 gradual syntax (also localizing numerals/scripts); not a statically typed multi-module compiler. \\
+    JetBrains MPS~\cite{voelter2011modeling,voelter2014projectional} / Hazel~\cite{omar2017hazelnut,omar2019live} & AST on disk & Structured AST & Multi-notation & Editor-enforced & Eliminates parsing, but requires custom projectional/structure editors instead of plain text. \\
+    Unison~\cite{unison_big_idea} & Hash DB & SHA3-512 ASTs & English keywords & Namespaces & Canonicalizes \emph{user definitions} via hashes while keeping keywords English (orthogonal to Faber). \\
+    \textbf{Faber (\code{1.33.0})} & \textbf{Plain text} & \textbf{Latin-keyed HIR} & \textbf{13 packs (7 scripts)} & \textbf{Sealed/file} & \textbf{Single binary, polyglot packages, HIR conversion; user text/BiDi/IDE plugins out of scope.} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Strict Languages, Dialects, and Industrial Lessons}\label{sec:rel-history}
+
+The ALGOL~60 report~\cite{naur1963algol60} distinguished three representation levels—Reference, Publication, and Hardware Representations—to decouple algorithmic notation from punch-card character sets; ALGOL~68~\cite{vanwijngaarden1975algol68} formalized this further into an abstract \emph{strict language} paired with concrete \emph{representation languages}. Faber extends that strict-vs.-representation layering from hardware character sets to thirteen natural-language lexical packs across seven Unicode scripts while adding file-level sealing and automated HIR conversion.
+
+Two industrial case studies define the sharpest historical warnings. Microsoft's localized VBA in Excel~5.0 and~95 broke cross-locale workbook portability and was retired in Excel~97~\cite{vick2006localized}, whereas Excel worksheet formulas thrived globally by persisting canonical uppercase English tokens in OOXML (\code{ECMA-376} Part~1, \S18.17)~\cite{ecma376_2016} while projecting localized names in the interface (\code{Range.FormulaLocal})~\cite{msdocs_excel_formulalocal}. AppleScript's Open Scripting Architecture (OSA) likewise compiled scripts to dialect-independent bytecode and Apple Events capable of decompiling into English, French, or Japanese~\cite{cook2007applescript}. Crucially, AppleScript did \emph{not} fail for lack of an intermediate representation; Cook's HOPL~III retrospective documents that non-English dialects collapsed under natural-language phrasing grammars (such as Japanese word-boundary parsing), uneven third-party application dictionary localization producing mixed-language scripts, and maintenance overhead. Faber inherits the canonical-IR lesson while avoiding both failure modes: one compiler binary natively compiles all thirteen packs, concrete grammar and structural glyphs never vary by natural-language phrasing, and third-party user identifiers and \code{norma:*} paths remain invariant.
+
+\subsection{Non-English Languages, Bilingual Platforms, and Preprocessors}\label{sec:rel-nonen}
+
+At industrial scale, two proprietary enterprise platforms prove that bilingual textual keywords can survive in production: \emph{1C:Enterprise} (Built-in Scripting Language, BSL, widely deployed across Eastern Europe with interchangeable Russian and English keywords) and \emph{WinDev WLanguage} (French and English). Both succeed by restricting scope to a fixed two-language pair inside vendor-managed IDEs where global keyword reservation across two known vocabularies remains manageable—an approach that does not scale cleanly to thirteen vocabularies across seven scripts in plain-text repositories without cross-language identifier shadowing.
+
+Single-culture languages such as Ramsey Nasser's Arabic Lisp \emph{Qalb}~\cite{nasser2013qalb,nasser2018personal} and Lingdong Huang's Classical Chinese \emph{Wenyan-lang}~\cite{huang2019wenyan} demonstrate the cultural expressiveness of non-Latin programming while exposing deep Anglophone and LTR assumptions in modern editors and terminals. Among general-purpose multilingual textual languages, Gabor de Mooij's \emph{Citrine}~\cite{demooij_citrine} supports dozens of human languages by injecting localized token macros at C compile time (\code{-I i18n/\$\{ISO\}} and \code{-D CTRLANG=\$\{ISO\}}), yielding per-language binaries alongside a separate dictionary translator utility. Localized Python efforts split between interpreter forks (such as ChinesePython, which suffer upstream version lag) and source-to-source keyword translators such as Fred Lin's \code{zhpy}~\cite{lin2007zhpy}. Faber differs from all of these by embedding all thirteen packs inside one compiler binary, enforcing per-file core sealing, supporting mixed-locale packages in one build, and translating on typed HIR rather than token streams.
+
+\subsection{Educational Environments, Localization Taxonomies, and Diagnostics}\label{sec:rel-edu}
+
+Visual block environments—Scratch (70+ languages)~\cite{resnick2009scratch}, Blockly~\cite{pasternak2017blockly}, and Snap!~\cite{harvey2010snap}—proved that decoupling AST block opcodes from display labels eliminates parser ambiguity across dozens of scripts, at the cost of operating on structured project files rather than plain-text source code. Dasgupta and Hill~\cite{dasgupta2017localized} showed empirically that Scratch novices using localized block interfaces acquired new programming concepts faster than peers using English. In textual education, Felienne Hermans's \emph{Hedy}~\cite{hermans2020hedy,gilsing2022hedy} (now expanded past 47 human languages) introduces gradual syntax levels alongside localized error messages, and Swidan and Hermans~\cite{swidan2023localization} formalize twelve localization dimensions. Faber targets a different regime—a statically typed compiled systems-and-ML language—holding numerals, mathematical glyphs, and syntactic word order invariant while localizing keywords, types, intrinsics, diagnostics, and formal EBNF.
+
+Separately, mainstream English-source compilers already localize diagnostic prose independently of source code—notably GCC (via GNU \code{gettext} and \code{LC\_MESSAGES}), Microsoft Visual C++ (MSVC), TypeScript (\code{tsc --locale}), and \code{rustc} (via Fluent translation bundles)—directly addressing the non-native error-message barriers documented by Guo~\cite{guo2018nonnative} and Becker et al.~\cite{becker2019compiler}. Faber extends this decoupling across thirteen localized code surfaces: when \code{--diagnostics-locale} differs from a file's code locale, diagnostic prose translates while inline source-fix suggestions remain pinned to the file's active code pack (Table~\ref{tab:diag-decoupled}).
+
+\subsection{Projectional Editors and Content-Addressed ASTs}\label{sec:rel-proj}
+
+Projectional editors such as JetBrains MPS~\cite{voelter2011modeling,voelter2014projectional} and bidirectionally typed structure editors such as Hazel~\cite{omar2017hazelnut,omar2019live} store ASTs directly and project arbitrary notations without parsing, at the well-documented cost of departing from plain-text editors, line-oriented Git diffs, and standard CLI pipelines~\cite{voelter2014projectional}. Faber preserves plain-text \code{.fab} files as the on-disk format and recovers multi-locale projection on demand through deterministic HIR conversion. Finally, Unison~\cite{unison_big_idea} represents an orthogonal architectural mirror: Unison content-addresses \emph{user-defined terms} via SHA3-512 AST hashes behind mutable namespaces while keeping language keywords English, whereas Faber canonicalizes \emph{language vocabulary} behind a Latin-keyed identity registry while keeping user identifiers plain text.

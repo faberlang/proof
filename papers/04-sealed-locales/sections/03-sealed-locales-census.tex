@@ -1,0 +1,94 @@
+\needspace{5\baselineskip}
+\section{Thirteen Sealed Locales: Census and Refusal Semantics}\label{sec:census}
+
+Saying a language ``supports thirteen locales'' is meaningless without auditing what each pack actually ships and what fails when a user crosses a pack boundary. We therefore performed an exhaustive static parse of all thirteen language packs and \code{norma} standard-library fragments alongside 34 live compiler refusal probes on \code{faber 1.33.0}.
+
+\subsection{Master 13-Pack Quantitative Census}\label{sec:pack-census}
+
+Table~\ref{tab:census} summarizes all thirteen packs in registry order. Two packs—\code{en} (product default) and \code{la}—form the core pair, while eleven packs (\code{ar}, \code{de}, \code{es}, \code{fr}, \code{hi}, \code{pt-BR}, \code{ru}, \code{th-TH}, \code{vi}, \code{zh-Hans}, \code{zh-Hant}) form the translated tier. Across the entire registry, union key counts are 231 keywords, 59 types, 204 intrinsics, and 1,982 diagnostic entries (1,906 errors, 66 warnings, and 10 info advisories). Every pack ships schema version~2, zero aliases, zero inheritance, and one validated \code{[llm]} exemplar.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Quantitative census of all thirteen embedded packs and \code{norma} fragments in \code{faber 1.33.0}.}\label{tab:census}
+  \scriptsize
+  \setlength{\tabcolsep}{3.8pt}
+  \begin{tabular}{@{}lllrrrrrrl@{}}
+    \toprule
+    \textbf{Pack ID} & \textbf{Role} & \textbf{Script} & \code{EBNF.<id>} & \textbf{Kw} & \textbf{Typ} & \textbf{Intr} & \makecell[r]{\textbf{Diag}\\\textbf{($\neq$ en / tot)}} & \makecell[r]{\textbf{\code{norma}}\\\textbf{Rows}} & \textbf{\code{norma} Modules} \\
+    \midrule
+    \code{ar}      & translated & Arabic       & yes & 231 & 59 & 203 & 1,974 / 1,982 &  28 & \code{crypto}, \code{fs}, \code{sink} \\
+    \code{de}      & translated & Latin        & yes & 231 & 59 & 203 & 1,974 / 1,982 &  10 & \code{crypto}, \code{fs}, \code{sink}$^{\dagger}$ \\
+    \code{en}      & core       & Latin        & no$^{*}$ & 230 & 59 & 204 & base / 1,982  & 334 & 9 modules \\
+    \code{es}      & translated & Latin        & yes & 231 & 59 & 203 & 1,974 / 1,982 &  10 & \code{crypto}, \code{fs}, \code{sink}$^{\dagger}$ \\
+    \code{fr}      & translated & Latin        & yes & 231 & 59 & 203 & 1,974 / 1,982 &  10 & \code{crypto}, \code{fs}, \code{sink}$^{\dagger}$ \\
+    \code{hi}      & translated & Devanagari   & yes & 231 & 59 & 203 & 1,974 / 1,982 &  28 & \code{crypto}, \code{fs}, \code{sink} \\
+    \code{la}      & core       & Latin        & no$^{*}$ & 229 & 59 &  16 & 1,978 / 1,982 & 364 & 18 modules \\
+    \code{pt-BR}   & translated & Latin        & yes & 231 & 59 & 203 & 1,974 / 1,982 &  10 & \code{crypto}, \code{fs}, \code{sink}$^{\dagger}$ \\
+    \code{ru}      & translated & Cyrillic     & yes & 231 & 59 & 203 & 1,974 / 1,982 &  10 & \code{crypto}, \code{fs}, \code{sink}$^{\dagger}$ \\
+    \code{th-TH}   & translated & Thai         & yes & 231 & 59 & 203 & 1,974 / 1,982 &  28 & \code{crypto}, \code{fs}, \code{sink} \\
+    \code{vi}      & translated & Latin        & yes & 231 & 59 & 203 & 1,974 / 1,982 &  28 & \code{crypto}, \code{fs}, \code{sink} \\
+    \code{zh-Hans} & translated & Han (Simp.)  & yes & 231 & 59 & 203 & 1,974 / 1,982 &  28 & \code{crypto}, \code{fs}, \code{sink} \\
+    \code{zh-Hant} & translated & Han (Trad.)  & yes & 231 & 59 & 203 & 1,974 / 1,982 &  28 & \code{crypto}, \code{fs}, \code{sink} \\
+    \bottomrule
+  \end{tabular}
+  \vspace{2pt}
+  \begin{flushleft}
+    \scriptsize $^{*}$Core packs \code{en} and \code{la} share the canonical \code{EBNF.md} specification (\code{render\_ebnf = false}; Section~\ref{sec:ebnf-gen}). $^{\dagger}$Incomplete \code{norma:sink} fragment omitting \code{Sink} and \code{Collector} type rows; triggers \code{W0027} on \code{norma:console} import and breaks \code{console.out ⇇} with \code{E1180} (Section~\ref{sec:sink-defect}). All 13 packs declare 0 aliases, 0 absent diagnostic rows, and 1 validated \code{[llm]} exemplar.
+  \end{flushleft}
+\end{table}
+
+Four structural asymmetries stand out immediately in Table~\ref{tab:census}:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=3pt]
+  \item \textbf{Intentional keyword omissions (229--231).} All eleven translated packs declare 231 keyword rows. English omits one key (\code{conversion}, an identity alias of \code{conversio} that would collide with English's own \code{conversio} row), yielding 230 rows. Latin additionally omits \code{responsum} (229 rows) because Latin uses one keyword (\code{ad}) for both Faber's built-in service-route opener and its route-handler annotation.
+  \item \textbf{Intrinsic table asymmetry (16 vs.\ 203 vs.\ 204).} English declares all 204 intrinsic rows. Each of the eleven translated packs declares 203 rows, omitting \code{logsumexp} (which therefore resolves by canonical name). Latin declares 16 explicit \code{[intrinsics]} entries—principally recent collection and ML methods such as \code{biseca}, \code{commuta}, \code{insere}, \code{reperi}, and \code{argsort}—while the remaining 188 intrinsics resolve through Latin's canonical identity registry. Even inside \code{zh-Hans}, 76 of 203 intrinsic rows preserve standard mathematical/ML identifiers (\code{sin}, \code{softmax}, \code{subset}, \code{below}, \code{topk}), and 45 of 231 keyword rows retain English/technical spellings (such as compiler-IR names \code{air} [autodiff IR] and \code{mir}, \code{json}, \code{NaN}, and annotation/directive terms), plus two Latin stems (\code{inferior}, \code{superior}).
+  \item \textbf{Near-complete diagnostic localization across all thirteen packs.} Every pack—including Latin—embeds all 1,982 diagnostic entries with zero absent rows. Byte comparison against \code{en} shows 1,974/1,982 messages (99.60\%) and 1,976/1,982 help strings (99.70\%) translated in all eleven translated packs; the eight unchanged messages consist of two pure-placeholder templates (\code{E0475} \code{"\{detail\}"}, \code{E0576} \code{"\{reason\}"}) plus six recently added error codes (\code{E1855}--\code{E1857}, \code{E1859}--\code{E1861}) left in English. Latin translates 1,978/1,982 messages (99.80\%) and 1,980/1,982 help strings (99.90\%) into genuine Latin prose, leaving only the two placeholders and \code{E1851}--\code{E1852} in English.
+  \item \textbf{Wide variance in \code{norma} standard-library fragments (10--364 rows).} While \code{la} maps 364 members across 18 \code{norma} modules and \code{en} maps 334 across 9 modules, the eleven translated packs map only three modules (\code{crypto}, \code{fs}, \code{sink}), split into six 28-row packs and five 10-row packs. Unmapped modules keep canonical English member names cleanly—except when a partial module table triggers strict projection.
+\end{enumerate}
+
+\subsection{Live \code{1.33.0} Pack Defect: Partial \code{norma:sink} Tables in Five Packs}\label{sec:sink-defect}
+
+Our census uncovered a concrete live bug in \code{faber 1.33.0} affecting \code{de}, \code{es}, \code{fr}, \code{pt-BR}, and \code{ru}. Under Faber's library-projection rules, once a non-core (translated) pack declares \emph{any} \code{[[library\_members]]} row for a given library module, semantic analysis activates strict projection for that module and omits any exported member lacking a row in that pack, emitting warning \code{W0027}.
+
+The six 28-row translated packs (\code{ar}, \code{hi}, \code{th-TH}, \code{vi}, \code{zh-Hans}, \code{zh-Hant}) map both the \code{Sink} and \code{Collector} types and their methods in \code{norma:sink}. By contrast, the five 10-row packs (\code{de}, \code{es}, \code{fr}, \code{pt-BR}, \code{ru}) declare method rows for \code{Sink.sink} and \code{Sink.flush} plus three \code{fs}/\code{crypto} helpers (five distinct members duplicated across \code{provider = "norma"} and \code{provider = "package"}, yielding 10 rows) while omitting the \code{Sink} and \code{Collector} type rows. Consequently, importing \code{"norma:console"} (which re-exports \code{norma:sink}) in any of those five locales emits two \code{W0027} warnings—failing \code{faber check --deny-warnings} with exit~65—and using \code{console.out ⇇ "§\textbackslash n"(x)} fails hard with \code{E1180} because \code{console.out} loses its \code{Sink<string>} conformance. Calling \code{console.write\_line(x)} still compiles (with two \code{W0027} warnings) and executes cleanly in all thirteen locales, which is why our 13-locale round-trip example in Section~\ref{sec:conversion} uses \code{console.write\_line} while documenting the \code{E1180} defect transparently.
+
+\subsection{Sealing Law and Live Refusal Matrix}\label{sec:sealing}
+
+Per-file sealing guarantees that no single file can mix core language syntax—keywords, built-in types, annotations, directives, kernel tiers, \code{via} policy words, or record-import fields—across locales. Critically, \textbf{Latin has zero fallback privileges for core syntax}: writing a Latin keyword (\code{functio}) or Latin type (\code{numerus}) in an \code{en} or \code{zh-Hans} file is rejected just as strictly as writing English \code{fn} or \code{string} in a \code{la} file. Conversely, writing a foreign keyword or type name in a \emph{user identifier} position (\code{let int numerus ← 1} in \code{en}, or \code{sit numerus string ← 1} in \code{la}) is accepted with zero errors.
+
+Table~\ref{tab:refusals} collects the live diagnostic codes observed across 17 representative sealing surfaces (grouped from 34 live compiler probes) on \code{faber 1.33.0}.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Live sealing refusals and non-blocking advisories grouped from 34 compiler probes on \code{faber 1.33.0}.}\label{tab:refusals}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabularx}{\linewidth}{@{}l l l r l L@{}}
+    \toprule
+    \textbf{Surface Tested} & \textbf{File} & \textbf{Input Probe} & \textbf{Exit} & \textbf{Code} & \textbf{Observed Behavior / Nuance} \\
+    \midrule
+    Foreign Latin keyword & \code{en} & \code{functio f() → int \{...\}} & 65 & \code{E0411} & Rejected in parse; suggests \code{'fn'} (minor quirk: message prints expected \code{fn} instead of authored \code{functio}). \\
+    Foreign \code{en} keyword & \code{la}/\code{zh} & \code{fn f() → numerus \{...\}} & 65 & \code{E0397} & Rejected in parse (\code{expected expression}); \code{E0411} specifically tracks canonical Latin keys in non-Latin packs. \\
+    Foreign Latin type & \code{en}/\code{zh} & \code{let numerus x ← 1} & 65 & \code{E0438} & Rejected in parse; help names active pack's spelling (\code{'int'} / \code{'整数'}). \\
+    Foreign \code{en} type & \code{la}/\code{zh} & \code{sit string x ← "a"} & 65 & \code{E0528} & Rejected in analysis (\code{unknown type}). \\
+    Foreign annotation & any & \code{@ nucleum} in \code{en}/\code{zh}; \code{@ kernel} in \code{la}; \code{@ shared} in \code{zh} & 65 & \code{E0355} & Bidirectional cross-pack table rejects foreign annotations and suggests active spelling (\code{@ kernel}, \code{@ nucleum}, \code{@ 共享}). \\
+    Compiler directive & \code{en} & \code{@ faber obsoletum} & 65 & \code{E0411} & Sealed; suggests \code{'deprecated'}. \\
+    Kernel tier & \code{en} & \code{kernel k() laxus \{\}} / \code{@ kernel laxus} & 65 & \code{E0354}/\code{E0411} & Sealed; names \code{'relaxed'} and \code{'unsafe'}. \\
+    Attachment target & \code{en}/\code{la} & \code{@ annotation \{ target = functio \}} / \code{target = fn} & 65 & \code{E1834} & Bidirectional cross-pack table rejects foreign target word (\code{fn} vs.\ \code{functio}). \\
+    Record-import field & \code{en}/\code{la} & \code{ex = "..."} in \code{en}; \code{from = "..."} in \code{la} & 65 & \code{E0450}/\code{E0449} & Sealed import-record field names. \\
+    Frontmatter \code{locale} & n/a & \code{locale = "xx-Fake"} / \code{locale = 42} & 78/65 & \code{E0470} & Fails closed; never falls back to \code{en}. \\
+    \code{via} policy word & \code{en}/\code{zh} & \code{reduce via summa} (\code{en}); \code{经由 floor} (\code{zh}) & 65 & \code{E1033}/\code{E1362} & Sealed \code{[keywords]}; \code{经由 向下取整} passes (exit~0). \\
+    Intrinsic / \code{norma} API & \code{en} & \code{xs.longitudo()}; \code{text.retorta("a")} & 65 & \code{E0547}/\code{E0538} & Sealed in \code{en}; note \code{la} accepts both \code{text.retorta} and canonical \code{text.reverse}. \\
+    Retired \code{NaN} / path & \code{la} & \code{nonnumerus}; \code{"norma:solum"} & 65 & \code{E1819}/\code{E1739} & Enforces uniform \code{NaN} and English \code{norma:*} paths. \\
+    \midrule
+    Accent-folded ident & \code{es} & \code{sea entero funcion ← 1} (vs.\ \code{función}) & 0 & \code{W0001} & Phase-1 accent/width-folded advisory (binding stays valid); phase-2 edit-distance guesses (\code{ex} near \code{hex}) fire only on overlapping errors (exit~65). \\
+    Undeclared locale & \code{en} & bare \code{incipit \{\}} on \code{stdin} & 65 & \code{W0002} + \code{E0528} & \code{W0002} is non-blocking (notes keywords read as \code{'la'} without selecting it; minor quirk: help prints legacy \code{+++ locale = "la" +++}); \code{E0528} causes exit~65. \\
+    Mixed-script ident & \code{en} & \code{let int vаlue ← 1} (Cyrillic \code{а}) & 0 & \code{W0003} & Non-blocking advisory listing mixed scripts (\code{Cyrillic, Latin}); accepted as written. \\
+    User ident = foreign & \code{en}/\code{la} & \code{let int numerus ← 1}; \code{sit numerus string ← 1} & 0 & (clean) & Accepted cleanly; proves zero global reservation of foreign vocabularies. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Two subtleties in Table~\ref{tab:refusals} merit explicit note. First, while core-syntax sealing is strictly symmetric in \emph{accept/reject outcomes}, diagnostic specificity is asymmetric: \code{E0411}, \code{E0438}, and \code{E0450} specifically recognize canonical Latin keys written inside non-Latin packs, whereas foreign non-Latin keywords or types written in \code{la} or \code{zh-Hans} trigger general parse/type errors (\code{E0397}, \code{E0528}, \code{E0449})—except for annotations (\code{E0355}) and annotation attachment targets (\code{E1834}), which consult bidirectional cross-pack lookup tables. Second, standard-library projection exempts both core identity packs (\code{en} and \code{la}) from strict single-surface pruning, so a Latin file may call either \code{text.retorta} or canonical \code{text.reverse}, whereas \code{en} and \code{zh-Hans} strictly reject \code{text.retorta} with \code{E0538}.
+
+\FloatBarrier

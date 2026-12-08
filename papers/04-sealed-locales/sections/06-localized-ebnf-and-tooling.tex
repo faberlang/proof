@@ -1,0 +1,26 @@
+\needspace{5\baselineskip}
+\section{Single-Source Localized EBNF and Tooling Projection}\label{sec:ebnf}
+
+Supporting thirteen code locales creates an immediate documentation maintenance trap: hand-editing thirteen separate grammar manuals guarantees drift on the first syntax revision. Faber avoids parallel hand-edited grammars by generating localized Extended Backus--Naur Form (EBNF) specifications and interactive CLI reference output from one authoritative grammar pipeline and the same embedded locale packs.
+
+\subsection{Single-Source Localized EBNF Generation}\label{sec:ebnf-gen}
+
+Faber's formal grammar originates in a single canonical grammar source defining \textbf{344 productions}, paired with normative English prose and sidecar metadata. From this single root, the grammar generator produces three synchronized artifacts:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=3pt]
+  \item \textbf{Canonical identity grammar (\code{EBNF.md}):} Renders all 344 productions with canonical Latin keyword terminals and English prose. In the locale registry, both core packs (\code{en} and \code{la}) explicitly set \code{render\_ebnf = false}, so no separate \code{EBNF.en.md} or \code{EBNF.la.md} file is emitted; \code{EBNF.md} serves as the canonical Latin-identity authority.
+  \item \textbf{Eleven localized grammars (\code{EBNF.<id>.md}):} Every translated pack (\code{ar}, \code{de}, \code{es}, \code{fr}, \code{hi}, \code{pt-BR}, \code{ru}, \code{th-TH}, \code{vi}, \code{zh-Hans}, \code{zh-Hant}) sets \code{render\_ebnf = true} and maintains a compact 166-entry keyword-spine glossary. The generator applies region-scoped keyed substitution over the canonical rendering while preserving the two locale-invariant grammar terminal literals (\code{lane} and \code{group}). Any unknown glossary key or unresolved substitution hole is a fatal build error.
+  \item \textbf{Machine-readable production table (\code{grammar.jsonl}):} Exports all 344 productions as line-delimited JSON consumed by tooling and verification suites.
+\end{enumerate}
+
+Three automated synchronization gates keep the generated grammars, lexer, parser, and locale packs locked together in continuous integration: a grammar check verifying byte-exact regeneration of \code{EBNF.md}, \code{grammar.jsonl}, glyph coverage, and all eleven \code{EBNF.<id>.md} files; a strict vocabulary audit cross-checking \code{EBNF.md} against the lexer's canonical keyword registry and reference corpus; and a pack-parity gate enforcing \code{[keywords]} and \code{[types]} key completeness across all thirteen packs alongside zero absent diagnostic rows.
+
+\subsection{Interactive Tooling Projection (\code{explain}, \code{corpus}, and \code{[llm]})}\label{sec:tooling}
+
+The same identity-to-pack projection powers three built-in discovery surfaces inside the standalone \code{faber} binary:
+
+\begin{itemize}[leftmargin=1.5em,itemsep=3pt]
+  \item \textbf{\code{faber explain}:} Projects embedded identity-keyed language reference entries through the active \code{--locale} pack, rewriting syntax headings and backtick code spans into the reader's surface. Running \code{faber explain --locale zh-Hans 函数} displays the Chinese declaration entry cleanly (exit~0). When a developer queries a term from another locale, \code{explain} refuses silent aliasing and instead emits a targeted cross-locale hint—for example, \code{faber explain --locale la fn} reports \code{Note: in locale 'la', 'fn' is spelled 'functio'.} and \code{faber explain --locale zh-Hans fn} reports \code{spelled '函数'}. Meanwhile, \code{faber explain --diagnostics-locale <L> E0438} selects diagnostic reference text completely independently of \code{--locale}.
+  \item \textbf{Embedded \code{[llm]} pack metadata:} Each of the thirteen embedded packs ships a concise \code{system\_prompt\_snippet} and a build-time-validated relative exemplar (\code{salve-munde.<id>.fab}), allowing automated agents to inspect the exact accepted spellings directly from the binary without scraping external websites.
+  \item \textbf{\code{faber corpus show --locale <L>} (with a live \code{1.33.0} caveat):} The embedded corpus browser projects entry titles and summaries through the requested locale pack and delegates source-body translation to the HIR converter. In \code{faber 1.33.0}, however, live probing reveals that invoking \code{faber corpus show <id> --locale <other>} on embedded entries that import \code{"norma:console"} fails with \code{E0543} (exit~65) because the virtual embedded entry path lacks an on-disk package library-resolution context during conversion. Entries without \code{norma:console} remain unaffected, and we flag this limitation transparently in Section~\ref{sec:limits}.
+\end{itemize}

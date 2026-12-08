@@ -1,0 +1,138 @@
+\needspace{5\baselineskip}
+\section{HIR-Backed Source Conversion (\code{faber convert})}\label{sec:conversion}
+
+A natural question for any multi-locale textual language is why source translation cannot be a fast lexical find-and-replace over token streams. Four language properties make naive token replacement unsound:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Positional keywords collide with user names.} Replacing every occurrence of \code{return} or \code{int} corrupts local bindings, parameters, and record fields carrying those names.
+  \item \textbf{Intrinsic methods depend on receiver types.} Translating \code{x.length()} to \code{x.longitudo()} or \code{x.长度()} is valid only when \code{x} resolves to a built-in collection or string, not a user-defined class exposing its own \code{length} method.
+  \item \textbf{Library members are identity-scoped.} Translating \code{text.retorta} depends on resolving \code{text} to the imported \code{norma:text} module rather than a local variable named \code{text}.
+  \item \textbf{Target-locale collisions require re-analysis.} A benign English variable such as \code{let bool no ← false} collides with Spanish's prefix-unary negation keyword \code{no} (\code{not}); only semantic re-analysis in the target pack detects that the emitted output would parse differently.
+\end{enumerate}
+
+Faber therefore implements \code{faber convert <path> --to <L>} as a full front-end round-trip: \emph{parse under source pack $\to$ semantically analyze to typed HIR (with comment and blank-line trivia attached) $\to$ emit Faber source under target pack $\to$ re-analyze the emitted output under the target pack through a four-gate preservation verifier (\code{E0043}--\code{E0049})}. The four gates verify: (1)~parse-level structure inventory (\code{E0043} dropped construct, \code{E0047} structure-check parse failure), (2)~authored type-form preservation (\code{E0044}--\code{E0045}), (3)~canonical HIR semantic equivalence (\code{E0046}), and (4)~re-analysis and variant-path multiset verification (\code{E0048}--\code{E0049}, where \code{E0049} also acts as the catch-all diagnostic for any parse or semantic re-analysis failure). Notably, step~4 intentionally bypasses target-pack \code{[[library\_members]]} projection so canonicalized library calls resolve during re-analysis—an important nuance examined in Section~\ref{sec:preservation}. Any syntax error (\code{E0397}), type error (\code{E0877}), foreign-locale token (\code{E0411}/\code{E0438}), or verification failure causes \code{faber convert} to fail closed with exit~65 and zero emitted bytes.
+
+\subsection{Verified Multi-Locale Listings}\label{sec:listings}
+
+Listing~\ref{lst:audit-en} shows our canonical English benchmark program (\code{examples/01\_word\_audit.fab}). Importing \code{"norma:text"} automatically binds the module qualifier \code{text} (no \code{as} alias required). The program exercises keywords, built-in types, optional narrowing (\code{string ∪ none}), receiver-typed intrinsics (\code{.length()}, \code{.contains()}), \code{text.reverse}, a \code{reduce via sum exclusive} fold over \code{0 ..< numerus} (giving $1+2+3=6$ when \code{numerus = 3}), an explicit error channel (\code{⇥ string}) with \code{⊥} fallback, a line comment, and a user variable named \code{numerus} colliding with Latin's built-in \code{int} type. Listings~\ref{lst:audit-la} and~\ref{lst:audit-zh} show the \emph{exact, unedited outputs} of \code{faber convert --to la --stdout} and \code{faber convert --to zh-Hans --stdout}.
+
+\begin{listing}[htbp]
+  \VerbatimInput[fontsize=\scriptsize,baselinestretch=0.88,framesep=3pt]{examples/01_word_audit.fab}
+  \caption{Canonical English source (\code{examples/01\_word\_audit.fab}). Verified \code{faber run} stdout: \code{ok:almanac/canamla n=3 w=6} and \code{fallback: empty}.}\label{lst:audit-en}
+\end{listing}
+
+\begin{listing}[htbp]
+  \VerbatimInput[fontsize=\scriptsize,baselinestretch=0.88,framesep=3pt]{examples/02_word_audit_la.fab}
+  \caption{Exact HIR-converted Latin output (\code{examples/02\_word\_audit\_la.fab}). Note \code{varia numerus numerus ← 0} (line~16), normalized \code{∑ ante numerus sit k ∴ k + 1} (line~31), and canonical \code{text.reverse} (line~34).}\label{lst:audit-la}
+\end{listing}
+
+\begin{listing}[htbp]
+  \VerbatimInput[fontsize=\scriptsize,baselinestretch=0.88,framesep=3pt]{examples/03_word_audit_zh.fab}
+  \caption{Exact HIR-converted Simplified Chinese output (\code{examples/03\_word\_audit\_zh.fab}). Produces zero HIR diffs against Listings~\ref{lst:audit-en}--\ref{lst:audit-la} and byte-identical runtime stdout.}\label{lst:audit-zh}
+\end{listing}
+
+Observe three details across Listings~\ref{lst:audit-en}--\ref{lst:audit-zh}:
+
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Type-vs.-binding disambiguation:} Line~16 of Listing~\ref{lst:audit-la} emits \code{varia numerus numerus ← 0} (type \code{numerus}, local variable \code{numerus}) and passes \code{faber check --deny-warnings} with zero warnings. Similarly, in German (\code{de}), where \code{string} is spelled \code{text}, line~34 emits \code{sei text rev ← text.reverse(longest)}, cleanly distinguishing the built-in type \code{text} from the imported \code{norma:text} namespace.
+  \item \textbf{First-pass canonical normalization:} On the first pass, HIR re-emission normalizes \code{reduce via sum exclusive numerus let k \{ return k + 1 \}} to the locale-invariant summation form \code{∑ exclusive numerus let k ∴ k + 1} (\code{∑ ante ...} in \code{la}, \code{∑ 迄 ...} in \code{zh-Hans}), inserts blank lines between top-level imports and around control-flow blocks, and splits \code{\} elif} across lines. Every subsequent conversion pass is strictly idempotent.
+  \item \textbf{Eight runtime corner cases verified:} Including and beyond the two printed calls, we probed \code{audit} on empty input (\code{⊥} catches \code{"empty word list"}), zero matches (\code{∑ exclusive 0} yields~0), single element, equal-length ties (strict \code{≻} keeps earliest match), empty search key, empty string reversal, multi-byte UTF-8 Han strings (\code{"编程语言"} $\to$ \code{"言语程编"}), and Arabic UTF-8 strings; all 8/8 matched specification.
+\end{itemize}
+
+\FloatBarrier
+\subsection{Complete 13-Locale Round-Trip Census}\label{sec:roundtrip}
+
+We converted Listing~\ref{lst:audit-en} to all thirteen locales via \code{faber convert --to <L> --stdout}, checked every output with both \code{faber check} and \code{faber check --deny-warnings}, executed every copy via \code{faber run}, inspected canonical HIR S-expression dumps (\code{faber debug hir}), verified self-idempotency (\code{convert(convert(x, L), L) == convert(x, L)}), and round-tripped every locale back to canonical \code{en} (\code{convert(convert(x, L), en) == convert(x, en)}). Table~\ref{tab:roundtrip} reports all thirteen rows.
+
+\begin{table}[htbp]
+  \centering
+  \caption{Live 13-locale round-trip conversion census on Listing~\ref{lst:audit-en} (\code{faber 1.33.0}). \code{Max Chars} is the longest line in Unicode scalar characters.}\label{tab:roundtrip}
+  \scriptsize
+  \setlength{\tabcolsep}{3.4pt}
+  \begin{tabular}{@{}llcccccll@{}}
+    \toprule
+    \textbf{Locale} & \textbf{Script} & \textbf{Conv.} & \makecell{\textbf{Check}\\\code{--deny-w}} & \textbf{Run} & \textbf{Stdout} & \textbf{Idemp.\ / RT} & \textbf{Canonical HIR Diff} & \makecell[r]{\textbf{Max}\\\textbf{Chars}} \\
+    \midrule
+    \code{en}      & Latin       & 0 & 0  & 0 & exact & pass / pass & Group~A baseline & 66 \\
+    \code{la}      & Latin       & 0 & 0  & 0 & exact & pass / pass & 0 diffs vs.\ \code{en} & 67 \\
+    \code{zh-Hans} & Han (Simp.) & 0 & 0  & 0 & exact & pass / pass & 0 diffs vs.\ \code{en} & 63 \\
+    \code{zh-Hant} & Han (Trad.) & 0 & 0  & 0 & exact & pass / pass & 0 diffs vs.\ \code{en} & 63 \\
+    \code{hi}      & Devanagari  & 0 & 0  & 0 & exact & pass / pass & 0 diffs vs.\ \code{en} & 65 \\
+    \code{ar}      & Arabic      & 0 & 0  & 0 & exact & pass / pass & 0 diffs vs.\ \code{en} & 64 \\
+    \code{th-TH}   & Thai        & 0 & 0  & 0 & exact & pass / pass & 0 diffs vs.\ \code{en} & 72 \\
+    \code{vi}      & Latin-Ext   & 0 & 0  & 0 & exact & pass / pass & 0 diffs vs.\ \code{en} & 72 \\
+    \midrule
+    \code{es}      & Latin-Ext   & 0 & 65$^{\dagger}$ & 0 & exact & pass / pass & Group~B ($-4$ types; \code{sinking \#nil})$^{\dagger}$ & 68 \\
+    \code{pt-BR}   & Latin-Ext   & 0 & 65$^{\dagger}$ & 0 & exact & pass / pass & 0 diffs vs.\ \code{es} & 67 \\
+    \code{de}      & Latin-Ext   & 0 & 65$^{\dagger}$ & 0 & exact & pass / pass & 0 diffs vs.\ \code{es} & 68 \\
+    \code{fr}      & Latin-Ext   & 0 & 65$^{\dagger}$ & 0 & exact & pass / pass & 0 diffs vs.\ \code{es} & 69 \\
+    \code{ru}      & Cyrillic    & 0 & 65$^{\dagger}$ & 0 & exact & pass / pass & 0 diffs vs.\ \code{es} & 69 \\
+    \bottomrule
+  \end{tabular}
+  \vspace{2pt}
+  \begin{flushleft}
+    \scriptsize $^{\dagger}$Plain \code{faber check} exits~0 with 2 \code{W0027} warnings from the incomplete \code{norma:sink} fragment (Section~\ref{sec:sink-defect}), dropping 4 entries from the HIR type table (shifting 17 type-ID references by $-3$ and 4 by $-4$) and setting the sink-interface metadata slot to \code{\#nil}, while leaving all five Group~B HIR trees 0-diff identical to one another.
+  \end{flushleft}
+\end{table}
+
+All thirteen locales convert cleanly (13/13), execute with byte-identical stdout (13/13), satisfy strict idempotency (13/13), and round-trip byte-for-byte back to canonical HIR-emitted \code{en} (13/13). After stripping source byte spans and resolving interned symbol indices to their strings, all eight Group~A packs (\code{en}, \code{la}, \code{zh-Hans}, \code{zh-Hant}, \code{hi}, \code{ar}, \code{th-TH}, \code{vi}) emit \textbf{zero HIR diffs}—down to identical type-table entries and definition IDs. All five Group~B packs (\code{es}, \code{pt-BR}, \code{de}, \code{fr}, \code{ru}) exhibit zero HIR diffs against one another and differ from Group~A solely in the four dropped \code{norma:sink} type-table entries (shifting 17 type-ID references by $-3$ and 4 by $-4$) plus \code{(sinking \#nil)} caused by \code{W0027}.
+
+\subsection{Slot-Dependent Target-Locale Identifier Collision Census}\label{sec:collisions}
+
+Because user identifiers are never renamed during conversion, translating a program from locale~$A$ to locale~$B$ can place an existing user identifier directly onto a keyword or literal spelling in locale~$B$. An exhaustive 281-word sweep of all identifier-shaped Latin keywords and built-in types (\code{en} $\to$ \code{la}) across declaration, expression-read, and mutable assignment-target slots—supplemented by cross-locale probes—reveals a sharp slot-dependent boundary (Table~\ref{tab:collisions}):
+
+\begin{table}[htbp]
+  \centering
+  \caption{Target-locale identifier collision behavior under \code{faber convert} (\code{faber 1.33.0}; 281-word \code{en} $\to$ \code{la} sweep plus \code{en} $\to$ \code{es} probe).}\label{tab:collisions}
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabularx}{\linewidth}{@{} >{\raggedright\arraybackslash}p{2.35cm} >{\raggedright\arraybackslash}p{4.35cm} r r L@{}}
+    \toprule
+    \textbf{Collision Class} & \textbf{Slot / Probe (\code{en} $\to$ Target)} & \textbf{Conv.} & \makecell{\textbf{Check}\\\code{--deny-w}} & \textbf{Observed Behavior} \\
+    \midrule
+    \textbf{Built-in types} & \code{numerus}, \code{textus} (decl., read, \& \code{W ← W + 1} $\to$ \code{la}) & 0 & 0 & Survive \emph{every} syntactic slot cleanly, including mutable assignment targets (\code{varia numerus numerus ← 7; numerus ← numerus + 1}). \\
+    \textbf{Decl./read keywords} & \code{functio}, \code{sit}, \code{redde}, \code{si}, \code{et} (decl.\ \& read $\to$ \code{la}) & 0 & 0 & Positional in declaration and expression-read slots (\code{redde redde}, exit~0). \\
+    \textbf{Assignment-LHS keywords} & 51 Latin keywords (incl.\ \code{functio}, \code{sit}, \code{redde}, \code{si}, \code{et}) in \code{W ← W + 1} $\to$ \code{la} & 65 & n/a & \textbf{Fails closed (\code{E0049}):} statement-introducing keywords claim statement-head position before \code{←} is scanned; verifier aborts cleanly. \\
+    \textbf{Shadowed literals/builtins} & 10 Latin words in read slot (\code{verum}/\code{nulla}/\code{falsum}/\code{NaN}; \code{vacua}; \code{mone}/\code{nota}/\code{scribe}/\code{vide}/\code{sin}) & 0 & 65 & Converts and runs (plain \code{check} exits~0), emitting \code{W0038} (value literals), \code{W0037} (empty marker), or \code{W0036} (builtin/math prefix \code{sin}). \\
+    \textbf{Active literal shadow} & \code{let int verum ← 7; let bool b ← true} $\to$ \code{la} & 65 & n/a & \textbf{Fails closed (\code{E0049}):} re-analysis catches that \code{verum} shadows \code{true} (\code{int} in \code{bool} slot) and aborts conversion. \\
+    \textbf{Expression-head keywords} & 9 Latin words (\code{ad}, \code{clausura}, \code{ego}, \code{exspecta}, \code{filum}, \code{finge}, \code{iuncta}, \code{non}, \code{praefixum}) $\to$ \code{la}; \code{let bool no ← false} $\to$ \code{es} & 65 & n/a & \textbf{Fails closed (\code{E0049}):} expression-head / prefix-unary keywords (such as Spanish unary \code{no} = \code{not}) claim expression position even on reads; verifier aborts cleanly. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+Table~\ref{tab:collisions} illustrates why a closed-loop HIR verifier is indispensable: an ordinary English variable named \code{no} collides with Spanish's prefix-unary negation keyword \code{no}, and mutable assignment targets colliding with statement-head keywords (\code{si ← si + 1}) cannot parse unambiguously in the target locale. Rather than silently emitting misparsed source, \code{faber convert} catches every failure during re-analysis and aborts with \code{E0049}.
+
+\FloatBarrier
+\subsection{Preservation vs.\ Normalization and Honest Conversion Limits}\label{sec:preservation}
+
+Listing~\ref{lst:preserve} (\code{examples/04\_preserve\_and\_collide.fab}) tests metadata, comments, multi-section files, and declaration/read keyword collisions simultaneously. Converting it with \code{faber convert --to la --stdout} confirms what survives, what normalizes, and four concrete \code{1.33.0} limitations (Table~\ref{tab:preservation}).
+
+\begin{listing}[htbp]
+  \VerbatimInput[fontsize=\scriptsize,baselinestretch=0.90,framesep=3pt]{examples/04_preserve_and_collide.fab}
+  \caption{Preservation and collision probe (\code{examples/04\_preserve\_and\_collide.fab}). Converting \code{--to la} preserves line-1 \code{\#!}, \code{title}, \code{\#} comments, and \code{+++ text stdout}, emits valid \code{redde redde}, and exposes untranslated \code{+++ faber test}.}\label{lst:preserve}
+\end{listing}
+
+\begin{table}[htbp]
+  \centering
+  \caption{Verified preservation, normalization, and limitation ledger for \code{faber convert} (\code{faber 1.33.0}).}\label{tab:preservation}
+  \footnotesize
+  \begin{tabularx}{\linewidth}{@{}l l L@{}}
+    \toprule
+    \textbf{Construct} & \textbf{Status} & \textbf{Verified Behavior in \code{faber 1.33.0}} \\
+    \midrule
+    Line-1 \code{\#!} shebang & Preserved & Retained verbatim on line~1. \\
+    \code{+++ toml} metadata & Updated / Preserved & \code{locale} key is rewritten (or inserted when absent); unrelated keys such as \code{title} remain verbatim. \\
+    \code{\#} / \code{\#\#} / inline comments & Preserved & Attached via HIR trivia and emitted in place (untranslated; pre-comment spacing normalized to one space). \\
+    Blank lines \& layout & Normalized & Interior blank-line runs collapse to one; 4-space indentation, top-level import spacing, and \code{∑ ... ∴} normalize on pass~1, then stay idempotent. \\
+    Legacy \code{@ kernel fn} head & Preserved & Re-emitted as target legacy head (\code{@ nucleum functio}, \code{@ 内核 函数}); rewriting legacy annotation heads to keyword \code{kernel} heads lives in Faber's syntax-migration subcommand (\code{faber migrate}), not \code{convert}. \\
+    \code{+++ text stdout} sections & Preserved & Non-code sections splice through verbatim. \\
+    \midrule
+    \code{+++ faber test} sections & \textbf{Not converted} & Both trailing and standalone \code{+++ faber test} sections copy verbatim in the source locale while \code{+++ toml} \code{locale} changes; \code{faber test} passes on Listing~\ref{lst:preserve} (\code{1 passed}) but fails (\code{E0510}) on the converted \code{la} file. (Inline \code{test}/\code{assert} inside \code{+++ faber} \emph{do} convert.) \\
+    \code{[[library\_members]]} calls & \textbf{One-way canonical} & Re-emission always writes canonical library-member names and the verifier bypasses target-pack library projection during re-analysis: \code{la} \code{text.retorta} $\to$ \code{en} emits \code{text.reverse}, \code{en} $\to$ \code{la} stays \code{text.reverse}, and \code{en} \code{fs.digest\_file} $\to$ \code{de} passes \code{convert} (exit~0) yet fails \code{faber check} under \code{de}'s strict \code{norma:fs} table (\code{dateiprüfsumme}). \\
+    Deprecated \code{print} (\code{W0064}) & \textbf{Refused (\code{E0049})} & Legacy \code{print} statements fail \code{faber convert} in the preservation verifier; modern \code{norma:console} calls convert cleanly. \\
+    Typed discard (\code{let T ? ← e}) & \textbf{Refused (\code{E0044})} & Valid typed discard bindings fail \code{faber convert} with \code{E0044} (\code{authored type-form count diverged}). \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\FloatBarrier
