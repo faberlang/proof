@@ -45,6 +45,7 @@ import secrets
 import shlex
 import ssl
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -196,6 +197,67 @@ def read_http_body_bounded(resp, conn, deadline: float | None, max_bytes: int = 
     return b"".join(chunks)
 
 
+def _execute_https_hop(
+    parsed: urllib.parse.SplitResult,
+    port: int,
+    method: str,
+    target: str,
+    body: bytes | None,
+    headers: dict[str, str],
+    req_deadline: float,
+    max_bytes: int,
+    connection_cls,
+) -> tuple[int, str | None, bytes]:
+    """Execute one HTTPS hop in a bounded worker thread so DNS, TLS, headers, and body obey req_deadline."""
+    rem = remaining_time(req_deadline)
+    ssl_ctx = ssl.create_default_context()
+    conn_holder: list[object] = []
+    result: dict[str, object] = {}
+
+    def _run() -> None:
+        conn = None
+        try:
+            conn = connection_cls(parsed.hostname, port, timeout=min(rem, 15.0), context=ssl_ctx)
+            conn_holder.append(conn)
+            conn.request(method, target, body=body, headers=headers)
+            _set_conn_timeout(conn, remaining_time(req_deadline))
+            resp = conn.getresponse()
+            status = resp.status
+            if status in REDIRECT_STATUSES:
+                result["value"] = (status, resp.getheader("Location"), b"")
+                return
+            raw = read_http_body_bounded(resp, conn, req_deadline, max_bytes=max_bytes)
+            result["value"] = (status, None, raw)
+        except Exception as exc:
+            result["error"] = exc
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=remaining_time(req_deadline))
+    if worker.is_alive():
+        for conn in conn_holder:
+            try:
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    sock.close()
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        raise TimeoutError("hard deadline reached during HTTPS request")
+    if "error" in result:
+        raise result["error"]  # type: ignore[misc]
+    return result["value"]  # type: ignore[return-value]
+
+
 def https_request_bounded(
     url: str,
     method: str = "GET",
@@ -208,19 +270,18 @@ def https_request_bounded(
     max_bytes: int = 8 * 1024 * 1024,
     connection_cls=http.client.HTTPSConnection,
 ) -> tuple[int, bytes]:
-    """Execute an HTTPS request enforcing wall-clock deadline across connects, redirects, and body reads."""
+    """Execute an HTTPS request enforcing wall-clock deadline across DNS, connects, redirects, headers, and body reads."""
     req_deadline = time.monotonic() + timeout
     if deadline is not None:
         req_deadline = min(req_deadline, deadline)
 
     current_url = url
-    current_method = method
+    current_method = method.upper()
     current_body = body
     current_headers = dict(headers or {})
-    ssl_ctx = ssl.create_default_context()
 
     for _hop in range(max_redirects + 1):
-        rem = remaining_time(req_deadline)
+        remaining_time(req_deadline)
         parsed = urllib.parse.urlsplit(current_url)
         if parsed.scheme.lower() != "https" or not parsed.hostname:
             raise RuntimeError(f"blocked non-HTTPS request URL: {current_url}")
@@ -233,35 +294,26 @@ def https_request_bounded(
         if parsed.query:
             target += "?" + parsed.query
 
-        conn = connection_cls(parsed.hostname, port, timeout=min(rem, 15.0), context=ssl_ctx)
-        try:
-            conn.request(current_method, target, body=current_body, headers=current_headers)
-            _set_conn_timeout(conn, remaining_time(req_deadline))
-            resp = conn.getresponse()
-            status = resp.status
-            if status in REDIRECT_STATUSES:
-                location = resp.getheader("Location")
-                if not location:
-                    raise RuntimeError(f"HTTP {status} redirect without Location header")
-                next_url = urllib.parse.urljoin(current_url, location)
-                next_parsed = urllib.parse.urlsplit(next_url)
-                next_port = next_parsed.port or (443 if next_parsed.scheme.lower() == "https" else 80)
-                if next_parsed.scheme.lower() != "https" or not next_parsed.hostname:
-                    raise RuntimeError(f"blocked non-HTTPS redirect hop to {next_parsed.scheme}://{next_parsed.netloc}")
-                next_origin = ("https", next_parsed.hostname.lower(), next_port)
-                if expected_origin is not None and next_origin != expected_origin:
-                    raise RuntimeError(f"blocked cross-origin redirect to {next_parsed.scheme}://{next_parsed.netloc}")
-                if status == 303 or (status in (301, 302) and current_method == "POST"):
-                    current_method = "GET"
-                    current_body = None
-                    current_headers.pop("Content-Type", None)
-                current_url = next_url
-                continue
+        status, location, raw = _execute_https_hop(
+            parsed, port, current_method, target, current_body, current_headers, req_deadline, max_bytes, connection_cls
+        )
+        if status in REDIRECT_STATUSES:
+            if current_method not in ("GET", "HEAD"):
+                raise RuntimeError(f"refusing automatic HTTP {status} redirect for {current_method} {current_url}")
+            if not location:
+                raise RuntimeError(f"HTTP {status} redirect without Location header")
+            next_url = urllib.parse.urljoin(current_url, location)
+            next_parsed = urllib.parse.urlsplit(next_url)
+            next_port = next_parsed.port or (443 if next_parsed.scheme.lower() == "https" else 80)
+            if next_parsed.scheme.lower() != "https" or not next_parsed.hostname:
+                raise RuntimeError(f"blocked non-HTTPS redirect hop to {next_parsed.scheme}://{next_parsed.netloc}")
+            next_origin = ("https", next_parsed.hostname.lower(), next_port)
+            if expected_origin is not None and next_origin != expected_origin:
+                raise RuntimeError(f"blocked cross-origin redirect to {next_parsed.scheme}://{next_parsed.netloc}")
+            current_url = next_url
+            continue
 
-            raw = read_http_body_bounded(resp, conn, req_deadline, max_bytes=max_bytes)
-            return status, raw
-        finally:
-            conn.close()
+        return status, raw
 
     raise RuntimeError(f"too many redirects (> {max_redirects}) for {url}")
 
@@ -378,6 +430,9 @@ def list_pods(api_base: str, api_origin: tuple[str, str, int], key: str, deadlin
         if not isinstance(row, dict):
             raise RuntimeError(f"malformed /v2/pods row (expected dict): {row!r}")
         validate_pod_id(row.get("id"))
+        name = row.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"malformed /v2/pods row name (expected str or None): {name!r}")
         validated.append(row)
     return validated
 
@@ -430,7 +485,6 @@ def teardown_all(
     run_id: str | None = None,
     uncertain_create_names: set[str] | None = None,
     cleanup_budget_s: float = 120.0,
-    reconcile_window_s: float = 15.0,
 ) -> tuple[bool, list[str]]:
     cleanup_deadline = time.monotonic() + cleanup_budget_s
     target_set = set(pod_ids)
@@ -447,7 +501,6 @@ def teardown_all(
 
     inventory_confirmed = False
     observed_unresolved: set[str] = set()
-    reconcile_until = time.monotonic() + min(reconcile_window_s, cleanup_budget_s)
 
     while time.monotonic() < cleanup_deadline:
         try:
@@ -458,7 +511,7 @@ def teardown_all(
             if target_set:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(target_set))) as pool:
                     list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), sorted(target_set)))
-            time.sleep(min(3.0, max(0.2, cleanup_deadline - time.monotonic())))
+            time.sleep(min(3.0, max(0.05, cleanup_deadline - time.monotonic())))
             continue
 
         for p in remaining:
@@ -488,23 +541,15 @@ def teardown_all(
             if not unresolved:
                 print("[teardown] CONFIRMED: all target pods deleted", flush=True)
                 return True, []
-            # Unobserved lost create: keep polling through reconcile_window_s, then fail closed
-            # because absence from inventory cannot prove a lost POST will not materialize later.
-            if time.monotonic() >= reconcile_until:
-                unconfirmed = sorted(f"unresolved:{n}" for n in unresolved)
-                print(
-                    f"[teardown] ERROR: lost create(s) never appeared in inventory and remain unconfirmed: {unconfirmed}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                return False, unconfirmed
-            time.sleep(min(3.0, max(0.2, min(reconcile_until, cleanup_deadline) - time.monotonic())))
+            # Unobserved lost create: keep polling across the full cleanup budget so any
+            # late-materializing pod is caught and deleted; fail closed if still unobserved at deadline.
+            time.sleep(min(3.0, max(0.05, cleanup_deadline - time.monotonic())))
             continue
 
         print(f"[teardown] deleting {len(rem_ids)} remaining pod(s)...", flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(rem_ids))) as pool:
             list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), rem_ids))
-        time.sleep(min(3.0, max(0.2, cleanup_deadline - time.monotonic())))
+        time.sleep(min(3.0, max(0.05, cleanup_deadline - time.monotonic())))
 
     if not inventory_confirmed:
         unknown = sorted(target_set | {f"unresolved:{n}" for n in unresolved})
