@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PAPER_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+PAPERS_ROOT="$(cd "$PAPER_DIR/.." && pwd)"
+PROOF_DIR="$(cd "$PAPERS_ROOT/.." && pwd)"
+ORIG_PWD="$(pwd)"
+EXPECTED_FABER_VERSION="faber 1.33.0"
+
+if [ -n "${PAPER_BUILD_LOG:-}" ] && [[ "${PAPER_BUILD_LOG}" != /* ]]; then
+  PAPER_BUILD_LOG="$ORIG_PWD/$PAPER_BUILD_LOG"
+fi
+if [ -n "${PAPER_PDF_OUT:-}" ] && [[ "${PAPER_PDF_OUT}" != /* ]]; then
+  PAPER_PDF_OUT="$ORIG_PWD/$PAPER_PDF_OUT"
+fi
+
+MODE=verified
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --unverified|--skip-faber)
+      MODE=unverified
+      shift
+      ;;
+    *)
+      echo "usage: $0 [--unverified|--skip-faber]" >&2
+      exit 64
+      ;;
+  esac
+done
+
+resolve_faber() {
+  FABER=""
+  local cand=""
+  if [ -n "${FABER_BIN:-}" ]; then
+    cand="$FABER_BIN"
+    if [[ "$cand" != */* ]]; then
+      cand="$(command -v "$cand" 2>/dev/null || true)"
+    fi
+  else
+    cand="$(command -v faber 2>/dev/null || true)"
+  fi
+  if [ -n "$cand" ] && [ -x "$cand" ]; then
+    FABER="$(cd "$(dirname "$cand")" && pwd)/$(basename "$cand")"
+    return 0
+  fi
+  return 1
+}
+
+if [ "$MODE" = verified ]; then
+  echo "[build] Mode: verified (faber compiler and pdftotext required)"
+  if ! command -v pdftotext >/dev/null 2>&1; then
+    echo "error: verified build requires pdftotext (poppler-utils); pass --unverified for an explicitly unverified build" >&2
+    exit 69
+  fi
+  if ! resolve_faber; then
+    echo "error: verified build requires a usable faber compiler (set FABER_BIN or put faber on PATH); pass --unverified for an explicitly unverified build" >&2
+    exit 69
+  fi
+  if ! RAW_VERSION="$("$FABER" --version 2>&1)"; then
+    echo "error: faber at $FABER is not usable (faber --version failed)" >&2
+    exit 69
+  fi
+  ACTUAL_VERSION="$(printf '%s\n' "$RAW_VERSION" | head -n 1)"
+  if [ "$ACTUAL_VERSION" != "$EXPECTED_FABER_VERSION" ]; then
+    echo "error: verified build requires $EXPECTED_FABER_VERSION, but $FABER reported '$ACTUAL_VERSION'" >&2
+    exit 69
+  fi
+else
+  echo "[build] Mode: UNVERIFIED (no faber compiler verification)"
+fi
+
+# 1. Ensure JuliaMono fonts are cached in proof/papers/.cache/fonts/
+FONT_DIR="$PAPERS_ROOT/.cache/fonts"
+mkdir -p "$FONT_DIR"
+
+if [ ! -f "$FONT_DIR/JuliaMono-Regular.ttf" ]; then
+  echo "[build] Downloading JuliaMono v0.059..."
+  tmp_tar="$(mktemp -t juliamono.XXXXXX.tar.gz)"
+  trap 'rm -f "$tmp_tar"' EXIT
+  curl -fsSL -o "$tmp_tar" "https://github.com/cormullion/juliamono/releases/download/v0.059/JuliaMono-ttf.tar.gz"
+  tar -xzf "$tmp_tar" -C "$FONT_DIR" \
+    JuliaMono-Regular.ttf \
+    JuliaMono-Bold.ttf \
+    JuliaMono-RegularItalic.ttf \
+    JuliaMono-BoldItalic.ttf
+  rm -f "$tmp_tar"
+  trap - EXIT
+fi
+
+BUILD_TMP="$(mktemp -d -t faber-paper11-build.XXXXXX)"
+PUBLISHED_PDF="$PAPER_DIR/11-binary-is-the-documentation.pdf"
+STAGE_FILE=""
+trap 'rm -rf "$BUILD_TMP"; if [ -n "$STAGE_FILE" ]; then rm -f "$STAGE_FILE"; fi' EXIT
+
+# 2. Verify permanent empirical receipts (SHA-256 + reconciliation)
+python3 "$PAPER_DIR/scripta/verify-receipts.py" "$PAPER_DIR/runs/2026-12-08-v1.33.0"
+
+# 3. Live-verify every .fab example (check, format, run, and Latin <-> English round-trip)
+if [ "$MODE" = verified ]; then
+  echo "[build] Verifying examples/*.fab with $FABER ($ACTUAL_VERSION)..."
+
+  for f in "$PAPER_DIR"/examples/*.fab; do
+    "$FABER" check --deny-warnings --deny-deprecated "$f" >/dev/null
+    "$FABER" format --check "$f" >/dev/null
+  done
+
+  assert_run_exact() {
+    local label="$1"
+    local file="$2"
+    local expected="$3"
+    local expected_file="$BUILD_TMP/expected_${label}.stdout"
+    local out_file="$BUILD_TMP/out_${label}.stdout"
+    local err_file="$BUILD_TMP/err_${label}.stderr"
+    printf '%s\n' "$expected" > "$expected_file"
+    "$FABER" run "$file" > "$out_file" 2> "$err_file"
+    if ! grep -Fq "engine: clif-jit" "$err_file"; then
+      echo "error: expected 'engine: clif-jit' on stderr for $label, got:" >&2
+      cat "$err_file" >&2
+      exit 1
+    fi
+    if ! cmp -s "$expected_file" "$out_file"; then
+      echo "error: byte-exact stdout mismatch for $label" >&2
+      echo "  expected:" >&2
+      cat "$expected_file" >&2
+      echo "  actual:" >&2
+      cat "$out_file" >&2
+      exit 1
+    fi
+  }
+
+  assert_run_exact "01_policy_numerics" "$PAPER_DIR/examples/01_policy_numerics.fab" \
+    "$(printf '%s\n%s\n%s\n%s\n%s' 'hi=255 (at-bound)' 'lo=0 (at-bound)' 'once=220 (interior)' 'wrapped=6' 'total=0.30 exact=true')"
+
+  assert_run_exact "02_tensor_matmul" "$PAPER_DIR/examples/02_tensor_matmul.fab" \
+    "$(printf '%s\n%s\n%s' 'y=[9.75, 0.25, 22.5, 2.0]' 'y^T=[9.75, 22.5, 0.25, 2.0]' 'trace=11.75 sum=34.50')"
+
+  EXPECTED_E3="$(printf '%s\n%s\n%s\n%s\n%s' 'score=22' '-3:neg' '0:zero' '4:pos' '7:pos')"
+  assert_run_exact "03_sealed_locale_la" "$PAPER_DIR/examples/03_sealed_locale_la.fab" "$EXPECTED_E3"
+
+  # Cross-locale conversion parity (la -> en -> la)
+  EN_CONV="$BUILD_TMP/03_sealed_locale_en.fab"
+  LA_RT="$BUILD_TMP/03_sealed_locale_la_rt.fab"
+  "$FABER" convert --from la --to en --stdout "$PAPER_DIR/examples/03_sealed_locale_la.fab" > "$EN_CONV"
+  "$FABER" check --deny-warnings --deny-deprecated "$EN_CONV" >/dev/null
+  "$FABER" format --check "$EN_CONV" >/dev/null
+  assert_run_exact "03_sealed_locale_en" "$EN_CONV" "$EXPECTED_E3"
+  "$FABER" convert --from en --to la --stdout "$EN_CONV" > "$LA_RT"
+  if ! cmp -s "$PAPER_DIR/examples/03_sealed_locale_la.fab" "$LA_RT"; then
+    echo "error: lossless la -> en -> la round-trip mismatch" >&2
+    diff -u "$PAPER_DIR/examples/03_sealed_locale_la.fab" "$LA_RT" >&2 || true
+    exit 1
+  fi
+
+  echo "[build] All $(ls -1 "$PAPER_DIR"/examples/*.fab | wc -l | tr -d ' ') .fab examples checked, formatted, executed, and cross-locale parity asserted."
+  python3 "$PAPER_DIR/scripta/verify-example-probes.py" --faber "$FABER"
+fi
+
+# 4. Compile LaTeX manuscript via Tectonic (XeTeX engine)
+cd "$PAPER_DIR"
+
+if command -v tectonic >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with tectonic..."
+  tectonic -X compile main.tex --keep-logs --outdir "$BUILD_TMP"
+elif command -v xelatex >/dev/null 2>&1; then
+  echo "[build] Compiling main.tex with xelatex + bibtex..."
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  (cd "$BUILD_TMP" && BIBINPUTS="$PAPER_DIR:${BIBINPUTS:-}" bibtex main)
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+  xelatex -interaction=nonstopmode -halt-on-error -output-directory="$BUILD_TMP" main.tex
+else
+  echo "error: tectonic or xelatex is required" >&2
+  exit 69
+fi
+
+# 5. Audit log for missing Unicode glyphs, undefined refs/citations, Overfull boxes, or hyperref PDF-string warnings
+LOG_FILE="$BUILD_TMP/main.log"
+if [ -n "${PAPER_BUILD_LOG:-}" ] && [ -f "$LOG_FILE" ]; then
+  cp "$LOG_FILE" "$PAPER_BUILD_LOG"
+fi
+if [ -f "$LOG_FILE" ]; then
+  if grep -E "Missing character: There is no" "$LOG_FILE" >&2; then
+    echo "error: missing Unicode glyph detected in main.log" >&2
+    exit 1
+  fi
+  if grep -E "LaTeX Warning: (Citation|Reference) .* undefined|LaTeX Warning: There were undefined (references|citations)" "$LOG_FILE" >&2; then
+    echo "error: undefined citation or cross-reference detected in main.log" >&2
+    exit 1
+  fi
+  if grep -E "^Overfull \\\\hbox" "$LOG_FILE" >&2; then
+    echo "error: Overfull \\hbox detected in main.log" >&2
+    exit 1
+  fi
+  if grep -E "^Overfull \\\\vbox" "$LOG_FILE" >&2; then
+    echo "error: Overfull \\vbox detected in main.log" >&2
+    exit 1
+  fi
+  if grep -E "Package hyperref Warning: Token not allowed in a PDF string" "$LOG_FILE" >&2; then
+    echo "error: hyperref PDF-string warning detected in main.log" >&2
+    exit 1
+  fi
+fi
+
+# 6. Verify the candidate PDF text extraction matches every listing codepoint-verbatim per trimmed line
+if [ "$MODE" = verified ]; then
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$BUILD_TMP/main.pdf" \
+    "$PAPER_DIR/examples" \
+    --faber "$FABER"
+elif command -v pdftotext >/dev/null 2>&1; then
+  python3 "$PAPER_DIR/scripta/verify-pdf-listings.py" \
+    "$BUILD_TMP/main.pdf" \
+    "$PAPER_DIR/examples"
+else
+  echo "[build] Skipping PDF listing extraction: pdftotext not found (unverified build)" >&2
+fi
+
+# 7. Public repository hygiene gate
+"$PROOF_DIR/scripta/check-public-hygiene"
+
+# 8. Validate destinations and publish atomically (only after all gates pass)
+if [ -d "$PUBLISHED_PDF" ]; then
+  echo "error: PDF output destination is an existing directory: $PUBLISHED_PDF" >&2
+  exit 73
+fi
+
+PDF_OUT_CANON=""
+if [ -n "${PAPER_PDF_OUT:-}" ]; then
+  PDF_OUT_TARGET="$PAPER_PDF_OUT"
+  if [ -d "$PDF_OUT_TARGET" ]; then
+    PDF_OUT_TARGET="${PDF_OUT_TARGET%/}/main.pdf"
+  fi
+  if [ -d "$PDF_OUT_TARGET" ]; then
+    echo "error: PDF output destination is an existing directory: $PDF_OUT_TARGET" >&2
+    exit 73
+  fi
+  PDF_OUT_CANON="$(python3 -c 'import os, sys
+raw = sys.argv[1].rstrip(os.sep) or os.sep
+parent = os.path.dirname(raw) or "."
+name = os.path.basename(raw)
+if name in ("", ".", ".."):
+    sys.exit(73)
+print(os.path.join(os.path.realpath(parent), name))' "$PDF_OUT_TARGET")"
+  PUBLISHED_REAL="$(python3 -c 'import os, sys
+raw = sys.argv[1].rstrip(os.sep) or os.sep
+parent = os.path.dirname(raw) or "."
+print(os.path.join(os.path.realpath(parent), os.path.basename(raw)))' "$PUBLISHED_PDF")"
+  case "$PDF_OUT_CANON" in
+    "$PUBLISHED_REAL"/*)
+      echo "error: PAPER_PDF_OUT cannot lie beneath the canonical PDF path: $PDF_OUT_CANON" >&2
+      exit 73
+      ;;
+  esac
+  if [ -d "$PDF_OUT_CANON" ]; then
+    echo "error: PDF output destination is an existing directory: $PDF_OUT_CANON" >&2
+    exit 73
+  fi
+fi
+
+publish_atomic() {
+  local src="$1"
+  local dst="$2"
+  if [ -d "$dst" ]; then
+    echo "error: PDF output destination is an existing directory: $dst" >&2
+    exit 73
+  fi
+  local dst_dir
+  dst_dir="$(dirname "$dst")"
+  mkdir -p "$dst_dir"
+  STAGE_FILE="$(mktemp "$dst_dir/.paper11-stage.XXXXXX")"
+  cp "$src" "$STAGE_FILE"
+  chmod 0644 "$STAGE_FILE"
+  mv -f "$STAGE_FILE" "$dst"
+  STAGE_FILE=""
+}
+
+publish_atomic "$BUILD_TMP/main.pdf" "$PUBLISHED_PDF"
+if [ -n "$PDF_OUT_CANON" ] && [ "$PDF_OUT_CANON" != "$PUBLISHED_REAL" ]; then
+  publish_atomic "$BUILD_TMP/main.pdf" "$PDF_OUT_CANON"
+fi
+echo "[build] Wrote $PUBLISHED_PDF"

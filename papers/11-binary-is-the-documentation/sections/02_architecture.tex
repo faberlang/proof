@@ -1,0 +1,132 @@
+\section{Self-Documenting Compiler Architecture}
+\label{sec:architecture}
+
+When an LLM coding agent enters an unfamiliar workspace, its default reflex is to probe the installed toolchain with \code{--help}.
+Most compilers treat \code{--help} as a terse flag table aimed at humans who already know the language and have a web browser open.
+In \code{faber 1.33.0}, the standalone executable is organized as a layered, offline \emph{progressive-disclosure} documentation system modeled on the Agent Skills pattern~\cite{agentskills2025spec} and extending prior terminal-reference precedents such as Rust's \code{rustc --explain}~\cite{rust2026errorindex} and Elm's human-centered diagnostics~\cite{czaplicki2015elmerrors}.
+
+\subsection{Progressive-Disclosure CLI Hierarchy}
+\label{sec:cli-census}
+
+Table~\ref{tab:cli-census} summarizes a live census of every embedded self-help surface inside the pinned \code{faber 1.33.0} binary.
+The architecture separates discovery into five complementary layers so agents do not flood their context windows upfront:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Top-level discovery banner (\code{faber --help} / \code{faber help}):} Both invocations emit byte-identical 245-line (12,523-byte) output (\code{faber -h} emits a 55-line, 3,612-byte summary). Immediately after the usage line, a 12-line \code{"New to Faber?"} banner advertises 11 entry-point commands (Listing~\ref{lst:help-banner}), followed by 25 visible subcommands in 4 groups (\emph{Package \& Execution}, \emph{Source \& Reference}, \emph{Library \& Verification}, and \emph{Toolchain \& Runtime}, plus one hidden \code{debug} subcommand), an 8-point \code{LLM Guidance} checklist, common workflows, and an output contract.
+  \item \textbf{Task-oriented skill guides (\code{faber skill}):} Eight modular Markdown guides (740 lines, 28,853 bytes, 4,365 words total, plus a 5-line \code{hello.fab} starter) partition the language into one entry-point skill (\code{faber}: 171 lines, 8,286 bytes), six focused domain skills (\code{faber-types}, \code{faber-collections}, \code{faber-packages}, \code{faber-errors}, \code{faber-norma}, \code{faber-kernels}), and one idiom checklist (\code{canonical-faber}). An agent loads only the topic needed for the current task via \code{faber skill read <NAME>}.
+  \item \textbf{Standard-library API extraction (\code{faber doc}):} Renders exported signatures and documentation comments in plain text or versioned JSON (\code{schema\_version: 2}) for user files, packages, and the embedded \code{norma} standard library: \textbf{46 modules} exposing \textbf{407 declarations} (358 functions, 39 classes, 4 values, 3 unions, 2 contracts, and 1 enum).
+  \item \textbf{Language and diagnostic reference (\code{faber explain}):} Serves two locale-aware man-page catalogs (plain text or \code{--json}): \textbf{271 canonical language entries} across 8 kinds (126 keywords, 95 operators, 17 types, 15 concepts, 8 annotations, 4 modifiers, 3 literals, 3 conversions) and \textbf{1,982 diagnostic codes} (1,869 compiler errors \code{E\#\#\#\#}, 37 runtime/I/O \code{ERR\#\#\#} codes, 66 warnings \code{W0001}--\code{W0066}, and 10 info advisories \code{I0001}--\code{I0010}), 100\% carrying remediation \code{help} text.
+  \item \textbf{Verified runnable corpus (\code{faber corpus}) and structured diagnostics (\code{faber check}):} Embeds \textbf{593} canonical runnable examples by default and \textbf{2,068} total entries with \code{--reject} (593 canonical runnable, 751 non-canonical runnable variants, and 724 expected-failure reject cases), searchable by keyword and viewable in any reader locale. When user code fails \code{faber check}, the compiler emits multi-line key--value records on \code{stderr} containing \code{phase}, \code{file}, byte \code{span}, offending \code{source} line, \code{message}, actionable \code{help}, and a trailing \code{explain: faber explain <CODE>} pointer (exit~65).
+\end{enumerate}
+
+\begin{table}[htbp]
+\centering
+\caption{Live census of embedded self-documentation and runtime-inspection surfaces in the pinned \code{faber 1.33.0} binary.}
+\label{tab:cli-census}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabularx}{\linewidth}{@{}l L{3.0cm} L{2.4cm} Y@{}}
+\toprule
+\textbf{Surface} & \textbf{Invocation} & \textbf{Embedded Size} & \textbf{Structure, Formats \& Observed Scope Limits} \\
+\midrule
+Help banner & \code{faber --help} / \code{-h} & 245 L (12.5 KB); \code{-h}: 55 L & 12-line \code{New to Faber?} banner (11 pointers), 25 subcommands in 4 groups, 8-step \code{LLM Guidance}, output contract. \\
+Skill guides & \code{faber skill list|read} & 8 skills (9 files, 745 L, 28.9 KB) & Core \code{faber} guide (171 L) + 6 domain guides + \code{canonical-faber} checklist + 5-line \code{hello.fab} starter. \\
+Stdlib docs & \code{faber doc norma[:m]} & 46 modules, 407 decls & 358 functions, 39 classes, 4 values, 3 unions, 2 contracts, 1 enum; plain text or \code{--json} (\code{schema\_version: 2}). \\
+Reference & \code{faber explain <q>} & 271 terms; 1,982 diag codes & 1,869 \code{E\#\#\#\#}, 37 \code{ERR\#\#\#}, 66 \code{W\#\#\#\#}, 10 \code{I\#\#\#\#} (100\% have \code{help}); plain text or \code{--json}. \emph{Limit:} runtime engine codes (e.g., \code{ENGINE001}) and \code{d64} alias unindexed (exit~64). \\
+Corpus & \code{faber corpus search} & 593 canonical (2,068 w/ \code{--reject}) & 593 canonical + 751 non-canonical runnable + 724 reject cases across 44 categories (all in \code{reference} suite; secondary suites return 0 entries). \\
+Diagnostics & \code{faber check [PATH]} & Structured \code{stderr} (exit~65) & Key--value fields (\code{phase}, \code{span}, \code{source}, \code{message}, \code{help}, \code{explain:}); \code{--deny-warnings}. \emph{Limit:} no JSON diagnostic flag. \\
+Runtime cache & \code{faber doctor} / \code{init} & 424 unpacked files & Unpacks 46 \code{lib/norma/src/*.fab} files (11,136 L, 337.7 KB) into \code{\textasciitilde/.cache/faber/} and prints \code{library\_home} and \code{library.norma.root} on \code{stdout}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Two concrete tool boundaries surfaced during our census matter for agent behavior.
+First, \code{faber check} emits structured key--value text on \code{stderr} rather than JSON (\code{faber check --format json} exits~64; \code{--json} applies only to specialized autodiff-IR and device-admission reports), and canonical formatting is invoked via \code{faber format} (which runs in check-only mode by default, equivalently \code{faber format --check}, exiting~1 on formatting drift; \code{faber fmt} exits~64).
+Second, \code{faber doctor} (and \code{faber check} on a package created by \code{faber init}) unpacks the embedded runtime archive into \code{\textasciitilde/.cache/faber/faber-runtime-<hash>/}, including all 46 Norma standard-library source files (11,136 lines of real idiomatic Faber), and prints both \code{library\_home} and \code{library.norma.root} on \code{stdout}.
+As Study~2 reveals (\S\ref{sec:study2}--\S\ref{sec:mechanics}), this normal runtime unpacking becomes a decisive legitimate fallback when dedicated documentation subcommands are withheld.
+
+\begin{listing}[htbp]
+\begin{Snippet}
+$ faber --help
+Faber project and package tool.
+
+Build, check, test, format, and run Faber packages and single-file programs.
+
+Usage: faber [OPTIONS]
+       faber <COMMAND>
+
+New to Faber? LLM agents, run these before writing code:
+  faber skill read faber                Core syntax, bindings, functions, operators, traps
+  faber skill read faber-types          Classes, enums, unions, records, optionals, matching
+  faber skill read faber-collections    Strings, chars, lists, maps, sets, ranges, indexing
+  faber skill read faber-packages       faber.toml, imports, main args, tests, native builds
+  faber skill read faber-errors         Error channels (`⇥`), do/catch, `⊥` defaults, panic
+  faber skill read faber-norma          Standard-library quick start (`norma:*` modules)
+  faber skill read faber-kernels        Shaped compute kernels (`@kernel`, CPU / GPU devices)
+  faber skill read canonical-faber      Idiomatic Faber style and review checklist
+  faber doc norma                       List stdlib modules (`faber doc norma:<module>` for APIs)
+  faber explain <term|type|glyph|code>  Keywords, built-in type methods, glyphs, diagnostics
+  faber corpus search <words...>        Verified runnable examples (`corpus show <id>`)
+\end{Snippet}
+\caption{Verbatim lines 1--19 of the top-level \code{faber --help} progressive-disclosure banner in \code{faber 1.33.0}.}
+\label{lst:help-banner}
+\end{listing}
+
+\begin{listing}[htbp]
+\begin{Snippet}
+$ faber check - <<'EOF'
+main {
+    let int x ← 1
+    if x == 1 {
+        let int ? ← x
+    }
+}
+EOF
+error[E0381] parse <stdin>
+phase: parse
+file: <stdin>
+span: 36..38
+source:     if x == 1 {
+message: the ASCII `==` is not a comparison operator; comparison is spelled `≡`
+help: write `≡` for `==` (`≼` and `≽` for the non-strict forms); `<` and `>` are generic angle brackets only
+explain: faber explain E0381
+# exit code: 65
+\end{Snippet}
+\caption{Verbatim \code{faber check -} parse diagnostic on a mainstream ASCII \code{==} reflex (Unicode bidi isolate controls stripped from \code{source:}), pairing an exact byte span (\code{36..38}), remediation \code{help}, and a \code{faber explain E0381} pointer.}
+\label{lst:diag-loop}
+\end{listing}
+
+\subsection{Why Cold-Start LLMs Need Self-Discovery on Faber}
+\label{sec:why-hard}
+
+To ground why Faber represents a genuine out-of-distribution language-acquisition challenge rather than a thin syntactic skin over Python or Rust, Listings~\ref{lst:policy-numerics}--\ref{lst:sealed-locale} show three self-contained programs verified against \code{faber 1.33.0} (\code{faber check --deny-warnings}, \code{faber format --check}, and \code{faber run}) that exercise core features tested in our held-out suite.
+
+Listing~\ref{lst:policy-numerics} illustrates destination-owned numerics~\cite{faber2026paper07} and Faber's glyph semiotics~\cite{faber2026paper03}.
+Runtime stores use \code{←} (\code{=} is reserved for compile-time constants and metadata); function return types follow \code{→}; comparisons use \code{≡} (strict same-type equality) and \code{≺}/\code{≻} (ASCII \code{==} fails closed with \code{E0381}, as in Listing~\ref{lst:diag-loop}, and \code{<}/\code{>} are generic angle brackets); \code{when c then a else b} is a non-nestable value conditional (nesting fails with \code{E0382}); \code{↤} parses or converts directly into the declared destination type (whereas \code{↦} performs explicit inline type conversion), paired with \code{⊥} for fallible default recovery; \code{¶ ".2"} formats numeric values to two fractional digits; and \code{console.out ⇇ "§\textbackslash n"(x)} writes positional \code{§} format templates to standard output.
+Under \code{saturating<u8>}, \code{base + 100 - 80} evaluates its intermediate exactly (\code{220}) and clamps once at the store rather than prematurely saturating at \code{255} and yielding \code{175}; likewise, \code{wrapping<u32>} reduces exact intermediates modulo $2^{32}$ at the store (\code{4294967295 + 7} stores \code{6}), and \code{d64} is an exact 64-bit fixed-scale decimal (\code{decimal[64, 8]}, scale $10^{-8}$, eight fractional digits) where \code{0.10 + 0.20 ≡ 0.30} without binary IEEE~754 drift.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/01_policy_numerics.fab}
+\caption{Destination-owned \code{saturating<u8>} and \code{wrapping<u32>} store policies paired with exact \code{d64} decimal arithmetic (\code{examples/01\_policy\_numerics.fab}). Verified \code{faber run} stdout: \code{hi=255 (at-bound)}, \code{lo=0 (at-bound)}, \code{once=220 (interior)}, \code{wrapped=6}, \code{total=0.30 exact=true}.}
+\label{lst:policy-numerics}
+\end{listing}
+
+Listing~\ref{lst:tensor-matmul} demonstrates compile-time-shaped tensors: \code{tf64[M, K]} is shorthand for \code{tensor<f64, [M, K]>} (an \code{f64} tensor of compile-time shape \code{[M, K]}, unrelated to NVIDIA TensorFloat-32).
+Matrix multiplication is written with the middle dot \code{⋅} (\code{tf64[M, K] ⋅ tf64[K, N] → tf64[M, N]}), postfix \code{⊺} transposes a matrix, and \code{∑ from m at [r, c] let v if r ≡ c ∴ v} computes a filtered diagonal trace using \code{∴} to introduce the single-expression reduction body.
+Any inner-dimension mismatch or non-square matrix passed to \code{trace} fails closed at compile time (\code{E0899}).
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/02_tensor_matmul.fab}
+\caption{Compile-time-shaped \code{tf64} tensor matrix multiplication (\code{⋅}), transpose (\code{⊺}), and filtered trace reduction (\code{examples/02\_tensor\_matmul.fab}). Verified \code{faber run} stdout: \code{y=[9.75, 0.25, 22.5, 2.0]}, \code{y\textasciicircum{}T=[9.75, 22.5, 0.25, 2.0]}, \code{trace=11.75 sum=34.50}.}
+\label{lst:tensor-matmul}
+\end{listing}
+
+Finally, Listing~\ref{lst:sealed-locale} illustrates Faber's sealed multilingual locales~\cite{faber2026paper04}: a \code{+++ toml} header declares \code{locale = "la"}, sealing the file to Latin keywords and built-in type names (\code{importa ex} = \code{import from}, \code{functio} = \code{fn}, \code{numerus} = \code{int}, \code{textus} = \code{string}, \code{lista} = \code{list}, \code{sit} = \code{let}, \code{varia} = \code{mut}, \code{si}/\code{sin}/\code{secus} = \code{if}/\code{elif}/\code{else}, \code{itera ex} = \code{for from}, \code{ubi...ergo...secus} = \code{when...then...else}, \code{redde} = \code{return}, \code{incipit} = \code{main}).
+Mixing a foreign type spelling such as \code{numerus} into an English file fails closed with \code{E0438} (and foreign keywords like \code{fn} in Latin fail closed at parse time with syntax diagnostics), yet \code{faber convert --from la --to en --stdout} translates the file losslessly into canonical English (\code{faber format --check} exits~0), preserving user identifiers (\code{signum}, \code{summa\_positiva}, \code{data}) and producing byte-identical stdout (SHA-256 \code{ed5dd486...}) with zero round-trip diff when converted back from \code{en} to \code{la}.
+Alongside these three listings, our build suite (\code{scripta/verify-example-probes.py}) executes 10 runtime corner probes (boundary clamping, dip-then-recover exactness, \code{wrapping<u32>} underflow, \code{NaN} propagation, and empty/all-negative Latin lists), 11 fail-closed compile-time reject probes, and live verbatim checks for Listings~\ref{lst:help-banner} and~\ref{lst:diag-loop} on every verified build.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/03_sealed_locale_la.fab}
+\caption{Latin sealed-locale program (\code{examples/03\_sealed\_locale\_la.fab}). Verified stdout (\code{score=22}, \code{-3:neg}, \code{0:zero}, \code{4:pos}, \code{7:pos}) is byte-identical after \code{faber convert --from la --to en --stdout}, and reverse conversion produces zero diff.}
+\label{lst:sealed-locale}
+\end{listing}

@@ -25,8 +25,9 @@ PDFs are built automatically from LaTeX sources and published inline via [GitHub
 | `08` | [Local Static Facts Without an SMT Solver: Unified Narrowing, Proven Indexing, and Policy Generics](08-local-static-facts/README.md) | Pinned language & static-analysis report | `faber 1.33.0` (`2026-12-07`) | [08-local-static-facts.pdf](https://faberlang.github.io/proof/papers/08-local-static-facts.pdf) |
 | `09` | [Values, Arenas, and Conversations: Memory Without Lifetimes and Effects Without Shared State](09-values-arenas-conversations/README.md) | Pinned language & runtime-semantics report | `faber 1.33.0` (`2026-12-07`) | [09-values-arenas-conversations.pdf](https://faberlang.github.io/proof/papers/09-values-arenas-conversations.pdf) |
 | `10` | [Compile-Time Reverse-Mode Autodiff (AIR) and Pure-Faber Quantized ML (Gradus)](10-autodiff-and-gradus/README.md) | Pinned compiler & ML-library report | `faber 1.33.0` (`2026-12-07`) | [10-autodiff-and-gradus.pdf](https://faberlang.github.io/proof/papers/10-autodiff-and-gradus.pdf) |
+| `11` | [The Binary Is the Documentation: Self-Guided LLM Language Discovery and Ramp-Up](11-binary-is-the-documentation/README.md) | Pinned empirical report | `faber 1.33.0` (`2026-12-08`) | [11-binary-is-the-documentation.pdf](https://faberlang.github.io/proof/papers/11-binary-is-the-documentation.pdf) |
 
-## Reserved Roadmap (`02`, `06`, `11`–`15`)
+## Reserved Roadmap (`02`, `06`, `12`–`15`)
 
 Working titles and reserved numbers for upcoming companion reports (directories are added when each paper enters verified LaTeX builds):
 
@@ -34,7 +35,6 @@ Working titles and reserved numbers for upcoming companion reports (directories 
 | :---: | --- | --- |
 | `02` | *Multi-Node GPU Cluster Scaling (16–256 GPUs)* | Single-source scaling beyond a single 8-GPU node across 16, 32, 64, 128, and 256 GPUs. |
 | `06` | *One Source, Many Targets: Cross-Target Performance, Codegen Complexity, and Semantic Fidelity* | Umbrella methodology and cross-target study across `bench/`: runtime speed, cold startup, generated-code complexity, semantic wrapper cost, and capability refusal matrices (branches into `06-XX` below). |
-| `11` | *The Binary Is the Documentation: Self-Guided LLM Language Discovery and Ramp-Up* | Empirical multi-model study giving LLMs only the standalone `faber` binary (embedded skills, reference corpus, `explain`, `doc`, structured diagnostics, and compiler loop) with zero external documentation, measuring convergence and ablations across model tiers. |
 | `12` | *Programming After the Keyboard: Comparative LLM Authoring and Human Diff-Review Evaluation* | Controlled cross-language evaluation of Faber against Rust, Python, and Mojo on pass@1, token budgets, sealed-locale accuracy, and human diff-review comprehension. |
 | `13` | *One Year, 44,000+ Commits: Architectural Pivots in the Evolution of Faber* | Historical archaeology of the language and Radix compiler from inception (`2025-12`) through `v1.33+`: commit-graph topology, reversed bets vs. durable invariants, and the pivots across compiler foundations, surface syntax, IRs, targets, semantics, and GPU computing (branches into `13-XX` below). |
 | `14` | *Building a Compiler with Autonomous Agent Fleets: Four Generations of Orchestration* | Systems-engineering history of the four agentic control planes used to build Faber—local SQLite mailspaces, networked multi-host coordination, script-driven integration queues, and event-driven GitHub orchestration (`Shipyard`)—analyzing the scaling wall that forced each transition (branches into `14-XX` below). |
