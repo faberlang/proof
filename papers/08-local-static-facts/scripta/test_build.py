@@ -207,6 +207,7 @@ class Paper08BuildTest(unittest.TestCase):
         self.assertEqual(res.returncode, 73)
         self.assertIn("existing directory", res.stderr)
         self.assertEqual(list(child_dir.iterdir()), [])
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
 
 if __name__ == "__main__":

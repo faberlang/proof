@@ -820,17 +820,18 @@ def verify_metal_proven_elision(faber: str, td: Path) -> None:
         has_lo = "< 0l" in metal_src
         has_hi = ">= 8l" in metal_src
         if name == "unproven":
+            before_read = kernel_body[: m_flow.start()]
             lo_guard = re.search(
                 r"if\s*\(\s*\(\s*(\w+)\s*<\s*0l\s*\)\s*\)\s*\{(?:\s*\{)?[^}]*kir_fault_write\(",
-                kernel_body,
+                before_read,
             )
             hi_guard = re.search(
                 r"if\s*\(\s*\(\s*(\w+)\s*>=\s*8l\s*\)\s*\)\s*\{(?:\s*\{)?[^}]*kir_fault_write\(",
-                kernel_body,
+                before_read,
             )
             if not (has_fault and lo_guard and hi_guard and lo_guard.group(1) == hi_guard.group(1) == read_idx):
                 raise RuntimeError(
-                    f"unproven Metal kernel missing guarded kir_fault_write bounds checks on read index `{read_idx}`:\n{kernel_body}"
+                    f"unproven Metal kernel missing guarded kir_fault_write bounds checks preceding read index `{read_idx}`:\n{kernel_body}"
                 )
         else:
             if name == "proven":
