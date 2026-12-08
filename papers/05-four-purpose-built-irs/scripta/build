@@ -162,15 +162,18 @@ if [ "$MODE" = verified ]; then
     parity_note="$parity_note, ts"
   fi
   if [ "$(uname -s)" = "Darwin" ]; then
-    if "$FABER" run --device metal "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" > "$BUILD_TMP/out03_metal" 2> "$BUILD_TMP/err03_metal"; then
+    metal_available=0
+    if "$FABER" targets 2>/dev/null | grep -Eq '^metal-text[[:space:]]+available=yes[[:space:]].*run=yes' \
+      && command -v system_profiler >/dev/null 2>&1 \
+      && system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "Metal Support"; then
+      metal_available=1
+    fi
+    if [ "$metal_available" -eq 1 ]; then
+      "$FABER" run --device metal "$PAPER_DIR/examples/03_kir_kernel_profiles.fab" > "$BUILD_TMP/out03_metal" 2>/dev/null
       assert_stdout_exact "03_kir_kernel_profiles.fab (--device metal)" "$expected03" "$BUILD_TMP/out03_metal"
       parity_note="$parity_note, metal"
-    elif grep -Eq "E_DEVICE_UNAVAILABLE|no runtime registered|E0477" "$BUILD_TMP/err03_metal"; then
-      echo "[build] Skipping optional --device metal parity (no Metal runtime available on host)."
     else
-      echo "error: --device metal execution failed unexpectedly on Darwin host:" >&2
-      cat "$BUILD_TMP/err03_metal" >&2
-      exit 1
+      echo "[build] Skipping optional --device metal parity (Metal runtime or Apple GPU unavailable on host)."
     fi
   fi
 
@@ -246,12 +249,16 @@ mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
 STAGE_FILE=""
 
 if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
-  out_dir="$(dirname "$PAPER_PDF_OUT")"
+  dest_pdf="$PAPER_PDF_OUT"
+  if [ -d "$dest_pdf" ]; then
+    dest_pdf="${dest_pdf%/}/main.pdf"
+  fi
+  out_dir="$(dirname "$dest_pdf")"
   mkdir -p "$out_dir"
   STAGE_FILE="$(mktemp "$out_dir/.paper-pdf-out.XXXXXX")"
   cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
   chmod 0644 "$STAGE_FILE"
-  mv -f "$STAGE_FILE" "$PAPER_PDF_OUT"
+  mv -f "$STAGE_FILE" "$dest_pdf"
   STAGE_FILE=""
 fi
 echo "[build] Wrote $PUBLISHED_PDF"

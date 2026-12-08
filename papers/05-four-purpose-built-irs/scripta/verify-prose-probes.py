@@ -465,47 +465,50 @@ def main() -> int:
         ref_probes += 1
 
         # 6. External faber-emit-* plugin protocol probes (3 positive stdin-verifying + 1 targets probe + 5 refusals)
+        cat_bin = shutil.which("cat")
+        grep_bin = shutil.which("grep")
+        check(cat_bin is not None and grep_bin is not None, "cat and grep are required for mock plugin probes")
         bindir = tmp / "bin"
         bindir.mkdir()
         write_plugin(
             bindir,
             "demo",
-            """#!/bin/sh
+            f"""#!/bin/sh
 if [ "$1" = "capabilities" ]; then
-  printf '{"protocol_version":1,"target":"demo","input_tiers":[{"tier":"hir","schema_version":157}]}\\n'
+  printf '{{"protocol_version":1,"target":"demo","input_tiers":[{{"tier":"hir","schema_version":157}}]}}\\n'
   exit 0
 fi
-payload="$(cat)"
-printf '%s' "$payload" | grep -Fq '+++ sexp hir' || exit 2
-printf '%s' "$payload" | grep -Fq '(header 157 7637414796451477971)' || exit 2
+payload="$("{cat_bin}")"
+printf '%s' "$payload" | "{grep_bin}" -Fq '+++ sexp hir' || exit 2
+printf '%s' "$payload" | "{grep_bin}" -Fq '(header 157 7637414796451477971)' || exit 2
 printf '; demo verified hir 157\\n'
 """,
         )
         write_plugin(
             bindir,
             "mirdemo",
-            """#!/bin/sh
+            f"""#!/bin/sh
 if [ "$1" = "capabilities" ]; then
-  printf '{"protocol_version":1,"target":"mirdemo","input_tiers":[{"tier":"mir","schema_version":2}]}\\n'
+  printf '{{"protocol_version":1,"target":"mirdemo","input_tiers":[{{"tier":"mir","schema_version":2}}]}}\\n'
   exit 0
 fi
-payload="$(cat)"
-printf '%s' "$payload" | grep -Fq '+++ sexp mir' || exit 2
-printf '%s' "$payload" | grep -Fq '(schema 2)' || exit 2
+payload="$("{cat_bin}")"
+printf '%s' "$payload" | "{grep_bin}" -Fq '+++ sexp mir' || exit 2
+printf '%s' "$payload" | "{grep_bin}" -Fq '(schema 2)' || exit 2
 printf '; mirdemo verified mir 2\\n'
 """,
         )
         write_plugin(
             bindir,
             "kirdemo",
-            """#!/bin/sh
+            f"""#!/bin/sh
 if [ "$1" = "capabilities" ]; then
-  printf '{"protocol_version":1,"target":"kirdemo","input_tiers":[{"tier":"kir","schema_version":1}],"kir_target":"metal"}\\n'
+  printf '{{"protocol_version":1,"target":"kirdemo","input_tiers":[{{"tier":"kir","schema_version":1}}],"kir_target":"metal"}}\\n'
   exit 0
 fi
-payload="$(cat)"
-printf '%s' "$payload" | grep -Fq '+++ sexp kir' || exit 2
-printf '%s' "$payload" | grep -Fq '("schema" (number 1))' || exit 2
+payload="$("{cat_bin}")"
+printf '%s' "$payload" | "{grep_bin}" -Fq '+++ sexp kir' || exit 2
+printf '%s' "$payload" | "{grep_bin}" -Fq '("schema" (number 1))' || exit 2
 printf '; kirdemo verified kir 1\\n'
 """,
         )
@@ -526,13 +529,13 @@ printf '{"protocol_version":2,"target":"badproto","input_tiers":[{"tier":"hir","
         write_plugin(
             bindir,
             "refuser",
-            """#!/bin/sh
+            f"""#!/bin/sh
 if [ "$1" = "capabilities" ]; then
-  printf '{"protocol_version":1,"target":"refuser","input_tiers":[{"tier":"hir","schema_version":157}]}\\n'
+  printf '{{"protocol_version":1,"target":"refuser","input_tiers":[{{"tier":"hir","schema_version":157}}]}}\\n'
   exit 0
 fi
-cat >/dev/null
-printf '{"kind":"refusal","category":"unsupported_type","message":"target does not support this feature"}\\n' >&2
+"{cat_bin}" >/dev/null
+printf '{{"kind":"refusal","category":"unsupported_type","message":"target does not support this feature"}}\\n' >&2
 exit 65
 """,
         )
@@ -545,7 +548,7 @@ exit 65
             if k not in {"HOME", "USERPROFILE", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME"}
         }
         plugin_env["HOME"] = str(fake_home)
-        plugin_env["PATH"] = f"{bindir}:/usr/bin:/bin"
+        plugin_env["PATH"] = str(bindir)
 
         assert_res("plugin-hir", run([faber, "emit", "-t", "demo", str(clean_fab)], env=plugin_env), rc=0,
                    must_contain=["; demo verified hir 157"])

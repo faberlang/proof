@@ -158,6 +158,12 @@ printf '\\\\begin{thebibliography}{1}\\n\\\\bibitem{lattner2021mlir} Chris Lattn
             """#!/bin/sh
 case "$1" in
   --version) echo "${FABER_VERSION_STR:-faber 1.33.0}"; exit "${FABER_VERSION_RC:-0}" ;;
+  targets)
+    if [ "${FABER_METAL_TARGET_AVAIL:-1}" = 1 ]; then
+      echo 'metal-text available=yes check=yes build=yes run=yes package=yes'
+    fi
+    exit 0
+    ;;
   check) exit "${FABER_CHECK_RC:-0}" ;;
   run)
     for arg in "$@"; do last="$arg"; done
@@ -179,6 +185,15 @@ case "$1" in
     ;;
   *) exit 0 ;;
 esac
+""",
+        )
+        self.write_script(
+            self.bindir / "system_profiler",
+            """#!/bin/sh
+if [ "${MOCK_METAL_GPU:-1}" = 1 ]; then
+  echo '      Metal Support: Metal 3'
+fi
+exit 0
 """,
         )
         self.write_script(
@@ -289,16 +304,20 @@ exit "${{HYGIENE_RC:-0}}"
             self.skipTest("Darwin-only Metal parity gate")
         failed = self.run_build(FABER_METAL_RC="1", FABER_METAL_ERR="metal kernel trap")
         self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("unexpectedly", failed.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
-        skipped = self.run_build(
-            FABER_METAL_RC="1",
-            FABER_METAL_ERR="device operation E_DEVICE_UNAVAILABLE failed: no runtime registered",
-        )
+        skipped = self.run_build(MOCK_METAL_GPU="0", FABER_METAL_RC="1")
         self.assertEqual(skipped.returncode, 0, skipped.stderr)
         self.assertIn("Skipping optional --device metal parity", skipped.stdout)
         self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+
+    def test_directory_paper_pdf_out_writes_main_pdf_cleanly(self) -> None:
+        out_dir = self.tmp / "out-dir"
+        out_dir.mkdir()
+        result = self.run_build("--unverified", PAPER_PDF_OUT=str(out_dir))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((out_dir / "main.pdf").read_text(encoding="utf-8"), NEW_PDF)
+        self.assertEqual(list(out_dir.glob(".paper-pdf-out.*")), [])
 
     def test_missing_log_file_refuses_to_publish(self) -> None:
         self.write_script(
