@@ -664,8 +664,8 @@ PASS_PROBES: list[tuple[str, str]] = [
         "fn id_p<page P>(P x) → P { return x }\n"
         "fn id_d<decimal D>(D x) → D { return x }\n"
         "fn check_all(f16 a, bf16 b, f32 c, f64 d, i128 s1, i512 s2, signed[2] s3,\n"
-        "    u128 u1, u512 u2, unsigned[1] u3, words[1] w1, b32 w2, pages[1] p1,\n"
-        "    d64 d1, decimal[8] d2, decimal[64, 4] d3) → void {\n"
+        "    u128 u1, u512 u2, unsigned[1] u3, b8 b1, b512 b2, bits[24] b3, bits[64] b4,\n"
+        "    words[1] w1, b32 w2, pages[1] p1, d64 d1, decimal[8] d2, decimal[64, 4] d3) → void {\n"
         "    let _ ? ← id_f<f16>(a)\n"
         "    let _ ? ← id_f<bf16>(b)\n"
         "    let _ ? ← id_f<f32>(c)\n"
@@ -676,9 +676,14 @@ PASS_PROBES: list[tuple[str, str]] = [
         "    let _ ? ← id_u<u128>(u1)\n"
         "    let _ ? ← id_u<u512>(u2)\n"
         "    let _ ? ← id_u<unsigned[1]>(u3)\n"
+        "    let _ ? ← id_b<b8>(b1)\n"
+        "    let _ ? ← id_b<b512>(b2)\n"
+        "    let _ ? ← id_b<bits[24]>(b3)\n"
         "    let _ ? ← id_b<words[1]>(w1)\n"
         "    let _ ? ← id_w<words[1]>(w1)\n"
         "    let _ ? ← id_w<b32>(w2)\n"
+        "    let _ ? ← id_w<b512>(b2)\n"
+        "    let _ ? ← id_w<bits[64]>(b4)\n"
         "    let _ ? ← id_p<pages[1]>(p1)\n"
         "    let _ ? ← id_d<d64>(d1)\n"
         "    let _ ? ← id_d<decimal[8]>(d2)\n"
@@ -686,9 +691,9 @@ PASS_PROBES: list[tuple[str, str]] = [
         "}\n"
         "@ public\n"
         "fn keep_used(f16 a, bf16 b, f32 c, f64 d, i128 s1, i512 s2, signed[2] s3,\n"
-        "    u128 u1, u512 u2, unsigned[1] u3, words[1] w1, b32 w2, pages[1] p1,\n"
-        "    d64 d1, decimal[8] d2, decimal[64, 4] d3) → void {\n"
-        "    check_all(a, b, c, d, s1, s2, s3, u1, u2, u3, w1, w2, p1, d1, d2, d3)\n"
+        "    u128 u1, u512 u2, unsigned[1] u3, b8 b1, b512 b2, bits[24] b3, bits[64] b4,\n"
+        "    words[1] w1, b32 w2, pages[1] p1, d64 d1, decimal[8] d2, decimal[64, 4] d3) → void {\n"
+        "    check_all(a, b, c, d, s1, s2, s3, u1, u2, u3, b1, b2, b3, b4, w1, w2, p1, d1, d2, d3)\n"
         "}\nmain { }",
     ),
     (
@@ -786,14 +791,21 @@ def verify_metal_proven_elision(faber: str, td: Path) -> None:
         if not metal_files:
             raise RuntimeError(f"no .metal output produced for {name} in {out_dir}")
         metal_src = "\n".join(p.read_text(encoding="utf-8") for p in metal_files)
+        has_read = "b_b0[" in metal_src
+        has_store = "b_b1[" in metal_src
         has_fault = "kir_fault" in metal_src
+        has_fault_write = "kir_fault_write(" in metal_src
         has_lo = "< 0l" in metal_src
         has_hi = ">= 8l" in metal_src
+        if not (has_read and has_store):
+            raise RuntimeError(f"{name} Metal shader missing expected indexed read/store (b_b0[/b_b1[):\n{metal_src}")
         if name == "unproven":
-            if not (has_fault and has_lo and has_hi):
-                raise RuntimeError(f"unproven Metal shader missing expected bounds checks / kir_fault:\n{metal_src}")
+            if not (has_fault and has_fault_write and has_lo and has_hi):
+                raise RuntimeError(f"unproven Metal shader missing expected bounds checks / kir_fault_write:\n{metal_src}")
         else:
-            if has_fault or has_lo or has_hi:
+            if name == "proven" and "if (" not in metal_src:
+                raise RuntimeError(f"proven Metal shader missing user guard `if (`:\n{metal_src}")
+            if has_fault or has_fault_write or has_lo or has_hi:
                 raise RuntimeError(f"{name} Metal shader unexpectedly kept kir_fault or bounds checks:\n{metal_src}")
 
 
@@ -830,13 +842,52 @@ def verify_ts_policy_and_carried_targets(faber: str, td: Path) -> set[str]:
     if proc.returncode != 0:
         raise RuntimeError(f"ts emit failed for policy probe: {proc.stdout}\n{proc.stderr}")
     ts_src = proc.stdout
-    for sym in ("combine__Sum", "combine__Prod", "forward_reduce__summa", "forward_sort__descendens", "forward_round__ceil"):
-        if sym not in ts_src:
-            raise RuntimeError(f"expected specialized `{sym}` in TS output:\n{ts_src}")
-    if "switch" in ts_src:
-        raise RuntimeError(f"unexpected runtime switch in monomorphized TS output:\n{ts_src}")
 
-    # Verify Table 5 carried-reduce targets: C & Go succeed; Rust, TS, Swift, Python refuse general forms with E0019
+    def extract_ts_fn_body(src: str, fn_name: str) -> str:
+        m = re.search(rf"function\s+{re.escape(fn_name)}\b[^{{]*\{{", src)
+        if not m:
+            raise RuntimeError(f"expected `function {fn_name}(...)` definition in TS output:\n{src}")
+        start = m.end()
+        depth = 1
+        i = start
+        while i < len(src) and depth > 0:
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            raise RuntimeError(f"unbalanced braces extracting `{fn_name}` from TS output")
+        return src[start : i - 1]
+
+    sum_body = extract_ts_fn_body(ts_src, "combine__Sum")
+    prod_body = extract_ts_fn_body(ts_src, "combine__Prod")
+    red_body = extract_ts_fn_body(ts_src, "forward_reduce__summa")
+    sort_body = extract_ts_fn_body(ts_src, "forward_sort__descendens")
+    round_body = extract_ts_fn_body(ts_src, "forward_round__ceil")
+
+    for name, body in (
+        ("combine__Sum", sum_body),
+        ("combine__Prod", prod_body),
+        ("forward_reduce__summa", red_body),
+        ("forward_sort__descendens", sort_body),
+    ):
+        for forbidden in ("switch", "if (", "if(", "?"):
+            if forbidden in body:
+                raise RuntimeError(f"unexpected runtime branch `{forbidden}` inside `{name}`:\n{body}")
+    if "exact.add(" not in sum_body or "*" in sum_body:
+        raise RuntimeError(f"`combine__Sum` body does not specialize strictly to addition:\n{sum_body}")
+    if "*" not in prod_body or "exact.add(" in prod_body:
+        raise RuntimeError(f"`combine__Prod` body does not specialize strictly to multiplication:\n{prod_body}")
+    if "+=" not in red_body:
+        raise RuntimeError(f"`forward_reduce__summa` body missing sum accumulation:\n{red_body}")
+    if "order.compare(b, a)" not in sort_body:
+        raise RuntimeError(f"`forward_sort__descendens` body missing descending comparator:\n{sort_body}")
+    if "Math.ceil(" not in round_body or "switch" in round_body or "Math.floor(" in round_body or "Math.trunc(" in round_body:
+        raise RuntimeError(f"`forward_round__ceil` body does not specialize strictly to Math.ceil:\n{round_body}")
+
+    # Verify Table 5 carried-reduce targets:
+    # (a) General list carried reduce: C & Go succeed; Rust, TS, Swift, Python refuse with E0019.
     carry_file = td / "carry_general.fab"
     carry_file.write_text(
         "main {\n"
@@ -863,6 +914,28 @@ def verify_ts_policy_and_carried_targets(faber: str, td: Path) -> set[str]:
         if p_fail.returncode == 0 or "E0019" not in out:
             raise RuntimeError(f"expected E0019 for carried reduce on --target {e0019_target}, got rc={p_fail.returncode}: {out}")
         covered.add("E0019")
+
+    # (b) Narrow single-level lockstep-range carried reduce without stop/if succeeds on all 6 targets.
+    narrow_carry = td / "carry_narrow_lockstep.fab"
+    narrow_carry.write_text(
+        "main {\n"
+        "    let int ? ← reduce from 0 ‥ 3 with 1 ‥ 4 carry 0 as acc let a with b {\n"
+        "        return acc + a + b\n"
+        "    }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    for target in ("c", "go", "rust", "ts", "swift", "python"):
+        p_narrow = subprocess.run(
+            [faber, "emit", str(narrow_carry), "--target", target, "--no-diagnostics"],
+            capture_output=True,
+            text=True,
+        )
+        if p_narrow.returncode != 0:
+            raise RuntimeError(
+                f"expected narrow lockstep-range carried reduce to succeed on --target {target}, "
+                f"got rc={p_narrow.returncode}: {p_narrow.stdout}{p_narrow.stderr}"
+            )
     return covered
 
 
@@ -887,7 +960,7 @@ def verify_manuscript_diagnostic_coverage(paper_dir: Path, probed_codes: set[str
         raise RuntimeError(f"manuscript cites unprobed diagnostic code(s): {', '.join(missing)}")
 
     intro_text = (paper_dir / "sections" / "01-intro.tex").read_text(encoding="utf-8")
-    m = re.search(r"all (\d+) cited diagnostic codes", intro_text)
+    m = re.search(r"all (\d+) cited diagnostic codes", intro_text, re.IGNORECASE)
     if not m:
         raise RuntimeError("sections/01-intro.tex missing 'all <N> cited diagnostic codes' claim")
     claimed = int(m.group(1))

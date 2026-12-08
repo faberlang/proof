@@ -132,13 +132,19 @@ if [ "$MODE" = verified ]; then
   EXPECTED_05="$(printf '%s\n%s\n%s\n%s\n%s\n%s' '8' '80' '0 none -2' '50' '10.0 [0.0, 1.0, 3.0, 6.0]' '[-5, 4, 2, -1]')"
   "$FABER" run --device cpu "$PAPER_DIR/examples/05_unified_iteration.fab" > "$BUILD_TMP/out05_cpu" 2>/dev/null
   assert_stdout_exact "05_unified_iteration.fab (--device cpu)" "$EXPECTED_05" "$BUILD_TMP/out05_cpu"
-  if "$FABER" run "$PAPER_DIR/examples/05_unified_iteration.fab" > "$BUILD_TMP/out05_default" 2>"$BUILD_TMP/err05_default"; then
-    assert_stdout_exact "05_unified_iteration.fab (default device)" "$EXPECTED_05" "$BUILD_TMP/out05_default"
-  elif grep -Eqi "no compatible|no gpu|unavailable|unsupported device" "$BUILD_TMP/err05_default"; then
-    echo "[build] Default GPU device unavailable on this host; verified 05_unified_iteration.fab on --device cpu."
+  if "$FABER" run --device metal "$PAPER_DIR/examples/05_unified_iteration.fab" > "$BUILD_TMP/out05_metal" 2>"$BUILD_TMP/err05_metal"; then
+    if ! grep -Fq 'selected backend `metal`' "$BUILD_TMP/err05_metal"; then
+      echo "error: --device metal run did not confirm Metal backend selection:" >&2
+      cat "$BUILD_TMP/err05_metal" >&2
+      exit 1
+    fi
+    assert_stdout_exact "05_unified_iteration.fab (--device metal)" "$EXPECTED_05" "$BUILD_TMP/out05_metal"
+    echo "[build] Verified Metal and --device cpu byte-identical parity on 05_unified_iteration.fab."
+  elif grep -Eqi "no compatible metal|no metal device|metal backend is not|metal is not supported|feature .*metal" "$BUILD_TMP/err05_metal"; then
+    echo "[build] Verified 05_unified_iteration.fab on --device cpu only (no Metal GPU device on this host)."
   else
-    echo "error: 05_unified_iteration.fab failed on default device:" >&2
-    cat "$BUILD_TMP/err05_default" >&2
+    echo "error: 05_unified_iteration.fab failed on --device metal:" >&2
+    cat "$BUILD_TMP/err05_metal" >&2
     exit 1
   fi
 
@@ -173,7 +179,7 @@ if [ -f "$LOG_FILE" ]; then
     echo "error: missing Unicode glyph detected in main.log" >&2
     exit 1
   fi
-  if grep -E "LaTeX Warning: (Citation|Reference) .* undefined" "$LOG_FILE" >&2; then
+  if grep -E "LaTeX Warning: (Citation|Reference) .* undefined|LaTeX Warning: There were undefined (references|citations)" "$LOG_FILE" >&2; then
     echo "error: undefined citation or cross-reference detected in main.log" >&2
     exit 1
   fi
@@ -201,17 +207,25 @@ else
   echo "[build] Skipping PDF listing extraction: pdftotext not found (unverified build)" >&2
 fi
 
-if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
-  cp "$BUILD_TMP/main.pdf" "$PAPER_PDF_OUT"
-fi
-
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
 
 # 7. Publish atomically (only after all gates pass)
-STAGE_FILE="$(mktemp "$PAPER_DIR/.08-local-static-facts.XXXXXX")"
-cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
-chmod 0644 "$STAGE_FILE"
-mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
-STAGE_FILE=""
+publish_atomic() {
+  local src="$1"
+  local dst="$2"
+  local dst_dir
+  dst_dir="$(dirname "$dst")"
+  mkdir -p "$dst_dir"
+  STAGE_FILE="$(mktemp "$dst_dir/.paper08-stage.XXXXXX")"
+  cp "$src" "$STAGE_FILE"
+  chmod 0644 "$STAGE_FILE"
+  mv -f "$STAGE_FILE" "$dst"
+  STAGE_FILE=""
+}
+
+publish_atomic "$BUILD_TMP/main.pdf" "$PUBLISHED_PDF"
+if [ -n "${PAPER_PDF_OUT:-}" ] && [ "$PAPER_PDF_OUT" != "$PUBLISHED_PDF" ]; then
+  publish_atomic "$BUILD_TMP/main.pdf" "$PAPER_PDF_OUT"
+fi
 echo "[build] Wrote $PUBLISHED_PDF"

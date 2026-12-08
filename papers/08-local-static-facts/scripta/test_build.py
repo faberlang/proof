@@ -161,6 +161,36 @@ class Paper08BuildTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
+    def test_wrapped_undefined_reference_blocks_publication(self) -> None:
+        self.write_script(
+            self.bindir / "tectonic",
+            "#!/bin/sh\n"
+            "outdir=\"\"\n"
+            "while [ \"$#\" -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    --outdir) outdir=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            f"printf '%s' '{NEW_PDF}' > \"$outdir/main.pdf\"\n"
+            "printf '%s\\n' \"LaTeX Warning: Reference \\`sec:missing' on page 3\" > \"$outdir/main.log\"\n"
+            "printf '%s\\n' '               undefined on input line 42.' >> \"$outdir/main.log\"\n"
+            "printf '%s\\n' 'LaTeX Warning: There were undefined references.' >> \"$outdir/main.log\"\n",
+        )
+        res = self.run_build("--unverified")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("undefined citation or cross-reference", res.stderr)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+
+    def test_hygiene_failure_preserves_published_and_pdf_out(self) -> None:
+        alt_pdf = self.tmp / "alt-out.pdf"
+        alt_pdf.write_text(OLD_PDF, encoding="utf-8")
+        self.write_script(self.root / "scripta" / "check-public-hygiene", "#!/bin/sh\necho 'hygiene failed' >&2\nexit 1\n")
+        res = self.run_build("--unverified", extra_env={"PAPER_PDF_OUT": str(alt_pdf)})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+        self.assertEqual(alt_pdf.read_text(encoding="utf-8"), OLD_PDF)
+
 
 if __name__ == "__main__":
     unittest.main()
