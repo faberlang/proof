@@ -735,12 +735,21 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertIn("invalid_two_point_slope", subset_recs[0]["provenance_note"])
 
     def test_baselines_require_zero_exits_emit_error_on_missing_json_and_all_ok_nonempty(self) -> None:
-        st_case = {"workload": "nvlink-stencil", "scaling_mode": "strong", "label": "rows=256", "rows": 256}
+        st_case = {
+            "workload": "nvlink-stencil",
+            "scaling_mode": "strong",
+            "label": "rows=256",
+            "rows": 256,
+            "n_lo": 4,
+            "n_hi": 16,
+        }
         ok_pt_row = {
             "status": "ok",
             "rows": 256,
             "partitions": 2,
             "compiled": False,
+            "steps": 12,
+            "reps": 2,
             "seams": 21,
             "mismatches": 0,
             "max_err": 0.0,
@@ -793,13 +802,18 @@ class TestReviewHardeningFixes(unittest.TestCase):
             "label": "4.30GB_8.59B",
             "rows": 262144,
             "layers": 2,
+            "n_lo": 2,
+            "n_hi": 10,
         }
         ok_exl_row = {
             "status": "ok",
             "shape": 0,
+            "codebook": "MUL1",
             "rows": 262144,
             "layers": 2,
             "partitions": 2,
+            "iters": 8,
+            "reps": 2,
             "gpu_ms_median": 5.1,
             "wall_ms_median": 5.8,
             "real_gb_per_s": 500.0,
@@ -873,6 +887,8 @@ class TestReviewHardeningFixes(unittest.TestCase):
                     "rows": 256,
                     "partitions": 2,
                     "compiled": False,
+                    "steps": 12,
+                    "reps": 2,
                     "gpu_ms_median": 1.2,
                     "wall_ms_median": 1.5,
                     "gcells_per_s": 14.0,
@@ -886,14 +902,18 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertEqual(pt_unverified["provenance_note"], "baseline_verification_failed")
         self.assertFalse(cb.is_run_all_ok([pt_unverified]))
 
-        # PyTorch stencil row with missing or mismatched producer-reported rows/partitions/compiled is rejected
+        # PyTorch stencil row with missing or mismatched producer-reported workload/launch fields is rejected
         for bad_patch in (
             {"rows": 512},
             {"partitions": 4},
             {"compiled": True},
+            {"steps": 4},
+            {"reps": 5},
             {"rows": None},
             {"partitions": None},
             {"compiled": None},
+            {"steps": None},
+            {"reps": None},
         ):
             bad_row = {k: v for k, v in {**ok_pt_row, **bad_patch}.items() if v is not None}
             pt_mismatch = cb.build_pytorch_stencil_baseline_record(
@@ -902,6 +922,7 @@ class TestReviewHardeningFixes(unittest.TestCase):
                 transport_stack="pytorch_nccl_tcp",
                 total_gpus=2,
                 reps=2,
+                steps=12,
                 c_rc=0,
                 w_rcs=[0],
                 c_out="",
@@ -963,17 +984,25 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertEqual(exl_bare_ok[0]["provenance_note"], "incomplete_baseline_row")
         self.assertFalse(cb.is_run_all_ok(exl_bare_ok))
 
-        # ExLlamaV3 row with missing or mismatched producer-reported rows/layers/partitions/shape is rejected
+        # ExLlamaV3 row with missing or mismatched producer-reported workload/launch fields is rejected
         for bad_patch in (
             {"rows": 131072},
             {"layers": 4},
             {"partitions": 4},
+            {"shape": 3},
             {"shape": -1},
             {"shape": True},
+            {"codebook": "3INST"},
+            {"codebook": ""},
+            {"iters": 16},
+            {"reps": 5},
             {"rows": None},
             {"layers": None},
             {"partitions": None},
             {"shape": None},
+            {"codebook": None},
+            {"iters": None},
+            {"reps": None},
         ):
             bad_row = {k: v for k, v in {**ok_exl_row, **bad_patch}.items() if v is not None}
             exl_mismatch = cb.build_exllamav3_baseline_records(
@@ -981,6 +1010,9 @@ class TestReviewHardeningFixes(unittest.TestCase):
                 transport_stack="exllamav3_nccl_tcp",
                 total_gpus=2,
                 reps=2,
+                iters=8,
+                expected_shapes=(0,),
+                expected_codebook="MUL1",
                 c_rc=0,
                 w_rcs=[0],
                 c_out="",
@@ -1037,12 +1069,15 @@ class TestReviewHardeningFixes(unittest.TestCase):
             "label": "17.18GB_34.36B",
             "rows": 1_048_320,
             "layers": 2,
+            "n_lo": 2,
+            "n_hi": 10,
         }
         recs = cb.build_exllamav3_baseline_records(
             case_pad,
             transport_stack="exllamav3_nccl_tcp",
             total_gpus=8,
             reps=2,
+            iters=8,
             c_rc=0,
             w_rcs=[0] * 7,
             c_out="",
@@ -1051,9 +1086,12 @@ class TestReviewHardeningFixes(unittest.TestCase):
                 {
                     "status": "ok",
                     "shape": 0,
+                    "codebook": "MUL1",
                     "rows": 1_048_576,
                     "layers": 2,
                     "partitions": 8,
+                    "iters": 8,
+                    "reps": 2,
                     "gpu_ms_median": 19.0,
                     "wall_ms_median": 20.5,
                     "real_gb_per_s": 900.0,

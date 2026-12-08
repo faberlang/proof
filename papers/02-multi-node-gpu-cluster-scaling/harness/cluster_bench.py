@@ -2371,6 +2371,7 @@ def build_pytorch_stencil_baseline_record(
     transport_stack: str,
     total_gpus: int,
     reps: int,
+    steps: int | None = None,
     c_rc: int,
     w_rcs: list[int],
     c_out: str,
@@ -2380,6 +2381,11 @@ def build_pytorch_stencil_baseline_record(
 ) -> dict[str, Any]:
     """Build one scrubbed, exit-checked PyTorch distributed stencil baseline record."""
     rows = int(case["rows"])
+    expected_steps = (
+        int(steps)
+        if steps is not None
+        else (max(4, int(case["n_hi"]) - int(case["n_lo"])) if ("n_hi" in case and "n_lo" in case) else None)
+    )
     proc_ok = (int(c_rc) == 0) and all(int(rc) == 0 for rc in w_rcs)
     all_err = (c_err or "") + "\n" + "\n".join(w_errs)
     parsed_rows: list[dict[str, Any]] = []
@@ -2427,11 +2433,20 @@ def build_pytorch_stencil_baseline_record(
         r_rows = _exact_int(r0.get("rows"))
         r_parts = _exact_int(r0.get("partitions"))
         r_compiled = r0.get("compiled")
+        r_reps = _exact_int(r0.get("reps"))
+        r_steps = _exact_int(r0.get("steps"))
+        steps_ok = (
+            r_steps == expected_steps
+            if expected_steps is not None
+            else (r_steps is not None and r_steps > 0)
+        )
         identity_ok = (
             r_rows == rows
             and r_parts == total_gpus
             and isinstance(r_compiled, bool)
             and r_compiled is expected_compiled
+            and r_reps == int(reps)
+            and steps_ok
         )
         if not proc_ok:
             status = "error"
@@ -2542,6 +2557,9 @@ def build_exllamav3_baseline_records(
     transport_stack: str,
     total_gpus: int,
     reps: int,
+    iters: int | None = None,
+    expected_shapes: tuple[int, ...] = (0,),
+    expected_codebook: str = "MUL1",
     c_rc: int,
     w_rcs: list[int],
     c_out: str,
@@ -2554,6 +2572,11 @@ def build_exllamav3_baseline_records(
     orig_label = str(case["label"])
     exl3_rows, exl3_label, padding_note = compute_exllamav3_padded_rows(orig_rows, orig_label, total_gpus)
     layers = int(case["layers"])
+    expected_iters = (
+        int(iters)
+        if iters is not None
+        else (max(2, int(case["n_hi"]) - int(case["n_lo"])) if ("n_hi" in case and "n_lo" in case) else None)
+    )
     proc_ok = (int(c_rc) == 0) and all(int(rc) == 0 for rc in w_rcs)
     all_err = (c_err or "") + "\n" + "\n".join(w_errs)
 
@@ -2621,12 +2644,24 @@ def build_exllamav3_baseline_records(
         r_layers = _exact_int(r0.get("layers"))
         r_parts = _exact_int(r0.get("partitions"))
         r_shape = _exact_int(r0.get("shape"))
+        r_codebook = r0.get("codebook")
+        r_reps = _exact_int(r0.get("reps"))
+        r_iters = _exact_int(r0.get("iters"))
+        iters_ok = (
+            r_iters == expected_iters
+            if expected_iters is not None
+            else (r_iters is not None and r_iters > 0)
+        )
         identity_ok = (
             r_rows == exl3_rows
             and r_layers == layers
             and r_parts == total_gpus
             and r_shape is not None
-            and r_shape >= 0
+            and r_shape in expected_shapes
+            and isinstance(r_codebook, str)
+            and r_codebook == expected_codebook
+            and r_reps == int(reps)
+            and iters_ok
         )
         if not proc_ok:
             status = "error"
@@ -2675,7 +2710,7 @@ def build_exllamav3_baseline_records(
             "label": exl3_label,
             "rows": r_rows if r_rows is not None else exl3_rows,
             "layers": r_layers if r_layers is not None else layers,
-            "codebook": str(r0.get("codebook", "MUL1")),
+            "codebook": r_codebook if isinstance(r_codebook, str) and r_codebook.strip() else "",
             "shape_id": out_shape_id,
             "partitions": total_gpus,
             "reps": reps,
@@ -2826,6 +2861,7 @@ def _cloud_run_pytorch_baselines(
                     transport_stack=transport_stack,
                     total_gpus=total_gpus,
                     reps=reps,
+                    steps=steps,
                     c_rc=c_rc,
                     w_rcs=w_rcs,
                     c_out=c_out,
@@ -2869,6 +2905,7 @@ def _cloud_run_pytorch_baselines(
                     f"--node_rank={rank} --master_addr={shlex.quote(master_ip)} --master_port={port} "
                     "/tmp/work/proof/inference/exl3-trellis-slab/reference/bench_exllamav3.py "
                     f"--distributed --rows {rows} --layers {layers} --iters {iters} --reps {reps} "
+                    "--shape 0 --codebook MUL1 "
                     f"--json-out {shlex.quote(json_out)}\n"
                 )
                 cs.start_bg(api_base, api_origin, key, created_ids[rank], job_name, script, deadline=deadline)
@@ -2897,6 +2934,9 @@ def _cloud_run_pytorch_baselines(
                     transport_stack=exl_transport,
                     total_gpus=total_gpus,
                     reps=reps,
+                    iters=iters,
+                    expected_shapes=(0,),
+                    expected_codebook="MUL1",
                     c_rc=c_rc,
                     w_rcs=w_rcs,
                     c_out=c_out,
