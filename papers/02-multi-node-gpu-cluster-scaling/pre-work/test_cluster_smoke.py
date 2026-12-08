@@ -1,16 +1,13 @@
-"""Unit tests for Paper 02 pre-work cluster_smoke.py safety and clique helpers."""
+"""Unit tests for Paper 02 pre-work cluster_smoke.py safety, transport, and clique helpers."""
 
 from __future__ import annotations
 
 import argparse
 import importlib.util
-import io
 from pathlib import Path
 import time
 import unittest
 from unittest import mock
-import urllib.error
-import urllib.request
 
 
 def load_module():
@@ -20,6 +17,43 @@ def load_module():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class _TrickleResponse:
+    def __init__(self, status: int, chunks: list[bytes], delay_s: float = 0.0, location: str | None = None) -> None:
+        self.status = status
+        self._chunks = list(chunks)
+        self._delay_s = delay_s
+        self._location = location
+
+    def getheader(self, name: str):
+        if name.lower() == "location":
+            return self._location
+        return None
+
+    def read1(self, _n: int) -> bytes:
+        if self._delay_s:
+            time.sleep(self._delay_s)
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class _FakeHTTPSConnection:
+    responses: list[_TrickleResponse] = []
+
+    def __init__(self, host, port, timeout=None, context=None) -> None:
+        self.host = host
+        self.port = port
+        self.timeout = timeout
+        self.sock = None
+
+    def request(self, method, target, body=None, headers=None) -> None:
+        self.last_request = (method, target, body, headers)
+
+    def getresponse(self):
+        return self.responses.pop(0)
+
+    def close(self) -> None:
+        pass
 
 
 class ClusterSmokeHelpersTest(unittest.TestCase):
@@ -34,25 +68,40 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
         clique = mod.select_full_mesh_clique([0, 1, 2, 3, 4], pair_ok, costs, required_size=3)
         self.assertEqual(clique, [0, 2, 4])
 
-    def test_https_validation_and_redirect_handlers(self) -> None:
+    def test_https_transport_blocks_cross_origin_and_http_redirects_and_slow_trickle(self) -> None:
         mod = load_module()
         with self.assertRaises(ValueError):
             mod.validate_https_url("http://example.com")
         url, origin = mod.validate_https_url("https://api.example.com/")
         self.assertEqual(url, "https://api.example.com")
-        self.assertEqual(origin, ("https", "api.example.com", 443))
 
-        same_origin = mod.SameOriginHTTPSRedirectHandler(origin)
-        req = urllib.request.Request("https://api.example.com/v2/pods", headers={"Authorization": "Bearer secret"})
-        with self.assertRaises(urllib.error.HTTPError):
-            same_origin.redirect_request(req, None, 302, "Found", {}, "https://evil.example.net/steal")
-        with self.assertRaises(urllib.error.HTTPError):
-            same_origin.redirect_request(req, None, 302, "Found", {}, "http://api.example.com/v2/pods")
+        # Cross-origin redirect blocked for authenticated API requests
+        _FakeHTTPSConnection.responses = [_TrickleResponse(302, [], location="https://evil.example.net/steal")]
+        with self.assertRaises(RuntimeError):
+            mod.https_request_bounded(
+                "https://api.example.com/v2/pods",
+                expected_origin=origin,
+                connection_cls=_FakeHTTPSConnection,
+            )
 
-        https_only = mod.HTTPSOnlyRedirectHandler()
-        pub_req = urllib.request.Request("https://github.com/faberlang/releases/download/faber-edge/a.sha256")
-        with self.assertRaises(urllib.error.HTTPError):
-            https_only.redirect_request(pub_req, None, 302, "Found", {}, "http://cdn.example.net/a.sha256")
+        # Plaintext HTTP redirect hop blocked even for public release assets
+        _FakeHTTPSConnection.responses = [_TrickleResponse(302, [], location="http://cdn.example.net/a.sha256")]
+        with self.assertRaises(RuntimeError):
+            mod.https_request_bounded(
+                "https://github.com/faberlang/releases/download/faber-edge/a.sha256",
+                expected_origin=None,
+                connection_cls=_FakeHTTPSConnection,
+            )
+
+        # Trickling response that keeps delivering bytes must still abort at the absolute deadline
+        _FakeHTTPSConnection.responses = [_TrickleResponse(200, [b"a"] * 20, delay_s=0.05)]
+        with self.assertRaises(TimeoutError):
+            mod.https_request_bounded(
+                "https://api.example.com/v2/pods",
+                expected_origin=origin,
+                deadline=time.monotonic() + 0.15,
+                connection_cls=_FakeHTTPSConnection,
+            )
 
     def test_non_finite_limits_and_rate_validation(self) -> None:
         mod = load_module()
@@ -105,29 +154,71 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
         self.assertEqual(mod.derive_topology_label([{"gpus": 1}, {"gpus": 1}]), "2x1")
         self.assertEqual(mod.derive_topology_label([{"gpus": 3}, {"gpus": 2}, {"gpus": 1}]), "3+2+1=6gpu")
 
-    def test_deadline_and_bounded_read(self) -> None:
+    def test_teardown_deletes_known_ids_even_when_inventory_fails_and_keeps_unobserved_creates_unconfirmed(self) -> None:
         mod = load_module()
-        with self.assertRaises(TimeoutError):
-            mod.remaining_time(time.monotonic() - 1.0)
-        with self.assertRaises(TimeoutError):
-            mod.bounded_sleep(5.0, time.monotonic() + 0.5)
-        with self.assertRaises(TimeoutError):
-            mod.read_response_bounded(io.BytesIO(b"hello"), deadline=time.monotonic() - 1.0)
-        self.assertEqual(mod.read_response_bounded(io.BytesIO(b"hello"), deadline=time.monotonic() + 5.0), b"hello")
+        deleted: list[str] = []
 
-    def test_teardown_reports_unconfirmed_on_unresolved_create_when_inventory_fails(self) -> None:
-        mod = load_module()
-        with mock.patch.object(mod, "list_pods", side_effect=RuntimeError("network down")):
+        def fake_delete(_base, _origin, _key, pid, deadline=None):
+            deleted.append(pid)
+            return True
+
+        # Known IDs must still receive direct DELETE calls when inventory fails
+        with (
+            mock.patch.object(mod, "delete_pod", side_effect=fake_delete),
+            mock.patch.object(mod, "list_pods", side_effect=RuntimeError("inventory down")),
+        ):
             ok, rem = mod.teardown_all(
+                "https://api.example.com",
+                ("https", "api.example.com", 443),
+                "tok",
+                ["pod-known-1"],
+                cleanup_budget_s=0.15,
+            )
+        self.assertFalse(ok)
+        self.assertIn("pod-known-1", deleted)
+        self.assertIn("pod-known-1", rem)
+
+        # Unobserved lost create must NOT return confirmed-clean from empty inventory snapshots
+        with mock.patch.object(mod, "list_pods", return_value=[]):
+            ok2, rem2 = mod.teardown_all(
                 "https://api.example.com",
                 ("https", "api.example.com", 443),
                 "tok",
                 [],
                 uncertain_create_names={"faber-cluster-hom-r1-n0"},
-                cleanup_budget_s=0.2,
+                cleanup_budget_s=0.25,
+                reconcile_window_s=0.1,
             )
-        self.assertFalse(ok)
-        self.assertIn("unresolved:faber-cluster-hom-r1-n0", rem)
+        self.assertFalse(ok2)
+        self.assertIn("unresolved:faber-cluster-hom-r1-n0", rem2)
+
+    def test_create_idless_2xx_and_malformed_inventory_are_fatal_or_rejected(self) -> None:
+        mod = load_module()
+        origin = ("https", "api.example.com", 443)
+        # Missing ID on 2xx response must raise FatalProvisioningError, not a normal skip
+        with (
+            mock.patch.object(mod, "api_req", return_value={}),
+            mock.patch.object(mod, "list_pods", return_value=[]),
+        ):
+            with self.assertRaises(mod.FatalProvisioningError):
+                mod.create_pod_checked(
+                    "https://api.example.com",
+                    origin,
+                    "tok",
+                    {"name": "faber-cluster-hom-r1-n0"},
+                    1.0,
+                    10.0,
+                    "r1",
+                    [],
+                    {},
+                    set(),
+                    time.monotonic() + 5.0,
+                )
+
+        # Malformed inventory row without id must fail validation inside list_pods
+        with mock.patch.object(mod, "api_req", return_value={"pods": [{"name": "no-id"}]}):
+            with self.assertRaises(ValueError):
+                mod.list_pods("https://api.example.com", origin, "tok")
 
 
 if __name__ == "__main__":

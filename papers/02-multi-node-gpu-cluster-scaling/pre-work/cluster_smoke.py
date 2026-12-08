@@ -8,16 +8,17 @@ Supports:
 
 Safety & verification features:
   - Requires finite positive --max-cost-hr and --deadline-min limits.
-  - Requires HTTPS API base URL and blocks cross-origin or scheme-downgrading redirects;
-    checksum sidecar and archive downloads strictly enforce HTTPS on every redirect hop.
+  - Uses an explicit HTTPS-only transport (http.client.HTTPSConnection) that enforces
+    the absolute wall-clock deadline across connects, redirects, and single-recv body reads,
+    and rejects cross-origin or non-HTTPS redirects before following them.
   - Enforces a single live-pod hourly spend ledger using provider-confirmed finite rates
-    (rechecked on boot metadata) and a shared absolute deadline across redirects, body reads,
-    clique search, and every provisioning/setup/workload step.
-  - Reconciles uncertain pod creates by run-scoped pod name prefix, treats unresolved
-    reconciliation or cleanup failures as fatal across all allocation loops, and returns
-    exit code 3 if final teardown cannot be confirmed on either success or error paths.
-  - Installs the published faber-edge Linux release binary after verifying the exact
-    archive SHA-256 digest fetched once from the .sha256 sidecar.
+    (rechecked on boot metadata) and treats unresolved creates, missing/over-cap rates, or
+    cleanup failures as fatal across all allocation branches.
+  - Always attempts direct DELETE on all known pod IDs even when inventory queries fail,
+    validates every inventory row inside guarded teardown, and returns exit code 3 whenever
+    deletion or a lost-create outcome cannot be confirmed.
+  - Verifies the exact archive SHA-256 digest fetched once from the .sha256 sidecar and
+    uses HTTPS-only curl downloads on pods before extraction.
   - Runs a 2-second M x M overlay TCP mesh probe and finds an exact N-pod full-mesh clique
     (cheapest valid clique) before electing the lowest-median-RTT pod as NODE_RANK=0.
 
@@ -33,6 +34,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import http.client
 import ipaddress
 import json
 import math
@@ -41,11 +43,10 @@ import pathlib
 import re
 import secrets
 import shlex
+import ssl
 import sys
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 DEFAULT_FABER_URL = (
     "https://github.com/faberlang/releases/releases/download/"
@@ -56,57 +57,24 @@ DNS_SUFFIX_RE = re.compile(r"^[A-Za-z0-9.-]+$")
 JOB_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 TARBALL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+DEFINITE_REJECT_STATUSES = frozenset({400, 401, 403, 404, 409, 422})
+RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 class FatalProvisioningError(RuntimeError):
     """Unrecoverable provisioning/spend/cleanup failure that must never be swallowed by candidate loops."""
 
 
-class SameOriginHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Allow redirects only when scheme stays HTTPS, origin matches, and deadline has budget."""
+class APIHTTPError(RuntimeError):
+    """Structured HTTP error preserving the exact numeric status code."""
 
-    def __init__(self, expected_origin: tuple[str, str, int], deadline: float | None = None) -> None:
-        super().__init__()
-        self._expected_origin = expected_origin
-        self._deadline = deadline
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        remaining_time(self._deadline)
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        parsed = urllib.parse.urlsplit(resolved)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        origin = (parsed.scheme.lower(), (parsed.hostname or "").lower(), port)
-        if origin != self._expected_origin:
-            raise urllib.error.HTTPError(
-                req.full_url,
-                code,
-                f"blocked cross-origin or non-HTTPS redirect to {parsed.scheme}://{parsed.netloc}",
-                headers,
-                fp,
-            )
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
-
-
-class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Allow redirects for public release assets ONLY when every hop stays HTTPS within deadline."""
-
-    def __init__(self, deadline: float | None = None) -> None:
-        super().__init__()
-        self._deadline = deadline
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        remaining_time(self._deadline)
-        resolved = urllib.parse.urljoin(req.full_url, newurl)
-        parsed = urllib.parse.urlsplit(resolved)
-        if parsed.scheme.lower() != "https" or not parsed.hostname:
-            raise urllib.error.HTTPError(
-                req.full_url,
-                code,
-                f"blocked non-HTTPS redirect hop to {parsed.scheme}://{parsed.netloc}",
-                headers,
-                fp,
-            )
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+    def __init__(self, status: int, method: str, path: str, body: str) -> None:
+        self.status = status
+        self.method = method
+        self.path = path
+        self.body = body
+        super().__init__(f"HTTP {status} {method} {path}: {body}")
 
 
 def validate_https_url(raw_url: str, label: str = "URL") -> tuple[str, tuple[str, str, int]]:
@@ -126,7 +94,7 @@ def validate_ip_address(raw_ip: str) -> str:
     return cleaned
 
 
-def validate_pod_id(pod_id: str) -> str:
+def validate_pod_id(pod_id: object) -> str:
     if not isinstance(pod_id, str) or not POD_ID_RE.fullmatch(pod_id):
         raise ValueError(f"invalid pod id: {pod_id!r}")
     return pod_id
@@ -194,25 +162,31 @@ def bounded_sleep(seconds: float, deadline: float | None) -> None:
     time.sleep(seconds)
 
 
-def _set_response_socket_timeout(resp, timeout_s: float) -> None:
-    fp = getattr(resp, "fp", None)
-    raw = getattr(fp, "raw", None)
-    sock = getattr(raw, "_sock", None)
+def _set_conn_timeout(conn, timeout_s: float) -> None:
+    sock = getattr(conn, "sock", None)
     if sock is not None and hasattr(sock, "settimeout"):
-        try:
-            sock.settimeout(max(0.1, timeout_s))
-        except OSError:
-            pass
+        sock.settimeout(max(0.05, timeout_s))
 
 
-def read_response_bounded(resp, deadline: float | None, max_bytes: int = 8 * 1024 * 1024) -> bytes:
-    """Read an HTTP response body while enforcing the absolute deadline on every chunk."""
+def read_http_body_bounded(resp, conn, deadline: float | None, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+    """Read an HTTPResponse body using single-recv read1() calls bounded by an absolute wall deadline."""
     chunks: list[bytes] = []
     total = 0
     while True:
         rem = remaining_time(deadline)
-        _set_response_socket_timeout(resp, min(30.0, rem))
-        chunk = resp.read(65536)
+        _set_conn_timeout(conn, min(rem, 1.0))
+        try:
+            chunk = resp.read1(16384) if hasattr(resp, "read1") else resp.read(16384)
+        except TimeoutError:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("hard deadline reached during HTTP body read")
+            continue
+        except OSError as exc:
+            if "timed out" in str(exc).lower():
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("hard deadline reached during HTTP body read") from exc
+                continue
+            raise
         if not chunk:
             break
         chunks.append(chunk)
@@ -220,6 +194,76 @@ def read_response_bounded(resp, deadline: float | None, max_bytes: int = 8 * 102
         if total > max_bytes:
             raise RuntimeError(f"HTTP response exceeded {max_bytes} bytes")
     return b"".join(chunks)
+
+
+def https_request_bounded(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    expected_origin: tuple[str, str, int] | None = None,
+    timeout: float = 45.0,
+    deadline: float | None = None,
+    max_redirects: int = 5,
+    max_bytes: int = 8 * 1024 * 1024,
+    connection_cls=http.client.HTTPSConnection,
+) -> tuple[int, bytes]:
+    """Execute an HTTPS request enforcing wall-clock deadline across connects, redirects, and body reads."""
+    req_deadline = time.monotonic() + timeout
+    if deadline is not None:
+        req_deadline = min(req_deadline, deadline)
+
+    current_url = url
+    current_method = method
+    current_body = body
+    current_headers = dict(headers or {})
+    ssl_ctx = ssl.create_default_context()
+
+    for _hop in range(max_redirects + 1):
+        rem = remaining_time(req_deadline)
+        parsed = urllib.parse.urlsplit(current_url)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            raise RuntimeError(f"blocked non-HTTPS request URL: {current_url}")
+        port = parsed.port or 443
+        origin = ("https", parsed.hostname.lower(), port)
+        if expected_origin is not None and origin != expected_origin:
+            raise RuntimeError(f"blocked cross-origin HTTPS request to {parsed.scheme}://{parsed.netloc}")
+
+        target = parsed.path or "/"
+        if parsed.query:
+            target += "?" + parsed.query
+
+        conn = connection_cls(parsed.hostname, port, timeout=min(rem, 15.0), context=ssl_ctx)
+        try:
+            conn.request(current_method, target, body=current_body, headers=current_headers)
+            _set_conn_timeout(conn, remaining_time(req_deadline))
+            resp = conn.getresponse()
+            status = resp.status
+            if status in REDIRECT_STATUSES:
+                location = resp.getheader("Location")
+                if not location:
+                    raise RuntimeError(f"HTTP {status} redirect without Location header")
+                next_url = urllib.parse.urljoin(current_url, location)
+                next_parsed = urllib.parse.urlsplit(next_url)
+                next_port = next_parsed.port or (443 if next_parsed.scheme.lower() == "https" else 80)
+                if next_parsed.scheme.lower() != "https" or not next_parsed.hostname:
+                    raise RuntimeError(f"blocked non-HTTPS redirect hop to {next_parsed.scheme}://{next_parsed.netloc}")
+                next_origin = ("https", next_parsed.hostname.lower(), next_port)
+                if expected_origin is not None and next_origin != expected_origin:
+                    raise RuntimeError(f"blocked cross-origin redirect to {next_parsed.scheme}://{next_parsed.netloc}")
+                if status == 303 or (status in (301, 302) and current_method == "POST"):
+                    current_method = "GET"
+                    current_body = None
+                    current_headers.pop("Content-Type", None)
+                current_url = next_url
+                continue
+
+            raw = read_http_body_bounded(resp, conn, req_deadline, max_bytes=max_bytes)
+            return status, raw
+        finally:
+            conn.close()
+
+    raise RuntimeError(f"too many redirects (> {max_redirects}) for {url}")
 
 
 def load_key(api_key: str, api_key_file: str) -> str:
@@ -237,11 +281,18 @@ def fetch_expected_sha256(sha_url: str, tarball_name: str, deadline: float | Non
     if not TARBALL_NAME_RE.fullmatch(tarball_name):
         raise ValueError(f"invalid tarball name: {tarball_name!r}")
     validated_url, _ = validate_https_url(sha_url, label="faber sha256 URL")
-    opener = urllib.request.build_opener(HTTPSOnlyRedirectHandler(deadline=deadline))
-    req = urllib.request.Request(validated_url, headers={"User-Agent": "faber-cluster-smoke/0.3"})
-    timeout = min(30.0, remaining_time(deadline))
-    with opener.open(req, timeout=timeout) as resp:
-        raw = read_response_bounded(resp, deadline=deadline, max_bytes=256 * 1024).decode("utf-8")
+    status, raw_bytes = https_request_bounded(
+        validated_url,
+        method="GET",
+        headers={"User-Agent": "faber-cluster-smoke/0.4"},
+        expected_origin=None,  # Public unauthenticated asset; HTTPS-only enforced on every hop.
+        timeout=30.0,
+        deadline=deadline,
+        max_bytes=256 * 1024,
+    )
+    if status != 200:
+        raise APIHTTPError(status, "GET", validated_url, raw_bytes.decode("utf-8", errors="replace")[:300])
+    raw = raw_bytes.decode("utf-8")
     matches: list[str] = []
     for line in raw.splitlines():
         line = line.strip()
@@ -275,7 +326,7 @@ def api_req(
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
         "Authorization": f"Bearer {key}",
-        "User-Agent": "faber-cluster-smoke/0.3",
+        "User-Agent": "faber-cluster-smoke/0.4",
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
@@ -283,36 +334,36 @@ def api_req(
         retry = method in ("GET", "DELETE")
     max_attempts = 4 if retry else 1
     url = api_base.rstrip("/") + path
-    opener = urllib.request.build_opener(SameOriginHTTPSRedirectHandler(api_origin, deadline=deadline))
     last_exc: Exception | None = None
     for attempt in range(max_attempts):
-        req_timeout = min(timeout, remaining_time(deadline))
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with opener.open(req, timeout=req_timeout) as resp:
-                raw = read_response_bounded(resp, deadline=deadline).decode("utf-8")
-                return json.loads(raw) if raw.strip() else {}
-        except urllib.error.HTTPError as exc:
-            try:
-                err_bytes = read_response_bounded(exc, deadline=deadline, max_bytes=16384)
-            except TimeoutError:
-                raise
-            except Exception:
-                err_bytes = b""
-            err_body = err_bytes.decode("utf-8", errors="replace")[:600]
-            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
-                bounded_sleep(1.5 * (attempt + 1), deadline)
-                last_exc = RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body}")
-                continue
-            raise RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if isinstance(exc, TimeoutError) and deadline is not None and time.monotonic() >= deadline:
-                raise
+            status, raw_bytes = https_request_bounded(
+                url,
+                method=method,
+                headers=headers,
+                body=data,
+                expected_origin=api_origin,
+                timeout=timeout,
+                deadline=deadline,
+            )
+        except TimeoutError:
+            raise
+        except OSError as exc:
             if attempt + 1 < max_attempts:
                 bounded_sleep(1.5 * (attempt + 1), deadline)
                 last_exc = exc
                 continue
             raise
+
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        if 200 <= status < 300:
+            return json.loads(raw_text) if raw_text.strip() else {}
+        err = APIHTTPError(status, method, path, raw_text[:600])
+        if status in RETRYABLE_STATUSES and attempt + 1 < max_attempts:
+            bounded_sleep(1.5 * (attempt + 1), deadline)
+            last_exc = err
+            continue
+        raise err
     assert last_exc is not None
     raise last_exc
 
@@ -322,7 +373,13 @@ def list_pods(api_base: str, api_origin: tuple[str, str, int], key: str, deadlin
     pods = resp.get("pods")
     if not isinstance(pods, list):
         raise RuntimeError(f"unexpected /v2/pods response (missing 'pods' list): {resp!r}")
-    return pods
+    validated: list[dict] = []
+    for row in pods:
+        if not isinstance(row, dict):
+            raise RuntimeError(f"malformed /v2/pods row (expected dict): {row!r}")
+        validate_pod_id(row.get("id"))
+        validated.append(row)
+    return validated
 
 
 def reconcile_run_pods(
@@ -354,8 +411,8 @@ def delete_pod(api_base: str, api_origin: tuple[str, str, int], key: str, pod_id
     try:
         api_req(api_base, api_origin, key, "DELETE", f"/v2/pods/{validate_pod_id(pod_id)}", deadline=deadline)
         return True
-    except RuntimeError as exc:
-        if "HTTP 404" in str(exc):
+    except APIHTTPError as exc:
+        if exc.status == 404:
             return True
         print(f"[teardown] DELETE /v2/pods/{pod_id}: {exc}", flush=True)
         return False
@@ -373,6 +430,7 @@ def teardown_all(
     run_id: str | None = None,
     uncertain_create_names: set[str] | None = None,
     cleanup_budget_s: float = 120.0,
+    reconcile_window_s: float = 15.0,
 ) -> tuple[bool, list[str]]:
     cleanup_deadline = time.monotonic() + cleanup_budget_s
     target_set = set(pod_ids)
@@ -381,9 +439,15 @@ def teardown_all(
     if not target_set and not unresolved:
         return True, []
 
+    # Always attempt direct DELETE on known IDs immediately, even if inventory queries fail.
+    if target_set:
+        print(f"[teardown] deleting {len(target_set)} known pod(s)...", flush=True)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(target_set))) as pool:
+            list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), sorted(target_set)))
+
     inventory_confirmed = False
-    clean_empty_passes = 0
-    required_empty_passes = 2 if unresolved else 1
+    observed_unresolved: set[str] = set()
+    reconcile_until = time.monotonic() + min(reconcile_window_s, cleanup_budget_s)
 
     while time.monotonic() < cleanup_deadline:
         try:
@@ -391,13 +455,18 @@ def teardown_all(
             inventory_confirmed = True
         except Exception as exc:
             print(f"[teardown] inventory query failed: {exc}", flush=True)
-            time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
+            if target_set:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(target_set))) as pool:
+                    list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), sorted(target_set)))
+            time.sleep(min(3.0, max(0.2, cleanup_deadline - time.monotonic())))
             continue
 
         for p in remaining:
             pname = p.get("name") or ""
             if (run_id is not None and run_id in pname) or pname in unresolved:
                 target_set.add(p["id"])
+                if pname in unresolved:
+                    observed_unresolved.add(pname)
 
         rem_ids = sorted(
             p["id"]
@@ -412,20 +481,30 @@ def teardown_all(
                     live_pod_rates.pop(gone, None)
 
         if not rem_ids:
-            clean_empty_passes += 1
-            if clean_empty_passes >= required_empty_passes:
-                if uncertain_create_names is not None:
-                    uncertain_create_names.clear()
+            # Any unresolved pod that was actually observed and is now absent is confirmed deleted.
+            unresolved -= observed_unresolved
+            if uncertain_create_names is not None:
+                uncertain_create_names.difference_update(observed_unresolved)
+            if not unresolved:
                 print("[teardown] CONFIRMED: all target pods deleted", flush=True)
                 return True, []
-            time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
+            # Unobserved lost create: keep polling through reconcile_window_s, then fail closed
+            # because absence from inventory cannot prove a lost POST will not materialize later.
+            if time.monotonic() >= reconcile_until:
+                unconfirmed = sorted(f"unresolved:{n}" for n in unresolved)
+                print(
+                    f"[teardown] ERROR: lost create(s) never appeared in inventory and remain unconfirmed: {unconfirmed}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return False, unconfirmed
+            time.sleep(min(3.0, max(0.2, min(reconcile_until, cleanup_deadline) - time.monotonic())))
             continue
 
-        clean_empty_passes = 0
-        print(f"[teardown] deleting {len(rem_ids)} pod(s)...", flush=True)
+        print(f"[teardown] deleting {len(rem_ids)} remaining pod(s)...", flush=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(rem_ids))) as pool:
             list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), rem_ids))
-        time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
+        time.sleep(min(3.0, max(0.2, cleanup_deadline - time.monotonic())))
 
     if not inventory_confirmed:
         unknown = sorted(target_set | {f"unresolved:{n}" for n in unresolved})
@@ -442,11 +521,10 @@ def teardown_all(
             or (p.get("name") or "") in unresolved
         )
     except Exception:
-        final_rem = sorted(target_set | {f"unresolved:{n}" for n in unresolved})
-    if not final_rem and clean_empty_passes < required_empty_passes:
-        final_rem = sorted(f"unresolved:{n}" for n in unresolved)
-    print(f"[teardown] ERROR: pods still present or unconfirmed after cleanup budget: {final_rem}", file=sys.stderr, flush=True)
-    return False, final_rem
+        final_rem = sorted(target_set)
+    final_unconfirmed = sorted(set(final_rem) | {f"unresolved:{n}" for n in unresolved})
+    print(f"[teardown] ERROR: pods still present or unconfirmed after cleanup budget: {final_unconfirmed}", file=sys.stderr, flush=True)
+    return False, final_unconfirmed
 
 
 def wait_running(api_base: str, api_origin: tuple[str, str, int], key: str, pod_id: str, deadline: float) -> dict:
@@ -715,43 +793,37 @@ def create_pod_checked(
 
     pod_name = body["name"]
     uncertain_create_names.add(pod_name)
+
+    def handle_uncertain_create(cause: Exception) -> None:
+        try:
+            reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
+            orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
+            if orphan_ids:
+                ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
+                if not ok:
+                    raise FatalProvisioningError(f"failed to delete reconciled orphan pod(s): {rem}") from cause
+                uncertain_create_names.discard(pod_name)
+                raise FatalProvisioningError(f"reconciled and deleted orphan pod {pod_name}; stopping allocation: {cause}") from cause
+        except FatalProvisioningError:
+            raise
+        except Exception as rec_exc:
+            raise FatalProvisioningError(f"unable to reconcile uncertain pod create {pod_name}: {rec_exc}") from cause
+        raise FatalProvisioningError(f"uncertain create {pod_name} remains unresolved: {cause}") from cause
+
     try:
         pod = api_req(api_base, api_origin, key, "POST", "/v2/pods", body, timeout=45.0, deadline=deadline, retry=False)
-    except RuntimeError as exc:
-        if any(code in str(exc) for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409", "HTTP 422")):
+        if not isinstance(pod, dict):
+            raise ValueError(f"non-dict pod create response: {pod!r}")
+        pid = validate_pod_id(pod.get("id"))
+    except APIHTTPError as exc:
+        if exc.status in DEFINITE_REJECT_STATUSES:
             uncertain_create_names.discard(pod_name)
             raise
-        try:
-            reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
-            orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
-            if orphan_ids:
-                ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
-                if not ok:
-                    raise FatalProvisioningError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
-                uncertain_create_names.discard(pod_name)
-                raise RuntimeError(f"cleaned up reconciled orphan after uncertain error: {exc}") from exc
-        except FatalProvisioningError:
-            raise
-        except Exception as rec_exc:
-            raise FatalProvisioningError(f"unable to reconcile uncertain pod create {pod_name}: {rec_exc}") from exc
-        raise FatalProvisioningError(f"uncertain create {pod_name} could not be confirmed absent: {exc}") from exc
+        handle_uncertain_create(exc)
     except Exception as exc:
-        try:
-            reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
-            orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
-            if orphan_ids:
-                ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
-                if not ok:
-                    raise FatalProvisioningError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
-                uncertain_create_names.discard(pod_name)
-        except FatalProvisioningError:
-            raise
-        except Exception as rec_exc:
-            raise FatalProvisioningError(f"unable to reconcile lost create response for {pod_name}: {rec_exc}") from exc
-        raise FatalProvisioningError(f"lost create response for {pod_name}: {exc}") from exc
+        handle_uncertain_create(exc)
 
     # Record created ID before parsing rate so cleanup always sees it.
-    pid = validate_pod_id(pod["id"])
     all_created_ids.append(pid)
     uncertain_create_names.discard(pod_name)
 
@@ -1084,7 +1156,6 @@ def main() -> int:
         pods_info = [info for _, info in boot_results if info is not None]
         created_meta = [created_meta[i] for i in ok_boot_idxs]
 
-        # Recheck authoritative rates from RUNNING pod metadata against max_cost_hr
         for pid, info, meta in zip(created_ids, pods_info, created_meta):
             if info.get("cost") is not None:
                 confirmed = parse_confirmed_rate(info.get("cost"), label=f"running pod {pid} cost")
