@@ -267,6 +267,12 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertNotEqual(res_alias.returncode, 0)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
+        not_a_dir = self.tmp / "blocker"
+        not_a_dir.write_text("file", encoding="utf-8")
+        res_bad_out = self.run_build(PAPER_PDF_OUT=str(not_a_dir / "paper07.pdf"))
+        self.assertNotEqual(res_bad_out.returncode, 0)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+
         out_copy = self.tmp / "export" / "paper07.pdf"
         res_ok = self.run_build(PAPER_PDF_OUT=str(out_copy))
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
