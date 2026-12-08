@@ -159,8 +159,8 @@ printf '\\\\begin{thebibliography}{1}\\n\\\\bibitem{lattner2021mlir} Chris Lattn
 case "$1" in
   --version) echo "${FABER_VERSION_STR:-faber 1.33.0}"; exit "${FABER_VERSION_RC:-0}" ;;
   targets)
-    if [ "${FABER_METAL_TARGET_AVAIL:-1}" = 1 ]; then
-      echo 'metal-text available=yes check=yes build=yes run=yes package=yes'
+    if [ "${FABER_DEVICE_RUNTIME_AVAIL:-1}" = 1 ]; then
+      echo 'device-runtime available=yes check=no build=no run=no package=no'
     fi
     exit 0
     ;;
@@ -306,10 +306,13 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertNotEqual(failed.returncode, 0)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
-        skipped = self.run_build(MOCK_METAL_GPU="0", FABER_METAL_RC="1")
-        self.assertEqual(skipped.returncode, 0, skipped.stderr)
-        self.assertIn("Skipping optional --device metal parity", skipped.stdout)
-        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
+        for skip_env in ({"MOCK_METAL_GPU": "0", "FABER_METAL_RC": "1"}, {"FABER_DEVICE_RUNTIME_AVAIL": "0", "FABER_METAL_RC": "1"}):
+            with self.subTest(skip_env=skip_env):
+                self.published.write_text(OLD_PDF, encoding="utf-8")
+                skipped = self.run_build(**skip_env)
+                self.assertEqual(skipped.returncode, 0, skipped.stderr)
+                self.assertIn("Skipping optional --device metal parity", skipped.stdout)
+                self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
 
     def test_directory_paper_pdf_out_writes_main_pdf_cleanly(self) -> None:
         out_dir = self.tmp / "out-dir"
