@@ -2,22 +2,25 @@
 """Generalized N-pod x G-GPU cloud cluster smoke launcher for faber-edge.
 
 Supports:
-  - Homogeneous multi-pod clusters (--pods N --gpus-per-pod G)
-  - Heterogeneous worldwide clusters (--heterogeneous-only --one-per-sku-dc)
+  - Homogeneous multi-pod clusters (--pods N --gpus-per-pod G [--spare S] [--same-dc])
+  - Heterogeneous worldwide clusters (--heterogeneous-only --one-per-sku-dc [--spare S])
   - Asymmetric mixed-width bags of pods (--pod-gpu-counts 3,2,1,1,1)
 
-Features:
-  - Installs the published faber-edge Linux release binary with SHA-256 verification
-    (zero on-pod Rust compilation).
-  - Runs a 2-second M x M overlay TCP mesh probe and automatically prunes any
-    isolated or same-host hairpin-colliding pods down to a 100% full-mesh clique.
-  - Elects the lowest-median-RTT pod as NODE_RANK=0 (coordinator).
-  - Distributes an ephemeral 256-bit bootstrap token (mode 0600, never logged).
-  - Persists JSON summaries incrementally after every workload and guarantees
-    teardown of all created pods in a finally block.
+Safety & verification features:
+  - Requires HTTPS API base URL and blocks cross-origin or scheme-downgrading redirects.
+  - Enforces a single live-pod hourly spend ledger and shared wall-clock deadline across
+    every provisioning, boot, setup, and workload step.
+  - Reconciles uncertain pod creates by run-scoped pod name prefix and guarantees teardown
+    of all pods belonging to the run, failing closed if final deletion cannot be confirmed.
+  - Installs the published faber-edge Linux release binary after verifying the exact
+    archive SHA-256 digest fetched once from the .sha256 sidecar.
+  - Runs a 2-second M x M overlay TCP mesh probe and finds an exact N-pod full-mesh clique
+    (cheapest valid clique) before electing the lowest-median-RTT pod as NODE_RANK=0.
+  - Distributes an ephemeral 256-bit bootstrap token (mode 0600, never logged) and
+    persists JSON summaries incrementally after every workload.
 
 Configuration (CLI flags or environment variables):
-  CLUSTER_API_BASE / --api-base        Cloud pod v2 REST API base URL (required)
+  CLUSTER_API_BASE / --api-base        HTTPS cloud pod v2 REST API base URL (required)
   CLUSTER_API_KEY  / --api-key-file    Bearer API key or path to key file (required)
   CLUSTER_IMAGE    / --image           CUDA container image with Python 3 & git (required)
   CLUSTER_DNS_SUFFIX / --dns-suffix    Optional internal DNS suffix fallback
@@ -28,19 +31,124 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import ipaddress
 import json
 import os
 import pathlib
+import re
 import secrets
+import shlex
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_FABER_URL = (
     "https://github.com/faberlang/releases/releases/download/"
     "faber-edge/faber-v1.34.0-x86_64-unknown-linux-gnu.tar.gz"
 )
+POD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+DNS_SUFFIX_RE = re.compile(r"^[A-Za-z0-9.-]+$")
+JOB_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+TARBALL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+class SameOriginHTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Allow redirects only when scheme stays HTTPS and host/port match the initial origin."""
+
+    def __init__(self, expected_origin: tuple[str, str, int]) -> None:
+        super().__init__()
+        self._expected_origin = expected_origin
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlsplit(resolved)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        origin = (parsed.scheme.lower(), (parsed.hostname or "").lower(), port)
+        if origin != self._expected_origin:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"blocked cross-origin or non-HTTPS redirect to {parsed.scheme}://{parsed.netloc}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def validate_https_url(raw_url: str, label: str = "URL") -> tuple[str, tuple[str, str, int]]:
+    parsed = urllib.parse.urlsplit(raw_url.strip())
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError(f"{label} must use https:// with a valid hostname")
+    port = parsed.port or 443
+    origin = ("https", parsed.hostname.lower(), port)
+    return raw_url.strip().rstrip("/"), origin
+
+
+def validate_ip_address(raw_ip: str) -> str:
+    cleaned = raw_ip.strip()
+    if not cleaned:
+        raise ValueError("empty IP address")
+    ipaddress.ip_address(cleaned)
+    return cleaned
+
+
+def validate_pod_id(pod_id: str) -> str:
+    if not POD_ID_RE.fullmatch(pod_id):
+        raise ValueError(f"invalid pod id: {pod_id!r}")
+    return pod_id
+
+
+def validate_dns_suffix(dns_suffix: str) -> str:
+    cleaned = dns_suffix.strip().lstrip(".")
+    if cleaned and not DNS_SUFFIX_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid dns suffix: {dns_suffix!r}")
+    return cleaned
+
+
+def validate_cli_args(args: argparse.Namespace) -> list[int]:
+    if args.pods < 2 and not args.pod_gpu_counts:
+        raise ValueError("--pods must be >= 2")
+    if args.spare < 0:
+        raise ValueError("--spare must be >= 0")
+    if args.max_cost_hr <= 0:
+        raise ValueError("--max-cost-hr must be > 0")
+    if args.deadline_min <= 0:
+        raise ValueError("--deadline-min must be > 0")
+    pod_gpu_counts = [int(x) for x in args.pod_gpu_counts.split(",") if x.strip()] if args.pod_gpu_counts else []
+    if pod_gpu_counts:
+        if len(pod_gpu_counts) < 2 or any(g <= 0 for g in pod_gpu_counts):
+            raise ValueError("--pod-gpu-counts must list at least two positive integers")
+        if args.spare > 0:
+            raise ValueError("--spare cannot be combined with --pod-gpu-counts")
+        if args.same_dc:
+            raise ValueError("--same-dc cannot be combined with --pod-gpu-counts")
+        if args.heterogeneous_only or args.allow_heterogeneous:
+            raise ValueError("--heterogeneous-only/--allow-heterogeneous cannot be combined with --pod-gpu-counts")
+    if args.same_dc and (args.heterogeneous_only or args.allow_heterogeneous):
+        raise ValueError("--same-dc cannot be combined with --heterogeneous-only or --allow-heterogeneous")
+    return pod_gpu_counts
+
+
+def remaining_time(deadline: float | None) -> float:
+    if deadline is None:
+        return 3600.0
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError("hard deadline reached")
+    return rem
+
+
+def bounded_sleep(seconds: float, deadline: float | None) -> None:
+    if deadline is None:
+        time.sleep(seconds)
+        return
+    rem = remaining_time(deadline)
+    if rem <= seconds:
+        raise TimeoutError("hard deadline reached")
+    time.sleep(seconds)
 
 
 def load_key(api_key: str, api_key_file: str) -> str:
@@ -54,40 +162,80 @@ def load_key(api_key: str, api_key_file: str) -> str:
     raise SystemExit("ERROR: provide --api-key-file or set CLUSTER_API_KEY")
 
 
+def fetch_expected_sha256(sha_url: str, tarball_name: str, deadline: float | None = None) -> str:
+    if not TARBALL_NAME_RE.fullmatch(tarball_name):
+        raise ValueError(f"invalid tarball name: {tarball_name!r}")
+    validated_url, origin = validate_https_url(sha_url, label="faber sha256 URL")
+    # Allow standard GitHub release CDN redirects ONLY for public unauthenticated sidecar download.
+    req = urllib.request.Request(validated_url, headers={"User-Agent": "faber-cluster-smoke/0.2"})
+    timeout = min(30.0, remaining_time(deadline))
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_parsed = urllib.parse.urlsplit(resp.geturl())
+        if final_parsed.scheme.lower() != "https":
+            raise RuntimeError(f"refusing non-HTTPS redirect for checksum sidecar: {resp.geturl()}")
+        raw = resp.read().decode("utf-8")
+    _ = origin
+    matches: list[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if not parts or not SHA256_RE.fullmatch(parts[0]):
+            continue
+        if len(parts) == 1:
+            matches.append(parts[0].lower())
+        else:
+            fname = parts[-1].lstrip("*")
+            if fname == tarball_name or fname.endswith("/" + tarball_name):
+                matches.append(parts[0].lower())
+    if len(matches) != 1:
+        raise RuntimeError(f"expected exactly 1 SHA-256 entry for {tarball_name!r}, found {len(matches)}")
+    return matches[0]
+
+
 def api_req(
     api_base: str,
+    api_origin: tuple[str, str, int],
     key: str,
     method: str,
     path: str,
     body: dict | None = None,
-    timeout: int = 45,
+    timeout: float = 45.0,
+    deadline: float | None = None,
+    retry: bool | None = None,
 ) -> dict:
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = {
         "Authorization": f"Bearer {key}",
-        "User-Agent": "faber-cluster-smoke/0.1",
+        "User-Agent": "faber-cluster-smoke/0.2",
     }
     if data is not None:
         headers["Content-Type"] = "application/json"
-    last_exc: Exception | None = None
-    max_attempts = 1 if (method == "POST" and path == "/v2/pods") else 4
+    if retry is None:
+        # Never auto-retry non-idempotent pod creation or remote /exec commands.
+        retry = method in ("GET", "DELETE")
+    max_attempts = 4 if retry else 1
     url = api_base.rstrip("/") + path
+    opener = urllib.request.build_opener(SameOriginHTTPSRedirectHandler(api_origin))
+    last_exc: Exception | None = None
     for attempt in range(max_attempts):
+        req_timeout = min(timeout, remaining_time(deadline))
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=req_timeout) as resp:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:600]
             if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < max_attempts:
-                time.sleep(1.5 * (attempt + 1))
+                bounded_sleep(1.5 * (attempt + 1), deadline)
                 last_exc = RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body}")
                 continue
             raise RuntimeError(f"HTTP {exc.code} {method} {path}: {err_body}") from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             if attempt + 1 < max_attempts:
-                time.sleep(1.5 * (attempt + 1))
+                bounded_sleep(1.5 * (attempt + 1), deadline)
                 last_exc = exc
                 continue
             raise
@@ -95,140 +243,325 @@ def api_req(
     raise last_exc
 
 
-def list_pods(api_base: str, key: str) -> list[dict]:
-    return api_req(api_base, key, "GET", "/v2/pods").get("pods", [])
+def list_pods(api_base: str, api_origin: tuple[str, str, int], key: str, deadline: float | None = None) -> list[dict]:
+    return api_req(api_base, api_origin, key, "GET", "/v2/pods", deadline=deadline).get("pods", [])
 
 
-def delete_pod(api_base: str, key: str, pod_id: str) -> None:
+def reconcile_run_pods(
+    api_base: str,
+    api_origin: tuple[str, str, int],
+    key: str,
+    run_id: str,
+    all_created_ids: list[str],
+    live_pod_rates: dict[str, float],
+    deadline: float | None = None,
+) -> list[dict]:
+    """Discover any pods belonging to run_id (including after a lost create response)."""
+    found: list[dict] = []
+    for pod in list_pods(api_base, api_origin, key, deadline=deadline):
+        if run_id in (pod.get("name") or ""):
+            pid = validate_pod_id(pod["id"])
+            found.append(pod)
+            if pid not in all_created_ids:
+                all_created_ids.append(pid)
+            if pid not in live_pod_rates:
+                live_pod_rates[pid] = float(pod.get("cost") or 0.0)
+    return found
+
+
+def delete_pod(api_base: str, api_origin: tuple[str, str, int], key: str, pod_id: str, deadline: float | None = None) -> bool:
     try:
-        api_req(api_base, key, "DELETE", f"/v2/pods/{pod_id}")
+        api_req(api_base, api_origin, key, "DELETE", f"/v2/pods/{validate_pod_id(pod_id)}", deadline=deadline)
+        return True
     except RuntimeError as exc:
         if "HTTP 404" in str(exc):
-            return
-        print(f"[teardown] DELETE /v2/pods/{pod_id}: {exc}", flush=True)
-
-
-def teardown_all(api_base: str, key: str, pod_ids: list[str]) -> bool:
-    if not pod_ids:
-        return True
-    print(f"[teardown] deleting {len(pod_ids)} pod(s)...", flush=True)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(pod_ids))) as pool:
-        list(pool.map(lambda pid: delete_pod(api_base, key, pid), pod_ids))
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        remaining = list_pods(api_base, key)
-        rem_ids = [p["id"] for p in remaining if p["id"] in pod_ids]
-        if not rem_ids:
-            print("[teardown] CONFIRMED: all created pods deleted", flush=True)
             return True
+        print(f"[teardown] DELETE /v2/pods/{pod_id}: {exc}", flush=True)
+        return False
+    except Exception as exc:
+        print(f"[teardown] DELETE /v2/pods/{pod_id}: {exc}", flush=True)
+        return False
+
+
+def teardown_all(
+    api_base: str,
+    api_origin: tuple[str, str, int],
+    key: str,
+    pod_ids: list[str],
+    live_pod_rates: dict[str, float] | None = None,
+    run_id: str | None = None,
+    cleanup_budget_s: float = 120.0,
+) -> tuple[bool, list[str]]:
+    cleanup_deadline = time.monotonic() + cleanup_budget_s
+    target_set = set(pod_ids)
+    if run_id:
+        try:
+            for p in list_pods(api_base, api_origin, key, deadline=cleanup_deadline):
+                if run_id in (p.get("name") or ""):
+                    target_set.add(p["id"])
+        except Exception as exc:
+            print(f"[teardown] WARNING: unable to list run pods for reconciliation: {exc}", flush=True)
+    if not target_set:
+        return True, []
+
+    print(f"[teardown] deleting {len(target_set)} pod(s)...", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(target_set))) as pool:
+        list(pool.map(lambda pid: delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline), sorted(target_set)))
+
+    while time.monotonic() < cleanup_deadline:
+        try:
+            remaining = list_pods(api_base, api_origin, key, deadline=cleanup_deadline)
+        except Exception as exc:
+            print(f"[teardown] list_pods retry error: {exc}", flush=True)
+            time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
+            continue
+        rem_ids = sorted(
+            p["id"]
+            for p in remaining
+            if p["id"] in target_set or (run_id is not None and run_id in (p.get("name") or ""))
+        )
+        if live_pod_rates is not None:
+            for gone in list(live_pod_rates):
+                if gone in target_set and gone not in rem_ids:
+                    live_pod_rates.pop(gone, None)
+        if not rem_ids:
+            print("[teardown] CONFIRMED: all target pods deleted", flush=True)
+            return True, []
         for pid in rem_ids:
-            delete_pod(api_base, key, pid)
-        time.sleep(3)
-    print(f"[teardown] WARNING: pods still present: {len(list_pods(api_base, key))}", flush=True)
-    return False
+            delete_pod(api_base, api_origin, key, pid, deadline=cleanup_deadline)
+        time.sleep(min(3.0, max(0.5, cleanup_deadline - time.monotonic())))
+
+    try:
+        final_rem = sorted(
+            p["id"]
+            for p in list_pods(api_base, api_origin, key, deadline=time.monotonic() + 15.0)
+            if p["id"] in target_set or (run_id is not None and run_id in (p.get("name") or ""))
+        )
+    except Exception:
+        final_rem = sorted(target_set)
+    print(f"[teardown] ERROR: pods still present after cleanup budget: {final_rem}", file=sys.stderr, flush=True)
+    return False, final_rem
 
 
-def wait_running(api_base: str, key: str, pod_id: str, deadline: float) -> dict:
-    while time.monotonic() < deadline:
-        pod = api_req(api_base, key, "GET", f"/v2/pods/{pod_id}")
+def wait_running(api_base: str, api_origin: tuple[str, str, int], key: str, pod_id: str, deadline: float) -> dict:
+    pid = validate_pod_id(pod_id)
+    while True:
+        remaining_time(deadline)
+        pod = api_req(api_base, api_origin, key, "GET", f"/v2/pods/{pid}", deadline=deadline)
         status = pod.get("status")
         if status == "RUNNING":
             return pod
         if status in ("EXITED", "TERMINATED", "ERROR"):
-            raise RuntimeError(f"pod {pod_id} entered terminal status {status}")
-        time.sleep(3)
-    raise RuntimeError(f"timed out waiting for pod {pod_id} RUNNING")
+            raise RuntimeError(f"pod {pid} entered terminal status {status}")
+        bounded_sleep(3.0, deadline)
 
 
-def exec_short(api_base: str, key: str, pod_id: str, cmd: list[str], timeout_s: int = 20) -> dict:
+def exec_short(
+    api_base: str,
+    api_origin: tuple[str, str, int],
+    key: str,
+    pod_id: str,
+    cmd: list[str],
+    timeout_s: int = 20,
+    deadline: float | None = None,
+    retry: bool = False,
+) -> dict:
+    rem = remaining_time(deadline)
+    eff_exec_s = max(1, min(int(timeout_s), 25, int(rem)))
     return api_req(
         api_base,
+        api_origin,
         key,
         "POST",
-        f"/v2/pods/{pod_id}/exec",
-        {"command": cmd, "timeoutSeconds": min(timeout_s, 25)},
-        timeout=35,
+        f"/v2/pods/{validate_pod_id(pod_id)}/exec",
+        {"command": cmd, "timeoutSeconds": eff_exec_s},
+        timeout=min(35.0, rem),
+        deadline=deadline,
+        retry=retry,
     )
 
 
-def wait_exec_ready(api_base: str, key: str, pod_id: str, deadline: float) -> None:
-    while time.monotonic() < deadline:
+def wait_exec_ready(api_base: str, api_origin: tuple[str, str, int], key: str, pod_id: str, deadline: float) -> None:
+    while True:
+        remaining_time(deadline)
         try:
-            res = exec_short(api_base, key, pod_id, ["sh", "-c", "echo ready"], timeout_s=10)
+            res = exec_short(api_base, api_origin, key, pod_id, ["sh", "-c", "echo ready"], timeout_s=10, deadline=deadline)
             if res.get("exitCode") == 0 and "ready" in (res.get("stdout") or ""):
                 return
+        except TimeoutError:
+            raise
         except Exception:
             pass
-        time.sleep(3)
-    raise RuntimeError(f"exec never became ready on pod {pod_id}")
+        bounded_sleep(3.0, deadline)
 
 
-def start_bg(api_base: str, key: str, pod_id: str, job_name: str, script: str) -> None:
+def start_bg(
+    api_base: str,
+    api_origin: tuple[str, str, int],
+    key: str,
+    pod_id: str,
+    job_name: str,
+    script: str,
+    deadline: float | None = None,
+) -> None:
+    """Idempotently start a background job once per (pod_id, job_name)."""
+    if not JOB_NAME_RE.fullmatch(job_name):
+        raise ValueError(f"invalid job name: {job_name!r}")
     b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    # Atomic noclobber sentinel ensures a duplicate call never launches a second process
+    # or clobbers an in-flight job's .rc/.out/.err files.
     launcher = (
+        f"if (set -C; > /tmp/{job_name}.started) 2>/dev/null; then "
         f"rm -f /tmp/{job_name}.rc /tmp/{job_name}.out /tmp/{job_name}.err /tmp/{job_name}.sh && "
-        f"printf '%s' '{b64}' | base64 -d > /tmp/{job_name}.sh && "
+        f"printf '%s' {shlex.quote(b64)} | base64 -d > /tmp/{job_name}.sh && "
         f"chmod +x /tmp/{job_name}.sh && "
         f"nohup sh -c '/tmp/{job_name}.sh > /tmp/{job_name}.out 2> /tmp/{job_name}.err; echo $? > /tmp/{job_name}.rc' "
-        f"</dev/null >/dev/null 2>&1 &"
+        f"</dev/null >/dev/null 2>&1 & "
+        f"fi"
     )
-    res = exec_short(api_base, key, pod_id, ["sh", "-c", launcher], timeout_s=15)
-    if res.get("exitCode") != 0:
-        raise RuntimeError(f"failed to start bg job {job_name} on {pod_id}: {res}")
+    try:
+        res = exec_short(api_base, api_origin, key, pod_id, ["sh", "-c", launcher], timeout_s=15, deadline=deadline, retry=False)
+        if res.get("exitCode") != 0:
+            raise RuntimeError(f"failed to start bg job {job_name} on {pod_id}: {res}")
+    except TimeoutError:
+        raise
+    except Exception as exc:
+        # Ambiguous response: check read-only whether the job actually started before failing.
+        check = exec_short(
+            api_base,
+            api_origin,
+            key,
+            pod_id,
+            ["sh", "-c", f"test -f /tmp/{job_name}.started && echo STARTED || echo MISSING"],
+            timeout_s=10,
+            deadline=deadline,
+            retry=True,
+        )
+        if "STARTED" in (check.get("stdout") or ""):
+            return
+        raise RuntimeError(f"failed to start bg job {job_name} on {pod_id}: {exc}") from exc
 
 
-def poll_bg(api_base: str, key: str, pod_id: str, job_name: str, deadline: float) -> tuple[int, str, str]:
-    while time.monotonic() < deadline:
+def poll_bg(api_base: str, api_origin: tuple[str, str, int], key: str, pod_id: str, job_name: str, deadline: float) -> tuple[int, str, str]:
+    if not JOB_NAME_RE.fullmatch(job_name):
+        raise ValueError(f"invalid job name: {job_name!r}")
+    while True:
+        remaining_time(deadline)
         res = exec_short(
             api_base,
+            api_origin,
             key,
             pod_id,
             ["sh", "-c", f"if [ -f /tmp/{job_name}.rc ]; then cat /tmp/{job_name}.rc; else echo RUNNING; fi"],
             timeout_s=10,
+            deadline=deadline,
+            retry=True,
         )
         out = (res.get("stdout") or "").strip()
         if out and out != "RUNNING":
             rc = int(out.splitlines()[0])
-            o = exec_short(api_base, key, pod_id, ["sh", "-c", f"cat /tmp/{job_name}.out 2>/dev/null || true"], timeout_s=15)
-            e = exec_short(api_base, key, pod_id, ["sh", "-c", f"cat /tmp/{job_name}.err 2>/dev/null || true"], timeout_s=15)
+            o = exec_short(api_base, api_origin, key, pod_id, ["sh", "-c", f"cat /tmp/{job_name}.out 2>/dev/null || true"], timeout_s=15, deadline=deadline, retry=True)
+            e = exec_short(api_base, api_origin, key, pod_id, ["sh", "-c", f"cat /tmp/{job_name}.err 2>/dev/null || true"], timeout_s=15, deadline=deadline, retry=True)
             return rc, o.get("stdout") or "", e.get("stdout") or ""
-        time.sleep(3)
-    raise RuntimeError(f"timed out waiting for bg job {job_name} on {pod_id}")
+        bounded_sleep(3.0, deadline)
 
 
-def write_secret_file(api_base: str, key: str, pod_id: str, path: str, content: str) -> None:
+def write_secret_file(
+    api_base: str,
+    api_origin: tuple[str, str, int],
+    key: str,
+    pod_id: str,
+    path: str,
+    content: str,
+    deadline: float | None = None,
+) -> None:
     b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
-    res = exec_short(
-        api_base,
-        key,
-        pod_id,
-        ["sh", "-c", f"umask 077 && printf '%s' '{b64}' | base64 -d > {path} && chmod 600 {path}"],
-        timeout_s=10,
-    )
+    cmd = f"umask 077 && printf '%s' {shlex.quote(b64)} | base64 -d > {shlex.quote(path)} && chmod 600 {shlex.quote(path)}"
+    res = exec_short(api_base, api_origin, key, pod_id, ["sh", "-c", cmd], timeout_s=10, deadline=deadline, retry=True)
     if res.get("exitCode") != 0:
         raise RuntimeError(f"failed to write secret file on {pod_id}: exit={res.get('exitCode')}")
 
 
+def select_full_mesh_clique(
+    indices: list[int],
+    pair_ok_fn,
+    costs: dict[int, float],
+    required_size: int,
+) -> list[int]:
+    """Find the lowest-cost exact full-mesh clique of size required_size (if one exists).
+
+    Falls back to the largest available clique if no clique of size required_size exists.
+    """
+    ordered = sorted(indices, key=lambda i: (costs.get(i, 0.0), i))
+    adj: dict[int, set[int]] = {
+        i: {j for j in ordered if j != i and pair_ok_fn(i, j)}
+        for i in ordered
+    }
+
+    best_exact: list[int] | None = None
+    best_exact_cost = float("inf")
+    best_any: list[int] = []
+
+    def search(chosen: list[int], chosen_cost: float, candidates: list[int]) -> None:
+        nonlocal best_exact, best_exact_cost, best_any
+        if len(chosen) > len(best_any):
+            best_any = list(chosen)
+        if len(chosen) == required_size:
+            if chosen_cost < best_exact_cost:
+                best_exact = list(chosen)
+                best_exact_cost = chosen_cost
+            return
+        if len(chosen) + len(candidates) < required_size:
+            if best_exact is not None or len(chosen) + len(candidates) <= len(best_any):
+                return
+        if chosen_cost >= best_exact_cost:
+            return
+        for pos, node in enumerate(candidates):
+            next_cost = chosen_cost + costs.get(node, 0.0)
+            if next_cost >= best_exact_cost:
+                continue
+            rem = [c for c in candidates[pos + 1 :] if c in adj[node]]
+            chosen.append(node)
+            search(chosen, next_cost, rem)
+            chosen.pop()
+
+    search([], 0.0, ordered)
+    return sorted(best_exact) if best_exact is not None else sorted(best_any)
+
+
+def derive_topology_label(created_meta: list[dict]) -> str:
+    counts = [int(m["gpus"]) for m in created_meta]
+    if not counts:
+        return "0x0"
+    if len(set(counts)) == 1:
+        return f"{len(counts)}x{counts[0]}"
+    return "+".join(str(c) for c in counts) + f"={sum(counts)}gpu"
+
+
 def discover_live_candidates(
     api_base: str,
+    api_origin: tuple[str, str, int],
     key: str,
     pod_count: int,
     gpus_per_pod_list: list[int],
     max_cost_hr: float,
     preferred_skus: list[str] | None,
     allow_b200_b300: bool = False,
+    deadline: float | None = None,
 ) -> list[tuple[str, int, list[str], float]]:
     dcs_gn = {
         d["id"]: d["globalNetwork"]
-        for d in api_req(api_base, key, "GET", "/v2/catalog/datacenters")["dataCenters"]
+        for d in api_req(api_base, api_origin, key, "GET", "/v2/catalog/datacenters", deadline=deadline)["dataCenters"]
     }
     out: list[tuple[str, int, list[str], float]] = []
     for gpu_count in gpus_per_pod_list:
         res = api_req(
             api_base,
+            api_origin,
             key,
             "GET",
             f"/v2/catalog/gpus?include=AVAILABILITY&product=POD&cloud=SECURE&count={gpu_count}",
+            deadline=deadline,
         )
         gpus = [
             g
@@ -250,14 +583,70 @@ def discover_live_candidates(
     return out
 
 
+def create_pod_checked(
+    api_base: str,
+    api_origin: tuple[str, str, int],
+    key: str,
+    body: dict,
+    est_cost_hr: float,
+    max_cost_hr: float,
+    run_id: str,
+    all_created_ids: list[str],
+    live_pod_rates: dict[str, float],
+    deadline: float,
+) -> dict:
+    """Create one pod while strictly enforcing deadline, spend cap, and lost-response reconciliation."""
+    remaining_time(deadline)
+    if sum(live_pod_rates.values()) + est_cost_hr > max_cost_hr + 1e-6:
+        raise RuntimeError(f"hourly spend cap ${max_cost_hr:.2f}/hr would be exceeded")
+
+    pod_name = body["name"]
+    try:
+        pod = api_req(api_base, api_origin, key, "POST", "/v2/pods", body, timeout=45.0, deadline=deadline, retry=False)
+    except RuntimeError as exc:
+        # Definite client-side rejection (400/401/403/404/409/422) creates no pod.
+        if any(code in str(exc) for code in ("HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409", "HTTP 422")):
+            raise
+        # Uncertain failure (5xx): reconcile and delete any pod created under pod_name before re-raising.
+        reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
+        orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
+        if orphan_ids:
+            ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
+            if not ok:
+                raise RuntimeError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
+        raise
+    except Exception as exc:
+        # Lost response / timeout: reconcile and delete any pod created under pod_name before re-raising.
+        reconciled = reconcile_run_pods(api_base, api_origin, key, run_id, all_created_ids, live_pod_rates, deadline=deadline)
+        orphan_ids = [p["id"] for p in reconciled if p.get("name") == pod_name]
+        if orphan_ids:
+            ok, rem = teardown_all(api_base, api_origin, key, orphan_ids, live_pod_rates=live_pod_rates)
+            if not ok:
+                raise RuntimeError(f"failed to delete reconciled orphan pod(s): {rem}") from exc
+        raise
+
+    pid = validate_pod_id(pod["id"])
+    actual_cost = float(pod.get("cost") or est_cost_hr)
+    all_created_ids.append(pid)
+    live_pod_rates[pid] = actual_cost
+    if sum(live_pod_rates.values()) > max_cost_hr + 1e-6:
+        ok, rem = teardown_all(api_base, api_origin, key, [pid], live_pod_rates=live_pod_rates)
+        if not ok:
+            raise RuntimeError(f"pod {pid} exceeded spend cap and cleanup failed: {rem}")
+        raise RuntimeError(
+            f"provider-confirmed rate ${actual_cost:.2f}/hr pushed live total above ${max_cost_hr:.2f}/hr"
+        )
+    return pod
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--api-base", type=str, default=os.environ.get("CLUSTER_API_BASE", ""), help="Cloud pod v2 REST API base URL (or CLUSTER_API_BASE)")
+    ap.add_argument("--api-base", type=str, default=os.environ.get("CLUSTER_API_BASE", ""), help="HTTPS cloud pod v2 REST API base URL (or CLUSTER_API_BASE)")
     ap.add_argument("--api-key", type=str, default="", help="Bearer API key (prefer CLUSTER_API_KEY env var or --api-key-file)")
     ap.add_argument("--api-key-file", type=str, default="", help="Path to file containing the Bearer API key")
     ap.add_argument("--image", type=str, default=os.environ.get("CLUSTER_IMAGE", ""), help="Container image with CUDA, Python 3, curl, and git (or CLUSTER_IMAGE)")
     ap.add_argument("--dns-suffix", type=str, default=os.environ.get("CLUSTER_DNS_SUFFIX", ""), help="Optional internal DNS suffix if overlay IP is omitted in pod metadata")
-    ap.add_argument("--faber-url", type=str, default=DEFAULT_FABER_URL, help="Release tarball URL for Linux faber binary (expects matching .sha256 sidecar)")
+    ap.add_argument("--faber-url", type=str, default=DEFAULT_FABER_URL, help="HTTPS release tarball URL for Linux faber binary (expects matching .sha256 sidecar)")
     ap.add_argument("--out-dir", type=str, default="./cluster-smoke-out", help="Directory to write JSON run summaries")
     ap.add_argument("--pods", type=int, default=2)
     ap.add_argument("--spare", type=int, default=0, help="Extra spare pods to allocate and prune down to an exact full-mesh N-pod clique")
@@ -266,7 +655,7 @@ def main() -> int:
     ap.add_argument("--max-cost-hr", type=float, default=20.0)
     ap.add_argument("--deadline-min", type=float, default=8.0)
     ap.add_argument("--sku", action="append", default=None, help="Restrict to specific GPU SKU id(s)")
-    ap.add_argument("--same-dc", action="store_true", help="Require all pods in the same datacenter")
+    ap.add_argument("--same-dc", action="store_true", help="Require all pods in the same datacenter (homogeneous mode only)")
     ap.add_argument("--exclude-dc", action="append", default=[], help="Exclude specific datacenter IDs")
     ap.add_argument("--allow-heterogeneous", action="store_true", help="Fill remaining pods from other cheap overlay-capable SKUs if one SKU runs out")
     ap.add_argument("--heterogeneous-only", action="store_true", help="Skip homogeneous attempt and greedily allocate cheapest overlay-capable pods worldwide")
@@ -279,8 +668,15 @@ def main() -> int:
     if not args.image:
         raise SystemExit("ERROR: provide --image or set CLUSTER_IMAGE")
 
-    api_base = args.api_base.rstrip("/")
-    faber_url = args.faber_url
+    try:
+        api_base, api_origin = validate_https_url(args.api_base, label="--api-base")
+        faber_url, _ = validate_https_url(args.faber_url, label="--faber-url")
+        dns_suffix = validate_dns_suffix(args.dns_suffix)
+        pod_gpu_counts = validate_cli_args(args)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}") from exc
+
+    tarball_name = faber_url.rsplit("/", 1)[-1]
     faber_sha_url = faber_url + ".sha256"
     out_dir = pathlib.Path(args.out_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -288,12 +684,15 @@ def main() -> int:
     t0 = time.monotonic()
     hard_deadline = t0 + args.deadline_min * 60.0
 
-    existing = list_pods(api_base, key)
+    # Fetch and validate the exact expected release digest before provisioning any paid hardware.
+    expected_sha256 = fetch_expected_sha256(faber_sha_url, tarball_name, deadline=hard_deadline)
+    print(f"[preflight] pinned release digest for {tarball_name}: {expected_sha256[:16]}...", flush=True)
+
+    existing = list_pods(api_base, api_origin, key, deadline=hard_deadline)
     if existing:
         print(f"ERROR: refusing to start with {len(existing)} existing pod(s)", file=sys.stderr)
         return 2
 
-    pod_gpu_counts = [int(x) for x in args.pod_gpu_counts.split(",") if x.strip()] if args.pod_gpu_counts else []
     if pod_gpu_counts:
         args.pods = len(pod_gpu_counts)
         target_alloc = len(pod_gpu_counts)
@@ -303,41 +702,32 @@ def main() -> int:
     candidates = (
         []
         if pod_gpu_counts
-        else discover_live_candidates(api_base, key, target_alloc, gpu_counts, args.max_cost_hr, args.sku, args.allow_b200_b300)
+        else discover_live_candidates(
+            api_base, api_origin, key, target_alloc, gpu_counts, args.max_cost_hr, args.sku, args.allow_b200_b300, deadline=hard_deadline
+        )
     )
-    if pod_gpu_counts:
-        print(
-            f"[preflight] asymmetric bag request: pod_gpu_counts={pod_gpu_counts} "
-            f"(total={sum(pod_gpu_counts)} GPUs across {len(pod_gpu_counts)} pods, <= ${args.max_cost_hr:.2f}/hr)",
-            flush=True,
-        )
-    else:
-        print(
-            f"[preflight] live overlay-capable candidates for {args.pods} pods "
-            f"(+{args.spare} spare = {target_alloc}, <= ${args.max_cost_hr:.2f}/hr):",
-            flush=True,
-        )
-        for sku, cnt, dcs, p in candidates:
-            print(f"  {target_alloc}x ({cnt}x {sku}) in {dcs} -> ${p * cnt * target_alloc:.2f}/hr", flush=True)
 
     run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
     all_created_ids: list[str] = []
+    live_pod_rates: dict[str, float] = {}
     created_ids: list[str] = []
     created_meta: list[dict] = []
-    chosen_gpu_count = 0
+    exit_code = 1
 
     try:
         excluded = set(args.exclude_dc or [])
 
         # 0. Asymmetric bag allocation (--pod-gpu-counts 3,2,1,1,1)
         if pod_gpu_counts:
-            running_cost_hr = 0.0
             used_sku_dc: set[tuple[str, str]] = set()
             used_mig_dcs: set[str] = set()
             cand_cache: dict[int, list[tuple[float, str, str, int]]] = {}
             for req_g in sorted(pod_gpu_counts, reverse=True):
+                remaining_time(hard_deadline)
                 if req_g not in cand_cache:
-                    raw = discover_live_candidates(api_base, key, 1, [req_g], args.max_cost_hr, args.sku, args.allow_b200_b300)
+                    raw = discover_live_candidates(
+                        api_base, api_origin, key, 1, [req_g], args.max_cost_hr, args.sku, args.allow_b200_b300, deadline=hard_deadline
+                    )
                     slots = [
                         (unit_price * gpu_count, dc, gpu_id, gpu_count)
                         for gpu_id, gpu_count, gn_dcs, unit_price in raw
@@ -348,7 +738,8 @@ def main() -> int:
                     cand_cache[req_g] = slots
                 allocated = False
                 for slot_cost, dc, gpu_id, gpu_count in cand_cache[req_g]:
-                    if (dc, gpu_id) in used_sku_dc or running_cost_hr + slot_cost > args.max_cost_hr:
+                    remaining_time(hard_deadline)
+                    if (dc, gpu_id) in used_sku_dc or sum(live_pod_rates.values()) + slot_cost > args.max_cost_hr + 1e-6:
                         continue
                     is_mig = "MIG" in gpu_id
                     if is_mig and dc in used_mig_dcs:
@@ -364,28 +755,28 @@ def main() -> int:
                         "gpu": {"id": gpu_id, "count": gpu_count},
                     }
                     try:
-                        pod = api_req(api_base, key, "POST", "/v2/pods", body, timeout=45)
-                        pid = pod["id"]
+                        pod = create_pod_checked(
+                            api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                        )
+                        pid = validate_pod_id(pod["id"])
+                        c = live_pod_rates[pid]
                         created_ids.append(pid)
-                        all_created_ids.append(pid)
-                        c = float(pod.get("cost") or slot_cost)
-                        running_cost_hr += c
                         used_sku_dc.add((dc, gpu_id))
                         if is_mig:
                             used_mig_dcs.add(dc)
                         created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
-                        print(f"[provision-asym] created rank={rank} gpus={gpu_count} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${running_cost_hr:.2f}/hr)", flush=True)
+                        print(f"[provision-asym] created rank={rank} gpus={gpu_count} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
                         allocated = True
                         break
+                    except TimeoutError:
+                        raise
                     except Exception as exc:
                         used_sku_dc.add((dc, gpu_id))
                         print(f"[provision-asym] skip {gpu_count}x {gpu_id} dc={dc}: {str(exc)[:140]}", flush=True)
-                        continue
                 if not allocated:
                     raise RuntimeError(f"unable to allocate {req_g}-GPU pod under ${args.max_cost_hr:.2f}/hr")
-            chosen_gpu_count = sum(m["gpus"] for m in created_meta)
 
-        # 1. Homogeneous allocation
+        # 1. Homogeneous allocation (honors --spare by targeting target_alloc pods)
         expanded: list[tuple[str, int, list[str], float]] = []
         if not args.heterogeneous_only and not pod_gpu_counts:
             for gpu_id, gpu_count, gn_dcs, unit_price in candidates:
@@ -399,14 +790,15 @@ def main() -> int:
                     expanded.append((gpu_id, gpu_count, filtered_dcs, unit_price))
 
         for gpu_id, gpu_count, gn_dcs, unit_price in expanded:
-            total_hr = unit_price * gpu_count * args.pods
-            print(f"[provision] trying {args.pods}x ({gpu_count}x {gpu_id}) in {gn_dcs} (~${total_hr:.2f}/hr)...", flush=True)
+            remaining_time(hard_deadline)
+            unit_pod_cost = unit_price * gpu_count
             attempt_ids: list[str] = []
             attempt_meta: list[dict] = []
             ok = True
-            for rank in range(args.pods):
+            for rank in range(target_alloc):
+                remaining_time(hard_deadline)
                 body = {
-                    "name": f"faber-cluster-{args.pods}x{gpu_count}-{run_id}-n{rank}",
+                    "name": f"faber-cluster-hom-{run_id}-n{len(all_created_ids)}",
                     "cloud": "SECURE",
                     "image": args.image,
                     "disk": 20,
@@ -415,31 +807,37 @@ def main() -> int:
                     "gpu": {"id": gpu_id, "count": gpu_count},
                 }
                 try:
-                    pod = api_req(api_base, key, "POST", "/v2/pods", body, timeout=45)
-                    pid = pod["id"]
+                    pod = create_pod_checked(
+                        api_base, api_origin, key, body, unit_pod_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                    )
+                    pid = validate_pod_id(pod["id"])
+                    c = live_pod_rates[pid]
                     attempt_ids.append(pid)
-                    attempt_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": pod.get("cost")})
+                    attempt_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
                     created_ids.append(pid)
-                    all_created_ids.append(pid)
-                    print(f"[provision] created rank={rank} dc={pod.get('dataCenterId')} cost={pod.get('cost')}/hr", flush=True)
+                    print(f"[provision] created rank={rank} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
+                except TimeoutError:
+                    raise
                 except Exception as exc:
-                    print(f"[provision] rank={rank} failed ({gpu_count}x {gpu_id}): {str(exc)[:220]}", flush=True)
+                    print(f"[provision] rank={rank} failed ({gpu_count}x {gpu_id}): {str(exc)[:200]}", flush=True)
                     ok = False
                     break
-            if ok and len(attempt_ids) == args.pods:
+            if ok and len(attempt_ids) == target_alloc:
                 created_meta = attempt_meta
-                chosen_gpu_count = gpu_count
                 break
             if attempt_ids:
-                teardown_all(api_base, key, attempt_ids)
+                cleaned, rem = teardown_all(api_base, api_origin, key, attempt_ids, live_pod_rates=live_pod_rates)
+                if not cleaned:
+                    raise RuntimeError(f"stopping provisioning: failed to confirm cleanup of failed attempt pods {rem}")
                 created_ids = [p for p in created_ids if p not in attempt_ids]
 
-        # 1b. Heterogeneous greedy cheapest-first worldwide allocation
+        # 1b. Heterogeneous greedy cheapest-first worldwide allocation (tracks shared live_pod_rates ledger)
         if len(created_ids) < target_alloc and (args.allow_heterogeneous or args.heterogeneous_only):
             target_g = gpu_counts[-1]
-            het_cands = discover_live_candidates(api_base, key, 1, [target_g], args.max_cost_hr, args.sku, args.allow_b200_b300)
-            running_cost_hr = 0.0
-            used_mig_dcs = set()
+            het_cands = discover_live_candidates(
+                api_base, api_origin, key, 1, [target_g], args.max_cost_hr, args.sku, args.allow_b200_b300, deadline=hard_deadline
+            )
+            used_mig_dcs = {m["dc"] for m in created_meta if "MIG" in m.get("sku", "")}
             if args.one_per_sku_dc:
                 base_slots = [
                     (unit_price * gpu_count, dc, gpu_id, gpu_count)
@@ -455,14 +853,15 @@ def main() -> int:
                     for slot_cost, dc, gpu_id, gpu_count in base_slots:
                         if len(created_ids) >= target_alloc:
                             break
-                        if (dc, gpu_id) in exhausted_slots or running_cost_hr + slot_cost > args.max_cost_hr:
+                        remaining_time(hard_deadline)
+                        if (dc, gpu_id) in exhausted_slots or sum(live_pod_rates.values()) + slot_cost > args.max_cost_hr + 1e-6:
                             continue
                         is_mig = "MIG" in gpu_id
                         if is_mig and (pass_idx > 1 or dc in used_mig_dcs):
                             continue
                         rank = len(created_ids)
                         body = {
-                            "name": f"faber-cluster-het-{run_id}-n{rank}",
+                            "name": f"faber-cluster-het-{run_id}-n{len(all_created_ids)}",
                             "cloud": "SECURE",
                             "image": args.image,
                             "disk": 20,
@@ -471,29 +870,32 @@ def main() -> int:
                             "gpu": {"id": gpu_id, "count": gpu_count},
                         }
                         try:
-                            pod = api_req(api_base, key, "POST", "/v2/pods", body, timeout=45)
-                            pid = pod["id"]
+                            pod = create_pod_checked(
+                                api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                            )
+                            pid = validate_pod_id(pod["id"])
+                            c = live_pod_rates[pid]
                             created_ids.append(pid)
-                            all_created_ids.append(pid)
-                            c = float(pod.get("cost") or slot_cost)
-                            running_cost_hr += c
                             if is_mig:
                                 used_mig_dcs.add(dc)
                             created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
-                            print(f"[provision-het] p{pass_idx} created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${running_cost_hr:.2f}/hr)", flush=True)
+                            print(f"[provision-het] p{pass_idx} created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
+                        except TimeoutError:
+                            raise
                         except Exception as exc:
                             exhausted_slots.add((dc, gpu_id))
                             print(f"[provision-het] p{pass_idx} skip sku={gpu_id} dc={dc}: {str(exc)[:140]}", flush=True)
-                            continue
             else:
                 for gpu_id, gpu_count, gn_dcs, unit_price in het_cands:
                     filtered_dcs = [dc for dc in gn_dcs if dc not in excluded]
                     if not filtered_dcs:
                         continue
-                    while len(created_ids) < target_alloc and (running_cost_hr + unit_price * gpu_count) <= args.max_cost_hr:
+                    slot_cost = unit_price * gpu_count
+                    while len(created_ids) < target_alloc and sum(live_pod_rates.values()) + slot_cost <= args.max_cost_hr + 1e-6:
+                        remaining_time(hard_deadline)
                         rank = len(created_ids)
                         body = {
-                            "name": f"faber-cluster-het-{run_id}-n{rank}",
+                            "name": f"faber-cluster-het-{run_id}-n{len(all_created_ids)}",
                             "cloud": "SECURE",
                             "image": args.image,
                             "disk": 20,
@@ -502,38 +904,38 @@ def main() -> int:
                             "gpu": {"id": gpu_id, "count": gpu_count},
                         }
                         try:
-                            pod = api_req(api_base, key, "POST", "/v2/pods", body, timeout=45)
-                            pid = pod["id"]
+                            pod = create_pod_checked(
+                                api_base, api_origin, key, body, slot_cost, args.max_cost_hr, run_id, all_created_ids, live_pod_rates, hard_deadline
+                            )
+                            pid = validate_pod_id(pod["id"])
+                            c = live_pod_rates[pid]
                             created_ids.append(pid)
-                            all_created_ids.append(pid)
-                            c = float(pod.get("cost") or unit_price * gpu_count)
-                            running_cost_hr += c
                             created_meta.append({"id": pid, "sku": gpu_id, "gpus": gpu_count, "dc": pod.get("dataCenterId"), "cost": c})
-                            print(f"[provision-het] created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${running_cost_hr:.2f}/hr)", flush=True)
+                            print(f"[provision-het] created rank={rank} sku={gpu_id} dc={pod.get('dataCenterId')} cost={c}/hr (total=${sum(live_pod_rates.values()):.2f}/hr)", flush=True)
+                        except TimeoutError:
+                            raise
                         except Exception:
                             break
                     if len(created_ids) >= target_alloc:
                         break
-            if len(created_ids) >= args.pods:
-                chosen_gpu_count = target_g
 
         if len(created_ids) < args.pods:
             raise RuntimeError(f"unable to allocate {args.pods} pods under ${args.max_cost_hr:.2f}/hr (got {len(created_ids)})")
 
         # 2. Boot all pods in parallel
-        print(f"[boot] waiting for {len(created_ids)} pods RUNNING + exec ready...", flush=True)
+        remaining_time(hard_deadline)
         boot_deadline = min(hard_deadline, time.monotonic() + 150.0)
 
         def boot_one(rank_pid: tuple[int, str]) -> tuple[int, dict | None]:
             rank, pid = rank_pid
             try:
-                info = wait_running(api_base, key, pid, boot_deadline)
-                wait_exec_ready(api_base, key, pid, boot_deadline)
-                print(f"[boot] rank={rank} dc={info.get('dataCenterId')} cost={info.get('cost')} READY ({time.monotonic() - t0:.1f}s)", flush=True)
+                info = wait_running(api_base, api_origin, key, pid, boot_deadline)
+                wait_exec_ready(api_base, api_origin, key, pid, boot_deadline)
+                print(f"[boot] rank={rank} dc={info.get('dataCenterId')} READY ({time.monotonic() - t0:.1f}s)", flush=True)
                 return rank, info
             except Exception as exc:
                 print(f"[boot] rank={rank} FAILED ({exc}); dropping pod", flush=True)
-                delete_pod(api_base, key, pid)
+                teardown_all(api_base, api_origin, key, [pid], live_pod_rates=live_pod_rates, cleanup_budget_s=30.0)
                 return rank, None
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(created_ids))) as pool:
@@ -544,34 +946,28 @@ def main() -> int:
             raise RuntimeError(f"only {len(ok_boot_idxs)}/{args.pods} pods booted in time")
         created_ids = [created_ids[i] for i in ok_boot_idxs]
         pods_info = [info for _, info in boot_results if info is not None]
-        if created_meta:
-            created_meta = [created_meta[i] for i in ok_boot_idxs]
+        created_meta = [created_meta[i] for i in ok_boot_idxs]
 
-        # Probe GPUs across all pods
-        def probe_one(rank_pid: tuple[int, str]) -> str:
-            rank, pid = rank_pid
-            res = exec_short(api_base, key, pid, ["sh", "-c", "nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader"], timeout_s=15)
-            out = (res.get("stdout") or "").strip()
-            print(f"[gpu rank={rank}] {out.replace(chr(10), ' | ')}", flush=True)
-            return out
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(created_ids))) as pool:
-            list(pool.map(probe_one, enumerate(created_ids)))
-
-        # 2b. 2-second all-pairs overlay TCP mesh probe & clique pruner
-        pod_ips = [((p.get("globalNetworking") or {}).get("ip")) or "" for p in pods_info]
-        if any(not ip for ip in pod_ips) and args.dns_suffix:
-            for idx, pid in enumerate(created_ids):
-                if not pod_ips[idx]:
-                    probe_peer = created_ids[(idx + 1) % len(created_ids)]
-                    dns_res = exec_short(
-                        api_base,
-                        key,
-                        probe_peer,
-                        ["python3", "-c", f"import socket; print(socket.gethostbyname('{pid}.{args.dns_suffix}'))"],
-                        timeout_s=15,
-                    )
-                    pod_ips[idx] = (dns_res.get("stdout") or "").strip().splitlines()[0]
+        # 2b. Validate overlay IPs & run 2-second M x M TCP mesh probe + exact clique selection
+        remaining_time(hard_deadline)
+        pod_ips: list[str] = []
+        for idx, (pid, info) in enumerate(zip(created_ids, pods_info)):
+            raw_ip = ((info.get("globalNetworking") or {}).get("ip")) or ""
+            if not raw_ip and dns_suffix:
+                probe_peer = created_ids[(idx + 1) % len(created_ids)]
+                fqdn = f"{validate_pod_id(pid)}.{dns_suffix}"
+                dns_res = exec_short(
+                    api_base,
+                    api_origin,
+                    key,
+                    probe_peer,
+                    ["python3", "-c", "import socket,sys; print(socket.gethostbyname(sys.argv[1]))", fqdn],
+                    timeout_s=15,
+                    deadline=hard_deadline,
+                    retry=True,
+                )
+                raw_ip = (dns_res.get("stdout") or "").strip().splitlines()[0]
+            pod_ips.append(validate_ip_address(raw_ip))
 
         mesh_listen = (
             "#!/bin/sh\n"
@@ -585,26 +981,30 @@ def main() -> int:
             "s.close()\"\n"
         )
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(created_ids))) as pool:
-            list(pool.map(lambda pid: start_bg(api_base, key, pid, "mesh_srv", mesh_listen), created_ids))
-        time.sleep(1.2)
+            list(pool.map(lambda pid: start_bg(api_base, api_origin, key, pid, "mesh_srv", mesh_listen, deadline=hard_deadline), created_ids))
+        bounded_sleep(1.2, hard_deadline)
+
         targets_json = json.dumps(pod_ips)
+        probe_py = (
+            "import concurrent.futures,json,socket,sys,time\n"
+            "ips=json.loads(sys.argv[1]); my_rank=int(sys.argv[2])\n"
+            "def one(j):\n"
+            "  if j==my_rank: return 'self'\n"
+            "  t=time.monotonic()\n"
+            "  try:\n"
+            "    s=socket.create_connection((ips[j],29599),timeout=4.0); b=s.recv(4); s.close()\n"
+            "    return f'{(time.monotonic()-t)*1000:.1f}ms' if b==b'OK' else f'BAD({b!r})'\n"
+            "  except Exception as e:\n"
+            "    return f'FAIL({type(e).__name__})'\n"
+            "with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as ex:\n"
+            "  print(json.dumps(list(ex.map(one, range(len(ips))))))\n"
+        )
 
         def probe_mesh_from(rank_pid: tuple[int, str]) -> tuple[int, list[str]]:
             rank, pid = rank_pid
-            code = (
-                f"import concurrent.futures,json,socket,time; ips=json.loads('{targets_json}')\n"
-                "def one(j):\n"
-                f"  if j=={rank}: return 'self'\n"
-                "  t=time.monotonic()\n"
-                "  try:\n"
-                "    s=socket.create_connection((ips[j],29599),timeout=4.0); b=s.recv(4); s.close()\n"
-                "    return f'{(time.monotonic()-t)*1000:.1f}ms' if b==b'OK' else f'BAD({b!r})'\n"
-                "  except Exception as e:\n"
-                "    return f'FAIL({type(e).__name__})'\n"
-                "with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as ex:\n"
-                "  print(json.dumps(list(ex.map(one, range(len(ips))))))"
+            res = exec_short(
+                api_base, api_origin, key, pid, ["python3", "-c", probe_py, targets_json, str(rank)], timeout_s=20, deadline=hard_deadline, retry=True
             )
-            res = exec_short(api_base, key, pid, ["python3", "-c", code], timeout_s=20)
             try:
                 return rank, json.loads((res.get("stdout") or "[]").strip())
             except Exception:
@@ -616,8 +1016,6 @@ def main() -> int:
                 mesh_rows[rank] = row
                 print(f"[mesh] from rank={rank} ({pods_info[rank].get('dataCenterId')}): {row}", flush=True)
 
-        active_idxs = list(range(len(created_ids)))
-
         def pair_ok(i: int, j: int) -> bool:
             if i == j:
                 return True
@@ -627,17 +1025,10 @@ def main() -> int:
             cj = rj[i] if i < len(rj) else "ERR"
             return not ci.startswith(("FAIL", "BAD", "ERR")) and not cj.startswith(("FAIL", "BAD", "ERR"))
 
-        while True:
-            bad_counts = {i: sum(1 for j in active_idxs if j != i and not pair_ok(i, j)) for i in active_idxs}
-            if max(bad_counts.values(), default=0) == 0:
-                break
-            victim = max(active_idxs, key=lambda i: (bad_counts[i], float(pods_info[i].get("cost") or 0.0)))
-            print(f"[mesh] pruning pod idx={victim} (dc={pods_info[victim].get('dataCenterId')}, bad_links={bad_counts[victim]})", flush=True)
-            active_idxs.remove(victim)
-
-        if len(active_idxs) > args.pods:
-            active_idxs.sort(key=lambda i: (float(pods_info[i].get("cost") or 0.0), i))
-            active_idxs = sorted(active_idxs[: args.pods])
+        costs_by_idx = {i: float(created_meta[i].get("cost") or 0.0) for i in range(len(created_ids))}
+        active_idxs = select_full_mesh_clique(list(range(len(created_ids))), pair_ok, costs_by_idx, args.pods)
+        if len(active_idxs) < args.pods:
+            raise RuntimeError(f"full-mesh clique only has {len(active_idxs)}/{args.pods} pods")
 
         def median_rtt(idx: int) -> float:
             vals = [
@@ -651,50 +1042,45 @@ def main() -> int:
         active_idxs.sort(key=lambda i: (median_rtt(i), i))
         dropped_ids = [created_ids[i] for i in range(len(created_ids)) if i not in active_idxs]
         if dropped_ids:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(dropped_ids)) as pool:
-                list(pool.map(lambda pid: delete_pod(api_base, key, pid), dropped_ids))
+            cleaned, rem = teardown_all(api_base, api_origin, key, dropped_ids, live_pod_rates=live_pod_rates)
+            if not cleaned:
+                raise RuntimeError(f"failed to confirm deletion of pruned/surplus pod(s): {rem}")
+
         created_ids = [created_ids[i] for i in active_idxs]
         pods_info = [pods_info[i] for i in active_idxs]
         pod_ips = [pod_ips[i] for i in active_idxs]
-        if created_meta:
-            created_meta = [created_meta[i] for i in active_idxs]
-
-        if len(created_ids) < args.pods:
-            raise RuntimeError(f"full-mesh clique only has {len(created_ids)}/{args.pods} pods")
+        created_meta = [created_meta[i] for i in active_idxs]
         pod0_id = created_ids[0]
-        pod0_gn_ip = pod_ips[0]
-        print(
-            f"[mesh] VERIFIED 100% FULL MESH across {len(created_ids)} pods "
-            f"(coordinator dc={pods_info[0].get('dataCenterId')}, rate=${sum(float(p.get('cost') or 0) for p in pods_info):.2f}/hr)",
-            flush=True,
-        )
+        pod0_gn_ip = validate_ip_address(pod_ips[0])
+        topo_label = derive_topology_label(created_meta)
 
-        # 3. Install faber-edge on all pods in parallel (+ proof & gradus on Pod 0)
-        tarball_name = faber_url.rsplit("/", 1)[-1]
-        install_common = f"""#!/bin/sh
-set -eu
-mkdir -p /tmp/faber-bin /tmp/work
-cd /tmp/faber-bin
-curl -fsSL "{faber_url}" -o "{tarball_name}"
-curl -fsSL "{faber_sha_url}" -o "{tarball_name}.sha256"
-sha256sum -c "{tarball_name}.sha256"
-tar -xzf "{tarball_name}"
-FABER_BIN=$(find /tmp/faber-bin -maxdepth 3 -type f -name faber | head -n 1)
-ln -sf "$FABER_BIN" /usr/local/bin/faber
-faber --version
-"""
-        install_pod0 = install_common + """
-cd /tmp/work
-git clone --depth 1 https://github.com/faberlang/proof.git
-git clone --depth 1 https://github.com/faberlang/gradus.git
-git -C /tmp/work/proof rev-parse --short HEAD
-"""
-        print(f"[setup] installing faber binary on all {len(created_ids)} pods...", flush=True)
+        # 3. Install faber-edge on all pods with direct archive SHA-256 verification
+        remaining_time(hard_deadline)
+        q_url = shlex.quote(faber_url)
+        q_tar = shlex.quote(tarball_name)
+        q_sha = shlex.quote(expected_sha256)
+        install_common = (
+            "#!/bin/sh\nset -eu\n"
+            "mkdir -p /tmp/faber-bin /tmp/work\n"
+            "cd /tmp/faber-bin\n"
+            f"curl -fsSL {q_url} -o {q_tar}\n"
+            f"printf '%s  %s\\n' {q_sha} {q_tar} | sha256sum -c -\n"
+            f"tar -xzf {q_tar}\n"
+            'FABER_BIN=$(find /tmp/faber-bin -maxdepth 3 -type f -name faber | head -n 1)\n'
+            'ln -sf "$FABER_BIN" /usr/local/bin/faber\n'
+            "faber --version\n"
+        )
+        install_pod0 = install_common + (
+            "cd /tmp/work\n"
+            "git clone --depth 1 https://github.com/faberlang/proof.git\n"
+            "git clone --depth 1 https://github.com/faberlang/gradus.git\n"
+            "git -C /tmp/work/proof rev-parse --short HEAD\n"
+        )
 
         def setup_one(rank_pid: tuple[int, str]) -> None:
             rank, pid = rank_pid
-            start_bg(api_base, key, pid, "setup", install_pod0 if rank == 0 else install_common)
-            rc, out, err = poll_bg(api_base, key, pid, "setup", hard_deadline)
+            start_bg(api_base, api_origin, key, pid, "setup", install_pod0 if rank == 0 else install_common, deadline=hard_deadline)
+            rc, out, err = poll_bg(api_base, api_origin, key, pid, "setup", hard_deadline)
             print(f"[setup rank={rank}] rc={rc} | {' ; '.join(out.strip().splitlines())}", flush=True)
             if rc != 0:
                 raise RuntimeError(f"setup failed on rank={rank}:\n{err}")
@@ -703,18 +1089,14 @@ git -C /tmp/work/proof rev-parse --short HEAD
             list(pool.map(setup_one, enumerate(created_ids)))
 
         # 4. Distribute ephemeral 256-bit bootstrap token (mode 0600, never logged)
+        remaining_time(hard_deadline)
         token = secrets.token_hex(32)
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(created_ids))) as pool:
-            list(pool.map(lambda pid: write_secret_file(api_base, key, pid, "/tmp/cluster.token", token + "\n"), created_ids))
+            list(pool.map(lambda pid: write_secret_file(api_base, api_origin, key, pid, "/tmp/cluster.token", token + "\n", deadline=hard_deadline), created_ids))
         del token
 
         # 5. Execute unchanged proof multi-GPU workloads
         num_nodes = len(created_ids)
-        topo_label = (
-            "+".join(str(m["gpus"]) for m in created_meta) + f"={sum(m['gpus'] for m in created_meta)}gpu"
-            if pod_gpu_counts
-            else f"{num_nodes}x{chosen_gpu_count}"
-        )
         workloads = [
             (
                 "nvlink-stencil-smoke",
@@ -752,34 +1134,38 @@ git -C /tmp/work/proof rev-parse --short HEAD
 
         results = {}
         for idx, (name, run_cmd, stats_path, expected_substr) in enumerate(workloads):
+            remaining_time(hard_deadline)
             port = 29510 + idx
             print(f"\n[run] === Workload {idx + 1}/{len(workloads)}: {name} ({topo_label}, port {port}) ===", flush=True)
+            join_target = shlex.quote(f"{pod0_gn_ip}:{port}")
             worker_script = (
                 "#!/bin/sh\nset -eu\n"
-                f"exec faber worker --join {pod0_gn_ip}:{port} --device cuda --bind 0.0.0.0:0 "
+                f"exec faber worker --join {join_target} --device cuda --bind 0.0.0.0:0 "
                 "--token-file /tmp/cluster.token --join-timeout-ms 120000\n"
             )
             coord_script = (
                 "#!/bin/sh\nset -eu\n"
-                f"export MASTER_ADDR={pod0_gn_ip}\n"
+                f"export MASTER_ADDR={shlex.quote(pod0_gn_ip)}\n"
                 f"export MASTER_PORT={port}\n"
                 "export NODE_RANK=0\n"
                 f"export NUM_NODES={num_nodes}\n"
                 f"exec {run_cmd}\n"
             )
             w_t0 = time.monotonic()
-            start_bg(api_base, key, pod0_id, f"coord_{idx}", coord_script)
-            time.sleep(1.5)
+            start_bg(api_base, api_origin, key, pod0_id, f"coord_{idx}", coord_script, deadline=hard_deadline)
+            bounded_sleep(1.5, hard_deadline)
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, num_nodes - 1))) as pool:
-                list(pool.map(lambda pid: start_bg(api_base, key, pid, f"worker_{idx}", worker_script), created_ids[1:]))
+                list(pool.map(lambda pid: start_bg(api_base, api_origin, key, pid, f"worker_{idx}", worker_script, deadline=hard_deadline), created_ids[1:]))
 
-            c_rc, c_out, c_err = poll_bg(api_base, key, pod0_id, f"coord_{idx}", hard_deadline)
+            c_rc, c_out, c_err = poll_bg(api_base, api_origin, key, pod0_id, f"coord_{idx}", hard_deadline)
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, max(1, num_nodes - 1))) as pool:
-                w_results = list(pool.map(lambda pid: poll_bg(api_base, key, pid, f"worker_{idx}", hard_deadline), created_ids[1:]))
+                w_results = list(pool.map(lambda pid: poll_bg(api_base, api_origin, key, pid, f"worker_{idx}", hard_deadline), created_ids[1:]))
             elapsed = time.monotonic() - w_t0
 
             w_rcs = [r[0] for r in w_results]
-            stats_res = exec_short(api_base, key, pod0_id, ["sh", "-c", f"cat {stats_path} 2>/dev/null || true"], timeout_s=15)
+            stats_res = exec_short(
+                api_base, api_origin, key, pod0_id, ["sh", "-c", f"cat {shlex.quote(stats_path)} 2>/dev/null || true"], timeout_s=15, deadline=hard_deadline, retry=True
+            )
             stats_raw = stats_res.get("stdout") or ""
             stats_json = json.loads(stats_raw) if stats_raw.strip() else None
 
@@ -802,7 +1188,7 @@ git -C /tmp/work/proof rev-parse --short HEAD
                 "stats": stats_json,
             }
             total_elapsed_so_far = time.monotonic() - t0
-            total_rate_hr_so_far = sum(float(p.get("cost") or 0.0) for p in pods_info)
+            total_rate_hr_so_far = sum(float(m["cost"]) for m in created_meta)
             nodes_public = [
                 {
                     "node": f"pod-{i}",
@@ -833,11 +1219,17 @@ git -C /tmp/work/proof rev-parse --short HEAD
 
         all_ok = all(r["coord_rc"] == 0 and all(rc == 0 for rc in r["worker_rcs"]) and r["parity_ok"] for r in results.values())
         print(f"\n[summary] topology={topo_label} all_ok={all_ok} out_dir={out_dir}", flush=True)
-        return 0 if all_ok else 1
+        exit_code = 0 if all_ok else 1
 
     finally:
-        if all_created_ids:
-            teardown_all(api_base, key, all_created_ids)
+        teardown_ok, rem_ids = teardown_all(
+            api_base, api_origin, key, all_created_ids, live_pod_rates=live_pod_rates, run_id=run_id
+        )
+        if not teardown_ok:
+            print(f"[summary] FAIL: unconfirmed teardown; remaining pod IDs: {rem_ids}", file=sys.stderr, flush=True)
+            exit_code = 3
+
+    return exit_code
 
 
 if __name__ == "__main__":
