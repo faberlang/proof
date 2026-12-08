@@ -1,0 +1,54 @@
+\needspace{5\baselineskip}
+\section{Host vs.\ Kernel Floating-Point Semantics}
+\label{sec:floats}
+
+True exact real arithmetic cannot lower to hardware registers, yet evaluating narrow host floats (\code{f16}, \code{bf16}, \code{f32}, \code{float[S, E, M]}) strictly at their storage width invites casual intermediate overflow and cancellation—for instance, \code{(1.0e20 * 1.0e20) / 1.0e20} overflows \code{f32} to \code{inf}, and \code{(16777216.0 + 0.5) + 0.5 - 16777216.0} loses both \code{0.5} increments in \code{f32} to produce \code{0.0}. Conversely, widening GPU kernel arithmetic to \code{f64} is impossible on Apple Metal~\cite{apple:msl} and W3C WGSL~\cite{w3c:wgsl} (which have no native \code{f64} lane) and prohibitive on consumer CUDA GPUs whose \code{f64} throughput is $1/32$ to $1/64$ of \code{f32}.
+
+Faber resolves this tension by separating host and device floating-point evaluation explicitly in the language specification rather than pretending a single rule fits both processors.
+
+\subsection{Host \code{f64} Expression-Tree Widening and Exact Rational Literal Folding}
+\label{sec:host-fp}
+
+On the host, the compiler identifies maximal arithmetic trees over narrow binary floats containing at least two rounding operations (at store boundaries) or at least one rounding operation (inside exact comparisons). It widens the leaves to IEEE binary64 (\code{f64}), evaluates interior operations in hardware \code{f64}, and rounds once to the destination width at the store. Policy-wrapped float trees and generic float-parameterized callables are intentionally excluded from widening.
+
+In addition, literal-only binary-float arithmetic trees (\code{+}, \code{-}, \code{*}, \code{/}, \code{\%}, \code{÷}, unary \code{-}) fold at compile time in exact rational arithmetic (bounded at $2^{20}$ bits) and round once nearest-even to the target width. Thus the literal expression \code{(1.0e20 + 1.0) - 1.0e20} evaluates to \code{1.0} for both \code{f32} and \code{f64}, and \code{(1.0e308 + 1.0e308) / 2.0} evaluates to \code{1.0e308} without \code{f64} overflow, whereas evaluating the same expression on runtime \code{f64} variables cancels to \code{0.0}. (Section~\ref{sec:defects} reports Bug~\#4, a pass-ordering defect in \code{faber 1.33.0} where lone \code{f32} literals and $\ge 2$-op \code{f32} literal trees still double-round through \code{f64}.)
+
+\paragraph{Why host \code{f64} widening is not x87—and where double rounding remains.}
+Skeptical readers rightly recall the x87 80-bit FPU hazards documented by Monniaux~\cite{monniaux2008} and Java's 23-year \code{strictfp} detour ended by JEP 306~\cite{java:jep306}. Two distinctions separate Faber's host rule from x87:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Determinism:} x87's central flaw was \emph{register-spill non-determinism}: whether an intermediate rounded from 80 bits to 64 bits depended on register allocation and optimization flags. Faber's host widening is deterministic across optimization levels and host targets, and every typed \code{let} binding fixes an explicit rounding boundary.
+  \item \textbf{Innocuous single-op precision bounds:} Figueroa~\cite{figueroa1995} and Coq-verified proofs by Roux~\cite{roux2014} establish that double rounding a single basic operation from precision $p_2$ to $p_1 = M + 1$ is innocuous whenever $p_2 \ge 2p_1$ for \code{*}/\code{/}, $p_2 \ge 2p_1 + 1$ for \code{+}/\code{-}, and $p_2 \ge 2p_1 + 2$ for \code{sqrt} (outside subnormal underflow). In host \code{f64} ($p_2 = 53$), all three bounds hold comfortably for \code{f32} ($p_1 = 24 \implies 2p_1 + 2 = 50 \le 53$), \code{f16} ($p_1 = 11$), and \code{bf16} ($p_1 = 8$), whereas x87 ($p_2 = 64$) violated even the weakest bound for \code{f64} ($p_1 = 53 \implies 2p_1 = 106$, $2p_1 + 2 = 108 > 64$). Thus single-op comparison widening is double-rounding-free on standard narrow formats, and single-op stores do not widen at all.
+\end{enumerate}
+\textbf{Explicit non-claim:} \code{f64} is a finite host ceiling, not exact real arithmetic. Multi-operation ($\ge 2$-op) widened runtime trees intentionally trade rare $\le 1$-ULP double rounding against eliminating catastrophic intermediate overflow and cancellation (such as \code{f16}/\code{bf16} intermediate overflow or \code{1e20 * 1e20 / 1e20 -> inf}), and subnormal underflow or wide custom floats (\code{float[S, E, M]} with $M \ge 25$ for \code{sqrt}, or $M \ge 26$ for \code{+}/\code{-}/\code{*}/\code{/}) can also double-round. Concretely, for runtime \code{f32} variables $a = 1 + 2^{-23}$ (\code{0x3f800001}), $h = 2^{-24}$, and $\varepsilon = 2^{-53}$, evaluating \code{(a + h) - eps} on the host rounds in \code{f64} up to the \code{f32} midpoint $1 + 3\cdot 2^{-24}$ and then rounds ties-to-even up to \code{0x3f800002}, even though the exact mathematical value lies strictly below the midpoint (correct single rounding is \code{0x3f800001}).
+
+\subsection{Device Kernel Per-Operation Rounding, Tiers, and Shared Helper Semantics}
+\label{sec:kernel-fp}
+
+Inside a \code{kernel} declaration—on \emph{every} device backend, including \code{--device cpu}—every floating-point operation rounds at its authored lane width, and mixed float widths (\code{f32 + f64}) are rejected (\code{E1183}). Listing~\ref{lst:floats} (where \code{@ public} marks a launchable entry, \code{for from bigs at [i] thread lane} maps one parallel lane per element, and \code{tf32[1] \{\}} allocates a zero-initialized tensor) demonstrates this divergence live on two classic \code{f32} expressions: \code{(16777216.0 + 0.5) + 0.5 - 16777216.0} and \code{(1.0e20 * 1.0e20) / 1.0e20}. On the host, \code{f64} widening produces \code{(1.0, 1e20)}; inside \code{lane\_eval}, per-op \code{f32} rounding produces \code{(0.0, inf)} identically across \code{--device cpu}, \code{--device cpu --deterministic}, and \code{--device metal}.
+
+\paragraph{Shared host/kernel helper limitation in \code{faber 1.33.0}.}
+An important modularity caveat uncovered by live probing concerns ordinary \code{fn} helpers invoked from both host code and a \code{kernel}. Because \code{faber 1.33.0} compiles one shared body for any helper reachable from a device kernel rather than cloning host and device specializations, the host \code{f64}-widening pass skips device-callable helpers entirely. Consequently, calling a shared helper \code{fn shared(f32 a, f32 b) → f32} from \code{main} executes with \emph{per-operation \code{f32} rounding} (\code{0.0} / \code{inf}), whereas an identical host-only helper \code{fn host\_only(f32 a, f32 b) → f32} widens to \code{f64} (\code{1.0} / \code{1e20}). This non-local coupling is a known single-body compilation limitation of \code{faber 1.33.0}; authors comparing host reference code against a kernel should execute the kernel via \code{--device cpu} or keep host reference functions uncalled from kernels.
+
+\paragraph{Math tiers and orthogonal determinism.}
+Kernel math semantics are governed by two orthogonal controls:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Authored tier (postfix modifier):} Default \code{kernel f(...) → T} enforces IEEE lane rounding with checked indexing while permitting fused multiply-add (FMA) contraction, reduction reordering, and bounded library transcendentals. \code{kernel f(...) relaxed → T} adds approximate division/square root, fast transcendentals, flushed subnormals, and float reassociation. \code{kernel f(...) unsafe → T} includes \code{relaxed} and allows eliding unproven index checks. Passing \code{--safe} (or manifest \code{[device] safe = true}) clamps all three tiers down to \code{Default}.
+  \item \textbf{Determinism flag (\code{--deterministic}):} Orthogonally switches kernel lowering from \code{Bounded} to \code{Deterministic}, forbidding FMA contraction and reduction reordering independently of the authored tier (so \code{--safe --deterministic} yields \code{(Deterministic, Default)}).
+\end{itemize}
+Notice that Faber's default kernel tier inverts Metal's historical \code{MTLMathMode.fast} default~\cite{apple:msl} while matching CUDA's default FMA contraction~\cite{nvidia:nvcc} under a documented \code{Bounded} contract that \code{--deterministic} pins cleanly.
+
+\paragraph{Primitive math guarantees: \code{fma}, \code{ldexp}, \code{π}, and classification.}
+Four scalar math facilities enforce tight numerical contracts across host and device:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Single-rounded \code{fma}:} \code{a.fma(b, c)} guarantees one IEEE-754 rounding—demonstrated in Listing~\ref{lst:floats} on \code{f64}, where $(1+2^{-52}).\code{fma}(1+2^{-52}, -(1+2^{-51})) = 2^{-104}$ while unfused \code{fx * fx + neg} cancels to \code{0.0} (and for non-native \code{float[S, E, M]}, computed via exact 256-bit fixed-point alignment). On kernels it lowers to an explicit \code{Fma} IR instruction across all five profiles; on host targets lacking guaranteed FMA (\code{ts}, \code{python}, \code{wasm}, and S-expression IR \code{sexp}), it fails closed rather than silently expanding to \code{a * b + c} (note Bug~\#6 in Section~\ref{sec:defects} for uncompilable \code{go}/\code{swift} method emission).
+  \item \textbf{Single-rounded \code{ldexp}:} \code{x.ldexp(k)} computes single-rounded $x \cdot 2^k$ without rewriting to \code{x * exp2(k)} on the native Cranelift backend (see Bug~\#6 for broken pass-through emission on transpiled host targets).
+  \item \textbf{Exact mathematical \code{π}:} The atom \code{π} rounds once directly into the storing width (\code{f64} \code{3.141592653589793}, \code{f32} \code{3.1415927}, \code{f16} \code{3.140625}).
+  \item \textbf{Float classification:} Every binary float exposes zero-argument \code{.finite()}, \code{.infinite()}, and \code{.nan()} methods on both host and device, evaluating the receiver once.
+\end{itemize}
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/03_host_vs_kernel_floats.fab}
+\caption{Live-verified host \code{f64} widening vs.\ kernel per-op \code{f32} rounding and host \code{f64} FMA contrast (\code{examples/03\_host\_vs\_kernel\_floats.fab}). Verbatim output (identical under \code{--device cpu}, \code{--device cpu --deterministic}, and \code{--device metal}): \code{host=1.0,100000000000000000000.0 dev=0.0,inf} / \code{fin=true inf=true nan=true} / \code{fma=0.00000000000000000000000000000004930380657631324 unf=0.0 ld=8.0 pi32=3.1415927}.}
+\label{lst:floats}
+\end{listing}
+\FloatBarrier

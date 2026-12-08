@@ -1,0 +1,142 @@
+% !TEX program = xelatex
+\documentclass[10.5pt,letterpaper]{article}
+
+\usepackage[margin=0.92in,headheight=19pt]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{libertinus}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{makecell}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{fancyvrb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{newfloat}
+\usepackage{flafter}
+\usepackage{placeins}
+\usepackage{fancyhdr}
+\usepackage{xurl}
+\usepackage{hyperref}
+
+\raggedbottom
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\bottomfraction}{0.70}
+\renewcommand{\textfraction}{0.15}
+\renewcommand{\floatpagefraction}{0.75}
+\DeclareFloatingEnvironment[fileext=lol,placement=htbp,name=Listing]{listing}
+
+% Monospace font from shared reproducible cache (full Faber Unicode coverage)
+\setmonofont{JuliaMono-Regular}[
+  Path = ../.cache/fonts/,
+  Extension = .ttf,
+  BoldFont = JuliaMono-Bold,
+  ItalicFont = JuliaMono-RegularItalic,
+  BoldItalicFont = JuliaMono-BoldItalic,
+  Scale = 0.78,
+  RawFeature = {-calt,-liga}
+]
+
+% Color palette (aligned with Papers 00, 01, and 03)
+\definecolor{ink}{HTML}{1B1F23}
+\definecolor{muted}{HTML}{57606A}
+\definecolor{rulecol}{HTML}{D0D7DE}
+\definecolor{codebg}{HTML}{F7F8FA}
+\definecolor{accent}{HTML}{1F4E79}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  citecolor=accent,
+  urlcolor=accent,
+  pdftitle={Paper 07: Destination-Owned Numerics: Exact Intermediates, Store Policies, and Parameterized Floating Point},
+  pdfauthor={Faber Language Project}
+}
+
+% Section styling (identical to Papers 00, 01, and 03)
+\titleformat{\section}
+  {\large\bfseries\sffamily\color{ink}}
+  {\thesection}{0.6em}{}[\vspace{2pt}{\color{rulecol}\titlerule[0.6pt]}]
+\titleformat{\subsection}
+  {\normalsize\bfseries\sffamily\color{ink}}
+  {\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+\titlespacing*{\subsection}{0pt}{10pt}{4pt}
+
+% Running header/footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{muted} Faber Technical Papers $\cdot$ Paper 07}
+\fancyhead[R]{\footnotesize\sffamily\color{muted} Destination-Owned Numerics (\texttt{faber 1.33.0})}
+\fancyfoot[C]{\footnotesize\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulecol}\leaders\hrule height \headrulewidth\hfill}}
+
+% Helpers
+\setlength{\emergencystretch}{2.5em}
+\newcommand{\breakableus}{\textunderscore\penalty\exhyphenpenalty}
+\newcommand{\code}[1]{{\let\_\breakableus\texttt{#1}}}
+\newcommand{\okcell}{\textbf{OK}}
+\newcommand{\refcell}[1]{{\color{muted}#1}}
+\newcommand{\bugcell}[1]{{\color{accent}\textbf{#1}}}
+\pdfstringdefDisableCommands{\def\code#1{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+\RecustomVerbatimCommand{\VerbatimInput}{VerbatimInput}{
+  fontsize=\footnotesize,
+  frame=lines,
+  framesep=3pt,
+  rulecolor=\color{rulecol},
+  numbers=left,
+  numbersep=6pt,
+  formatcom=\normalfont\ttfamily
+}
+
+\newcommand{\PaperDate}{2026-12-07}
+\newcommand{\PaperRev}{Pinned Language \& Numeric-Semantics Report --- \texttt{faber 1.33.0} (\PaperDate{})}
+
+\begin{document}
+
+% Clean Technical Report Title Block
+\thispagestyle{plain}
+\begin{flushleft}
+  {\footnotesize\sffamily\bfseries\color{accent} FABER TECHNICAL PAPERS \quad$\cdot$\quad PAPER 07}\\[6pt]
+  {\LARGE\bfseries\sffamily\color{ink} Destination-Owned Numerics:\\[2pt]
+  Exact Intermediates, Store Policies, and Parameterized Floating Point}\\[8pt]
+  {\normalsize\color{ink} Faber Language Project}\\[3pt]
+  {\footnotesize\sffamily\color{muted} \PaperRev{}}
+\end{flushleft}
+\vspace{2pt}
+{\color{rulecol}\hrule height 0.8pt}
+\vspace{10pt}
+
+\begin{quote}
+\small\noindent\textbf{Abstract.}\;
+Systems and GPU languages bind integer overflow, bit-width truncation, and floating-point rounding to every intermediate operator: adding two 32- or 64-bit integers in C or CUDA wraps or triggers undefined behavior mid-expression, and Rust's \code{Wrapping<T>} and \code{Saturating<T>} wrappers still saturate or wrap at every individual operator even when a subsequent subtraction returns the mathematical value to range. We present the numeric semantics of \textbf{Faber} (\code{faber 1.33.0}), which relocates width limits, overflow policies, and interval constraints from intermediate operators to \emph{destination cells and explicit conversions}. On the host, static interval analysis widens integer expressions across power-of-two containers up to 65,535 bits (stack-allocated inline past 64 bits, overflowing to unbounded heap \code{inf} beyond 65,535 bits), while device kernels preserve an explicit 64-bit hardware envelope $\mathcal{E}_{64} = [-2^{63}, 2^{64}-1]$ and reject wider intermediates at compile time (\code{E0696}).
+
+We specify single-application store policies (\code{trapping}, \code{saturating}, \code{wrapping}) with closed, half-open, unbounded, and runtime-witness intervals; contrast host \code{f64} expression-tree widening (plus exact rational literal folding) against per-operation device lane rounding; and define five disjoint scalar families—exact integers, parameterized binary floats \code{float[S, E, M]} including Open Compute Project (OCP) unsigned 8-bit exponent-only \code{UE8M0}, fixed-scale \code{decimal[W, S]}, non-numeric \code{bits[W]}, and \code{complex<T>} with overflow-resilient Smith division. Language rules, diagnostics, and host/CPU-device execution semantics are verified on \code{faber 1.33.0} via live compiler/runtime probes, five checked listings, a 10-host $\times$ 22-feature emission-admission and emitted-code audit, and a 5-kernel $\times$ 15-feature IR-admission and CPU-execution census that discloses six live compiler defects alongside explicit non-claims (no wall-clock benchmarks, no bit-identical host/GPU float promise, and explicit \code{f64} double-rounding limits).
+\end{quote}
+
+\vspace{4pt}
+
+\input{sections/01-intro}
+\input{sections/02-exact-intermediates}
+\input{sections/03-store-policies}
+\input{sections/04-host-vs-kernel-floats}
+\input{sections/05-parameterized-floats}
+\input{sections/06-orthogonal-families}
+\input{sections/07-targets-diagnostics-tradeoffs}
+\input{sections/08-related-work}
+\input{sections/09-conclusion}
+
+\FloatBarrier
+\needspace{10\baselineskip}
+\vspace{6pt}
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
