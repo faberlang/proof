@@ -557,6 +557,41 @@ class ClusterSmokeHelpersTest(unittest.TestCase):
                 for suffix in ("claimed", "launched", "prep_err", "sh", "out", "err", "rc"):
                     Path(f"/tmp/{job}.{suffix}").unlink(missing_ok=True)
 
+    def test_start_bg_failing_nohup_shim_creates_no_launched_and_raises(self) -> None:
+        mod = load_module()
+        origin = ("https", "api.example.com", 443)
+        job_nohup_fail = f"test_bg_nohup_fail_{secrets.token_hex(4)}"
+
+        try:
+            with tempfile.TemporaryDirectory() as fake_bin:
+                bad_nohup = Path(fake_bin) / "nohup"
+                bad_nohup.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+                bad_nohup.chmod(0o755)
+                env = dict(os.environ, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+                def run_in_real_sh(_base, _origin, _key, _pod_id, cmd, **_kwargs):
+                    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+                    return {"exitCode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+                with mock.patch.object(mod, "exec_short", side_effect=run_in_real_sh):
+                    with self.assertRaises(RuntimeError):
+                        mod.start_bg(
+                            "https://api.example.com",
+                            origin,
+                            "tok",
+                            "pod-1",
+                            job_nohup_fail,
+                            "#!/bin/sh\necho should_not_run\n",
+                        )
+
+                self.assertTrue(Path(f"/tmp/{job_nohup_fail}.claimed").exists())
+                self.assertTrue(Path(f"/tmp/{job_nohup_fail}.prep_err").exists())
+                self.assertFalse(Path(f"/tmp/{job_nohup_fail}.launched").exists())
+                self.assertFalse(Path(f"/tmp/{job_nohup_fail}.rc").exists())
+        finally:
+            for suffix in ("claimed", "launched", "prep_err", "sh", "out", "err", "rc"):
+                Path(f"/tmp/{job_nohup_fail}.{suffix}").unlink(missing_ok=True)
+
     def test_write_secret_file_enforces_umask_077_and_chmod_600(self) -> None:
         mod = load_module()
         origin = ("https", "api.example.com", 443)

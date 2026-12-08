@@ -303,5 +303,469 @@ class TestScrubbingTopologyAndLoopbackRoofline(unittest.TestCase):
             self.assertEqual(line, f"{expected}  sample.json")
 
 
+class TestReviewHardeningFixes(unittest.TestCase):
+    def test_cloud_coordinator_ranking_picks_lowest_median_rtt_not_index_0(self) -> None:
+        # Pod 2 has lowest median peer RTT (2.5 ms); pod 0 has highest (50.0 ms).
+        mesh_map = {
+            0: {
+                "1": {"samples_ok": 2, "median_ms": 45.0},
+                "2": {"samples_ok": 2, "median_ms": 50.0},
+                "3": {"samples_ok": 2, "median_ms": 55.0},
+            },
+            1: {
+                "0": {"samples_ok": 2, "median_ms": 45.0},
+                "2": {"samples_ok": 2, "median_ms": 10.0},
+                "3": {"samples_ok": 2, "median_ms": 14.0},
+            },
+            2: {
+                "0": {"samples_ok": 2, "median_ms": 3.0},
+                "1": {"samples_ok": 2, "median_ms": 2.0},
+                "3": {"samples_ok": 2, "median_ms": 2.5},
+            },
+            3: {
+                "0": {"samples_ok": 2, "median_ms": 55.0},
+                "1": {"samples_ok": 2, "median_ms": 14.0},
+                "2": {"samples_ok": 2, "median_ms": 20.0},
+            },
+        }
+        ranked = cb.rank_cloud_pods_by_median_rtt([0, 1, 2, 3], mesh_map)
+        self.assertEqual(ranked, [2, 1, 3, 0])
+
+    def test_cloud_overlay_ip_validation_rejects_missing_or_loopback_in_multipod(self) -> None:
+        ids = ["pod_a", "pod_b"]
+        meta = [{"id": "pod_a", "gpus": 1, "cost": 0.4}, {"id": "pod_b", "gpus": 1, "cost": 0.4}]
+        # Missing overlay IP on pod_b must raise in multi-pod mode (never fall back to 127.0.0.1)
+        info_missing = [{"globalNetworking": {"ip": "10.1.0.10"}}, {"globalNetworking": {}}]
+        with self.assertRaises(RuntimeError):
+            cb.resolve_cloud_overlay_ips(ids, info_missing, meta, target_pods=2)
+
+        # Loopback IP on pod_b must also be rejected in multi-pod mode
+        info_loopback = [{"globalNetworking": {"ip": "10.1.0.10"}}, {"globalNetworking": {"ip": "127.0.0.1"}}]
+        with self.assertRaises(RuntimeError):
+            cb.resolve_cloud_overlay_ips(ids, info_loopback, meta, target_pods=2)
+
+        # With spare pod, pod lacking overlay IP is cleanly pruned
+        ids3 = ["pod_a", "pod_b", "pod_c"]
+        meta3 = [
+            {"id": "pod_a", "gpus": 1, "cost": 0.4},
+            {"id": "pod_b", "gpus": 1, "cost": 0.4},
+            {"id": "pod_c", "gpus": 1, "cost": 0.4},
+        ]
+        info3 = [
+            {"globalNetworking": {"ip": "10.1.0.10"}},
+            {"globalNetworking": {}},
+            {"globalNetworking": {"ip": "10.1.0.12"}},
+        ]
+        kept_ids, _kept_info, _kept_meta, kept_ips, dropped = cb.resolve_cloud_overlay_ips(
+            ids3, info3, meta3, target_pods=2
+        )
+        self.assertEqual(kept_ids, ["pod_a", "pod_c"])
+        self.assertEqual(kept_ips, ["10.1.0.10", "10.1.0.12"])
+        self.assertEqual(dropped, ["pod_b"])
+
+        # Single-pod run may still fall back to 127.0.0.1 when overlay IP is absent
+        k1, _i1, _m1, ips1, d1 = cb.resolve_cloud_overlay_ips(
+            ["pod_a"], [{"globalNetworking": {}}], [meta[0]], target_pods=1
+        )
+        self.assertEqual(k1, ["pod_a"])
+        self.assertEqual(ips1, ["127.0.0.1"])
+        self.assertEqual(d1, [])
+
+    def test_validate_bench_args_rejects_same_dc_incompatible_flags(self) -> None:
+        ap = cb.build_arg_parser()
+        for argv in (
+            ["--same-dc", "--pod-gpu-counts", "2,1"],
+            ["--same-dc", "--heterogeneous-only"],
+            ["--same-dc", "--allow-heterogeneous"],
+            ["--pod-gpu-counts", "2,1", "--spare", "1"],
+            ["--pod-gpu-counts", "2,1", "--heterogeneous-only"],
+        ):
+            args = ap.parse_args(argv)
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {argv}"):
+                cb.validate_bench_args(args)
+
+        ok_args = ap.parse_args(["--same-dc", "--pods", "4", "--gpus-per-pod", "1"])
+        pod_counts, gpu_counts = cb.validate_bench_args(ok_args)
+        self.assertEqual(pod_counts, [])
+        self.assertEqual(gpu_counts, [1])
+
+    def test_unknown_gpu_sku_excluded_and_post_boot_vram_floor_enforced(self) -> None:
+        raw = [
+            ("NVIDIA Mystery Unlisted Card", 1, ["US-KS-2"], 0.12),
+            ("NVIDIA A40", 1, ["US-KS-2"], 0.39),
+        ]
+        ranked = cb.rank_cost_effective_candidates(raw, min_vram_gb=24)
+        self.assertEqual([r[0] for r in ranked], ["NVIDIA A40"])
+
+        # Explicitly requested unknown SKU is still allowed via --prefer-sku
+        explicit = cb.rank_cost_effective_candidates(
+            raw, prefer_skus=["NVIDIA Mystery Unlisted Card"], min_vram_gb=24
+        )
+        self.assertEqual([r[0] for r in explicit], ["NVIDIA Mystery Unlisted Card"])
+
+        # Post-boot nvidia-smi floor check
+        env_16g = [{"nvidia_smi": [{"memory_total_mib": 16376.0}]}]
+        env_24g = [{"nvidia_smi": [{"memory_total_mib": 24564.0}]}]
+        env_48g = [{"nvidia_smi": [{"memory_total_mib": 46068.0}]}]
+        with self.assertRaises(RuntimeError):
+            cb.verify_discovered_vram_floor(env_16g, min_vram_gb=24, resolved_tier="24gb")
+        cb.verify_discovered_vram_floor(env_24g, min_vram_gb=24, resolved_tier="24gb")
+        cb.verify_discovered_vram_floor(env_48g, min_vram_gb=48, resolved_tier="48gb")
+        # Smoke tier and explicit prefer_skus bypass the floor check
+        cb.verify_discovered_vram_floor(env_16g, min_vram_gb=24, resolved_tier="smoke")
+        cb.verify_discovered_vram_floor(
+            env_16g, min_vram_gb=24, resolved_tier="24gb", prefer_skus=["NVIDIA RTX A4000"]
+        )
+
+    def test_two_point_pair_rejects_missing_lo_stats_failed_lo_and_partial_repeats(self) -> None:
+        good_stdout = "nvlink-stencil,seam-checks,21,mismatches,0,max-err,0.0\n"
+        lo_stats = _make_stats(
+            partitions=2,
+            execution_ns=20_000_000,
+            gpu_busy_ns=16_000_000,
+            entries=[{"entry": "kir_step", "gpu_us": 16000}],
+            part_gpu_ns=[8_000_000, 8_000_000],
+            wall_ms=100,
+        )
+        hi_stats = _make_stats(
+            partitions=2,
+            execution_ns=50_000_000,
+            gpu_busy_ns=48_000_000,
+            entries=[{"entry": "kir_step", "gpu_us": 48000}],
+            part_gpu_ns=[24_000_000, 24_000_000],
+            wall_ms=130,
+        )
+        case = {
+            "workload": "nvlink-stencil",
+            "scaling_mode": "strong",
+            "label": "rows=256",
+            "rows": 256,
+            "n_lo": 4,
+            "n_hi": 16,
+            "reps": 1,
+        }
+
+        # 1. Missing lo_res stats (even with coord_rc=0 and status="ok") must fail pair & rung
+        calls: list[str] = []
+
+        def exec_missing_lo_stats(tag: str, _args: list[str]) -> dict:
+            calls.append(tag)
+            return {
+                "coord_rc": 0,
+                "worker_rcs": [0],
+                "status": "ok",
+                "eof_noise": 0,
+                "elapsed_s": 0.5,
+                "stdout": good_stdout,
+                "coord_stderr": "",
+                "stats": None if tag.endswith("_lo") else hi_stats,
+            }
+
+        recs, _ = cb.run_benchmark_cases(
+            [case],
+            exec_missing_lo_stats,
+            proof_root="/tmp/work/proof",
+            library_home="/tmp/work",
+            partitions_fallback=2,
+            backend="cuda",
+            transport_stack="faber_mtls_tcp",
+            expected_partitions=2,
+        )
+        self.assertEqual(len(recs), 1)
+        self.assertNotEqual(recs[0]["status"], "ok")
+        self.assertNotEqual(recs[0]["verified"], True)
+        self.assertIn("low_point_missing_stats", recs[0]["provenance_note"])
+        # hi point should not even be trusted/executed after lo point failed
+        self.assertEqual(calls, ["c0_r0_lo"])
+
+        # 2. Failed lo_res (nonzero worker_rc) marks pair and rung failed
+        def exec_failed_lo_worker(tag: str, _args: list[str]) -> dict:
+            return {
+                "coord_rc": 0,
+                "worker_rcs": [1] if tag.endswith("_lo") else [0],
+                "status": "ok",
+                "eof_noise": 0,
+                "elapsed_s": 0.5,
+                "stdout": good_stdout,
+                "coord_stderr": "",
+                "stats": lo_stats if tag.endswith("_lo") else hi_stats,
+            }
+
+        recs2, _ = cb.run_benchmark_cases(
+            [case],
+            exec_failed_lo_worker,
+            proof_root="/tmp/work/proof",
+            library_home="/tmp/work",
+            partitions_fallback=2,
+            backend="cuda",
+            transport_stack="faber_mtls_tcp",
+            expected_partitions=2,
+        )
+        self.assertNotEqual(recs2[0]["status"], "ok")
+        self.assertNotEqual(recs2[0]["verified"], True)
+        self.assertIn("low_point_worker_nonzero_exit", recs2[0]["provenance_note"])
+
+        # 3. Partial repeat failure (rep 0 ok, rep 1 failed) marks rung error + partial_repeat_failure
+        case_2reps = {**case, "reps": 2}
+
+        def exec_partial_reps(tag: str, _args: list[str]) -> dict:
+            if tag == "c0_r1_hi":
+                return {
+                    "coord_rc": 0,
+                    "worker_rcs": [0],
+                    "status": "ok",
+                    "eof_noise": 1,
+                    "elapsed_s": 0.5,
+                    "stdout": good_stdout,
+                    "coord_stderr": "UnexpectedEof",
+                    "stats": hi_stats,
+                }
+            return {
+                "coord_rc": 0,
+                "worker_rcs": [0],
+                "status": "ok",
+                "eof_noise": 0,
+                "elapsed_s": 0.5,
+                "stdout": good_stdout,
+                "coord_stderr": "",
+                "stats": lo_stats if tag.endswith("_lo") else hi_stats,
+            }
+
+        recs3, _ = cb.run_benchmark_cases(
+            [case_2reps],
+            exec_partial_reps,
+            proof_root="/tmp/work/proof",
+            library_home="/tmp/work",
+            partitions_fallback=2,
+            backend="cuda",
+            transport_stack="faber_mtls_tcp",
+            expected_partitions=2,
+        )
+        self.assertEqual(recs3[0]["status"], "error")
+        self.assertNotEqual(recs3[0]["verified"], True)
+        self.assertIn("partial_repeat_failure", recs3[0]["provenance_note"])
+
+    def test_baselines_require_zero_exits_emit_error_on_missing_json_and_all_ok_nonempty(self) -> None:
+        st_case = {"workload": "nvlink-stencil", "scaling_mode": "strong", "label": "rows=256", "rows": 256}
+        ok_pt_json = json.dumps([
+            {"status": "ok", "seams": 21, "mismatches": 0, "max_err": 0.0, "gpu_ms_median": 1.2}
+        ])
+        # Non-zero worker rc must override JSON status="ok"
+        pt_bad = cb.build_pytorch_stencil_baseline_record(
+            st_case,
+            variant="pytorch_eager",
+            transport_stack="pytorch_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[1],
+            c_out="",
+            c_err="Traceback at /tmp/work/proof/foo.py on pod-host-99",
+            raw_json=ok_pt_json,
+        )
+        self.assertEqual(pt_bad["status"], "error")
+        self.assertIs(pt_bad["verified"], False)
+        self.assertNotIn("/tmp/work/proof", pt_bad["provenance_note"])
+        self.assertNotIn("pod-host-99", pt_bad["provenance_note"])
+
+        # Missing JSON with rc=0 still produces explicit error record
+        pt_missing = cb.build_pytorch_stencil_baseline_record(
+            st_case,
+            variant="pytorch_eager",
+            transport_stack="pytorch_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json="",
+        )
+        self.assertEqual(pt_missing["status"], "error")
+        self.assertIs(pt_missing["verified"], False)
+        self.assertEqual(pt_missing["provenance_note"], "missing_baseline_json")
+
+        # ExLlamaV3 non-zero worker rc overrides JSON status="ok"
+        exl_case = {
+            "workload": "exl3-trellis-slab",
+            "scaling_mode": "strong",
+            "label": "4.30GB_8.59B",
+            "rows": 262144,
+            "layers": 2,
+        }
+        ok_exl_json = json.dumps([{"status": "ok", "shape": 0, "rows": 262144, "layers": 2, "real_gb_per_s": 500.0}])
+        exl_bad = cb.build_exllamav3_baseline_records(
+            exl_case,
+            transport_stack="exllamav3_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[137],
+            c_out="",
+            c_err="",
+            raw_json=ok_exl_json,
+        )
+        self.assertEqual(len(exl_bad), 1)
+        self.assertEqual(exl_bad[0]["status"], "error")
+        self.assertIs(exl_bad[0]["verified"], False)
+
+        # ExLlamaV3 missing/unparseable JSON emits explicit error record (never 0 records)
+        exl_missing = cb.build_exllamav3_baseline_records(
+            exl_case,
+            transport_stack="exllamav3_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json="{not valid json",
+        )
+        self.assertEqual(len(exl_missing), 1)
+        self.assertEqual(exl_missing[0]["status"], "error")
+        self.assertIs(exl_missing[0]["verified"], False)
+        self.assertEqual(exl_missing[0]["provenance_note"], "missing_baseline_json")
+
+        # Empty Study 4 bench_records must NEVER report all_ok=True
+        self.assertFalse(cb.is_run_all_ok([]))
+        self.assertTrue(cb.is_run_all_ok([{"status": "ok", "verified": True}]))
+        self.assertFalse(cb.is_run_all_ok([{"status": "ok", "verified": False}]))
+        self.assertFalse(cb.is_run_all_ok([{"status": "error", "verified": False}]))
+
+    def test_exllamav3_row_padding_changes_label_and_sets_provenance_note(self) -> None:
+        # 1,048,320 is not divisible by 256 * 8 = 2048 -> pads to 1,048,576
+        rows_pad, label_pad, note_pad = cb.compute_exllamav3_padded_rows(1_048_320, "17.18GB_34.36B", total_gpus=8)
+        self.assertEqual(rows_pad, 1_048_576)
+        self.assertEqual(label_pad, "17.18GB_34.36B_padded_1048576")
+        self.assertEqual(note_pad, "unmatched_row_padding:padded_from_1048320_to_1048576")
+
+        # Exact tile-aligned row count keeps matched label and empty padding note
+        rows_eq, label_eq, note_eq = cb.compute_exllamav3_padded_rows(262_144, "4.30GB_8.59B", total_gpus=8)
+        self.assertEqual(rows_eq, 262_144)
+        self.assertEqual(label_eq, "4.30GB_8.59B")
+        self.assertEqual(note_eq, "")
+
+        # Verify emitted ExLlamaV3 record uses padded label & provenance note
+        case_pad = {
+            "workload": "exl3-trellis-slab",
+            "scaling_mode": "strong",
+            "label": "17.18GB_34.36B",
+            "rows": 1_048_320,
+            "layers": 2,
+        }
+        recs = cb.build_exllamav3_baseline_records(
+            case_pad,
+            transport_stack="exllamav3_nccl_tcp",
+            total_gpus=8,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0] * 7,
+            c_out="",
+            c_err="",
+            raw_json=json.dumps([{"status": "ok", "shape": 0, "rows": 1_048_576, "layers": 2, "real_gb_per_s": 900.0}]),
+        )
+        self.assertEqual(recs[0]["label"], "17.18GB_34.36B_padded_1048576")
+        self.assertEqual(recs[0]["provenance_note"], "unmatched_row_padding:padded_from_1048320_to_1048576")
+
+    def test_scrub_receipt_removes_remote_hostnames_and_absolute_paths(self) -> None:
+        pod_envs = [
+            {"node": "pod-0", "_hostnames": ["worker-node-a1b2.cluster.internal"], "os_info": "Linux-x86_64"},
+            {"node": "pod-1", "_hostnames": ["worker-node-c3d4.cluster.internal"], "os_info": "Linux-x86_64"},
+        ]
+        extracted = cb.extract_and_strip_env_hostnames(pod_envs)
+        self.assertEqual(extracted, ["worker-node-a1b2.cluster.internal", "worker-node-c3d4.cluster.internal"])
+        self.assertNotIn("_hostnames", pod_envs[0])
+        self.assertNotIn("_hostnames", pod_envs[1])
+
+        fake_mac_path = chr(47) + "Us" + "ers/alice/secret/run.json"
+        receipt = {
+            "environments": pod_envs,
+            "benchmarks": [
+                {
+                    "provenance_note": (
+                        "error on worker-node-a1b2.cluster.internal at "
+                        "/tmp/work/proof/simulations/nvlink-stencil/src/main.fab "
+                        "and /root/.cache/triton and /home/ubuntu/work and /workspace/app "
+                        f"and /var/log/nccl.log and {fake_mac_path}"
+                    )
+                }
+            ],
+        }
+        cleaned = cb.scrub_receipt(receipt, hostnames=extracted)
+        blob = json.dumps(cleaned)
+        for forbidden in (
+            "worker-node-a1b2.cluster.internal",
+            "worker-node-c3d4.cluster.internal",
+            "/tmp/work/proof",
+            "/root/.cache",
+            "/home/ubuntu",
+            "/workspace/app",
+            "/var/log/nccl.log",
+            "alice/secret",
+        ):
+            self.assertNotIn(forbidden, blob)
+
+    def test_local_loopback_rejects_multipod_gpus_gt_1_and_checks_partition_count(self) -> None:
+        ap = cb.build_arg_parser()
+        # Reject --local-loopback with --pods > 1 and --gpus-per-pod > 1
+        with self.assertRaises(ValueError):
+            cb.validate_bench_args(ap.parse_args(["--local-loopback", "--pods", "2", "--gpus-per-pod", "2"]))
+        # Reject --local-loopback with --pod-gpu-counts having any count > 1
+        with self.assertRaises(ValueError):
+            cb.validate_bench_args(ap.parse_args(["--local-loopback", "--pod-gpu-counts", "2,1"]))
+        # Allow --local-loopback with --pods 2 --gpus-per-pod 1 and --pods 1 --gpus-per-pod 2
+        cb.validate_bench_args(ap.parse_args(["--local-loopback", "--pods", "2", "--gpus-per-pod", "1"]))
+        cb.validate_bench_args(ap.parse_args(["--local-loopback", "--pods", "1", "--gpus-per-pod", "2"]))
+
+        # Defense-in-depth in _exec_local_faber_once
+        with self.assertRaises(ValueError):
+            cb._exec_local_faber_once("/bin/true", "cpu", pods=2, gpus_per_pod=2, workload_args=[])
+
+        # Partition count mismatch in stats JSON fails the run instead of marking ok
+        case = {
+            "workload": "nvlink-stencil",
+            "scaling_mode": "smoke",
+            "label": "rows=256",
+            "rows": 256,
+            "n_lo": 4,
+            "n_hi": 16,
+            "reps": 1,
+        }
+        wrong_p_stats = _make_stats(
+            partitions=2,
+            execution_ns=20_000_000,
+            gpu_busy_ns=16_000_000,
+            entries=[{"entry": "kir_step", "gpu_us": 16000}],
+            part_gpu_ns=[8_000_000, 8_000_000],
+            wall_ms=100,
+        )
+
+        def exec_wrong_partitions(_tag: str, _args: list[str]) -> dict:
+            return {
+                "coord_rc": 0,
+                "worker_rcs": [0],
+                "status": "ok",
+                "eof_noise": 0,
+                "elapsed_s": 0.4,
+                "stdout": "nvlink-stencil,seam-checks,21,mismatches,0,max-err,0.0\n",
+                "coord_stderr": "",
+                "stats": wrong_p_stats,
+            }
+
+        recs, _ = cb.run_benchmark_cases(
+            [case],
+            exec_wrong_partitions,
+            proof_root="/tmp/work/proof",
+            library_home="/tmp/work",
+            partitions_fallback=4,
+            backend="cpu",
+            transport_stack="faber_mtls_tcp",
+            expected_partitions=4,
+        )
+        self.assertEqual(recs[0]["status"], "error")
+        self.assertIs(recs[0]["verified"], False)
+        self.assertIn("partition_count_mismatch", recs[0]["provenance_note"])
+
+
 if __name__ == "__main__":
     unittest.main()

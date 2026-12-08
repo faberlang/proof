@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -124,7 +125,9 @@ _IPV6_BRACKET_RE = re.compile(r"\[[0-9a-fA-F:]{2,}\](?::\d+)?")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _HEX_SECRET_RE = re.compile(r"(?i)(token|api[_-]?key|secret)\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{16,}['\"]?")
 _FILE_URI_RE = re.compile(r"file://[^\s\"'`,;)]+")
-_LOCAL_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])/(?:Users|users|Home|home|Volumes|volumes)/[^\s\"'`,;)]+")
+_LOCAL_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:Users|users|Home|home|Volumes|volumes|tmp|root|workspace|var|opt|etc|mnt|srv|usr)/[^\s\"'`,;)]+"
+)
 _STENCIL_CHECK_RE = re.compile(
     r"nvlink-stencil,seam-checks,(\d+),mismatches,(\d+),max-err,([0-9eE.+-]+)"
 )
@@ -196,7 +199,7 @@ def rank_cost_effective_candidates(
             if is_expensive_flagship_sku(sku_id):
                 continue
             vram = sku_estimated_vram_gb(sku_id)
-            if vram is not None and vram < min_vram_gb:
+            if vram is None or vram < min_vram_gb:
                 continue
         if same_dc:
             for dc in valid_dcs:
@@ -214,6 +217,38 @@ def rank_cost_effective_candidates(
 
     filtered.sort(key=sort_key)
     return filtered
+
+
+def verify_discovered_vram_floor(
+    pod_envs: list[dict[str, Any]],
+    *,
+    min_vram_gb: int,
+    resolved_tier: str,
+    prefer_skus: list[str] | None = None,
+) -> None:
+    """Verify discovered nvidia-smi per-GPU VRAM meets min_vram_gb for non-smoke tiers."""
+    if resolved_tier == "smoke" or min_vram_gb <= 0:
+        return
+    if prefer_skus and any(s.strip() for s in prefer_skus):
+        return
+    vram_mibs = [
+        float(g["memory_total_mib"])
+        for env in pod_envs
+        for g in (env.get("nvidia_smi") or [])
+        if g.get("memory_total_mib") is not None
+    ]
+    if not vram_mibs:
+        raise RuntimeError(
+            f"unable to verify per-GPU VRAM from nvidia-smi against --min-vram-gb {min_vram_gb} "
+            f"for non-smoke tier {resolved_tier!r}"
+        )
+    min_gib = min(vram_mibs) / 1024.0
+    required_gib = float(min_vram_gb) * 0.90
+    if min_gib < required_gib:
+        raise RuntimeError(
+            f"discovered minimum per-GPU VRAM ({min_gib:.2f} GiB) is below "
+            f"--min-vram-gb floor ({min_vram_gb} GB; threshold {required_gib:.2f} GiB)"
+        )
 
 
 def resolve_tier(requested_tier: str, min_vram_mib: float | None) -> str:
@@ -512,7 +547,7 @@ def _scrub_string(
     out = _BEARER_RE.sub("Bearer <redacted-token>", out)
     out = _HEX_SECRET_RE.sub(lambda m: f"{m.group(1)}=<redacted-token>", out)
     out = _FILE_URI_RE.sub("<local-uri>", out)
-    out = _LOCAL_PATH_RE.sub("<local-path>", out)
+    out = _LOCAL_PATH_RE.sub("<path>", out)
     out = _IPV6_BRACKET_RE.sub("<ip>", out)
 
     def _replace_ipv4(m: re.Match[str]) -> str:
@@ -556,6 +591,24 @@ def scrub_receipt(
         return val
 
     return _walk(obj)
+
+
+def extract_and_strip_env_hostnames(pod_envs: list[dict[str, Any]]) -> list[str]:
+    """Pop private hostname fields from pod_envs and return them for scrubbing."""
+    hosts: list[str] = []
+    for env in pod_envs:
+        if not isinstance(env, dict):
+            continue
+        raw_list = env.pop("_hostnames", None)
+        if isinstance(raw_list, list):
+            for h in raw_list:
+                if isinstance(h, str) and h.strip():
+                    hosts.append(h.strip())
+        for key in ("_hostname", "hostname"):
+            val = env.pop(key, None)
+            if isinstance(val, str) and val.strip():
+                hosts.append(val.strip())
+    return hosts
 
 
 def write_sha256sums(out_dir: pathlib.Path) -> pathlib.Path:
@@ -832,7 +885,7 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
 # ---------------------------------------------------------------------------
 
 ENV_PROBE_PY = r"""
-import hashlib, json, os, platform, shutil, subprocess, sys
+import hashlib, json, os, platform, shutil, socket, subprocess, sys
 
 def run_cmd(cmd):
     try:
@@ -944,6 +997,7 @@ print(json.dumps({
     "faber_version": faber_version,
     "faber_binary_sha256": faber_bin_sha,
     "os_info": f"{platform.system()}-{platform.machine()}",
+    "_hostnames": sorted({h for h in (platform.node(), socket.gethostname()) if h}),
 }))
 """.strip()
 
@@ -1323,6 +1377,12 @@ def _exec_local_faber_once(
     timeout_s: float = 180.0,
 ) -> dict[str, Any]:
     """Execute one Faber invocation locally (1-pod direct or N-pod loopback mTLS cluster)."""
+    if pods > 1 and gpus_per_pod != 1:
+        raise ValueError(
+            "multi-pod --local-loopback requires gpus_per_pod == 1 "
+            "(local multi-process loopback binds 1 partition per OS worker process)"
+        )
+    expected_partitions = max(1, pods) * max(1, gpus_per_pod)
     with tempfile.TemporaryDirectory(prefix="faber_p02_local_") as tmpdir:
         stats_path = pathlib.Path(tmpdir) / "stats.json"
         t0 = time.monotonic()
@@ -1423,9 +1483,16 @@ def _exec_local_faber_once(
         if stats_path.is_file():
             raw = stats_path.read_text(encoding="utf-8").strip()
             if raw:
-                stats_json = json.loads(raw)
+                try:
+                    stats_json = json.loads(raw)
+                except json.JSONDecodeError:
+                    stats_json = None
 
         status = classify_run_status(c_rc, w_rcs, c_out, c_err + "\n" + "\n".join(w_errs), timed_out=timed_out)
+        if status == "ok":
+            actual_p = int(stats_json.get("partitions") or 0) if isinstance(stats_json, dict) else 0
+            if actual_p != expected_partitions:
+                status = "error"
         eof_noise = count_eof_noise([c_err, *w_errs])
         return {
             "coord_rc": c_rc,
@@ -1444,12 +1511,76 @@ def _exec_local_faber_once(
 # ---------------------------------------------------------------------------
 
 
-def _extract_error_note(coord_stderr: str, coord_rc: int) -> str:
-    lines = [ln.strip() for ln in (coord_stderr or "").splitlines() if ln.strip()]
-    for ln in lines:
-        if ln.startswith("error[") or "OutOfMemory" in ln or "CUDA_ERROR" in ln:
-            return ln[:200]
-    return (lines[-1][:200] if lines else f"exit={coord_rc}")
+def _classify_error_token(
+    stderr: str,
+    coord_rc: int,
+    worker_rcs: list[int] | tuple[int, ...] = (),
+    *,
+    prefix: str = "",
+    default_token: str = "runtime_error",
+) -> str:
+    """Classify a failure into a concise public-safe error token (no raw stderr/paths/hosts)."""
+    low = (stderr or "").lower()
+    if _OOM_RE.search(stderr or ""):
+        tok = "oom"
+    elif coord_rc == 124 or any(rc == 124 for rc in worker_rcs) or "timed out" in low or "timeout" in low:
+        tok = "timeout"
+    elif "unexpectedeof" in low or "worker channel ended" in low:
+        tok = "eof_noise"
+    elif "nccl" in low and ("error" in low or "failed" in low or "timeout" in low):
+        tok = "nccl_error"
+    elif "connection refused" in low or "broken pipe" in low or "connection reset" in low:
+        tok = "network_error"
+    elif "no such file" in low or "not found" in low:
+        tok = "missing_artifact"
+    elif "mismatches" in low or "verification" in low:
+        tok = "verification_failed"
+    elif coord_rc == 0 and any(rc != 0 for rc in worker_rcs):
+        tok = "worker_nonzero_exit"
+    elif coord_rc != 0:
+        tok = default_token if default_token != "runtime_error" else f"coord_exit_{coord_rc}"
+    elif any(rc != 0 for rc in worker_rcs):
+        tok = "worker_nonzero_exit"
+    else:
+        tok = default_token
+    return f"{prefix}{tok}" if prefix else tok
+
+
+def _point_failure_reason(
+    res: dict[str, Any],
+    ver: dict[str, Any],
+    *,
+    prefix: str = "",
+    expected_partitions: int | None = None,
+) -> tuple[str, str] | None:
+    """Return (status, classified_error_token) if a single execution point failed, else None."""
+    raw_status = str(res.get("status") or "error")
+    c_rc = int(res.get("coord_rc", 1))
+    w_rcs = [int(rc) for rc in (res.get("worker_rcs") or [])]
+    eof_noise = int(res.get("eof_noise", 0))
+    stats = res.get("stats")
+
+    if raw_status == "oom":
+        return "oom", f"{prefix}oom" if prefix else "oom"
+    if raw_status == "timeout":
+        return "timeout", f"{prefix}timeout" if prefix else "timeout"
+    if c_rc != 0:
+        return "error", _classify_error_token(res.get("coord_stderr", ""), c_rc, w_rcs, prefix=prefix)
+    if any(rc != 0 for rc in w_rcs):
+        return "error", f"{prefix}worker_nonzero_exit"
+    if eof_noise != 0:
+        return "error", f"{prefix}eof_noise"
+    if not isinstance(stats, dict):
+        return "error", f"{prefix}missing_stats"
+    if expected_partitions is not None:
+        actual_p = int(stats.get("partitions") or 0)
+        if actual_p != expected_partitions:
+            return "error", f"{prefix}partition_count_mismatch"
+    if raw_status != "ok":
+        return "error", _classify_error_token(res.get("coord_stderr", ""), c_rc, w_rcs, prefix=prefix)
+    if ver.get("verified") is not True:
+        return "error", f"{prefix}verification_failed"
+    return None
 
 
 def _aggregate_iterative_case(
@@ -1461,20 +1592,19 @@ def _aggregate_iterative_case(
     transport_stack: str,
 ) -> dict[str, Any]:
     """Summarize paired (n_lo, n_hi) repeats into one structured Paper 02 benchmark record."""
+    requested_reps = int(case.get("reps", len(repeat_records) or 1))
     ok_reps = [r for r in repeat_records if r["status"] == "ok" and r.get("slope")]
     eof_total = sum(int(r.get("eof_noise", 0)) for r in repeat_records)
     last = repeat_records[-1] if repeat_records else {}
     statuses = [r["status"] for r in repeat_records]
-    if ok_reps and len(ok_reps) == len(repeat_records):
+    if ok_reps and len(ok_reps) == len(repeat_records) and len(repeat_records) == requested_reps:
         status = "ok"
     elif "oom" in statuses:
         status = "oom"
     elif "timeout" in statuses:
         status = "timeout"
-    elif ok_reps:
-        status = "ok"
     else:
-        status = statuses[0] if statuses else "error"
+        status = "error"
 
     p = ok_reps[0]["slope"]["partitions"] if ok_reps else partitions_fallback
     loop_ms = _median_or_none([r["slope"]["loop_gpu_ms"] for r in ok_reps])
@@ -1491,18 +1621,23 @@ def _aggregate_iterative_case(
     host_iter = _median_or_none([r["slope"]["host_staged_bytes_per_iter"] for r in ok_reps])
 
     ver_vals = [r["verification"].get("verified") for r in repeat_records if r.get("verification")]
-    if any(v is False for v in ver_vals):
-        verified: bool | None = False
-    elif ver_vals and all(v is True for v in ver_vals) and status == "ok":
-        verified = True
+    if status == "ok" and ver_vals and len(ver_vals) == len(repeat_records) and all(v is True for v in ver_vals):
+        verified: bool | None = True
+    elif any(v is False for v in ver_vals) or status == "error":
+        verified = False
     else:
         verified = None
 
     last_ver = (ok_reps[-1] if ok_reps else last).get("verification") or {}
     last_span = (ok_reps[-1]["slope"]["span"] if ok_reps else {})
     notes: list[str] = []
-    if status != "ok" and last.get("error_note"):
-        notes.append(str(last.get("error_note")))
+    if status != "ok":
+        if ok_reps:
+            notes.append("partial_repeat_failure")
+        for r in repeat_records:
+            en = str(r.get("error_note") or "").strip()
+            if en and en not in notes:
+                notes.append(en)
     if status == "ok":
         if exec_ms is not None and exec_ms <= 0:
             notes.append("cross-process two-point exec_ms <= 0 (startup/network jitter exceeded delta work)")
@@ -1597,33 +1732,40 @@ def _aggregate_fusion_case(
     backend: str,
     transport_stack: str,
 ) -> dict[str, Any]:
+    requested_reps = int(case.get("reps", len(repeat_records) or 1))
     ok_reps = [r for r in repeat_records if r["status"] == "ok" and r.get("metrics")]
     eof_total = sum(int(r.get("eof_noise", 0)) for r in repeat_records)
     last = repeat_records[-1] if repeat_records else {}
     statuses = [r["status"] for r in repeat_records]
-    if ok_reps and len(ok_reps) == len(repeat_records):
+    if ok_reps and len(ok_reps) == len(repeat_records) and len(repeat_records) == requested_reps:
         status = "ok"
     elif "oom" in statuses:
         status = "oom"
     elif "timeout" in statuses:
         status = "timeout"
-    elif ok_reps:
-        status = "ok"
     else:
-        status = statuses[0] if statuses else "error"
+        status = "error"
 
     p = ok_reps[0]["metrics"]["partitions"] if ok_reps else partitions_fallback
     ver_vals = [r["verification"].get("verified") for r in repeat_records if r.get("verification")]
-    if any(v is False for v in ver_vals):
-        verified: bool | None = False
-    elif ver_vals and all(v is True for v in ver_vals) and status == "ok":
-        verified = True
+    if status == "ok" and ver_vals and len(ver_vals) == len(repeat_records) and all(v is True for v in ver_vals):
+        verified: bool | None = True
+    elif any(v is False for v in ver_vals) or status == "error":
+        verified = False
     else:
         verified = None
 
     last_ver = (ok_reps[-1] if ok_reps else last).get("verification") or {}
     last_span = (ok_reps[-1]["metrics"]["span"] if ok_reps else {})
-    prov_note = "" if status == "ok" else str(last.get("error_note") or "")
+    notes: list[str] = []
+    if status != "ok":
+        if ok_reps:
+            notes.append("partial_repeat_failure")
+        for r in repeat_records:
+            en = str(r.get("error_note") or "").strip()
+            if en and en not in notes:
+                notes.append(en)
+    prov_note = "; ".join(notes)
     gbusy_med = _median_or_none([r["metrics"]["gpu_busy_ms"] for r in ok_reps])
     gbusy_pp_med = _median_or_none([r["metrics"]["gpu_busy_per_part_ms"] for r in ok_reps])
     if backend == "cpu" and gbusy_med == 0.0:
@@ -1703,6 +1845,7 @@ def run_benchmark_cases(
     partitions_fallback: int,
     backend: str,
     transport_stack: str,
+    expected_partitions: int | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Execute all Faber workload cases using `exec_fn(tag, workload_args)` and return (records, faber_commit)."""
     out_records: list[dict[str, Any]] = []
@@ -1726,43 +1869,67 @@ def run_benchmark_cases(
                 lo_res = exec_fn(f"c{c_idx}_r{rep}_lo", lo_args)
                 if lo_res.get("stats") and not faber_commit:
                     faber_commit = (lo_res["stats"].get("faber") or {}).get("commit")
-                if lo_res["status"] != "ok":
-                    ver = parse_workload_verification(wl, lo_res.get("stdout", ""), lo_res["status"])
+                lo_ver = parse_workload_verification(wl, lo_res.get("stdout", ""), lo_res["status"])
+                lo_fail = _point_failure_reason(
+                    lo_res, lo_ver, prefix="low_point_", expected_partitions=expected_partitions
+                )
+                if lo_fail is not None:
+                    st, note = lo_fail
+                    rep_ver = {**lo_ver, "verified": False} if st == "error" else lo_ver
                     repeat_records.append({
                         "rep": rep,
-                        "status": lo_res["status"],
-                        "eof_noise": lo_res["eof_noise"],
-                        "coord_rc": lo_res["coord_rc"],
-                        "worker_rcs": lo_res["worker_rcs"],
-                        "error_note": _extract_error_note(lo_res.get("coord_stderr", ""), lo_res["coord_rc"]),
-                        "verification": ver,
+                        "status": st,
+                        "eof_noise": int(lo_res.get("eof_noise", 0)),
+                        "coord_rc": int(lo_res.get("coord_rc", 1)),
+                        "worker_rcs": list(lo_res.get("worker_rcs") or []),
+                        "error_note": note,
+                        "verification": rep_ver,
                         "slope": None,
                     })
-                    if lo_res["status"] in ("oom", "timeout"):
+                    if st in ("oom", "timeout"):
                         break
                     continue
 
                 hi_res = exec_fn(f"c{c_idx}_r{rep}_hi", hi_args)
                 if hi_res.get("stats") and not faber_commit:
                     faber_commit = (hi_res["stats"].get("faber") or {}).get("commit")
-                ver = parse_workload_verification(wl, hi_res.get("stdout", ""), hi_res["status"])
-                slope = (
-                    compute_two_point_slope(lo_res["stats"], hi_res["stats"], n_lo, n_hi)
-                    if hi_res["status"] == "ok" and lo_res.get("stats") and hi_res.get("stats")
-                    else None
+                hi_ver = parse_workload_verification(wl, hi_res.get("stdout", ""), hi_res["status"])
+                hi_fail = _point_failure_reason(
+                    hi_res, hi_ver, prefix="high_point_", expected_partitions=expected_partitions
                 )
+                slope: dict[str, Any] | None = None
+                if hi_fail is None:
+                    try:
+                        slope = compute_two_point_slope(lo_res["stats"], hi_res["stats"], n_lo, n_hi)
+                    except Exception:
+                        hi_fail = ("error", "invalid_two_point_slope")
+                if hi_fail is not None or slope is None:
+                    st, note = hi_fail if hi_fail is not None else ("error", "invalid_two_point_slope")
+                    rep_ver = {**hi_ver, "verified": False} if st == "error" else hi_ver
+                    repeat_records.append({
+                        "rep": rep,
+                        "status": st,
+                        "eof_noise": int(lo_res.get("eof_noise", 0)) + int(hi_res.get("eof_noise", 0)),
+                        "coord_rc": int(hi_res.get("coord_rc", 1)),
+                        "worker_rcs": list(hi_res.get("worker_rcs") or []),
+                        "error_note": note,
+                        "verification": rep_ver,
+                        "slope": None,
+                    })
+                    if st in ("oom", "timeout"):
+                        break
+                    continue
+
                 repeat_records.append({
                     "rep": rep,
-                    "status": hi_res["status"],
-                    "eof_noise": int(lo_res["eof_noise"]) + int(hi_res["eof_noise"]),
-                    "coord_rc": hi_res["coord_rc"],
-                    "worker_rcs": hi_res["worker_rcs"],
-                    "error_note": "" if hi_res["status"] == "ok" else _extract_error_note(hi_res.get("coord_stderr", ""), hi_res["coord_rc"]),
-                    "verification": ver,
+                    "status": "ok",
+                    "eof_noise": int(lo_res.get("eof_noise", 0)) + int(hi_res.get("eof_noise", 0)),
+                    "coord_rc": int(hi_res.get("coord_rc", 0)),
+                    "worker_rcs": list(hi_res.get("worker_rcs") or []),
+                    "error_note": "",
+                    "verification": hi_ver,
                     "slope": slope,
                 })
-                if hi_res["status"] in ("oom", "timeout"):
-                    break
 
             out_records.append(
                 _aggregate_iterative_case(wl, case, repeat_records, partitions_fallback, backend, transport_stack)
@@ -1774,19 +1941,37 @@ def run_benchmark_cases(
                 if res.get("stats") and not faber_commit:
                     faber_commit = (res["stats"].get("faber") or {}).get("commit")
                 ver = parse_workload_verification(wl, res.get("stdout", ""), res["status"])
-                metrics = _extract_fusion_metrics(res.get("stats"), res["elapsed_s"]) if res["status"] == "ok" else None
+                fail = _point_failure_reason(res, ver, expected_partitions=expected_partitions)
+                metrics = _extract_fusion_metrics(res.get("stats"), res["elapsed_s"]) if fail is None else None
+                if fail is None and metrics is None:
+                    fail = ("error", "missing_metrics")
+                if fail is not None:
+                    st, note = fail
+                    rep_ver = {**ver, "verified": False} if st == "error" else ver
+                    repeat_records.append({
+                        "rep": rep,
+                        "status": st,
+                        "eof_noise": int(res.get("eof_noise", 0)),
+                        "coord_rc": int(res.get("coord_rc", 1)),
+                        "worker_rcs": list(res.get("worker_rcs") or []),
+                        "error_note": note,
+                        "verification": rep_ver,
+                        "metrics": None,
+                    })
+                    if st in ("oom", "timeout"):
+                        break
+                    continue
+
                 repeat_records.append({
                     "rep": rep,
-                    "status": res["status"],
-                    "eof_noise": res["eof_noise"],
-                    "coord_rc": res["coord_rc"],
-                    "worker_rcs": res["worker_rcs"],
-                    "error_note": "" if res["status"] == "ok" else _extract_error_note(res.get("coord_stderr", ""), res["coord_rc"]),
+                    "status": "ok",
+                    "eof_noise": int(res.get("eof_noise", 0)),
+                    "coord_rc": int(res.get("coord_rc", 0)),
+                    "worker_rcs": list(res.get("worker_rcs") or []),
+                    "error_note": "",
                     "verification": ver,
                     "metrics": metrics,
                 })
-                if res["status"] in ("oom", "timeout"):
-                    break
 
             out_records.append(
                 _aggregate_fusion_case(case, repeat_records, partitions_fallback, backend, transport_stack)
@@ -2004,6 +2189,277 @@ def _cloud_detect_overlay_iface(
         return ""
 
 
+def compute_exllamav3_padded_rows(orig_rows: int, orig_label: str, total_gpus: int) -> tuple[int, str, str]:
+    """Compute ExLlamaV3 256*P-aligned rows, output label, and provenance note.
+
+    When padding is required (`exl3_rows != orig_rows`), emit a distinct label
+    `<orig_label>_padded_<exl3_rows>` and provenance note
+    `unmatched_row_padding:padded_from_<orig_rows>_to_<exl3_rows>` so padded
+    baseline rows are never conflated with exact-shape Faber rungs.
+    """
+    tile_align = 256 * max(1, int(total_gpus))
+    exl3_rows = ((int(orig_rows) + tile_align - 1) // tile_align) * tile_align
+    if exl3_rows != int(orig_rows):
+        return (
+            exl3_rows,
+            f"{orig_label}_padded_{exl3_rows}",
+            f"unmatched_row_padding:padded_from_{int(orig_rows)}_to_{exl3_rows}",
+        )
+    return exl3_rows, str(orig_label), ""
+
+
+def build_pytorch_stencil_baseline_record(
+    case: dict[str, Any],
+    *,
+    variant: str,
+    transport_stack: str,
+    total_gpus: int,
+    reps: int,
+    c_rc: int,
+    w_rcs: list[int],
+    c_out: str,
+    c_err: str,
+    w_errs: list[str] = (),
+    raw_json: str = "",
+) -> dict[str, Any]:
+    """Build one scrubbed, exit-checked PyTorch distributed stencil baseline record."""
+    rows = int(case["rows"])
+    proc_ok = (int(c_rc) == 0) and all(int(rc) == 0 for rc in w_rcs)
+    all_err = (c_err or "") + "\n" + "\n".join(w_errs)
+    parsed_rows: list[dict[str, Any]] = []
+    if (raw_json or "").strip():
+        try:
+            loaded = json.loads(raw_json)
+            raw_list = loaded if isinstance(loaded, list) else loaded.get("rows", [])
+            if isinstance(raw_list, list):
+                parsed_rows = [r for r in raw_list if isinstance(r, dict)]
+        except Exception:
+            parsed_rows = []
+
+    if parsed_rows:
+        r0 = parsed_rows[-1]
+        st = str(r0.get("status", "error")).lower()
+        mm = r0.get("mismatches")
+        seams = r0.get("seams")
+        if not proc_ok:
+            status = "error"
+            verified: bool | None = False
+            prov_note = _classify_error_token(all_err, c_rc, w_rcs, default_token="baseline_exit_nonzero")
+        else:
+            status = "ok" if st == "ok" else ("oom" if st == "oom" else "error")
+            if status == "ok":
+                verified = (mm == 0 and (seams is None or seams > 0)) if mm is not None else None
+                prov_note = ""
+            else:
+                verified = False
+                prov_note = _classify_error_token(
+                    str(r0.get("error", "")) + "\n" + all_err,
+                    c_rc,
+                    w_rcs,
+                    default_token="oom" if status == "oom" else "baseline_error",
+                )
+        return {
+            "workload": "nvlink-stencil",
+            "scaling_mode": case["scaling_mode"],
+            "framework": "pytorch",
+            "variant": variant,
+            "backend": "cuda",
+            "transport_stack": transport_stack,
+            "timing_scope": "nccl_event",
+            "label": case["label"],
+            "rows": rows,
+            "cells": rows * 65536,
+            "partitions": total_gpus,
+            "reps": reps,
+            "status": status,
+            "verified": verified,
+            "eof_noise": 0,
+            "worker_rcs": list(w_rcs),
+            "gpu_ms_median": r0.get("gpu_ms_median"),
+            "wall_ms_median": r0.get("wall_ms_median"),
+            "gcells_loop": r0.get("gcells_per_s"),
+            "eff_gb_s_loop": r0.get("eff_gb_per_s"),
+            "peak_gb_per_gpu": r0.get("peak_gb_per_gpu"),
+            "peak_gb": (
+                r0.get("peak_gb_total")
+                if r0.get("peak_gb_total") is not None
+                else (
+                    round(float(r0["peak_gb_per_gpu"]) * total_gpus, 4)
+                    if r0.get("peak_gb_per_gpu") is not None
+                    else None
+                )
+            ),
+            "verification": {
+                "seams": seams,
+                "mismatches": mm,
+                "max_err": r0.get("max_err"),
+            },
+            "provenance_note": prov_note,
+        }
+
+    cls_status = classify_run_status(c_rc, w_rcs, c_out, all_err)
+    status = "error" if cls_status == "ok" else cls_status
+    prov_note = (
+        "missing_baseline_json"
+        if proc_ok
+        else _classify_error_token(all_err, c_rc, w_rcs, default_token="baseline_exit_nonzero")
+    )
+    return {
+        "workload": "nvlink-stencil",
+        "scaling_mode": case["scaling_mode"],
+        "framework": "pytorch",
+        "variant": variant,
+        "backend": "cuda",
+        "transport_stack": transport_stack,
+        "timing_scope": "nccl_event",
+        "label": case["label"],
+        "rows": rows,
+        "cells": rows * 65536,
+        "partitions": total_gpus,
+        "reps": reps,
+        "status": status,
+        "verified": False,
+        "eof_noise": 0,
+        "worker_rcs": list(w_rcs),
+        "gpu_ms_median": None,
+        "wall_ms_median": None,
+        "gcells_loop": None,
+        "eff_gb_s_loop": None,
+        "peak_gb": None,
+        "verification": {"seams": None, "mismatches": None, "max_err": None},
+        "provenance_note": prov_note,
+    }
+
+
+def build_exllamav3_baseline_records(
+    case: dict[str, Any],
+    *,
+    transport_stack: str,
+    total_gpus: int,
+    reps: int,
+    c_rc: int,
+    w_rcs: list[int],
+    c_out: str,
+    c_err: str,
+    w_errs: list[str] = (),
+    raw_json: str = "",
+) -> list[dict[str, Any]]:
+    """Build scrubbed, exit-checked ExLlamaV3 baseline record(s); never returns an empty list."""
+    orig_rows = int(case["rows"])
+    orig_label = str(case["label"])
+    exl3_rows, exl3_label, padding_note = compute_exllamav3_padded_rows(orig_rows, orig_label, total_gpus)
+    layers = int(case["layers"])
+    proc_ok = (int(c_rc) == 0) and all(int(rc) == 0 for rc in w_rcs)
+    all_err = (c_err or "") + "\n" + "\n".join(w_errs)
+
+    parsed_rows: list[dict[str, Any]] = []
+    if (raw_json or "").strip():
+        try:
+            loaded = json.loads(raw_json)
+            raw_list = loaded if isinstance(loaded, list) else loaded.get("rows", [])
+            if isinstance(raw_list, list):
+                parsed_rows = [r for r in raw_list if isinstance(r, dict)]
+        except Exception:
+            parsed_rows = []
+
+    if not parsed_rows:
+        cls_status = classify_run_status(c_rc, w_rcs, c_out, all_err)
+        status = "error" if cls_status == "ok" else cls_status
+        err_tok = (
+            "missing_baseline_json"
+            if proc_ok
+            else _classify_error_token(all_err, c_rc, w_rcs, default_token="baseline_exit_nonzero")
+        )
+        notes = [n for n in (padding_note, err_tok) if n]
+        return [{
+            "workload": "exl3-trellis-slab",
+            "scaling_mode": case["scaling_mode"],
+            "framework": "exllamav3",
+            "variant": "exllamav3",
+            "backend": "cuda",
+            "transport_stack": transport_stack,
+            "timing_scope": "nccl_event",
+            "label": exl3_label,
+            "rows": exl3_rows,
+            "layers": layers,
+            "codebook": "MUL1",
+            "shape_id": None,
+            "partitions": total_gpus,
+            "reps": reps,
+            "status": status,
+            "verified": False,
+            "eof_noise": 0,
+            "worker_rcs": list(w_rcs),
+            "gpu_ms_median": None,
+            "wall_ms_median": None,
+            "real_gb_s_loop": None,
+            "fp16_equiv_gb_s_loop": None,
+            "vram_per_gpu_gb": None,
+            "peak_gb": None,
+            "provenance_note": "; ".join(notes),
+        }]
+
+    out: list[dict[str, Any]] = []
+    for r0 in parsed_rows:
+        st = str(r0.get("status", "error")).lower()
+        if not proc_ok:
+            status = "error"
+            verified: bool | None = False
+            err_tok = _classify_error_token(all_err, c_rc, w_rcs, default_token="baseline_exit_nonzero")
+        else:
+            status = "ok" if st == "ok" else ("oom" if st == "oom" else "error")
+            verified = None if status == "ok" else False
+            err_tok = (
+                ""
+                if status == "ok"
+                else _classify_error_token(
+                    str(r0.get("error", "")) + "\n" + all_err,
+                    c_rc,
+                    w_rcs,
+                    default_token="oom" if status == "oom" else "baseline_error",
+                )
+            )
+        notes = [n for n in (padding_note, err_tok) if n]
+        shape_id = r0.get("shape", 0)
+        real_gbs = r0.get("real_gb_per_s")
+        out.append({
+            "workload": "exl3-trellis-slab",
+            "scaling_mode": case["scaling_mode"],
+            "framework": "exllamav3",
+            "variant": f"exllamav3_shape{shape_id}",
+            "backend": "cuda",
+            "transport_stack": transport_stack,
+            "timing_scope": "nccl_event",
+            "label": exl3_label,
+            "rows": int(r0.get("rows", exl3_rows)),
+            "layers": int(r0.get("layers", layers)),
+            "codebook": str(r0.get("codebook", "MUL1")),
+            "shape_id": int(shape_id),
+            "partitions": total_gpus,
+            "reps": reps,
+            "status": status,
+            "verified": verified,
+            "eof_noise": 0,
+            "worker_rcs": list(w_rcs),
+            "gpu_ms_median": r0.get("gpu_ms_median"),
+            "wall_ms_median": r0.get("wall_ms_median"),
+            "real_gb_s_loop": real_gbs,
+            "fp16_equiv_gb_s_loop": round(float(real_gbs) * 4.0, 2) if real_gbs is not None else None,
+            "vram_per_gpu_gb": r0.get("vram_gb_per_gpu"),
+            "peak_gb": (
+                r0.get("vram_gb_total")
+                if r0.get("vram_gb_total") is not None
+                else (
+                    round(float(r0["vram_gb_per_gpu"]) * total_gpus, 4)
+                    if r0.get("vram_gb_per_gpu") is not None
+                    else None
+                )
+            ),
+            "provenance_note": "; ".join(notes),
+        })
+    return out
+
+
 def _cloud_run_pytorch_baselines(
     api_base: str,
     api_origin: tuple[str, str, int],
@@ -2118,6 +2574,7 @@ def _cloud_run_pytorch_baselines(
 
             c_rc, c_out, c_err = node_res[0]
             w_rcs = [r[0] for r in node_res[1:]]
+            w_errs = [r[2] for r in node_res[1:]]
             raw_json = cs.exec_short(
                 api_base,
                 api_origin,
@@ -2128,85 +2585,21 @@ def _cloud_run_pytorch_baselines(
                 deadline=deadline,
                 retry=True,
             ).get("stdout") or ""
-            parsed_rows = []
-            if raw_json.strip():
-                try:
-                    loaded = json.loads(raw_json)
-                    parsed_rows = loaded if isinstance(loaded, list) else loaded.get("rows", [])
-                except Exception:
-                    parsed_rows = []
-
-            if parsed_rows:
-                r0 = parsed_rows[-1]
-                st = str(r0.get("status", "error")).lower()
-                status = "ok" if st == "ok" else ("oom" if st == "oom" else "error")
-                mm = r0.get("mismatches")
-                seams = r0.get("seams")
-                records.append({
-                    "workload": "nvlink-stencil",
-                    "scaling_mode": case["scaling_mode"],
-                    "framework": "pytorch",
-                    "variant": variant,
-                    "backend": "cuda",
-                    "transport_stack": transport_stack,
-                    "timing_scope": "nccl_event",
-                    "label": case["label"],
-                    "rows": rows,
-                    "cells": rows * 65536,
-                    "partitions": total_gpus,
-                    "reps": reps,
-                    "status": status,
-                    "verified": (status == "ok" and mm == 0 and (seams is None or seams > 0)) if mm is not None else None,
-                    "eof_noise": 0,
-                    "worker_rcs": w_rcs,
-                    "gpu_ms_median": r0.get("gpu_ms_median"),
-                    "wall_ms_median": r0.get("wall_ms_median"),
-                    "gcells_loop": r0.get("gcells_per_s"),
-                    "eff_gb_s_loop": r0.get("eff_gb_per_s"),
-                    "peak_gb_per_gpu": r0.get("peak_gb_per_gpu"),
-                    "peak_gb": (
-                        r0.get("peak_gb_total")
-                        if r0.get("peak_gb_total") is not None
-                        else (
-                            round(float(r0["peak_gb_per_gpu"]) * total_gpus, 4)
-                            if r0.get("peak_gb_per_gpu") is not None
-                            else None
-                        )
-                    ),
-                    "verification": {
-                        "seams": seams,
-                        "mismatches": mm,
-                        "max_err": r0.get("max_err"),
-                    },
-                    "provenance_note": r0.get("error", ""),
-                })
-            else:
-                status = classify_run_status(c_rc, w_rcs, c_out, c_err)
-                records.append({
-                    "workload": "nvlink-stencil",
-                    "scaling_mode": case["scaling_mode"],
-                    "framework": "pytorch",
-                    "variant": variant,
-                    "backend": "cuda",
-                    "transport_stack": transport_stack,
-                    "timing_scope": "nccl_event",
-                    "label": case["label"],
-                    "rows": rows,
-                    "cells": rows * 65536,
-                    "partitions": total_gpus,
-                    "reps": reps,
-                    "status": status,
-                    "verified": None,
-                    "eof_noise": 0,
-                    "worker_rcs": w_rcs,
-                    "gpu_ms_median": None,
-                    "wall_ms_median": None,
-                    "gcells_loop": None,
-                    "eff_gb_s_loop": None,
-                    "peak_gb": None,
-                    "verification": {"seams": None, "mismatches": None, "max_err": None},
-                    "provenance_note": (c_err.strip().splitlines()[-1] if c_err.strip() else f"exit={c_rc}")[:240],
-                })
+            records.append(
+                build_pytorch_stencil_baseline_record(
+                    case,
+                    variant=variant,
+                    transport_stack=transport_stack,
+                    total_gpus=total_gpus,
+                    reps=reps,
+                    c_rc=c_rc,
+                    w_rcs=w_rcs,
+                    c_out=c_out,
+                    c_err=c_err,
+                    w_errs=w_errs,
+                    raw_json=raw_json,
+                )
+            )
 
     # Optional ExLlamaV3 baseline if installed on all participating pods
     if all(bool(env.get("exllamav3_available")) for env in pod_envs):
@@ -2217,9 +2610,10 @@ def _cloud_run_pytorch_baselines(
             port = 29680 + c_idx
             json_out = f"/tmp/exl3_base_{c_idx}.json"
             job_name = f"exl3_b_{c_idx}"
-            raw_rows = int(case["rows"])
-            tile_align = 256 * max(1, total_gpus)
-            rows = ((raw_rows + tile_align - 1) // tile_align) * tile_align
+            orig_rows = int(case["rows"])
+            rows, _exl3_label, _padding_note = compute_exllamav3_padded_rows(
+                orig_rows, str(case["label"]), total_gpus
+            )
             layers = int(case["layers"])
             iters = max(2, int(case["n_hi"]) - int(case["n_lo"]))
             reps = int(case.get("reps", 2))
@@ -2252,6 +2646,7 @@ def _cloud_run_pytorch_baselines(
 
             c_rc, c_out, c_err = node_res[0]
             w_rcs = [r[0] for r in node_res[1:]]
+            w_errs = [r[2] for r in node_res[1:]]
             raw_json = cs.exec_short(
                 api_base,
                 api_origin,
@@ -2262,53 +2657,20 @@ def _cloud_run_pytorch_baselines(
                 deadline=deadline,
                 retry=True,
             ).get("stdout") or ""
-            parsed_rows = []
-            if raw_json.strip():
-                try:
-                    loaded = json.loads(raw_json)
-                    parsed_rows = loaded if isinstance(loaded, list) else loaded.get("rows", [])
-                except Exception:
-                    parsed_rows = []
-            for r0 in parsed_rows:
-                st = str(r0.get("status", "error")).lower()
-                status = "ok" if st == "ok" else ("oom" if st == "oom" else "error")
-                shape_id = r0.get("shape", 0)
-                real_gbs = r0.get("real_gb_per_s")
-                records.append({
-                    "workload": "exl3-trellis-slab",
-                    "scaling_mode": case["scaling_mode"],
-                    "framework": "exllamav3",
-                    "variant": f"exllamav3_shape{shape_id}",
-                    "backend": "cuda",
-                    "transport_stack": exl_transport,
-                    "timing_scope": "nccl_event",
-                    "label": case["label"],
-                    "rows": int(r0.get("rows", rows)),
-                    "layers": int(r0.get("layers", layers)),
-                    "codebook": str(r0.get("codebook", "MUL1")),
-                    "shape_id": int(shape_id),
-                    "partitions": total_gpus,
-                    "reps": reps,
-                    "status": status,
-                    "verified": None,
-                    "eof_noise": 0,
-                    "worker_rcs": w_rcs,
-                    "gpu_ms_median": r0.get("gpu_ms_median"),
-                    "wall_ms_median": r0.get("wall_ms_median"),
-                    "real_gb_s_loop": real_gbs,
-                    "fp16_equiv_gb_s_loop": round(float(real_gbs) * 4.0, 2) if real_gbs is not None else None,
-                    "vram_per_gpu_gb": r0.get("vram_gb_per_gpu"),
-                    "peak_gb": (
-                        r0.get("vram_gb_total")
-                        if r0.get("vram_gb_total") is not None
-                        else (
-                            round(float(r0["vram_gb_per_gpu"]) * total_gpus, 4)
-                            if r0.get("vram_gb_per_gpu") is not None
-                            else None
-                        )
-                    ),
-                    "provenance_note": r0.get("error", ""),
-                })
+            records.extend(
+                build_exllamav3_baseline_records(
+                    case,
+                    transport_stack=exl_transport,
+                    total_gpus=total_gpus,
+                    reps=reps,
+                    c_rc=c_rc,
+                    w_rcs=w_rcs,
+                    c_out=c_out,
+                    c_err=c_err,
+                    w_errs=w_errs,
+                    raw_json=raw_json,
+                )
+            )
 
     return records
 
@@ -2372,7 +2734,160 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def is_run_all_ok(bench_records: list[dict[str, Any]]) -> bool:
+    """Return True iff at least one benchmark record was produced and all succeeded."""
+    return len(bench_records) > 0 and all(
+        r.get("status") == "ok" and r.get("verified") is not False
+        for r in bench_records
+    )
+
+
+def validate_bench_args(args: argparse.Namespace) -> tuple[list[int], list[int]]:
+    """Validate CLI flag combinations up front before provisioning any pod or running locally.
+
+    Returns `(pod_gpu_counts, gpu_counts)` and raises `ValueError` on invalid combinations.
+    """
+    pod_gpu_counts = (
+        [int(x) for x in str(args.pod_gpu_counts).split(",") if x.strip()]
+        if getattr(args, "pod_gpu_counts", "")
+        else []
+    )
+    gpu_counts = [int(x) for x in str(args.gpus_per_pod).split(",") if x.strip()]
+    if not gpu_counts or any(g <= 0 for g in gpu_counts):
+        raise ValueError("--gpus-per-pod must list one or more positive integers")
+
+    if int(args.pods) < 1 and not pod_gpu_counts:
+        raise ValueError("--pods must be >= 1")
+    if int(args.spare) < 0:
+        raise ValueError("--spare must be >= 0")
+    if not math.isfinite(float(args.max_cost_hr)) or float(args.max_cost_hr) <= 0:
+        raise ValueError("--max-cost-hr must be finite > 0")
+    if not math.isfinite(float(args.deadline_min)) or float(args.deadline_min) <= 0:
+        raise ValueError("--deadline-min must be finite > 0")
+    if int(getattr(args, "min_vram_gb", DEFAULT_MIN_VRAM_GB)) < 0:
+        raise ValueError("--min-vram-gb must be >= 0")
+
+    if pod_gpu_counts:
+        if len(pod_gpu_counts) < 2 or any(g <= 0 for g in pod_gpu_counts):
+            raise ValueError("--pod-gpu-counts must list at least two positive integers")
+        if int(args.spare) > 0:
+            raise ValueError("--spare cannot be combined with --pod-gpu-counts")
+        if getattr(args, "same_dc", False):
+            raise ValueError("--same-dc cannot be combined with --pod-gpu-counts")
+        if getattr(args, "heterogeneous_only", False) or getattr(args, "allow_heterogeneous", False):
+            raise ValueError("--heterogeneous-only/--allow-heterogeneous cannot be combined with --pod-gpu-counts")
+
+    if getattr(args, "same_dc", False) and (
+        getattr(args, "heterogeneous_only", False) or getattr(args, "allow_heterogeneous", False)
+    ):
+        raise ValueError("--same-dc cannot be combined with --heterogeneous-only or --allow-heterogeneous")
+
+    if getattr(args, "local_loopback", False):
+        if pod_gpu_counts:
+            if any(g > 1 for g in pod_gpu_counts):
+                raise ValueError(
+                    "--local-loopback does not support --pod-gpu-counts with any count > 1 "
+                    "(local multi-process loopback binds 1 partition per OS worker process)"
+                )
+        elif int(args.pods) > 1 and any(g != 1 for g in gpu_counts):
+            raise ValueError(
+                "--local-loopback with --pods > 1 requires --gpus-per-pod 1 "
+                "(local multi-process loopback binds 1 partition per OS worker process)"
+            )
+
+    return pod_gpu_counts, gpu_counts
+
+
+def _is_valid_overlay_ip(raw_ip: str) -> str | None:
+    """Validate raw_ip and return canonical IP string iff it is a valid non-loopback IP."""
+    try:
+        cleaned = cs.validate_ip_address(raw_ip)
+    except ValueError:
+        return None
+    addr = ipaddress.ip_address(cleaned)
+    if addr.is_loopback or addr.is_unspecified:
+        return None
+    return cleaned
+
+
+def resolve_cloud_overlay_ips(
+    created_ids: list[str],
+    pods_info: list[dict[str, Any]],
+    created_meta: list[dict[str, Any]],
+    *,
+    target_pods: int,
+    dns_resolver=None,
+) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]], list[str], list[str]]:
+    """Resolve and validate overlay IPs for cloud pods.
+
+    Single-pod runs (`len(created_ids) == 1` and `target_pods == 1`) may fall back
+    to `"127.0.0.1"`. Multi-pod runs never fall back to loopback: pods lacking a
+    valid non-loopback overlay IP are pruned, and fewer than `target_pods` valid
+    pods raises `RuntimeError`.
+    """
+    if len(created_ids) == 1 and target_pods == 1:
+        raw_ip = ((pods_info[0].get("globalNetworking") or {}).get("ip")) or ""
+        valid_ip = _is_valid_overlay_ip(raw_ip) if raw_ip else None
+        return list(created_ids), list(pods_info), list(created_meta), [valid_ip or "127.0.0.1"], []
+
+    kept_ids: list[str] = []
+    kept_info: list[dict[str, Any]] = []
+    kept_meta: list[dict[str, Any]] = []
+    kept_ips: list[str] = []
+    dropped_ids: list[str] = []
+
+    for idx, (pid, info, meta) in enumerate(zip(created_ids, pods_info, created_meta)):
+        raw_ip = ((info.get("globalNetworking") or {}).get("ip")) or ""
+        if not raw_ip and dns_resolver is not None:
+            try:
+                raw_ip = dns_resolver(idx, pid) or ""
+            except Exception:
+                raw_ip = ""
+        valid_ip = _is_valid_overlay_ip(raw_ip) if raw_ip else None
+        if valid_ip is None:
+            dropped_ids.append(pid)
+            continue
+        kept_ids.append(pid)
+        kept_info.append(info)
+        kept_meta.append(meta)
+        kept_ips.append(valid_ip)
+
+    if len(kept_ids) < target_pods:
+        raise RuntimeError(
+            f"only {len(kept_ids)}/{target_pods} cloud pods have a valid non-loopback overlay IP "
+            f"(missing/invalid on {len(dropped_ids)} pod(s))"
+        )
+    return kept_ids, kept_info, kept_meta, kept_ips, dropped_ids
+
+
+def rank_cloud_pods_by_median_rtt(
+    active: list[int],
+    mesh_map: dict[int, dict[str, Any]],
+) -> list[int]:
+    """Order active cloud pod indices by ascending true median peer RTT (ms)."""
+    if not active:
+        return []
+    frozen = tuple(active)
+    size = max(frozen) + 1
+    rtt_matrix: dict[int, list[float | None]] = {}
+    for i in frozen:
+        row: list[float | None] = [None] * size
+        peer_map = mesh_map.get(i) or {}
+        for j in frozen:
+            if j == i:
+                continue
+            cell = peer_map.get(str(j))
+            if isinstance(cell, dict) and cell.get("median_ms") is not None:
+                try:
+                    row[j] = float(cell["median_ms"])
+                except (TypeError, ValueError):
+                    continue
+        rtt_matrix[i] = row
+    return cs.rank_active_by_median_rtt(list(frozen), rtt_matrix)
+
+
 def _run_local_loopback(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
+    pod_gpu_counts, gpu_counts = validate_bench_args(args)
     t0 = time.monotonic()
     run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
     out_dir = pathlib.Path(args.out_dir).expanduser().resolve()
@@ -2396,12 +2911,17 @@ def _run_local_loopback(args: argparse.Namespace, workloads: tuple[str, ...]) ->
             cand = cand.parent
         lib_home = cand
 
-    pods = max(1, int(args.pods))
-    gpus_per_pod = int(args.gpus_per_pod.split(",")[0].strip())
+    if pod_gpu_counts:
+        pods = len(pod_gpu_counts)
+        gpus_per_pod = 1
+    else:
+        pods = max(1, int(args.pods))
+        gpus_per_pod = gpu_counts[0]
     total_partitions = pods * gpus_per_pod
     topo_label = f"{pods}x{gpus_per_pod}"
 
     env_info = _probe_local_env(faber_bin)
+    local_env_hosts = extract_and_strip_env_hostnames([env_info])
     faber_ver = env_info.get("faber_version") or "faber-local"
     sku_label = f"local-{args.local_device}"
     nodes_meta = [
@@ -2460,6 +2980,7 @@ def _run_local_loopback(args: argparse.Namespace, workloads: tuple[str, ...]) ->
         partitions_fallback=total_partitions,
         backend=args.local_device,
         transport_stack=transport_stack,
+        expected_partitions=total_partitions,
     )
 
     net_regime, topo_class = classify_topology_and_network(
@@ -2505,13 +3026,16 @@ def _run_local_loopback(args: argparse.Namespace, workloads: tuple[str, ...]) ->
         "benchmarks": bench_records,
     }
 
-    scrubbed = scrub_receipt(receipt, hostnames=[socket.gethostname(), platform.node()])
+    scrubbed = scrub_receipt(
+        receipt,
+        hostnames=[socket.gethostname(), platform.node(), *local_env_hosts],
+    )
     fname = args.receipt_name or f"{args.study}-{topo_label}-local-{run_id}.json"
     receipt_path = out_dir / fname
     receipt_path.write_text(json.dumps(scrubbed, indent=2) + "\n", encoding="utf-8")
     sums_path = write_sha256sums(out_dir)
 
-    all_ok = all(r["status"] == "ok" and r["verified"] is not False for r in bench_records)
+    all_ok = is_run_all_ok(bench_records)
     print(
         f"[local-loopback] study={args.study} tier={resolved_tier} topology={topo_label} "
         f"cases={len(bench_records)} all_ok={all_ok} receipt={receipt_path} sums={sums_path}",
@@ -2525,19 +3049,13 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
         raise SystemExit("ERROR: provide --api-base or set CLUSTER_API_BASE (or pass --local-loopback)")
     if not args.image:
         raise SystemExit("ERROR: provide --image or set CLUSTER_IMAGE (or pass --local-loopback)")
-    if args.pods < 1 and not args.pod_gpu_counts:
-        raise SystemExit("ERROR: --pods must be >= 1")
-    if args.spare < 0:
-        raise SystemExit("ERROR: --spare must be >= 0")
-    if not math.isfinite(args.max_cost_hr) or args.max_cost_hr <= 0:
-        raise SystemExit("ERROR: --max-cost-hr must be finite > 0")
-    if not math.isfinite(args.deadline_min) or args.deadline_min <= 0:
-        raise SystemExit("ERROR: --deadline-min must be finite > 0")
-
-    api_base, api_origin = cs.validate_https_url(args.api_base, label="--api-base")
-    faber_url, _ = cs.validate_https_url(args.faber_url, label="--faber-url")
-    dns_suffix = cs.validate_dns_suffix(args.dns_suffix)
-    pod_gpu_counts = [int(x) for x in args.pod_gpu_counts.split(",") if x.strip()] if args.pod_gpu_counts else []
+    try:
+        pod_gpu_counts, gpu_counts = validate_bench_args(args)
+        api_base, api_origin = cs.validate_https_url(args.api_base, label="--api-base")
+        faber_url, _ = cs.validate_https_url(args.faber_url, label="--faber-url")
+        dns_suffix = cs.validate_dns_suffix(args.dns_suffix)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}") from exc
 
     tarball_name = faber_url.rsplit("/", 1)[-1]
     faber_sha_url = faber_url + ".sha256"
@@ -2560,7 +3078,6 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
 
     target_pods = len(pod_gpu_counts) if pod_gpu_counts else args.pods
     target_alloc = target_pods if pod_gpu_counts else (args.pods + args.spare)
-    gpu_counts = [int(x) for x in args.gpus_per_pod.split(",") if x.strip()]
     allow_b = bool(args.prefer_sku and any("B200" in s.upper() or "B300" in s.upper() for s in args.prefer_sku))
 
     run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-" + secrets.token_hex(3)
@@ -2750,19 +3267,30 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
             raise cs.FatalProvisioningError("confirmed running pod rates exceed --max-cost-hr")
 
         # 3. Validate overlay IPs & full-mesh clique selection (when > 1 pod)
-        pod_ips: list[str] = []
-        for idx, (pid, info) in enumerate(zip(created_ids, pods_info)):
-            raw_ip = ((info.get("globalNetworking") or {}).get("ip")) or ""
-            if not raw_ip and dns_suffix and len(created_ids) > 1:
-                probe_peer = created_ids[(idx + 1) % len(created_ids)]
-                fqdn = f"{cs.validate_pod_id(pid)}.{dns_suffix}"
-                dns_res = cs.exec_short(
-                    api_base, api_origin, key, probe_peer,
-                    ["python3", "-c", "import socket,sys; print(socket.gethostbyname(sys.argv[1]))", fqdn],
-                    timeout_s=15, deadline=hard_deadline, retry=True,
-                )
-                raw_ip = (dns_res.get("stdout") or "").strip().splitlines()[0]
-            pod_ips.append(cs.validate_ip_address(raw_ip) if raw_ip else "127.0.0.1")
+        def _dns_lookup(idx: int, pid: str) -> str:
+            if not dns_suffix or len(created_ids) <= 1:
+                return ""
+            probe_peer = created_ids[(idx + 1) % len(created_ids)]
+            fqdn = f"{cs.validate_pod_id(pid)}.{dns_suffix}"
+            dns_res = cs.exec_short(
+                api_base, api_origin, key, probe_peer,
+                ["python3", "-c", "import socket,sys; print(socket.gethostbyname(sys.argv[1]))", fqdn],
+                timeout_s=15, deadline=hard_deadline, retry=True,
+            )
+            lines = (dns_res.get("stdout") or "").strip().splitlines()
+            return lines[0].strip() if lines else ""
+
+        created_ids, pods_info, created_meta, pod_ips, dropped_ip_ids = resolve_cloud_overlay_ips(
+            created_ids,
+            pods_info,
+            created_meta,
+            target_pods=target_pods,
+            dns_resolver=_dns_lookup if dns_suffix else None,
+        )
+        if dropped_ip_ids:
+            cleaned, rem = cs.teardown_all(api_base, api_origin, key, dropped_ip_ids, live_pod_rates=live_pod_rates)
+            if not cleaned:
+                raise cs.FatalProvisioningError(f"failed to delete pods lacking overlay IP: {rem}")
 
         if len(created_ids) > 1:
             mesh_script = f"#!/bin/sh\nexec python3 -c {shlex.quote(RTT_SERVER_PY)} 29599 25\n"
@@ -2801,15 +3329,7 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
             if len(active) < target_pods:
                 raise RuntimeError(f"full-mesh clique only has {len(active)}/{target_pods} pods")
 
-            def _med_rtt(i: int) -> float:
-                vals = [
-                    float(mesh_map[i][str(j)]["median_ms"])
-                    for j in active
-                    if j != i and mesh_map.get(i, {}).get(str(j), {}).get("median_ms") is not None
-                ]
-                return statistics.median(vals) if vals else 9999.0
-
-            active.sort(key=lambda i: (_med_rtt(i), i))
+            active = rank_cloud_pods_by_median_rtt(active, mesh_map)
             dropped = [created_ids[i] for i in range(len(created_ids)) if i not in active]
             if dropped:
                 cleaned, rem = cs.teardown_all(api_base, api_origin, key, dropped, live_pod_rates=live_pod_rates)
@@ -2860,6 +3380,7 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
         pod_envs = _cloud_collect_envs(
             api_base, api_origin, key, created_ids, created_meta, faber_release, expected_sha256, hard_deadline
         )
+        remote_hostnames = extract_and_strip_env_hostnames(pod_envs)
         all_vram_mibs = [
             float(g["memory_total_mib"])
             for env in pod_envs
@@ -2869,6 +3390,12 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
         min_vram_mib = min(all_vram_mibs) if all_vram_mibs else None
         tier_req = "smoke" if (args.study == "dry-run-smoke" and args.tier == "auto") else args.tier
         resolved_tier = resolve_tier(tier_req, min_vram_mib)
+        verify_discovered_vram_floor(
+            pod_envs,
+            min_vram_gb=args.min_vram_gb,
+            resolved_tier=resolved_tier,
+            prefer_skus=args.prefer_sku,
+        )
 
         rf_mib = min(args.roofline_mib, 4) if resolved_tier == "smoke" else args.roofline_mib
         roofline = _cloud_measure_roofline(
@@ -2948,7 +3475,12 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
                 ["sh", "-c", f"cat {shlex.quote(stats_path)} 2>/dev/null || true"],
                 timeout_s=15, deadline=hard_deadline, retry=True,
             ).get("stdout") or ""
-            stats_json = json.loads(stats_raw) if stats_raw.strip() else None
+            stats_json = None
+            if stats_raw.strip():
+                try:
+                    stats_json = json.loads(stats_raw)
+                except json.JSONDecodeError:
+                    stats_json = None
             status = classify_run_status(c_rc, w_rcs, c_out, c_err + "\n" + "\n".join(w_errs))
             return {
                 "coord_rc": c_rc,
@@ -2973,6 +3505,7 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
                 partitions_fallback=total_partitions,
                 backend="cuda",
                 transport_stack=transport_stack,
+                expected_partitions=total_partitions,
             )
 
         if args.study == "study4-baselines" or args.run_baselines:
@@ -3041,14 +3574,14 @@ def _run_cloud(args: argparse.Namespace, workloads: tuple[str, ...]) -> int:
             pod_ids=all_created_ids,
             ip_addresses=pod_ips,
             tokens=ephemeral_tokens,
-            hostnames=[socket.gethostname(), platform.node()],
+            hostnames=[socket.gethostname(), platform.node(), *remote_hostnames],
         )
         fname = args.receipt_name or f"{args.study}-{topo_label}-{run_id}.json"
         receipt_path = out_dir / fname
         receipt_path.write_text(json.dumps(scrubbed, indent=2) + "\n", encoding="utf-8")
         sums_path = write_sha256sums(out_dir)
 
-        all_ok = all(r["status"] == "ok" and r["verified"] is not False for r in bench_records)
+        all_ok = is_run_all_ok(bench_records)
         print(
             f"[cloud] study={args.study} tier={resolved_tier} topology={topo_label} "
             f"cases={len(bench_records)} all_ok={all_ok} receipt={receipt_path} sums={sums_path}",
@@ -3078,6 +3611,10 @@ def main(argv: list[str] | None = None) -> int:
     invalid = [w for w in workloads if w not in VALID_WORKLOADS]
     if invalid or not workloads:
         raise SystemExit(f"ERROR: invalid --workloads {args.workloads!r}; valid: {', '.join(VALID_WORKLOADS)}")
+    try:
+        validate_bench_args(args)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}") from exc
     if args.local_loopback:
         return _run_local_loopback(args, workloads)
     return _run_cloud(args, workloads)
