@@ -74,62 +74,121 @@ def assert_contains(label: str, haystack: str, needle: str) -> None:
         raise AssertionError(f"{label}: expected {needle!r} in output:\n{haystack}")
 
 
-def normalize_hir(sexp: str) -> tuple[list[str], list[str], str]:
-    """Strip spans, resolve positional interner indices, and return (module_lines, type_entries, sinking_line)."""
-    m_int = re.search(r'\(\n    interner\n(.*?)\n  \)', sexp, re.S)
-    assert m_int is not None, "could not locate interner block in HIR dump"
-    syms = [line.strip() for line in m_int.group(1).splitlines() if line.strip()]
+def parse_sexp(text: str) -> list:
+    """Parse canonical HIR S-expression output into nested Python lists of atom strings."""
+    tokens = re.findall(r'\(|\)|"(?:[^"\\]|\\.)*"|[^\s()]+', text)
+    stack: list[list] = [[]]
+    for tok in tokens:
+        if tok == "(":
+            lst: list = []
+            stack[-1].append(lst)
+            stack.append(lst)
+        elif tok == ")":
+            assert len(stack) > 1, "unbalanced closing paren in HIR S-expression"
+            stack.pop()
+        else:
+            stack[-1].append(tok)
+    assert len(stack) == 1 and len(stack[0]) == 1, "expected single root S-expression"
+    return stack[0][0]
 
-    m_tt = re.search(r'\(\n    type-table\n(.*?)\n  \)', sexp, re.S)
-    assert m_tt is not None, "could not locate type-table block in HIR dump"
-    type_entries = [line.strip() for line in m_tt.group(1).splitlines() if line.strip()]
 
-    m_mod = re.search(r'\(\n    module\n(.*?)\n    \(\n      trivia\n', sexp, re.S)
-    assert m_mod is not None, "could not locate module items/entry block in HIR dump"
-    body = re.sub(r'\(\s*span\s+\d+\s+\d+\s*\)', '(span _ _)', m_mod.group(1))
-    body = re.sub(
-        r'\(\s*sym\s+(\d+)\s*\)',
-        lambda m: f'(sym {syms[int(m.group(1))]})' if int(m.group(1)) < len(syms) else m.group(0),
-        body,
-    )
-    module_lines = [re.sub(r'\s+', ' ', line).strip() for line in body.splitlines() if line.strip()]
+def find_sexp_child(node: list, tag: str) -> list:
+    for child in node[1:]:
+        if isinstance(child, list) and child and child[0] == tag:
+            return child
+    raise AssertionError(f"missing ({tag} ...) child in HIR S-expression")
+
+
+def strip_hir_node(node: list | str, syms: list[str]) -> list | str:
+    if isinstance(node, list):
+        if node and node[0] == "span":
+            return ["span", "_", "_"]
+        if len(node) == 2 and node[0] == "sym" and isinstance(node[1], str) and node[1].isdigit():
+            idx = int(node[1])
+            assert idx < len(syms), f"out-of-range interner index {idx}"
+            return ["sym", syms[idx]]
+        return [strip_hir_node(child, syms) for child in node]
+    return node
+
+
+def normalize_hir(sexp: str) -> tuple[list, list, list, str]:
+    """Parse HIR S-expression into (normalized_items, normalized_block, ordered_types, sinking_line)."""
+    root = parse_sexp(sexp)
+    syms = find_sexp_child(root, "interner")[1:]
+    type_table = find_sexp_child(root, "type-table")
+    ordered_types = find_sexp_child(type_table, "types")[1:]
+    module = find_sexp_child(root, "module")
+    norm_items = strip_hir_node(find_sexp_child(module, "items"), syms)
+    norm_block = strip_hir_node(find_sexp_child(module, "block"), syms)
     m_sink = re.search(r'\(sinking [^\n]+', sexp)
     sinking_line = m_sink.group(0).strip() if m_sink else ""
-    return module_lines, type_entries, sinking_line
+    return norm_items, norm_block, ordered_types, sinking_line
+
+
+TYPE_ID_SLOTS = {("expression", 3), ("local", 3), ("parameter", 3)}
+EXPECTED_OMITTED_TYPES = [
+    (35, ["struct", ["def", "user", "21"]]),
+    (36, ["interface", ["def", "user", "22"]]),
+    (37, ["applied", "36", ["type", "0"]]),
+    (43, ["param", '"T"']),
+]
 
 
 def verify_cross_group_hir(
-    group_a: tuple[list[str], list[str], str],
-    group_b: tuple[list[str], list[str], str],
+    group_a: tuple[list, list, list, str],
+    group_b: tuple[list, list, list, str],
 ) -> None:
-    """Verify exact 4 omitted type-table entries, exact -3/-4 type-ID shifts, and 0 structural module diffs."""
-    mod_a, types_a, sink_a = group_a
-    mod_b, types_b, sink_b = group_b
+    """Verify exact ordered type-table subsequence, exact type-ID remapping in type-ID slots only, and 0 structural diffs."""
+    items_a, block_a, types_a, sink_a = group_a
+    items_b, block_b, types_b, sink_b = group_b
 
     assert "(sinking (def user 22))" in sink_a, f"unexpected Group A sinking slot: {sink_a}"
     assert "(sinking #nil)" in sink_b, f"unexpected Group B sinking slot: {sink_b}"
 
-    omitted = [entry for entry in types_a if entry not in types_b]
-    extra_b = [entry for entry in types_b if entry not in types_a]
-    assert len(omitted) == 4 and not extra_b, f"unexpected type-table delta: omitted={omitted} extra_b={extra_b}"
-    assert "(struct (def user 21))" in omitted
-    assert "(interface (def user 22))" in omitted
+    # 1. Verify exact ordered type-table alignment after removing the 4 known omitted entries.
+    omitted_indices = {idx for idx, _ in EXPECTED_OMITTED_TYPES}
+    for idx, expected_entry in EXPECTED_OMITTED_TYPES:
+        assert types_a[idx] == expected_entry, f"types_a[{idx}]={types_a[idx]!r}, expected {expected_entry!r}"
+    filtered_types_a = [entry for idx, entry in enumerate(types_a) if idx not in omitted_indices]
+    assert filtered_types_a == types_b, "ordered type-table mismatch after removing the 4 known omitted entries"
 
-    # Verify module_lines have equal length and differ ONLY at exact type-ID tokens (17 by -3, 4 by -4).
-    assert len(mod_a) == len(mod_b), f"module line count mismatch: {len(mod_a)} vs {len(mod_b)}"
+    # Build exact old_type_id -> new_type_id map from the ordered retained indices.
+    type_id_map: dict[int, int] = {}
+    new_idx = 0
+    for old_idx in range(len(types_a)):
+        if old_idx not in omitted_indices:
+            type_id_map[old_idx] = new_idx
+            new_idx += 1
+    assert new_idx == len(types_b)
+
+    # 2. Walk normalized (items ...) and (block ...) S-expressions in lockstep;
+    #    permit diffs ONLY in exact HIR type-ID slots matching type_id_map[old_id] == new_id.
     shift_counts: dict[int, int] = {}
-    for idx, (la, lb) in enumerate(zip(mod_a, mod_b)):
-        if la == lb:
-            continue
-        toks_a = re.findall(r'\d+|\D+', la)
-        toks_b = re.findall(r'\d+|\D+', lb)
-        assert len(toks_a) == len(toks_b), f"structural diff at line {idx}: {la!r} vs {lb!r}"
-        for ta, tb in zip(toks_a, toks_b):
-            if ta == tb:
-                continue
-            assert ta.isdigit() and tb.isdigit(), f"non-numeric diff at line {idx}: {ta!r} vs {tb!r}"
-            delta = int(tb) - int(ta)
+
+    def walk(a: list | str, b: list | str, parent_tag: str = "", pos: int = 0) -> None:
+        if isinstance(a, list) and isinstance(b, list):
+            assert len(a) == len(b), f"S-expr length mismatch under {parent_tag}: {len(a)} vs {len(b)}"
+            tag = a[0] if a and isinstance(a[0], str) else parent_tag
+            for idx, (ca, cb) in enumerate(zip(a, b)):
+                walk(ca, cb, tag, idx)
+        elif isinstance(a, str) and isinstance(b, str):
+            if a == b:
+                return
+            assert (parent_tag, pos) in TYPE_ID_SLOTS, (
+                f"unexpected diff outside type-ID slots at ({parent_tag}, {pos}): {a!r} vs {b!r}"
+            )
+            assert a.isdigit() and b.isdigit(), f"non-numeric type-ID diff at ({parent_tag}, {pos}): {a!r} vs {b!r}"
+            old_id, new_id = int(a), int(b)
+            assert type_id_map.get(old_id) == new_id, (
+                f"type-ID remap mismatch at ({parent_tag}, {pos}): {old_id} -> {new_id}, expected {type_id_map.get(old_id)}"
+            )
+            delta = new_id - old_id
             shift_counts[delta] = shift_counts.get(delta, 0) + 1
+        else:
+            raise AssertionError(f"S-expr node kind mismatch under ({parent_tag}, {pos}): {a!r} vs {b!r}")
+
+    walk(items_a, items_b)
+    walk(block_a, block_b)
     assert shift_counts == {-3: 17, -4: 4}, f"expected {{-3: 17, -4: 4}} type-ID shifts, got {shift_counts}"
 
 
@@ -149,8 +208,8 @@ def main() -> int:
         assert canon_en.returncode == 0, canon_en.stderr.decode("utf-8", errors="replace")
         expected_audit_out = b"ok:almanac/canamla n=3 w=6\nfallback: empty\n"
 
-        hir_group_a: tuple[list[str], list[str], str] | None = None
-        hir_group_b: tuple[list[str], list[str], str] | None = None
+        hir_group_a: tuple[list, list, list, str] | None = None
+        hir_group_b: tuple[list, list, list, str] | None = None
 
         for loc in ALL_LOCALES:
             conv = run_bytes([faber, "convert", str(ex1), "--to", loc, "--stdout"])

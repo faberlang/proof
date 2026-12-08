@@ -113,7 +113,8 @@ def main() -> int:
     expr_fail: list[str] = []
     lhs_fail: list[str] = []
     lhs_source_fail: list[tuple[str, list[str]]] = []
-    warn_buckets: dict[str, list[str]] = {"W0036": [], "W0037": [], "W0038": []}
+    warn_buckets: dict[str, list[str]] = {}
+    warned_words: set[str] = set()
 
     tmp = Path(tempfile.mkdtemp(prefix="paper04-collision-sweep-"))
     try:
@@ -128,9 +129,10 @@ def main() -> int:
                 expr_fail.append(w)
             else:
                 assert chk_rc == 0, f"expr {w}: check failed with rc={chk_rc}, codes={codes}"
-                for wk in warn_buckets:
-                    if wk in codes:
-                        warn_buckets[wk].append(w)
+                for code in codes:
+                    if code.startswith("W"):
+                        warn_buckets.setdefault(code, []).append(w)
+                        warned_words.add(w)
 
             lhs_src = (
                 '+++ toml\nlocale = "en"\n\n+++ faber\n'
@@ -149,6 +151,7 @@ def main() -> int:
         print(f"Expression-read E0049 ({len(expr_fail)}): {expr_fail}")
         print(f"Assignment-LHS E0049 ({len(lhs_fail)}): {lhs_fail}")
         print(f"Assignment-LHS source-en refusal ({len(lhs_source_fail)}): {lhs_source_fail}")
+        print(f"Total unique warned words in read slot: {len(warned_words)}")
         for wk, ws in sorted(warn_buckets.items()):
             print(f"Read warning {wk} ({len(ws)}): {ws}")
 
@@ -160,6 +163,7 @@ def main() -> int:
         for must_pass in ("numerus", "textus"):
             assert must_pass not in lhs_fail and must_pass not in expr_fail
         assert warn_buckets == EXPECTED_WARNINGS, f"warn_buckets mismatch: {warn_buckets}"
+        assert len(warned_words) == 10, f"expected exactly 10 warned words, got {len(warned_words)}: {sorted(warned_words)}"
 
         print("[sweep] Verified 281-word Latin collision census (51 target-la LHS E0049 + 1 shared-en `schema` E0141, 9 read E0049, 10 read warnings across W0036/W0037/W0038).")
         return 0
