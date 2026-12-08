@@ -78,26 +78,29 @@ exl3 = load_dataset("faberlang/paper-01-gpu-scaling", "exl3_trellis_slab", split
 envs = load_dataset("faberlang/paper-01-gpu-scaling", "environments", split="test")
 ```
 
-### DuckDB SQL (via Hugging Face Auto-Converted Parquet)
+### DuckDB SQL (Direct JSONL or Auto-Converted Parquet)
 
-Always filter on `status = 'ok'` and match `timing_scope` (and `forcing_mode` on `global_flood`) before comparing frameworks:
+Always filter on `status = 'ok'` (and `forcing_mode` on `global_flood`, plus `timing_scope` when aggregating `summary`) before comparing frameworks. Query the shipped JSONL files on `main` directly — or substitute `@~parquet/<config>/test/*.parquet` once Hub Parquet conversion is active:
 
 ```sql
 -- Peak 8x B300 EXL3 loop-GPU bandwidth by variant at 1.92 TB (3.85T-equiv)
+-- (compares real_gb_s_loop computed from Faber loop_gpu_ms and baseline gpu_ms_median)
 SELECT framework, variant, partitions, real_gb_s_loop, peak_gb
-FROM 'hf://datasets/faberlang/paper-01-gpu-scaling/exl3_trellis_slab/test-*.parquet'
+FROM 'hf://datasets/faberlang/paper-01-gpu-scaling/data/exl3_trellis_slab/test.jsonl'
 WHERE hardware_tier = 'b300_8x'
   AND label = '1.92TB_3.85T'
   AND status = 'ok'
 ORDER BY real_gb_s_loop DESC;
 
 -- Matched dynamic-forcing comparison on RTX 5070 Global Flood C1536
+-- (compares mcells_loop computed from Faber loop_gpu_ms and baseline gpu_ms_median)
 SELECT framework, variant, mcells_loop, peak_gb, status
-FROM 'hf://datasets/faberlang/paper-01-gpu-scaling/global_flood/test-*.parquet'
+FROM 'hf://datasets/faberlang/paper-01-gpu-scaling/data/global_flood/test.jsonl'
 WHERE hardware_tier = 'rtx5070'
   AND rung = 'C1536'
   AND forcing_mode = 'dynamic_crust_flip'
-ORDER BY mcells_loop DESC NULLS LAST;
+  AND status = 'ok'
+ORDER BY mcells_loop DESC;
 ```
 
 ## Dataset Structure & Configs
@@ -126,7 +129,7 @@ All figures below are read directly from the exported `test.jsonl` tables:
 | --- | --- | --- | --- | --- |
 | **EXL3 Trellis Slab** | Apple M1 (`2.15GB_4.3B`, P=1) | `35.70 GB/s` (`loop_gpu`) | — | Metal STREAM Copy `61.3 GB/s` |
 | **EXL3 Trellis Slab** | Apple M5 Max (`17.2GB_34.4B`, P=1) | `403.92 GB/s` (`loop_gpu`) | — | Metal STREAM Copy `415.5 GB/s` peak |
-| **EXL3 Trellis Slab** | RTX 5070 (`8.59GB_17.2B`, P=1) | `627.84 GB/s` (`loop_gpu`) | `628.47 GB/s` (`default`) / `628.35 GB/s` (`reg32`) | ExLlamaV3 `shape=0`: `599.73 GB/s` peak (`16Kx16Kx16`); `shape=3` errors on `8.59GB_17.2B` |
+| **EXL3 Trellis Slab** | RTX 5070 (`8.59GB_17.2B`, P=1) | `627.84 GB/s` (`loop_gpu`) | `628.47 GB/s` (`default`) / `628.35 GB/s` (`reg32`) | ExLlamaV3 `shape=0`: `427.26 GB/s` on `8.59GB_17.2B` (`599.73 GB/s` peak on `16Kx16Kx16`); `shape=3` errors on `8.59GB_17.2B` |
 | **EXL3 Trellis Slab** | 8× B300 (`1.92TB_3.85T`, P=8) | `15,100.09 GB/s` (`loop_gpu`, `1925.91 GB` peak) | `14,876.12 GB/s` (`default`) | ExLlamaV3 `v1.7.0+cu128` (`shape=0`): `17,630.00 GB/s` (`240.52 GB/GPU`) |
 | **NVLink Stencil (`f64`)** | RTX 5070 (`rows=8192`, P=1) | `35.996 Gcells/s` (`8.591 GB`) | `35.950 Gcells/s` | PyTorch eager & `torch.compile`: `oom` |
 | **NVLink Stencil (`f64`)** | 2× A100 (`rows=32760`, P=2) | `172.668 Gcells/s` (`34.356 GB`) | `197.167 Gcells/s` | `torch.compile`: `219.233 Gcells/s`; eager: `22.209 Gcells/s` |
@@ -141,37 +144,47 @@ All figures below are read directly from the exported `test.jsonl` tables:
 
 ## Provenance, Methodology & Known Caveats
 
-1. **Timing scopes (`timing_scope`):**
-   - `loop_gpu` measures timed steady-state GPU kernel execution inside the benchmark loop (matching CUDA event timing in `nvcc`, PyTorch, and ExLlamaV3).
-   - `exec` includes full Faber end-to-end execution overhead; Apple M5 Max CPU `f64` rows (`nvlink_stencil`, `global_flood`) report `exec` timing.
-   - `gpu_busy_per_part` (Fusion Containment) measures per-partition GPU busy time across epochs (`gpu_busy_ms_median / partitions`), measured identically across Faber and `nvcc`.
-   - Always group or filter by `timing_scope` when aggregating `summary`.
+1. **Timing scopes (`summary.timing_scope`) and workload timing columns:**
+   - `timing_scope` is a column on `summary` with three exact values:
+     - `loop_gpu`: steady-state GPU kernel execution inside the timed benchmark loop (covering both Faber `loop_gpu_ms` and baseline `gpu_ms_median` CUDA event timings on `exl3_trellis_slab`, `nvlink_stencil`, and `global_flood`).
+     - `exec`: full Faber end-to-end execution timing (`exec_ms`) for Apple M5 Max multicore CPU `f64` rows (`nvlink_stencil`, `global_flood`).
+     - `gpu_busy_per_part`: per-partition GPU busy time across epochs (`gpu_busy_ms_median / partitions`) on `fusion_containment`, measured identically across Faber and `nvcc`.
+   - The four workload tables omit `timing_scope` and expose the underlying timing columns directly (`loop_gpu_ms`, `gpu_ms_median`, `exec_ms`, and `gpu_busy_per_part_ms_median`). Always group or filter by `timing_scope` when aggregating `summary`.
 
-2. **Global Flood `forcing_mode` on A100 and B300 `nvcc`:**
+2. **Verification (`verified`) and unmeasured telemetry (`null` policy):**
+   - `status` (`ok`, `oom`, `error`) records whether execution completed.
+   - `verified` is `true` or `false` **only** when the benchmark harness executed an explicit correctness or conservation oracle (`mismatches == 0` on Faber EXL3, Faber/nvcc/PyTorch NVLink Stencil, and Faber Fusion; `mass_error_ppb == 0` on Faber/nvcc/PyTorch Global Flood).
+   - `verified` is `null` whenever no output-verification oracle ran: timing-only EXL3 `nvcc` and `ExLlamaV3` baselines, Fusion `nvcc` (`fusion_scale.cu` reports `max_e_drift` and `max_pphi_drift` without a host seam mismatch oracle), and OOM/error rows that did not reach verification.
+   - Likewise, unemitted telemetry fields (`mismatches` on EXL3 `nvcc`/`ExLlamaV3` and Fusion `nvcc`, `peer_bytes_total` on Fusion `nvcc`, `host_link_bytes_total` on Stencil `nvcc`, and `fp16_equiv_gb_s_loop` on RTX 5070 Faber EXL3) are left `null` rather than fabricated. On other tiers, Faber EXL3 `fp16_equiv_gb_s_loop` is `~3.998×` `real_gb_s_loop` (activation bytes excluded from 4× weight scaling) while `nvcc`/RTX 5070 `ExLlamaV3` rows compute `4.0×` directly from `real_gb_per_s`.
+
+3. **Global Flood `forcing_mode` on A100 and B300 `nvcc`:**
    - All Faber, PyTorch eager, and `torch.compile` rows — and the RTX 5070 `nvcc` rows (`FrameStepper` self-test `max_rel_err = 9.445e-15`) — run with `forcing_mode = "dynamic_crust_flip"`.
    - The `a100_1x` and `b300_1x` `nvcc` rows come from the pre-fix `global_flood_nvcc.cu` binary using constant-spin forcing (`alpha = 0`) and are explicitly tagged `variant = "nvcc_fixed_spin_pre_fix"` and `forcing_mode = "fixed_spin_pre_fix"`. On RTX 5070 `C1536`, adding dynamic forcing increased `nvcc` step time by `+8.0%` (`100.17 ms` → `108.15 ms`). Do not treat `fixed_spin_pre_fix` rows as matched dynamic-forcing baselines without noting this difference.
 
-3. **Retained OOM and error rows (`status != 'ok'`):**
-   - Six PyTorch rows (`nvlink_stencil`: RTX 5070 `rows=8192` eager & `torch.compile`, A100 `P=1` eager; `global_flood`: RTX 5070 `C1536` eager, A100 `C4096` eager, B300 `C8192` eager) hit CUDA out-of-memory and are preserved with `status = "oom"` and `null` numeric metrics.
-   - One RTX 5070 ExLlamaV3 row (`8.59GB_17.2B`, `shape=3`) failed with `"CUDA error: an illegal memory access was encountered"` and is preserved with `status = "error"`.
+4. **Retained OOM and error rows (`status != 'ok'`):**
+   - Six PyTorch rows (`nvlink_stencil`: RTX 5070 `rows=8192` eager & `torch.compile`, `a100_2x` `P=1` `rows=32760` eager; `global_flood`: RTX 5070 `C1536` eager, `a100_1x` `C4096` eager, `b300_1x` `C8192` eager) hit CUDA out-of-memory and are preserved with `status = "oom"`, `verified = null`, and `null` numeric metrics.
+   - One RTX 5070 ExLlamaV3 row (`8.59GB_17.2B`, `shape=3`) failed with `"CUDA error: an illegal memory access was encountered"` and is preserved with `status = "error"` and `verified = null`.
 
-4. **EXL3 baselines, SASS audit, and Metal STREAM Copy:**
+5. **EXL3 baselines, SASS audit, and Metal STREAM Copy:**
    - Both RTX 5070 and 8× B300 include `nvcc_default` and `nvcc_reg32` (`--maxrregcount=32`) register-budget ablations.
    - The RTX 5070 `cuobjdump` SASS audit (`environments.exllamav3_hmma_total = 720`) verifies 720 tensor-core HMMA opcodes (`450 HMMA.16816.F32 + 180 HMMA.1688.F32 + 90 HMMA.16816.F16`) across the four ExLlamaV3 kernels.
-   - The 26 8× B300 `ExLlamaV3 v1.7.0+cu128.torch2.8.0` rows (`variant = "exllamav3_shape0_cu128"`, `backend = "cuda_cu128_exllamav3"`) are exported from the paired CUDA 12.8 container baseline receipt (`b300_8x_baselines.json`) referenced by `b300_8x_3way.json`. Those runs use `1,048,576` total rows (`+0.024%` vs `1,048,320`) to satisfy `ext.exl3_gemm`'s 256-row-per-GPU divisibility requirement across `P=1,2,4,8`.
+   - The 26 8× B300 `ExLlamaV3 v1.7.0+cu128.torch2.8.0` rows (`variant = "exllamav3_shape0_cu128"`, `backend = "cuda_cu128_exllamav3"` across `summary`, `exl3_trellis_slab`, and `environments`) are exported from the paired CUDA 12.8 container baseline receipt (`b300_8x_baselines.json`) referenced by `b300_8x_3way.json`. Its 20 large-slab runs (`8.59GB_17.2B` through `1.92TB_3.85T`) use `1,048,576` total rows (`+0.024%` vs `1,048,320`) to satisfy `ext.exl3_gemm`'s 256-row-per-GPU divisibility requirement across `P=1,2,4,8` (the 6 smaller `16K`/`537MB` cases use `16,384` and `65,536` rows). The 24 older `sm_100a` `nvcc` runs in `b300_8x_baselines.json` are intentionally omitted because `b300_8x_3way.json` supersedes them with CUDA 13.2 `sm_103a` `nvcc_default` and `nvcc_reg32`.
    - Metal STREAM Copy measurements (`stream_metal.swift`) are recorded in `environments`: `61.3 GB/s` on Apple M1 and `415.5 GB/s` peak on Apple M5 Max (`128MB=415.1`, `256MB=415.5`, `512MB=302.1 GB/s`).
 
-5. **Fusion Containment `gsteps` and precision modes:**
+6. **Fusion Containment `gsteps` and precision modes:**
    - `nvcc` runs record `gsteps_gpu`/`gsteps_exec` computed from live particle steps before wall loss (`sum_steps * num_banks`). Faber receipts do not emit `sum_steps`, so `gsteps_gpu` and `gsteps_exec` are kept `null` on Faber rows rather than estimated.
    - `nvcc_f32_fast_math` (`--use_fast_math`), `nvcc_f32_ieee` (IEEE `f32`), and `nvcc_f64` are separated via `variant` and `precision`.
 
-6. **Apple Silicon `f64` fallback to CPU:**
+7. **Apple Silicon `f64` fallback to CPU:**
    - Metal does not provide native `f64` hardware arithmetic; `nvlink_stencil` and `global_flood` therefore execute on the Apple M5 Max multicore CPU backend (`backend = "cpu"`, `variant = "faber_cpu"`).
+
+8. **Companion Paper 01 snapshot note:**
+   - This dataset pins the immutable **`faber-v1.33.0`** (`2026-12-07-v1.33.0`, CUDA 13.2, PyTorch `2.12.0+cu132`, including `global_flood_nvcc.cu` and working `sm_103a` `torch.compile`) release archive corresponding to the `v1.33.0` revision of Paper 01. Earlier `2026-12-07` Paper 01 preprints reflected the `faber 1.33.0-pre` (`PyTorch 2.8.0+cu128`) snapshot; exact provenance for every row is recorded in `raw_receipt` and `environments`.
 
 ## Reproducibility & Integrity
 
 - **Canonical repository & exporter:** [`faberlang/proof/datasets/paper-01-gpu-scaling/`](https://github.com/faberlang/proof/tree/main/datasets/paper-01-gpu-scaling) (`manifest.toml` + deterministic stdlib `export.py` verified via `python3 export.py --check`).
-- **Verbatim raw receipts:** Archived on the Hugging Face Hub under `raw/` with cryptographic digests in `SHA256SUMS.txt` matching the 15 SHA-256 hashes pinned in `manifest.toml`.
+- **Verbatim raw receipts:** Each row's `raw_receipt` stores its canonical path in `faberlang/proof`; `manifest.toml` (`[[source_runs]].raw_dest`) maps every receipt to its verbatim copy under `raw/` on the Hugging Face Hub, verified by `SHA256SUMS.txt`.
 - **Companion artifacts:**
   - Paper 01: [`faberlang/proof/papers/01-single-source-gpu-scaling/`](https://github.com/faberlang/proof/tree/main/papers/01-single-source-gpu-scaling)
   - Standalone benchmark harnesses: [`faberlang/demos`](https://github.com/faberlang/demos) (pinned to `faber-v1.33.0` with SHA-256 verification)

@@ -150,7 +150,7 @@ def make_summary_row(
     wall_ms: float | None,
     peak_gb: float | None,
     forcing_mode: str,
-    verified: bool,
+    verified: bool | None,
     provenance_note: str,
     faber_release: str,
     faber_commit: str,
@@ -232,8 +232,11 @@ def make_env_row(
 
 def apple_hw_summary(hw: dict[str, Any]) -> str:
     mem_gb = round(int(hw["memsize_bytes"]) / (1024**3))
+    cpu_brand = str(hw["cpu_brand"])
+    chipset = str(hw["chipset_model"])
+    chip_desc = f"{cpu_brand} (" if chipset == cpu_brand else f"{cpu_brand} ({chipset}, "
     return (
-        f"{hw['cpu_brand']} ({hw['chipset_model']}, {hw['total_number_of_cores']} GPU cores, "
+        f"{chip_desc}{hw['total_number_of_cores']} GPU cores, "
         f"{mem_gb} GiB unified, {hw['metal_support']}, {hw['os']})"
     )
 
@@ -363,7 +366,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="real_gb_s_loop",
                     primary_metric_value=fnum(r.get("gbs_loop")),
                     primary_metric_unit="GB/s",
-                    timing_scope="loop_gpu_ms",
+                    timing_scope="loop_gpu",
                     kernel_ms=loop_ms,
                     exec_ms=exec_ms,
                     wall_ms=None,
@@ -468,7 +471,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="real_gb_s_loop",
                     primary_metric_value=fnum(r.get("gbs_loop")),
                     primary_metric_unit="GB/s",
-                    timing_scope="loop_gpu_ms",
+                    timing_scope="loop_gpu",
                     kernel_ms=loop_ms,
                     exec_ms=exec_ms,
                     wall_ms=None,
@@ -486,10 +489,11 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
             ("nvcc_default", "nvcc -O3 default register allocation"),
             ("nvcc_reg32", "nvcc -O3 --maxrregcount=32 ablation"),
         ):
+            nv_status = "ok" if exl[nv_key].get("rc", 0) == 0 else "error"
             for r in exl[nv_key]["rows"]:
-                gpu_ms = fnum(r.get("gpu_ms_median"))
-                wall_ms = fnum(r.get("wall_ms_median"))
-                real_gbs = fnum(r.get("real_gb_per_s"))
+                gpu_ms = fnum(r.get("gpu_ms_median")) if nv_status == "ok" else None
+                wall_ms = fnum(r.get("wall_ms_median")) if nv_status == "ok" else None
+                real_gbs = fnum(r.get("real_gb_per_s")) if nv_status == "ok" else None
                 exl3_rows.append(
                     {
                         "hardware_tier": tier,
@@ -500,7 +504,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         "rows": int(r["rows"]),
                         "layers": int(r["layers"]),
                         "partitions": int(r["partitions"]),
-                        "status": "ok",
+                        "status": nv_status,
                         "real_gb_s_loop": real_gbs,
                         "real_gb_s_exec": None,
                         "fp16_equiv_gb_s_loop": round(real_gbs * 4.0, 2) if real_gbs is not None else None,
@@ -515,8 +519,8 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         "host_link_bytes_total": None,
                         "codebook": "trellis_4bpw",
                         "shape_id": None,
-                        "mismatches": 0,
-                        "verified": True,
+                        "mismatches": None,
+                        "verified": None,
                         "provenance_note": nv_note,
                         "raw_receipt": rel,
                     }
@@ -531,17 +535,17 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         dtype="exl3_4bpw",
                         framework="nvcc",
                         variant=nv_key,
-                        status="ok",
+                        status=nv_status,
                         primary_metric_name="real_gb_s_loop",
                         primary_metric_value=real_gbs,
                         primary_metric_unit="GB/s",
-                        timing_scope="gpu_ms_median",
+                        timing_scope="loop_gpu",
                         kernel_ms=gpu_ms,
                         exec_ms=None,
                         wall_ms=wall_ms,
                         peak_gb=None,
                         forcing_mode="n/a",
-                        verified=True,
+                        verified=None,
                         provenance_note=nv_note,
                         faber_release=f_rel,
                         faber_commit=f_commit or fab_commit_default,
@@ -585,7 +589,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         "codebook": r.get("codebook") or "MUL1",
                         "shape_id": shape_id,
                         "mismatches": None,
-                        "verified": status == "ok",
+                        "verified": None,
                         "provenance_note": row_note,
                         "raw_receipt": rel,
                     }
@@ -604,13 +608,13 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         primary_metric_name="real_gb_s_loop",
                         primary_metric_value=real_gbs,
                         primary_metric_unit="GB/s",
-                        timing_scope="gpu_ms_median",
+                        timing_scope="loop_gpu",
                         kernel_ms=gpu_ms,
                         exec_ms=None,
                         wall_ms=wall_ms,
                         peak_gb=vram,
                         forcing_mode="n/a",
-                        verified=status == "ok",
+                        verified=None,
                         provenance_note=row_note,
                         faber_release=f_rel,
                         faber_commit=f_commit or fab_commit_default,
@@ -661,7 +665,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
         exl3_rows.append(
             {
                 "hardware_tier": "b300_8x",
-                "backend": "cuda",
+                "backend": "cuda_cu128_exllamav3",
                 "framework": "exllamav3",
                 "variant": "exllamav3_shape0_cu128",
                 "label": r["label"],
@@ -684,7 +688,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                 "codebook": exl_v3.get("codebook") or "MUL1",
                 "shape_id": 0,
                 "mismatches": None,
-                "verified": True,
+                "verified": None,
                 "provenance_note": exl_note,
                 "raw_receipt": rel,
             }
@@ -693,7 +697,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
             make_summary_row(
                 workload="exl3_trellis_slab",
                 hardware_tier="b300_8x",
-                backend="cuda",
+                backend="cuda_cu128_exllamav3",
                 partitions=parts,
                 problem_label=r["label"],
                 dtype="exl3_4bpw",
@@ -703,13 +707,13 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                 primary_metric_name="real_gb_s_loop",
                 primary_metric_value=real_gbs,
                 primary_metric_unit="GB/s",
-                timing_scope="gpu_ms_median",
+                timing_scope="loop_gpu",
                 kernel_ms=gpu_ms,
                 exec_ms=None,
                 wall_ms=wall_ms,
                 peak_gb=total_vram,
                 forcing_mode="n/a",
-                verified=True,
+                verified=None,
                 provenance_note=exl_note,
                 faber_release=fab_rel_default,
                 faber_commit=fab_commit_default,
@@ -795,7 +799,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                 primary_metric_name="step_ms",
                 primary_metric_value=exec_ms,
                 primary_metric_unit="ms",
-                timing_scope="exec_ms",
+                timing_scope="exec",
                 kernel_ms=None,
                 exec_ms=exec_ms,
                 wall_ms=None,
@@ -896,7 +900,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="step_ms",
                     primary_metric_value=loop_ms,
                     primary_metric_unit="ms",
-                    timing_scope="loop_gpu_ms",
+                    timing_scope="loop_gpu",
                     kernel_ms=loop_ms,
                     exec_ms=exec_ms,
                     wall_ms=None,
@@ -935,7 +939,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     "halo_mb_per_step": fnum(r.get("halo_mb_per_step")),
                     "peer_bytes_per_iter": None,
                     "peer_bytes_total": None,
-                    "host_link_bytes_total": 0,
+                    "host_link_bytes_total": None,
                     "peak_gb": None,
                     "seams": inum(r.get("seams")),
                     "mismatches": inum(r.get("mismatches")),
@@ -959,7 +963,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="step_ms",
                     primary_metric_value=gpu_ms,
                     primary_metric_unit="ms",
-                    timing_scope="gpu_ms_median",
+                    timing_scope="loop_gpu",
                     kernel_ms=gpu_ms,
                     exec_ms=None,
                     wall_ms=wall_ms,
@@ -981,7 +985,8 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
             peak_per = fnum(r.get("peak_gb_per_gpu")) if status == "ok" else None
             peak_total = round(peak_per * parts, 3) if peak_per is not None else None
             cells = int(r["rows"]) * 65536
-            verified = status == "ok" and r.get("mismatches") == 0
+            verified = (r.get("mismatches") == 0) if status == "ok" else None
+            note = "Out of memory on GPU" if status == "oom" else ""
             stencil_rows.append(
                 {
                     "hardware_tier": tier,
@@ -1009,7 +1014,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     "mismatches": inum(r.get("mismatches")) if status == "ok" else None,
                     "max_err": fnum(r.get("max_err")) if status == "ok" else None,
                     "verified": verified,
-                    "provenance_note": "",
+                    "provenance_note": note,
                     "raw_receipt": rel,
                 }
             )
@@ -1027,14 +1032,14 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="step_ms",
                     primary_metric_value=gpu_ms,
                     primary_metric_unit="ms",
-                    timing_scope="gpu_ms_median",
+                    timing_scope="loop_gpu",
                     kernel_ms=gpu_ms,
                     exec_ms=None,
                     wall_ms=wall_ms,
                     peak_gb=peak_total,
                     forcing_mode="n/a",
                     verified=verified,
-                    provenance_note="",
+                    provenance_note=note,
                     faber_release=f_rel,
                     faber_commit=f_commit or fab_commit_default,
                     raw_receipt=rel,
@@ -1116,7 +1121,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                 primary_metric_name="step_ms",
                 primary_metric_value=exec_ms,
                 primary_metric_unit="ms",
-                timing_scope="exec_ms",
+                timing_scope="exec",
                 kernel_ms=None,
                 exec_ms=exec_ms,
                 wall_ms=None,
@@ -1216,7 +1221,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="step_ms",
                     primary_metric_value=loop_ms,
                     primary_metric_unit="ms",
-                    timing_scope="loop_gpu_ms",
+                    timing_scope="loop_gpu",
                     kernel_ms=loop_ms,
                     exec_ms=exec_ms,
                     wall_ms=None,
@@ -1234,7 +1239,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
             gpu_ms = fnum(r.get("gpu_ms_median")) if status == "ok" else None
             wall_ms = fnum(r.get("wall_ms_median")) if status == "ok" else None
             mass_ppb = inum(r.get("mass_error_ppb")) if status == "ok" else None
-            verified = status == "ok" and mass_ppb == 0
+            verified = (mass_ppb == 0) if status == "ok" else None
             flood_rows.append(
                 {
                     "hardware_tier": tier,
@@ -1276,7 +1281,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="step_ms",
                     primary_metric_value=gpu_ms,
                     primary_metric_unit="ms",
-                    timing_scope="gpu_ms_median",
+                    timing_scope="loop_gpu",
                     kernel_ms=gpu_ms,
                     exec_ms=None,
                     wall_ms=wall_ms,
@@ -1296,7 +1301,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
             wall_ms = fnum(r.get("wall_ms_median")) if status == "ok" else None
             mass_ppb = inum(r.get("mass_error_ppb")) if status == "ok" else None
             cells = inum(r.get("cells")) if r.get("cells") is not None else 6 * (int(r["n"]) + 4) ** 2
-            verified = status == "ok" and mass_ppb == 0
+            verified = (mass_ppb == 0) if status == "ok" else None
             note = "Out of memory on GPU" if status == "oom" else ""
             flood_rows.append(
                 {
@@ -1339,7 +1344,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="step_ms",
                     primary_metric_value=gpu_ms,
                     primary_metric_unit="ms",
-                    timing_scope="gpu_ms_median",
+                    timing_scope="loop_gpu",
                     kernel_ms=gpu_ms,
                     exec_ms=None,
                     wall_ms=wall_ms,
@@ -1438,7 +1443,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                     primary_metric_name="gpu_busy_per_part_ms",
                     primary_metric_value=gpu_per_part,
                     primary_metric_unit="ms",
-                    timing_scope="gpu_busy_per_part_ms",
+                    timing_scope="gpu_busy_per_part",
                     kernel_ms=gpu_per_part,
                     exec_ms=exec_ms,
                     wall_ms=wall_ms,
@@ -1540,7 +1545,7 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         primary_metric_name="gpu_busy_per_part_ms",
                         primary_metric_value=gpu_per_part,
                         primary_metric_unit="ms",
-                        timing_scope="gpu_busy_per_part_ms",
+                        timing_scope="gpu_busy_per_part",
                         kernel_ms=gpu_per_part,
                         exec_ms=exec_ms,
                         wall_ms=wall_ms,
@@ -1593,11 +1598,11 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         "gsteps_gpu": med(r.get("gsteps_gpu")),
                         "gsteps_exec": med(r.get("gsteps_exec")),
                         "peak_gb": None,
-                        "peer_bytes_total": 0,
+                        "peer_bytes_total": None,
                         "max_e_drift": fnum(r.get("max_e_drift")),
                         "max_pphi_drift": fnum(r.get("max_pphi_drift")),
-                        "mismatches": 0,
-                        "verified": bool(r.get("ok")),
+                        "mismatches": None,
+                        "verified": None,
                         "provenance_note": nv_note,
                         "raw_receipt": rel,
                     }
@@ -1616,13 +1621,13 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         primary_metric_name="gpu_busy_per_part_ms",
                         primary_metric_value=gpu_per_part,
                         primary_metric_unit="ms",
-                        timing_scope="gpu_busy_per_part_ms",
+                        timing_scope="gpu_busy_per_part",
                         kernel_ms=gpu_per_part,
                         exec_ms=exec_ms,
                         wall_ms=None,
                         peak_gb=None,
                         forcing_mode="n/a",
-                        verified=bool(r.get("ok")),
+                        verified=None,
                         provenance_note=nv_note,
                         faber_release=f_rel,
                         faber_commit=f_commit or fab_commit_default,
@@ -1729,16 +1734,28 @@ def write_or_check(tables: dict[str, list[dict[str, Any]]], *, check_only: bool)
 
 def stage_hf_bundle(manifest: dict[str, Any], tables: dict[str, list[dict[str, Any]]], stage_dir: Path) -> int:
     stage_dir = stage_dir.resolve()
-    try:
-        stage_dir.relative_to(REPO_ROOT.resolve())
-        print("ERROR: --stage directory must be outside the proof git repository", file=sys.stderr)
+    repo_root = REPO_ROOT.resolve()
+    if (
+        stage_dir == repo_root
+        or repo_root in stage_dir.parents
+        or stage_dir in repo_root.parents
+    ):
+        print(
+            "ERROR: --stage directory must be outside (and not an ancestor of) the proof git repository",
+            file=sys.stderr,
+        )
         return 1
-    except ValueError:
-        pass
 
     if stage_dir.exists():
-        shutil.rmtree(stage_dir)
-    stage_dir.mkdir(parents=True, exist_ok=True)
+        if not stage_dir.is_dir() or any(stage_dir.iterdir()):
+            print(
+                f"ERROR: --stage destination {stage_dir} already exists and is not an empty directory; "
+                "pass a new or empty path",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        stage_dir.mkdir(parents=True, exist_ok=True)
 
     for rel in ("README.md", "manifest.toml"):
         shutil.copy2(DATASET_DIR / rel, stage_dir / rel)
