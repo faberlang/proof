@@ -647,21 +647,110 @@ class TestReviewHardeningFixes(unittest.TestCase):
         with self.assertRaises(ValueError):
             cb.compute_two_point_slope(no_gpu_stats, good_hi_stats, 4, 16, backend="cuda")
 
+        # Partially timed low-point entries (one timed entry + one entry missing gpu_us)
+        # MUST fail both _validate_stats_device_timings and compute_two_point_slope
+        partial_lo_stats = _make_stats(
+            partitions=2,
+            execution_ns=20_000_000,
+            gpu_busy_ns=16_000_000,
+            entries=[{"entry": "kir_init", "gpu_us": 1000}, {"entry": "kir_step"}],
+        )
+        full_hi_stats = _make_stats(
+            partitions=2,
+            execution_ns=60_000_000,
+            gpu_busy_ns=48_000_000,
+            entries=[{"entry": "kir_init", "gpu_us": 1000}, {"entry": "kir_step", "gpu_us": 47000}],
+        )
+        self.assertEqual(
+            cb._validate_stats_device_timings(partial_lo_stats, backend="cuda"),
+            "incomplete_entry_timings",
+        )
+        with self.assertRaises(ValueError):
+            cb.compute_two_point_slope(partial_lo_stats, full_hi_stats, 4, 16, backend="cuda")
+
+        def exec_partial_lo(tag: str, _args: list[str]) -> dict:
+            is_lo = tag.endswith("_lo")
+            return {
+                "status": "ok",
+                "coord_rc": 0,
+                "worker_rcs": [0],
+                "eof_noise": 0,
+                "stdout": good_stdout,
+                "coord_stderr": "",
+                "worker_stderrs": [""],
+                "elapsed_s": 0.2,
+                "stats": partial_lo_stats if is_lo else full_hi_stats,
+            }
+
+        partial_recs, _ = cb.run_benchmark_cases(
+            [case],
+            exec_partial_lo,
+            proof_root="/tmp/work/proof",
+            library_home="/tmp/work",
+            partitions_fallback=2,
+            backend="cuda",
+            transport_stack="faber_mtls_tcp",
+            expected_partitions=2,
+        )
+        self.assertNotEqual(partial_recs[0]["status"], "ok")
+        self.assertNotEqual(partial_recs[0]["verified"], True)
+        self.assertIn("low_point_incomplete_entry_timings", partial_recs[0]["provenance_note"])
+
+        # Mismatched entry keys (hi has kir_step missing from lo) MUST NOT substitute 0.0
+        subset_lo_stats = _make_stats(
+            partitions=2,
+            execution_ns=20_000_000,
+            gpu_busy_ns=16_000_000,
+            entries=[{"entry": "kir_init", "gpu_us": 1000}],
+        )
+        with self.assertRaises(ValueError):
+            cb.compute_two_point_slope(subset_lo_stats, full_hi_stats, 4, 16, backend="cuda")
+
+        def exec_subset_lo(tag: str, _args: list[str]) -> dict:
+            is_lo = tag.endswith("_lo")
+            return {
+                "status": "ok",
+                "coord_rc": 0,
+                "worker_rcs": [0],
+                "eof_noise": 0,
+                "stdout": good_stdout,
+                "coord_stderr": "",
+                "worker_stderrs": [""],
+                "elapsed_s": 0.2,
+                "stats": subset_lo_stats if is_lo else full_hi_stats,
+            }
+
+        subset_recs, _ = cb.run_benchmark_cases(
+            [case],
+            exec_subset_lo,
+            proof_root="/tmp/work/proof",
+            library_home="/tmp/work",
+            partitions_fallback=2,
+            backend="cuda",
+            transport_stack="faber_mtls_tcp",
+            expected_partitions=2,
+        )
+        self.assertNotEqual(subset_recs[0]["status"], "ok")
+        self.assertNotEqual(subset_recs[0]["verified"], True)
+        self.assertIn("invalid_two_point_slope", subset_recs[0]["provenance_note"])
+
     def test_baselines_require_zero_exits_emit_error_on_missing_json_and_all_ok_nonempty(self) -> None:
         st_case = {"workload": "nvlink-stencil", "scaling_mode": "strong", "label": "rows=256", "rows": 256}
-        ok_pt_json = json.dumps([
-            {
-                "status": "ok",
-                "seams": 21,
-                "mismatches": 0,
-                "max_err": 0.0,
-                "gpu_ms_median": 1.2,
-                "wall_ms_median": 1.5,
-                "gcells_per_s": 14.0,
-                "eff_gb_per_s": 224.0,
-                "peak_gb_per_gpu": 2.1,
-            }
-        ])
+        ok_pt_row = {
+            "status": "ok",
+            "rows": 256,
+            "partitions": 2,
+            "compiled": False,
+            "seams": 21,
+            "mismatches": 0,
+            "max_err": 0.0,
+            "gpu_ms_median": 1.2,
+            "wall_ms_median": 1.5,
+            "gcells_per_s": 14.0,
+            "eff_gb_per_s": 224.0,
+            "peak_gb_per_gpu": 2.1,
+        }
+        ok_pt_json = json.dumps([ok_pt_row])
         # Non-zero worker rc must override JSON status="ok"
         pt_bad = cb.build_pytorch_stencil_baseline_record(
             st_case,
@@ -705,18 +794,18 @@ class TestReviewHardeningFixes(unittest.TestCase):
             "rows": 262144,
             "layers": 2,
         }
-        ok_exl_json = json.dumps([
-            {
-                "status": "ok",
-                "shape": 0,
-                "rows": 262144,
-                "layers": 2,
-                "gpu_ms_median": 5.1,
-                "wall_ms_median": 5.8,
-                "real_gb_per_s": 500.0,
-                "vram_gb_per_gpu": 2.4,
-            }
-        ])
+        ok_exl_row = {
+            "status": "ok",
+            "shape": 0,
+            "rows": 262144,
+            "layers": 2,
+            "partitions": 2,
+            "gpu_ms_median": 5.1,
+            "wall_ms_median": 5.8,
+            "real_gb_per_s": 500.0,
+            "vram_gb_per_gpu": 2.4,
+        }
+        ok_exl_json = json.dumps([ok_exl_row])
         exl_bad = cb.build_exllamav3_baseline_records(
             exl_case,
             transport_stack="exllamav3_nccl_tcp",
@@ -767,7 +856,7 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertEqual(pt_bare_ok["provenance_note"], "incomplete_baseline_row")
         self.assertFalse(cb.is_run_all_ok([pt_bare_ok]))
 
-        # PyTorch stencil row with complete metrics but missing oracle verification is rejected
+        # PyTorch stencil row with complete metrics & matching identity but missing oracle verification is rejected
         pt_unverified = cb.build_pytorch_stencil_baseline_record(
             st_case,
             variant="pytorch_eager",
@@ -781,6 +870,9 @@ class TestReviewHardeningFixes(unittest.TestCase):
             raw_json=json.dumps([
                 {
                     "status": "ok",
+                    "rows": 256,
+                    "partitions": 2,
+                    "compiled": False,
                     "gpu_ms_median": 1.2,
                     "wall_ms_median": 1.5,
                     "gcells_per_s": 14.0,
@@ -794,7 +886,34 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertEqual(pt_unverified["provenance_note"], "baseline_verification_failed")
         self.assertFalse(cb.is_run_all_ok([pt_unverified]))
 
-        # Complete verified PyTorch stencil row passes cleanly
+        # PyTorch stencil row with missing or mismatched producer-reported rows/partitions/compiled is rejected
+        for bad_patch in (
+            {"rows": 512},
+            {"partitions": 4},
+            {"compiled": True},
+            {"rows": None},
+            {"partitions": None},
+            {"compiled": None},
+        ):
+            bad_row = {k: v for k, v in {**ok_pt_row, **bad_patch}.items() if v is not None}
+            pt_mismatch = cb.build_pytorch_stencil_baseline_record(
+                st_case,
+                variant="pytorch_eager",
+                transport_stack="pytorch_nccl_tcp",
+                total_gpus=2,
+                reps=2,
+                c_rc=0,
+                w_rcs=[0],
+                c_out="",
+                c_err="",
+                raw_json=json.dumps([bad_row]),
+            )
+            self.assertEqual(pt_mismatch["status"], "error", f"patch={bad_patch}")
+            self.assertIs(pt_mismatch["verified"], False, f"patch={bad_patch}")
+            self.assertEqual(pt_mismatch["provenance_note"], "baseline_workload_mismatch", f"patch={bad_patch}")
+            self.assertFalse(cb.is_run_all_ok([pt_mismatch]))
+
+        # Complete verified PyTorch stencil row passes cleanly (both eager and compile)
         pt_ok = cb.build_pytorch_stencil_baseline_record(
             st_case,
             variant="pytorch_eager",
@@ -810,6 +929,21 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertEqual(pt_ok["status"], "ok")
         self.assertIs(pt_ok["verified"], True)
         self.assertTrue(cb.is_run_all_ok([pt_ok]))
+
+        pt_comp_ok = cb.build_pytorch_stencil_baseline_record(
+            st_case,
+            variant="pytorch_compile",
+            transport_stack="pytorch_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json=json.dumps([{**ok_pt_row, "compiled": True}]),
+        )
+        self.assertEqual(pt_comp_ok["status"], "ok")
+        self.assertIs(pt_comp_ok["verified"], True)
 
         # Bare {"status": "ok"} ExLlamaV3 baseline JSON row with rc=0 MUST be rejected as error
         exl_bare_ok = cb.build_exllamav3_baseline_records(
@@ -828,6 +962,54 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertIs(exl_bare_ok[0]["verified"], False)
         self.assertEqual(exl_bare_ok[0]["provenance_note"], "incomplete_baseline_row")
         self.assertFalse(cb.is_run_all_ok(exl_bare_ok))
+
+        # ExLlamaV3 row with missing or mismatched producer-reported rows/layers/partitions/shape is rejected
+        for bad_patch in (
+            {"rows": 131072},
+            {"layers": 4},
+            {"partitions": 4},
+            {"shape": -1},
+            {"shape": True},
+            {"rows": None},
+            {"layers": None},
+            {"partitions": None},
+            {"shape": None},
+        ):
+            bad_row = {k: v for k, v in {**ok_exl_row, **bad_patch}.items() if v is not None}
+            exl_mismatch = cb.build_exllamav3_baseline_records(
+                exl_case,
+                transport_stack="exllamav3_nccl_tcp",
+                total_gpus=2,
+                reps=2,
+                c_rc=0,
+                w_rcs=[0],
+                c_out="",
+                c_err="",
+                raw_json=json.dumps([bad_row]),
+            )
+            self.assertEqual(len(exl_mismatch), 1, f"patch={bad_patch}")
+            self.assertEqual(exl_mismatch[0]["status"], "error", f"patch={bad_patch}")
+            self.assertIs(exl_mismatch[0]["verified"], False, f"patch={bad_patch}")
+            self.assertEqual(exl_mismatch[0]["provenance_note"], "baseline_workload_mismatch", f"patch={bad_patch}")
+            self.assertFalse(cb.is_run_all_ok(exl_mismatch))
+
+        # Complete matched ExLlamaV3 baseline row passes cleanly
+        exl_ok = cb.build_exllamav3_baseline_records(
+            exl_case,
+            transport_stack="exllamav3_nccl_tcp",
+            total_gpus=2,
+            reps=2,
+            c_rc=0,
+            w_rcs=[0],
+            c_out="",
+            c_err="",
+            raw_json=ok_exl_json,
+        )
+        self.assertEqual(len(exl_ok), 1)
+        self.assertEqual(exl_ok[0]["status"], "ok")
+        self.assertIsNone(exl_ok[0]["verified"])
+        self.assertEqual(exl_ok[0]["shape_id"], 0)
+        self.assertTrue(cb.is_run_all_ok(exl_ok))
 
         # Empty Study 4 bench_records must NEVER report all_ok=True
         self.assertFalse(cb.is_run_all_ok([]))
@@ -871,6 +1053,7 @@ class TestReviewHardeningFixes(unittest.TestCase):
                     "shape": 0,
                     "rows": 1_048_576,
                     "layers": 2,
+                    "partitions": 8,
                     "gpu_ms_median": 19.0,
                     "wall_ms_median": 20.5,
                     "real_gb_per_s": 900.0,

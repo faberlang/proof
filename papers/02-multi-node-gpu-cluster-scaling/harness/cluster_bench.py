@@ -243,6 +243,12 @@ def _finite_nonneg_number(val: Any) -> float | None:
     return f
 
 
+def _exact_int(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return None
+    return val
+
+
 def verify_discovered_vram_floor(
     pod_envs: list[dict[str, Any]],
     *,
@@ -712,6 +718,30 @@ def extract_partition_gpu_busy_ns(stats: dict[str, Any] | None) -> dict[int, int
     return out
 
 
+def _extract_entries_gpu_us_strict(stats: dict[str, Any] | None) -> tuple[dict[str, float], bool]:
+    """Extract {entry_name: gpu_us} and report whether stats.device.entries has zero incomplete rows."""
+    if not isinstance(stats, dict):
+        return {}, False
+    dev = stats.get("device")
+    if not isinstance(dev, dict):
+        return {}, False
+    raw_entries = dev.get("entries")
+    if raw_entries is None:
+        return {}, True
+    if not isinstance(raw_entries, list):
+        return {}, False
+    out: dict[str, float] = {}
+    for row in raw_entries:
+        if not isinstance(row, dict):
+            return {}, False
+        name = row.get("entry")
+        gpu_us = _finite_nonneg_number(row.get("gpu_us"))
+        if not isinstance(name, str) or not name.strip() or gpu_us is None:
+            return {}, False
+        out[name] = out.get(name, 0.0) + gpu_us
+    return out, True
+
+
 def extract_entries_gpu_us(stats: dict[str, Any] | None) -> dict[str, float]:
     """Extract {entry_name: gpu_us} from stats.device.entries."""
     if not isinstance(stats, dict):
@@ -827,20 +857,35 @@ def compute_two_point_slope(
             else 0.0
         )
 
-    ent_lo = extract_entries_gpu_us(stats_lo)
-    ent_hi = extract_entries_gpu_us(stats_hi)
-    if ent_hi:
-        all_keys = set(ent_lo.keys()) | set(ent_hi.keys())
-        sum_delta_us = sum(ent_hi.get(k, 0.0) - ent_lo.get(k, 0.0) for k in all_keys)
-        loop_gpu_ms = (sum_delta_us / 1000.0) / (delta * p)
+    if backend != "cpu":
+        ent_lo, lo_entries_ok = _extract_entries_gpu_us_strict(stats_lo)
+        ent_hi, hi_entries_ok = _extract_entries_gpu_us_strict(stats_hi)
+        if not lo_entries_ok or not hi_entries_ok:
+            raise ValueError("incomplete or malformed device.entries timing row in stats_lo or stats_hi")
+        if ent_lo or ent_hi:
+            if set(ent_lo.keys()) != set(ent_hi.keys()):
+                raise ValueError(
+                    f"mismatched device.entries keys between stats_lo ({sorted(ent_lo)}) "
+                    f"and stats_hi ({sorted(ent_hi)})"
+                )
+            sum_delta_us = sum(ent_hi[k] - ent_lo[k] for k in ent_hi)
+            loop_gpu_ms = (sum_delta_us / 1000.0) / (delta * p)
+        else:
+            loop_gpu_ms = gpu_busy_slope_ms
     else:
-        loop_gpu_ms = gpu_busy_slope_ms
+        ent_lo = extract_entries_gpu_us(stats_lo)
+        ent_hi = extract_entries_gpu_us(stats_hi)
+        if ent_hi and set(ent_hi.keys()) == set(ent_lo.keys()):
+            sum_delta_us = sum(ent_hi[k] - ent_lo[k] for k in ent_hi)
+            loop_gpu_ms = (sum_delta_us / 1000.0) / (delta * p)
+        else:
+            loop_gpu_ms = gpu_busy_slope_ms
 
     part_lo = extract_partition_gpu_busy_ns(stats_lo)
     part_hi = extract_partition_gpu_busy_ns(stats_hi)
     max_part_gpu_ms: float | None = None
-    if part_hi:
-        part_deltas = [part_hi[pid] - part_lo.get(pid, 0) for pid in sorted(part_hi)]
+    if part_hi and set(part_hi.keys()).issubset(set(part_lo.keys())):
+        part_deltas = [part_hi[pid] - part_lo[pid] for pid in sorted(part_hi)]
         max_part_gpu_ms = max(part_deltas) / (delta * 1e6)
 
     wall_lo = (stats_lo.get("run") or {}).get("wall_ms")
@@ -1639,7 +1684,9 @@ def _validate_stats_device_timings(stats: dict[str, Any], *, backend: str = "cud
         gbusy_ns = _finite_nonneg_number(dev.get("gpu_busy_ns"))
         if gbusy_ns is None:
             return "missing_device_timings"
-        entries = extract_entries_gpu_us(stats)
+        entries, entries_complete = _extract_entries_gpu_us_strict(stats)
+        if not entries_complete:
+            return "incomplete_entry_timings"
         timed_launches = _finite_nonneg_number(dev.get("timed_launches"))
         has_gpu_activity = (
             gbusy_ns > 0.0
@@ -2376,6 +2423,16 @@ def build_pytorch_stencil_baseline_record(
             and int(mm) == 0
         )
         oracle_verified = bool(seams_ok and mm_ok)
+        expected_compiled = variant == "pytorch_compile"
+        r_rows = _exact_int(r0.get("rows"))
+        r_parts = _exact_int(r0.get("partitions"))
+        r_compiled = r0.get("compiled")
+        identity_ok = (
+            r_rows == rows
+            and r_parts == total_gpus
+            and isinstance(r_compiled, bool)
+            and r_compiled is expected_compiled
+        )
         if not proc_ok:
             status = "error"
             verified: bool | None = False
@@ -2402,6 +2459,10 @@ def build_pytorch_stencil_baseline_record(
             status = "error"
             verified = False
             prov_note = "incomplete_baseline_row"
+        elif not identity_ok:
+            status = "error"
+            verified = False
+            prov_note = "baseline_workload_mismatch"
         elif not oracle_verified:
             status = "error"
             verified = False
@@ -2556,6 +2617,17 @@ def build_exllamav3_baseline_records(
             if vram_total is not None
             else (round(vram_per_gpu * total_gpus, 4) if vram_per_gpu is not None else None)
         )
+        r_rows = _exact_int(r0.get("rows"))
+        r_layers = _exact_int(r0.get("layers"))
+        r_parts = _exact_int(r0.get("partitions"))
+        r_shape = _exact_int(r0.get("shape"))
+        identity_ok = (
+            r_rows == exl3_rows
+            and r_layers == layers
+            and r_parts == total_gpus
+            and r_shape is not None
+            and r_shape >= 0
+        )
         if not proc_ok:
             status = "error"
             verified: bool | None = False
@@ -2582,25 +2654,29 @@ def build_exllamav3_baseline_records(
             status = "error"
             verified = False
             err_tok = "incomplete_baseline_row"
+        elif not identity_ok:
+            status = "error"
+            verified = False
+            err_tok = "baseline_workload_mismatch"
         else:
             status = "ok"
             verified = None
             err_tok = ""
         notes = [n for n in (padding_note, err_tok) if n]
-        shape_id = r0.get("shape", 0)
+        out_shape_id = r_shape if (r_shape is not None and r_shape >= 0) else None
         out.append({
             "workload": "exl3-trellis-slab",
             "scaling_mode": case["scaling_mode"],
             "framework": "exllamav3",
-            "variant": f"exllamav3_shape{shape_id}",
+            "variant": f"exllamav3_shape{out_shape_id}" if out_shape_id is not None else "exllamav3",
             "backend": "cuda",
             "transport_stack": transport_stack,
             "timing_scope": "nccl_event",
             "label": exl3_label,
-            "rows": int(r0.get("rows", exl3_rows)),
-            "layers": int(r0.get("layers", layers)),
+            "rows": r_rows if r_rows is not None else exl3_rows,
+            "layers": r_layers if r_layers is not None else layers,
             "codebook": str(r0.get("codebook", "MUL1")),
-            "shape_id": int(shape_id),
+            "shape_id": out_shape_id,
             "partitions": total_gpus,
             "reps": reps,
             "status": status,
