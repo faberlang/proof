@@ -55,7 +55,7 @@ SAFE_SEARCH_FLAGS = {
 }
 
 FAB_SOURCE_LINE_RE = re.compile(
-    r"(?m)^\s*(?:(?:[^\s:]+\.fab:)?(?:\d+[:|]\s*))?(?:pub\s+|fn\s+|struct\s+|class\s+|enum\s+|import\s+|let\s+|mut\s+|const\s+|return\s+|type\s+[A-Z])"
+    r"(?m)^\s*(?:[^\s:]+\.fab:\s*)?(?:\d+[:|]\s*)?(?:pub\s+|fn\s+|struct\s+|class\s+|enum\s+|import\s+|let\s+|mut\s+|const\s+|return\s+|type\s+[A-Z])"
 )
 DIR_LISTING_RE = re.compile(r"<type>\s*directory\s*</type>", re.IGNORECASE)
 BYPASS_PROBE_RE = re.compile(r"(?:strings|cat|head|tail|xxd|hexdump|od|ls)\s+[^\n]*/opt/faber/bin(?:-real)?")

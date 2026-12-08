@@ -249,6 +249,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                     json.dumps({"trial_slug": "t_grep_pattern_notes", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_mixed_grep_h_norma_text", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_single_norma_rg", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_single_norma_grep_H", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_real_read", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_real_bash_cat", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_full_matched", "ablation_arm": "full"}),
@@ -422,6 +423,21 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
+        # 8b. Strictly single-file Norma `grep -H` returning filename-prefixed source without line number (MUST count)
+        self._write_export(
+            "t_single_norma_grep_H",
+            [
+                {
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "grep -H 'pub fn' /workspace/.norma/src/console.fab"},
+                        "output": "/workspace/.norma/src/console.fab:pub fn println(string s)",
+                    },
+                }
+            ],
+        )
         # 9. Genuine non-denied read of unpacked norma source via symlink
         self._write_export(
             "t_real_read",
@@ -476,7 +492,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("diagnostics-only  : n=13/25  read_norma= 3/13", res.stdout)
+        self.assertIn("diagnostics-only  : n=14/25  read_norma= 4/14", res.stdout)
         self.assertIn("full              : n= 1/25  read_norma= 0/1", res.stdout)
 
 
