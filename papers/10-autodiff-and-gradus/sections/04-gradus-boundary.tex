@@ -1,0 +1,61 @@
+\needspace{7\baselineskip}
+\section{The Compiler-vs.-Library Boundary in Gradus}
+\label{sec:gradus-boundary}
+
+Faber separates machine learning across three strict layers: \textbf{Gradus} (the public pure-Faber library) owns device-neutral ML semantics, logical sharding intent, model/session state, weight parsers, and all ML kernel source; the \textbf{Faber compiler} validates, specializes, differentiates AIR subgraphs, and lowers kernels to target artifacts; and the \textbf{host and device runtimes} own physical device discovery, memory residency, buffer binding, launch scheduling, and readback. Neither the compiler nor the runtimes embed permanent ML kernels or silent CPU fallbacks.
+
+\subsection{Isolation Audit and Library Footprint}
+\label{sec:gradus-footprint}
+
+Auditing the pinned \code{faberlang/gradus} source tree (\code{2026-12-07}) confirms four quantitative structural invariants enforced by Gradus's CI source checker:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{Module scale:} \code{src/} contains \textbf{134} \code{.fab} files---\textbf{120} public library modules plus \textbf{14} co-located \code{*\_test.fab} test modules---covering tensor math, losses, optimizers (stochastic gradient descent, SGD; decoupled AdamW~\cite{loshchilov2019adamw}; Muon; global L2 gradient clipping), Low-Rank Adaptation (LoRA)~\cite{hu2022lora}, dense and Mixture-of-Experts (MoE) transformers, transactional key-value (KV) and hybrid-state caches, speculative draft-and-verify decoding, byte-pair encoding (BPE) tokenization, GGUF/Safetensors weight admission, and 30 quantization modules.
+  \item \textbf{Zero standard-library imports:} \code{src/} contains \textbf{0} \code{import from "norma:*"} declarations. Gradus maintains its own tensor-aware \code{gradus:math} and byte serialization primitives so library consumers never arbitrate between standard-library and ML namespaces; only standalone executable demos outside \code{src/} import \code{norma:*} for host I/O.
+  \item \textbf{Zero FFI bindings:} \code{src/} contains \textbf{0} foreign-function (\code{@ externa} / \code{@ subsidia}) declarations. Every mathematical kernel, weight parser, dequantizer, and backward pass is auditable Faber source.
+  \item \textbf{Device-kernel density:} \code{src/} defines \textbf{784} explicit \code{kernel} declarations (of which \textbf{275} reside in \code{src/quant/}), compiled single-source for CPU, Metal, CUDA, and AMD targets through Faber's KIR pipeline.
+\end{enumerate}
+
+\subsection{Compiler-Synthesized AIR Companions vs.\ Hand-Authored Backward Kernels}
+\label{sec:gradus-ad-split}
+
+A skeptical systems reviewer will rightly ask: \emph{if Faber has compile-time reverse-mode AD in AIR, how much of Gradus's training stack uses AIR versus hand-authored backward code?} Our census of \code{faberlang/gradus} gives an unambiguous, honest answer: Gradus currently uses compiler-synthesized \code{@ faber backward} (spelled with the legacy \code{@ radix} prefix in the pinned tree) in exactly \textbf{2} library modules (\textbf{5} companions total), while hand-authoring backward device kernels across \textbf{13} library modules---including \code{gradus:mlp}, which pairs two AIR companions with a hand-authored SwiGLU backward kernel---plus host-level backward orchestration in \code{gradus:lora\_sft} (supervised fine-tuning) (Table~\ref{tab:gradus-ad-split}).
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\begin{tabularx}{\linewidth}{L{3.0cm} c L{4.7cm} Y}
+\toprule
+\textbf{Differentiation Mechanism} & \textbf{Modules} & \textbf{Gradus Modules} & \textbf{Primary Role \& Technical Rationale} \\
+\midrule
+Compiler-synthesized AIR (\code{@ faber backward}) & 2 (5 companions) & \code{gradus:gradient} (3: \code{loss\_backward}, \code{masked\_mean\_backward}, \code{cross\_entropy\_logits\_backward}); \code{gradus:mlp} (2: MLP \& linear loss) & Pure, statically shaped loss/MLP compositions wrapped with parameter identity (\code{owner}, \code{name}, \code{version}) and staleness tracking (\code{gradient.obsolete}). Zero dynamic tape. \\
+Hand-authored backward \code{kernel<size ...>} (+ host orchestration) & 13 (+1 host orch.) & \code{rmsnorm\_bwd}, \code{rope\_bwd}, \code{softmax\_bwd}, \code{embedding\_bwd}, \code{moe\_bwd}, \code{mhc\_bwd} (manifold-constrained hyper-connections), \code{looped\_bwd} (depth-looped BPTT), \code{attention\_gqa} (grouped-query attention), \code{lora}, \code{lora\_block}, \code{loss} (3 bwd kernels), \code{mlp} (\code{swiglu\_backward}), \code{quant/qat}; host orchestration in \code{lora\_sft} & Shape-generic in-place GPU writes (\code{mut tensor}) with zero atomics; unimplemented AIR \code{batched\_attn} VJP; split-K online softmax \& $O(HT)$ recompute; frozen-base LoRA skipping \code{dW\_base}; custom clipped straight-through estimator (STE) quantization-aware training (QAT) gradients. \\
+\bottomrule
+\end{tabularx}
+\caption{Exact division between compiler-synthesized AIR backward companions and hand-authored pure-Faber backward kernels in \code{faberlang/gradus} (\code{2026-12-07}). Note that \code{gradus:mlp} appears in both rows because it uses AIR for two loss wrappers while hand-authoring \code{swiglu\_backward}.}
+\label{tab:gradus-ad-split}
+\end{table}
+
+This hybrid boundary mirrors production AD ecosystems (JAX \code{custom\_vjp}, PyTorch \code{autograd.Function}, Swift \code{@derivative}) and stems from four concrete engineering constraints verified in the Gradus source:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt]
+  \item \textbf{Shape-generic in-place GPU execution (explaining the Table~\ref{tab:air-ops} vs.\ Table~\ref{tab:gradus-ad-split} overlap):} Even for operations that AIR \emph{can} differentiate mechanically---root-mean-square normalization (\code{rms\_norm}), rotary position embeddings (\code{rope}), \code{softmax}, and \code{gather}/\code{scatter\_add}---Gradus hand-authors GPU backward kernels (\code{rmsnorm\_bwd}, \code{rope\_bwd}, \code{softmax\_bwd}, \code{embedding\_bwd}) because AIR currently synthesizes fixed-shape, allocating functional return tuples rather than shape-generic in-place \code{mut tensor} device kernels with write-once lane loops (\code{for ... thread lane}) and zero atomic contention.
+  \item \textbf{Unshipped AIR ops and non-smooth semantics:} Fused \code{batched attention} is explicitly declined by AIR's VJP table (Table~\ref{tab:air-ops}), and quantization-aware training (QAT) in \code{gradus:quant/qat} requires a clipped Straight-Through Estimator (STE)~\cite{bengio2013estimating,jacob2018quantization} whose mathematical derivative of \code{round()} is zero almost everywhere and therefore cannot be discovered mechanically by chain-rule AD.
+  \item \textbf{Algorithmic memory-compute specialization:} Frozen-base LoRA (\code{gradus:lora}, \code{gradus:lora\_block}, \code{gradus:lora\_sft}) intentionally omits computing or allocating \code{dW\_base}, \code{d\_norm}, and \code{d\_embed}; \code{gradus:attention\_gqa} implements shift-invariant split-K online softmax and split-K backward dot reductions; and \code{gradus:lora\_block} retains only $O(HT)$ saved activations per layer (for $H$ attention heads and sequence length $T$), recomputing $[H, T, T]$ attention weights in shared scratch during the backward pass in the style of FlashAttention~\cite{dao2022flashattention}.
+  \item \textbf{Current ABI boundaries:} Device \code{kernel} training refuses record gradient slots (\code{E1750}), and cross-package AIR call graphs currently carry conservative boundaries that keep compiler-synthesized companions concentrated inside self-contained loss/MLP wrappers (\code{gradus:gradient} and \code{gradus:mlp}).
+\end{enumerate}
+
+Listing~\ref{lst:train} illustrates the pure-Faber tape-free training pattern used by the compiler-synthesized side of this boundary: a nonlinear \code{tanh} mean-squared-error (MSE) loss annotated with \code{@ faber backward} drives 20 iterations of host SGD without allocating any runtime autograd tape, asserting exact dyadic step-0 loss and gradients (\code{0.28125}) and strict monotone descent at every iteration.
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/03_differentiable_training_step.fab}
+\caption{Verified tape-free differentiable training loop (\code{examples/03\_differentiable\_training\_step.fab}). Passes \code{faber check -t clif --deny-warnings --deny-deprecated} and executes identically under \code{faber run} and \code{--device cpu}. Verbatim stdout (with \code{engine: clif-jit} on stderr): \code{loss0 = 0.28125}, \code{loss20 = 0.000000043244285}, \code{pred = [0.4997473, -0.5, 0.24967891, -0.7499224]}. Every iteration asserts finiteness and strict loss decrease (\code{cur ≺ prev}).}
+\label{lst:train}
+\end{listing}
+
+\subsection{Open-World Encoded Storage Without Compiler Intrinsics}
+\label{sec:open-world-storage}
+
+The second pillar of Gradus's library boundary is separating \emph{wire representation} from \emph{compute dtype}. Rather than extending the compiler whenever a new weight quantization scheme emerges, \code{gradus:storage} models encoded tensors as an open-world \code{EncodedStorage} pairing an opaque byte buffer (\code{list<b8>}) with an extensible \code{Representation} key (\code{namespace}, \code{name}, \code{version}, numeric wire \code{code}) and explicit \code{BlockMetadata} (\code{elements\_per\_block}, \code{bytes\_per\_block}, \code{block\_count}, \code{byte\_length}).
+
+Model loaders compose cleanly over this contract without touching file handles or runtime state. Filesystem-independent header and byte-range parsers in \code{gradus:model/gguf\_manifest} (defining and mapping \textbf{33} named GGML wire type codes while preserving unrecognized codes intact) and \code{gradus:model/safetensors} admit shards into typed storage descriptors; \code{gradus:model/dequant} implements fail-closed CPU decoding over \textbf{10} explicit GGML wire codes (\code{F32}, \code{F16}, \code{BF16}, \code{Q4\_1}, \code{Q5\_0}, \code{Q8\_0}, \code{Q4\_K}, \code{Q5\_K}, \code{Q6\_K}, \code{IQ4\_NL}; other legacy formats such as \code{Q4\_0} reside in standalone \code{src/quant/} modules pending CPU-loader wiring), returning \code{UnsupportedRepresentation} on any unimplemented format; and \code{gradus:model/linear\_weight} and \code{gradus:model/expert\_bank} bind heterogeneous per-projection and 3D banked MoE weights directly from sibling tensors (dense \code{f32}/\code{bf16}/\code{f16}, GGML blocks, group-affine, block-FP8, and dual-scaled FP4) without dequantizing an entire model to \code{f32}.

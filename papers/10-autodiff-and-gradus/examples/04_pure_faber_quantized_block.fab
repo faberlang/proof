@@ -1,0 +1,60 @@
+import from "norma:console"
+
+class ScaledFp4Block {
+    let float[0, 8, 0] scale
+    let tensor<b8, [4]> packed
+}
+
+fn encode_fp4(f32 v) → bits[4] {
+    let saturating<float[1, 2, 1]> clamped ↤ v ⊥ 0.0
+    let float[1, 2, 1] q ↤ clamped
+    return q ↦ bits[4]
+}
+
+fn pack_pair(f32 lo, f32 hi) → b8 {
+    let unsigned[4] u_lo ↤ encode_fp4(lo)
+    let unsigned[4] u_hi ↤ encode_fp4(hi)
+    return ((u_lo ↦ u8) ↦ b8) ∨ (((u_hi ↦ u8) ↦ b8) ⇐ 4)
+}
+
+fn decode_lane(ScaledFp4Block blk, trapping<int, 0 ‥ 8> idx) → f32 {
+    let b8 byte ← blk.packed[[idx / 2]]
+    let b8 nib ← when idx % 2 ≡ 0 then byte ∧ 0x0f else byte ⇒ 4
+    let unsigned[4] u ↤ (nib ↦ u8) ⊥ 0
+    let float[1, 2, 1] q ↤ (u ↦ bits[4])
+    return (q ↦ f32) * (blk.scale ↦ f32)
+}
+
+fn dequant_dot(ScaledFp4Block blk, tf32[8] xs) → f32 {
+    mut f32 acc ← 0.0
+    for exclusive 8 let j {
+        acc ← acc + decode_lane(blk, j) * xs[[j]]
+    }
+    return acc
+}
+
+main {
+    let float[0, 8, 0] scale ← 0.5
+    let b8 scale_raw ↤ scale
+    mut tensor<b8, [4]> packed ← tensor<b8, [4]> {}
+    packed[[0]] ← pack_pair(0.0, 0.5)
+    packed[[1]] ← pack_pair(-1.5, 2.0)
+    packed[[2]] ← pack_pair(3.0, 9.5)
+    packed[[3]] ← pack_pair(-12.0, -0.5)
+    let ScaledFp4Block blk ← ScaledFp4Block {
+        scale ← scale, packed ← packed
+    }
+    let tf32[8] xs ↤ [1.0, 2.0, -2.0, 1.0, 0.5, 1.0, -1.0, 4.0]
+    let f32 qdot ← dequant_dot(blk, xs)
+
+    assert (scale_raw ↦ u8) ≡ 126 and encode_fp4(NaN) ≡ 0x0
+    assert decode_lane(blk, 0) ≡ 0.0 and decode_lane(blk, 1) ≡ 0.25
+    assert decode_lane(blk, 5) ≡ 1.5 and decode_lane(blk, 6) ≡ -1.5
+    assert qdot ≡ 5.75
+    console.out ⇇ "ue8m0(0.5) = § (§)\n"(scale_raw, scale_raw ↦ u8)
+    console.out ⇇ "packed = [§, §, §, §]\n"(
+        blk.packed[[0]], blk.packed[[1]],
+        blk.packed[[2]], blk.packed[[3]]
+    )
+    console.out ⇇ "qdot = §\n"(qdot)
+}

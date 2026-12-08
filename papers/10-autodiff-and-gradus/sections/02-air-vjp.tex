@@ -1,0 +1,108 @@
+\needspace{7\baselineskip}
+\section{AIR Graph Model and Compile-Time VJP Synthesis}
+\label{sec:air-vjp}
+
+Faber's compiler partitions lowering across four purpose-built IRs (Paper~05): typed structured \textbf{HIR}, pure-functional \textbf{AIR}, basic-block/place \textbf{MIR}, and structured non-SSA \textbf{KIR} (kernel IR). Figure~\ref{fig:pipeline} illustrates the exact dataflow for differentiable functions. Crucially, AIR sits \emph{between HIR and MIR}: checked AIR-lane functions lower from HIR into AIR, undergo reverse-mode VJP synthesis within AIR, and then lower \emph{directly into MIR} through the AIR-to-MIR bridge (or directly to MLIR text through the StableHLO emitter). Synthesized backward companions are \textbf{not} re-injected into HIR; as a direct consequence, MIR-backed targets execute synthesized companions seamlessly while HIR-direct source emitters refuse AIR-lane items or lack synthesized companions (Section~\ref{sec:target-routing}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  node distance=0.42cm and 0.58cm,
+  box/.style={draw=accent!80!ink, rounded corners=2pt, fill=tintbox, font=\scriptsize\sffamily, align=center, inner sep=4pt, minimum height=0.82cm},
+  airbox/.style={draw=accent, thick, rounded corners=2pt, fill=tintair, font=\scriptsize\sffamily, align=center, inner sep=4pt, minimum height=0.82cm},
+  gradbox/.style={draw=ink!70, rounded corners=2pt, fill=tintgrad, font=\scriptsize\sffamily, align=center, inner sep=4pt, minimum height=0.82cm},
+  refbox/.style={draw=muted, dashed, rounded corners=2pt, fill=codebg, font=\scriptsize\sffamily, align=center, inner sep=4pt, minimum height=0.72cm},
+  arr/.style={-{Latex[length=2mm]}, thick, color=ink!80},
+  darr/.style={-{Latex[length=2mm]}, dashed, color=muted}
+]
+  \node[box] (src) {Faber Source\\(\code{@ faber \{ lane = "air" \}},\\ \code{@ faber backward})};
+  \node[box, right=of src] (hir) {Checked HIR\\Predeclare companion\\+ purity/unroll passes};
+  \node[airbox, right=of hir] (air) {\textbf{AIR} (Pure SSA)\\47 tensor ops;\\bottom-up VJP replay};
+  \node[box, right=of air] (mir) {MIR\\AIR-to-MIR bridge\\+ companion metadata};
+
+  \node[gradbox, below=0.72cm of air] (shlo) {StableHLO MLIR\\(\code{faber emit -t stablehlo})\\40 ops, 13 elem types};
+  \node[gradbox, below=0.72cm of mir] (exec) {MIR Backends\\CLIF, \code{clif-jit}, \code{wasm}, \code{sexp}\\KIR (CPU/Metal/CUDA/AMD)};
+  \node[refbox, below=0.72cm of hir] (hirdir) {HIR-Direct Targets\\\code{rust/ts/go/swift}: \code{E1667}\\\code{c}: \code{E1765}; \code{python}: no bwd};
+  \node[refbox, below=0.72cm of src] (gradus) {\textbf{Gradus} Library\\Zero FFI, 784 \code{kernel}s\\13 hand-bwd + 30 quant};
+
+  \draw[arr] (src) -- (hir);
+  \draw[arr] (hir) -- (air);
+  \draw[arr] (air) -- (mir);
+  \draw[arr] (air) -- (shlo);
+  \draw[arr] (mir) -- (exec);
+  \draw[darr] (hir) -- (hirdir);
+  \draw[darr] (gradus.south) -- ++(0,-0.28) -| node[pos=0.25, below, font=\tiny\sffamily, color=muted] {single-source \code{kernel} path via HIR/MIR/KIR} (exec.south);
+\end{tikzpicture}
+\caption{Compilation architecture of AIR and Gradus in \code{faber 1.33.0}. Differentiable functions lower from checked HIR into pure-functional AIR, synthesize tape-free VJP companions by compile-time forward replay, and lower either directly through the AIR-to-MIR bridge to MIR-backed backends (Cranelift IR \code{CLIF}/\code{clif-jit}, \code{wasm}, \code{sexp}, and KIR devices) or directly to internally validated StableHLO MLIR. HIR-direct source backends either fail closed on AIR-lane items (\code{rust}/\code{ts}/\code{go}/\code{swift}/\code{c}) or omit synthesized companions (\code{python}); Gradus's hand-authored device kernels lower through HIR/MIR/KIR without FFI.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Surface Contract and Uniform Companion ABI}
+\label{sec:air-surface}
+
+A differentiable primal function opts into AIR explicitly using two attributes on \code{faber 1.33.0}: \code{@ faber \{ lane = "air" \}} places the function in the pure AIR compilation lane, and \code{@ faber backward "<name>"} directs the compiler to synthesize a reverse-mode VJP companion bound to \code{<name>}. (The legacy 1.x prefix \code{@ radix} remains accepted in \code{1.33.0} with deprecation advisory \code{I0010}, and appears in the pinned Gradus tree; all new listings in this report use canonical \code{@ faber} and pass \code{--deny-warnings --deny-deprecated}. The spelling \code{backward} is shared across both English and Latin locales.)
+
+Before call-site typechecking begins, semantic analysis predeclares the companion symbol in the enclosing module (rejecting name collisions with \code{E0554}) and attaches a single uniform positional ABI:
+\begin{equation}
+\label{eq:companion-abi}
+\code{companion}(p_1, \dots, p_k,\; \code{residual}:\code{void},\; \code{upstream}:R) \;\longrightarrow\; (g_1, \dots, g_k)
+\end{equation}
+Every primal parameter $p_i$ is forwarded in declaration order, followed by a \code{void} residual placeholder and an \code{upstream} cotangent matching the primal return type $R$. The companion always returns a positional tuple---even for zero or one differentiable parameter---whose slot $g_i$ carries the gradient with respect to $p_i$. Because Faber has no literal value syntax for \code{void}, callers supply a zero-body helper \code{fn nil() → void \{ pass \}} in the residual slot.
+
+Before HIR-to-AIR lowering, four semantic passes enforce the AIR contract: monomorphization specializes reachable generic AIR primals on MIR-backed routes; static loop unrolling expands bounded loops; capture-free scan callback lifting isolates combine functions; and AIR purity analysis rejects mutable locals, expression statements and host I/O, calls to non-AIR functions, \code{async} or \code{generator} postures, closures, heap-backed unbounded \code{inf} integers, unproven integer stores, and unsupported non-tensor methods (exact diagnostic codes are tabulated in Table~\ref{tab:refusals}).
+
+Listing~\ref{lst:vjp} demonstrates end-to-end compile-time VJP synthesis on an affine + \code{relu} + quadratic energy primal evaluated at positive ($z_0 = 2.0$), negative ($z_1 = -2.0$), zero-kink ($z_2 = 0.0$), and negative-weight ($z_3 = 1.0$) lanes with non-unit upstream cotangent $\bar{y} = 2.0$. Notice that \code{energy\_backward} is never hand-written: the compiler synthesizes it from \code{energy}, checks it statically under \code{faber check -t clif --deny-warnings --deny-deprecated} (targeting Cranelift IR, \code{CLIF}, ahead-of-time), and executes it directly on the Cranelift just-in-time (\code{clif-jit}) runner (\code{faber run}) and CPU device route (\code{--device cpu}).
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/01_compile_time_vjp.fab}
+\caption{Verified compile-time reverse-mode VJP synthesis (\code{examples/01\_compile\_time\_vjp.fab}). Passes \code{faber check -t clif --deny-warnings --deny-deprecated} and executes identically under \code{faber run} and \code{faber run --device cpu}. Verbatim stdout (with \code{engine: clif-jit} on stderr): \code{primal = 2.5}, \code{dx = [6.0, 0.0, 0.0, -4.0]}, \code{dw = [8.0, -0.0, 0.0, 3.0]}, \code{db = [4.0, -0.0, 0.0, 2.0]}. The signed zero \code{-0.0} at lane~1 arises from \code{faber 1.33.0}'s division-based \code{relu} VJP \code{relu(z) / (z + 1e-30)} (a known numeric caveat whose \code{0/0} \code{NaN} singularity at $z = -10^{-30}$ is documented in Section~\ref{sec:limitations}).}
+\label{lst:vjp}
+\end{listing}
+
+\subsection{Pure SSA Graph, Operator Inventory, and Forward-Replay Recomputation}
+\label{sec:air-ops}
+
+Inside AIR, every function body is an immutable let-bound SSA value graph validated for binding uniqueness and def-before-use before differentiation. The IR comprises \textbf{19} expression forms (copy, literal, unit, unary, binary, field, index, range, array, struct, record, tuple, block, conditional, match, call, tensor operation, scaled contraction, and static shape size), \textbf{8} literal kinds, \textbf{3} unary operators, \textbf{31} scalar binary operators (of which the four float arithmetic operators \code{+}, \code{-}, \code{*}, \code{/} differentiate), \textbf{5} match patterns, and \textbf{47} tensor operations.
+
+Table~\ref{tab:air-ops} summarizes the complete 47-operation tensor taxonomy alongside both reverse-AD and StableHLO coverage. Exactly \textbf{41 of 47} tensor operations have reverse-mode VJP rules; \textbf{6} are explicitly declined: four primal operations (\code{max}, \code{min}, \code{fill}, and fused \code{batched attention}) plus two internal backward-only VJP nodes (\code{log-sum-exp VJP} and \code{integer cross-entropy VJP}), which also enforces that AD cannot silently re-differentiate already-synthesized companions.
+
+\begin{table}[htbp]
+\centering
+\scriptsize
+\begin{tabularx}{\linewidth}{L{3.2cm} c Y L{3.1cm} L{2.8cm}}
+\toprule
+\textbf{Tensor Op Group} & \textbf{Count} & \textbf{Operations} & \textbf{Reverse-AD (41/47)} & \textbf{StableHLO (40/47)} \\
+\midrule
+Elementwise arithmetic \& cast & 6 & \code{add} (incl.\ bias), \code{sub}, \code{mul}, \code{div}, \code{neg}, \code{cast} & 6/6 supported & 6/6 lowered \\
+Elementwise math \& activations & 6 & \code{exp}, \code{log}, \code{relu}, \code{sqrt}, \code{gelu}, \code{tanh} & 6/6 supported & 6/6 lowered \\
+Comparisons, logic \& select & 10 & \code{<}, \code{>}, \code{<=}, \code{>=}, \code{==}, \code{!=}, \code{and}, \code{or}, \code{not}, \code{select} & 10/10 (masks block grad; \code{select} routes) & 10/10 lowered \\
+Reductions \& log-sum-exp & 7 & \code{sum}, \code{mean}, \code{max}, \code{min}, \code{sum\_axis}, \code{log\_sum\_exp}, \code{lse\_vjp} & 4/7 (\code{max}, \code{min}, \code{lse\_vjp} declined) & 5/7 (\code{log\_sum\_exp}, \code{lse\_vjp} refused) \\
+Linear algebra \& shape/view & 5 & \code{matmul}, \code{transpose}, \code{permute}, \code{reshape}, \code{fill} & 4/5 (\code{fill} declined) & 4/5 (\code{permute} refused) \\
+Composite ML / NN ops & 8 & \code{softmax}, \code{layer\_norm}, \code{cross\_entropy}, \code{ce\_int}, \code{ce\_int\_vjp}, \code{rms\_norm}, \code{rope}, \code{batched\_attn} & 6/8 (\code{batched\_attn}, \code{ce\_int\_vjp} declined) & 4/8 (\code{layer\_norm}, \code{batched\_attn}, \code{ce\_int}, \code{ce\_int\_vjp} refused) \\
+Indexing \& prefix scan & 5 & \code{gather}, \code{scatter\_add}, \code{indexed\_gather}, \code{indexed\_scatter}, \code{scan} & 5/5 (\code{indexed\_scatter} sum-only; static \code{scan}) & 5/5 (\code{scan} $\to$ \code{stablehlo.while}) \\
+\midrule
+\textbf{Total} & \textbf{47} & & \textbf{41 supported / 6 declined} & \textbf{40 lowered / 7 refused} \\
+\bottomrule
+\end{tabularx}
+\caption{Complete inventory of AIR's 47 tensor operations in \code{faber 1.33.0}, showing exact reverse-mode AD support (41/47) and StableHLO emission coverage (40/47). Unsupported operations fail closed by name.}
+\label{tab:air-ops}
+\end{table}
+
+Reverse-mode synthesis processes the AIR call graph bottom-up: it rejects self- and mutual-recursion cycles, synthesizes internal sub-companions for unannotated AIR callees automatically, and unrolls serial prefix scans over static literal extents. Inside each synthesized companion, AIR enforces a \textbf{compile-time forward-replay (recompute) policy}: the companion replays the primal's full pure SSA block inside its own body (including dead primal outputs prior to downstream dead-code elimination, DCE) to materialize intermediate activations needed by local VJP rules, then walks the binding sequence in reverse to accumulate cotangents into the output tuple. Conditionals and pattern matches inside differentiable bodies are linearized during replay and must carry compile-time-constant conditions or scrutinees; dynamic branches fail closed.
+
+This design keeps the \code{residual} parameter of Eq.~\eqref{eq:companion-abi} typed as \code{void} (\code{tuple<>} in StableHLO) while reserving the ABI slot for future checkpointed residual bundles without breaking caller signatures. After synthesis, an optional AIR-to-AIR fusion pass records pairwise elementwise and transpose-matmul fusion candidates in a side table, and the AIR-to-MIR bridge lowers both primals and companions into validated MIR alongside lossless companion metadata so device lowering never reconstructs gradients by string matching.
+
+\subsection{Record-Shaped Gradients and Build-Graph Oracle Isolation}
+\label{sec:record-grads}
+
+Real neural-network modules bundle weights, biases, and non-differentiable metadata (step counters, hyperparameters, configuration flags) into structured records. When a primal parameter has a record type, AIR contributes a single record-shaped gradient slot rather than flattening every leaf into positional arguments: every selected floating-point tensor leaf receives a matching tensor cotangent, any unselected floating leaf becomes \code{none} (no surface leaf-selection syntax ships in \code{1.33.0}, so all floating tensor leaves are selected by default), and every non-floating leaf forwards its original primal type and value unchanged.
+
+Listing~\ref{lst:record} verifies nested record-shaped gradient synthesis on a parameter holding an inner weight record \code{enc.w}, a bias vector \code{bias}, and an integer metadata field \code{step}, evaluated under a negative upstream cotangent ($-0.5$). Three explicit boundaries govern record gradients in \code{faber 1.33.0} (two intentional design limits plus one live-probed alias restriction): a \code{sparse} tensor leaf inside a differentiated record fails closed with diagnostic payload \code{record\_gradient\_sparse\_unsettled} (wrapped as \code{E0470} on package builds, \code{E0002} on single-file \code{clif} emit, and \code{E0051} on \code{faber run}); GPU/CPU device \code{kernel} training refuses record gradient slots by name (\code{E1750}) because the per-field device buffer ABI is not yet linked to record gradients; and while inline nested records (Listing~\ref{lst:record}) and flat \code{type}-aliased records succeed, nested \code{type} aliases (\code{type Model = record<enc: Weights, ...>}) currently fail closed with a record-gradient shape mismatch (\code{E0002}/\code{E0470}).
+
+\begin{listing}[htbp]
+\VerbatimInput{examples/02_record_gradients.fab}
+\caption{Verified nested record-shaped gradient synthesis (\code{examples/02\_record\_gradients.fab}). Passes \code{faber check -t clif --deny-warnings --deny-deprecated} and executes identically under \code{faber run} and \code{--device cpu}. Verbatim stdout (with \code{engine: clif-jit} on stderr): \code{primal = -3.0}, \code{dm.enc.w = [[0.5, -1.0], [-2.5, 1.0]]}, \code{dm.bias = [2.0, -0.0]}, \code{dm.step = 42}, \code{dx = [[-0.5, 1.0], [-0.0, -1.5]]}. Non-floating leaf \code{step} preserves its primal type and value.}
+\label{lst:record}
+\end{listing}
+
+To prevent circular testing bugs where an AD pass and its test harness share broken lowering code, compiler verification enforces \textbf{oracle isolation through the build dependency graph} (extending the four-IR isolation discipline of Paper~05). The zero-dependency core AIR IR library embeds an independent AST reference evaluator with no compile-time dependency edge to MIR, reverse-AD synthesis, or the AIR-to-MIR bridge. Separately, a test-only device-program equivalence oracle verifies materialized kernel launches, resource lifetimes, and gradient-to-parameter origin preservation without importing the production AD or bridge code---and is excluded from release compiler binaries entirely.

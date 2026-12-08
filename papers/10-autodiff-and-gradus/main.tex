@@ -1,0 +1,155 @@
+% !TEX program = xelatex
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[margin=0.90in,headheight=18pt]{geometry}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{libertinus}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{makecell}
+\usepackage{enumitem}
+\usepackage{fancyvrb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{titlesec}
+\usepackage{needspace}
+\usepackage{newfloat}
+\usepackage{flafter}
+\usepackage{placeins}
+\usepackage{fancyhdr}
+\usepackage{xurl}
+\usepackage{hyperref}
+
+\raggedbottom
+\renewcommand{\topfraction}{0.88}
+\renewcommand{\bottomfraction}{0.80}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
+
+\DeclareFloatingEnvironment[fileext=lol,placement=htbp,name=Listing]{listing}
+
+% Monospace font from shared reproducible cache (full Faber Unicode coverage)
+\setmonofont{JuliaMono-Regular}[
+  Path = ../.cache/fonts/,
+  Extension = .ttf,
+  BoldFont = JuliaMono-Bold,
+  ItalicFont = JuliaMono-RegularItalic,
+  BoldItalicFont = JuliaMono-BoldItalic,
+  Scale = 0.78,
+  RawFeature = {-calt,-liga}
+]
+
+% Color palette (aligned with Papers 00-08)
+\definecolor{ink}{HTML}{1B1F23}
+\definecolor{muted}{HTML}{57606A}
+\definecolor{rulecol}{HTML}{D0D7DE}
+\definecolor{codebg}{HTML}{F7F8FA}
+\definecolor{accent}{HTML}{1F4E79}
+\definecolor{tintbox}{HTML}{F2F6FA}
+\definecolor{tintair}{HTML}{F5F3FA}
+\definecolor{tintgrad}{HTML}{F2F8F4}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=accent,
+  citecolor=accent,
+  urlcolor=accent,
+  pdftitle={Paper 10: Compile-Time Reverse-Mode Autodiff (AIR) and Pure-Faber Quantized ML (Gradus)},
+  pdfauthor={Faber Language Project}
+}
+
+% Section styling (aligned with Papers 00-08)
+\titleformat{\section}
+  {\large\bfseries\sffamily\color{ink}}
+  {\thesection}{0.6em}{}[\vspace{2pt}{\color{rulecol}\titlerule[0.6pt]}]
+\titleformat{\subsection}
+  {\normalsize\bfseries\sffamily\color{ink}}
+  {\thesubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{12pt}{5pt}
+\titlespacing*{\subsection}{0pt}{9pt}{3.5pt}
+
+% Running header/footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{muted} Faber Technical Papers $\cdot$ Paper 10}
+\fancyhead[R]{\footnotesize\sffamily\color{muted} Compile-Time Reverse-Mode Autodiff (AIR) and Pure-Faber Quantized ML (\texttt{faber 1.33.0})}
+\fancyfoot[C]{\footnotesize\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulecol}\leaders\hrule height \headrulewidth\hfill}}
+
+% Helpers
+\setlength{\emergencystretch}{2.5em}
+\newcommand{\breakableus}{\textunderscore\penalty\exhyphenpenalty}
+\newcommand{\code}[1]{{\let\_\breakableus\texttt{#1}}}
+\pdfstringdefDisableCommands{\def\code#1{#1}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\RecustomVerbatimCommand{\VerbatimInput}{VerbatimInput}{
+  fontsize=\scriptsize,
+  baselinestretch=0.90,
+  frame=lines,
+  framesep=2.5pt,
+  rulecolor=\color{rulecol},
+  numbers=left,
+  numbersep=6pt,
+  formatcom=\normalfont\ttfamily
+}
+
+\DefineVerbatimEnvironment{Snippet}{Verbatim}{
+  fontsize=\scriptsize,
+  baselinestretch=0.90,
+  frame=lines,
+  framesep=2.5pt,
+  rulecolor=\color{rulecol},
+  formatcom=\normalfont\ttfamily
+}
+
+\newcommand{\PaperDate}{2026-12-07}
+\newcommand{\PaperRev}{Pinned Compiler \& ML-Library Report --- \texttt{faber 1.33.0} (\PaperDate{})}
+
+\begin{document}
+
+% Clean Technical Report Title Block
+\thispagestyle{plain}
+\begin{flushleft}
+  {\footnotesize\sffamily\bfseries\color{accent} FABER TECHNICAL PAPERS \quad$\cdot$\quad PAPER 10}\\[6pt]
+  {\LARGE\bfseries\sffamily\color{ink} Compile-Time Reverse-Mode Autodiff (AIR)\\[2pt]
+  and Pure-Faber Quantized ML (Gradus)}\\[8pt]
+  {\normalsize\color{ink} Faber Language Project}\\[3pt]
+  {\footnotesize\sffamily\color{muted} \PaperRev{}}
+\end{flushleft}
+\vspace{2pt}
+{\color{rulecol}\hrule height 0.8pt}
+\vspace{8pt}
+
+\begin{quote}
+\small\noindent\textbf{Abstract.}\;
+Machine-learning stacks commonly face a two-language split: reverse-mode automatic differentiation (AD) either records a dynamic runtime tape in a host scripting language or differentiates low-level mutating compiler intermediate representation (IR) via shadow-memory alias analysis, while low-bit weight quantization formats accumulate inside C, C++, and CUDA foreign-function interface (FFI) libraries outside the host type checker. We present the differentiable machine-learning architecture of \textbf{Faber} (\code{faber 1.33.0}) and its standalone public ML library \textbf{Gradus}, which draws a strict boundary between compiler-owned functional AD and library-owned ML semantics and quantization codecs.
+
+In the Faber compiler, checked pure tensor functions marked \code{@ faber \{ lane = "air" \}} lower into \textbf{AIR} (the Autodiff IR), a pure-functional static single assignment (SSA) graph positioned \emph{between} high-level IR (HIR) and mid-level IR (MIR). Reverse-mode vector-Jacobian product (VJP) synthesis transforms 41 of AIR's 47 tensor operations into tape-free companions via compile-time forward replay and a uniform positional application binary interface (ABI) supporting scalar, tensor, and nested record gradients. Synthesized companions lower directly through the AIR-to-MIR bridge to Cranelift execution and MIR-backed targets, or emit pre-emission-validated StableHLO MLIR via \code{faber emit -t stablehlo} across 40 tensor operations and 13 MLIR element types.
+
+Outside the compiler, Gradus comprises 120 library modules (plus 14 test modules) with zero standard-library imports, zero FFI bindings, and 784 device \code{kernel} declarations. We document Gradus's split between compiler-synthesized companions (five across two modules) and hand-authored backward kernels (13 modules plus host backward orchestration), and audit all 30 pure-Faber quantization modules across eight format families (GGML legacy, K-quant, I-quant, ternary, Open Compute Project / NVFP4 microscaling, group-affine, EXL3 trellis, and quantization-aware training). Four runnable programs and 38 live \code{faber 1.33.0} probes (29 refusal/trap, 4 numeric-primitive guardrail, and 5 behavior probes) verify all contracts, while stating our boundaries plainly: no wall-clock benchmarks, no external \code{stablehlo-opt} verification or XLA execution, no higher-order AD or dynamic control flow in AIR, and transparent reporting of blocked tests and release-binary quirks.
+\end{quote}
+
+\vspace{4pt}
+
+\input{sections/01-intro}
+\input{sections/02-air-vjp}
+\FloatBarrier
+\input{sections/03-stablehlo-and-refusals}
+\input{sections/04-gradus-boundary}
+\FloatBarrier
+\input{sections/05-quantized-ml}
+\input{sections/06-limitations}
+\input{sections/07-related-work}
+\input{sections/08-conclusion}
+
+\FloatBarrier
+\vspace{6pt}
+\bibliographystyle{plainurl}
+\bibliography{references}
+
+\end{document}
