@@ -450,31 +450,36 @@ def main() -> int:
             expected_provs = ", ".join(short_provs[:3]) + f", +{len(short_provs) - 3}"
         assert row[12] == expected_provs, f"Appendix Table 11 providers mismatch for {mid}: {row[12]!r} != {expected_provs!r}"
 
-        # Column 13: Status Notes (verify timeout counts, timeout-pass counts, error counts, zero-step counts)
+        # Column 13: Status Notes — exact full-cell match generated from receipts (no substring matching)
         status_note = row[13]
         tos = [t for t in jrs if t["status"] == "timeout"]
         to_pass = sum(t["passed"] for t in tos)
         errs = [t for t in jrs if t["status"] == "error"]
         zero_steps = sum(1 for t in jrs if t.get("tool_steps", 0) == 0)
+        comp = sum(t["compiles_clean"] for t in jrs)
+        max_cost = max(t["cost_usd"] for t in jrs)
         if not tos and not errs and zero_steps == 0:
-            assert status_note == "all ok", f"Appendix Table 11 status mismatch for {mid}: {status_note!r}"
+            expected_status = "all ok"
+        elif errs and not tos:
+            assert len(errs) == 1 and errs[0]["task_id"] == "03-ledger-cli"
+            expected_status = "1 error (Groq 400 on 03)"
+        elif zero_steps > 0 and not tos and not errs:
+            expected_status = f"{zero_steps}/10 tool_steps=0"
         else:
-            if tos:
-                word = "timeout" if len(tos) == 1 else "timeouts"
-                assert f"{len(tos)} {word}" in status_note, f"Table 11 timeout count mismatch for {mid}: {status_note!r}"
-                if to_pass > 0:
-                    if len(tos) == 1 and to_pass == 1:
-                        assert "(passed)" in status_note or "(1 pass" in status_note, (
-                            f"Table 11 timeout-pass mismatch for {mid}: {status_note!r}"
-                        )
-                    else:
-                        assert f"({to_pass} pass" in status_note, f"Table 11 timeout-pass mismatch for {mid}: {status_note!r}"
-                else:
-                    assert "pass" not in status_note, f"Table 11 spurious pass note for {mid}: {status_note!r}"
-            if errs:
-                assert f"{len(errs)} error" in status_note, f"Table 11 error count mismatch for {mid}: {status_note!r}"
-            if zero_steps > 0:
-                assert f"{zero_steps}/10 tool_steps=0" in status_note, f"Table 11 zero-step mismatch for {mid}: {status_note!r}"
+            word = "timeout" if len(tos) == 1 else "timeouts"
+            if to_pass == 0:
+                expected_status = f"{len(tos)} {word}"
+            elif len(tos) == 1 and to_pass == 1:
+                expected_status = "1 timeout (passed)"
+            elif max_cost > 2.50:
+                expected_status = f"{len(tos)} timeouts ({to_pass} pass); ${max_cost:.4f}"
+            elif mid == "google/gemini-3.8-flash":
+                expected_status = f"{len(tos)} timeouts ({to_pass} pass; {comp} compile)"
+            else:
+                expected_status = f"{len(tos)} timeouts ({to_pass} passed)"
+        assert status_note == expected_status, (
+            f"Appendix Table 11 status mismatch for {mid}: got {status_note!r}, expected {expected_status!r}"
+        )
 
     # 7. Study 2 Tables 6, 7, 8, 10 & Figure 3
     arms = ("full", "no-help-banner", "no-skills", "diagnostics-only")

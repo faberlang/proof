@@ -241,7 +241,10 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                     json.dumps({"trial_slug": "t_denied", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_symlink", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_glob_only", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_dir_read", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_ls_plus_other_cat", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_real_read", "ablation_arm": "diagnostics-only"}),
+                    json.dumps({"trial_slug": "t_real_bash_cat", "ablation_arm": "diagnostics-only"}),
                     json.dumps({"trial_slug": "t_full_matched", "ablation_arm": "full"}),
                 ]
             )
@@ -293,7 +296,37 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 4. Genuine non-denied read of unpacked norma source via symlink
+        # 4. Directory read with <type>directory</type> header (no Norma .fab source read)
+        self._write_export(
+            "t_dir_read",
+            [
+                {
+                    "type": "tool",
+                    "tool": "read",
+                    "state": {
+                        "status": "completed",
+                        "input": {"filePath": "/workspace/.norma/src/"},
+                        "output": "<type>directory</type>\nconsole.fab\nprocess.fab",
+                    },
+                }
+            ],
+        )
+        # 5. Shell step that lists Norma directory and cats only the agent's own file
+        self._write_export(
+            "t_ls_plus_other_cat",
+            [
+                {
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "ls /workspace/.norma/src && cat /workspace/src/main.fab"},
+                        "output": "console.fab\npub fn helper() -> int { return 1 }",
+                    },
+                }
+            ],
+        )
+        # 6. Genuine non-denied read of unpacked norma source via symlink
         self._write_export(
             "t_real_read",
             [
@@ -308,7 +341,22 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 5. Unpinned extra trial outside factorial.jsonl must be ignored
+        # 7. Genuine shell cat of unpacked norma .fab source file
+        self._write_export(
+            "t_real_bash_cat",
+            [
+                {
+                    "type": "tool",
+                    "tool": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": "cat /workspace/.norma/src/process.fab"},
+                        "output": "pub fn args() -> list<string> { ... }",
+                    },
+                }
+            ],
+        )
+        # 8. Unpinned extra trial outside factorial.jsonl must be ignored
         self._write_export(
             "t_unpinned_extra",
             [
@@ -323,7 +371,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
                 }
             ],
         )
-        # 6. Matched full trial without norma read
+        # 9. Matched full trial without norma read
         self._write_export("t_full_matched", [])
 
         res = subprocess.run(
@@ -332,7 +380,7 @@ class AuditRawTranscriptsTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("diagnostics-only  : n= 4/25  read_norma= 1/4", res.stdout)
+        self.assertIn("diagnostics-only  : n= 7/25  read_norma= 2/7", res.stdout)
         self.assertIn("full              : n= 1/25  read_norma= 0/1", res.stdout)
 
 
