@@ -1,0 +1,59 @@
+\section{Introduction}
+\label{sec:intro}
+
+Language designers seeking static guarantees for array indexing, optional dereferencing, and compile-time specialization often confront a sharp divide. At one pole sit ahead-of-time and JIT toolchains such as Rust/LLVM and Java/ABCD~\cite{bodik2000abcd}, where bounds-check elimination (BCE) lives inside a backend optimizer pass. Programmers pay zero annotation overhead, but check elimination is invisible to the type system: a minor refactoring can silently re-introduce a runtime bounds trap without a compile-time diagnostic, and GPU device kernels cannot simply unwind on an out-of-bounds read. At the other pole sit Satisfiability Modulo Theories (SMT)-backed verifiers and dependent or refinement type systems---DML~\cite{xi1998array}, Liquid Haskell~\cite{vazou2014refinement}, Dafny~\cite{leino2010dafny}, F*~\cite{swamy2016fstar}, SPARK~\cite{chapman2024spark}, and Lean~4~\cite{demoura2021lean4}---which verify deep interprocedural invariants at the cost of specification overhead and, for SMT-backed verifiers, documented proof instability in which small edits flip verification outcomes into solver timeouts~\cite{zhou2023mariposa}.
+
+A smaller family of solver-free designs---notably Wuffs~\cite{tao2026wuffs} for safe C-transpiled parsers and Dex~\cite{paszke2021dex} for typed index sets---shows that predictable, compile-time bounds safety need not invoke an SMT solver. This report presents the pinned \code{faber 1.33.0} implementation of \textbf{Faber's} solver-free \emph{local static-fact layer}, which integrates bounded intraprocedural reasoning across a general-purpose host and GPU language without relational fixpoint closure. Four cooperating mechanisms form the architecture (Figure~\ref{fig:arch}):
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+  \item \textbf{Unified flow-sensitive narrowing and versioned container lengths} (\S\ref{sec:narrowing}): one intraprocedural pass tracks null/union type refinements, single-endpoint integer intervals, monotonic container-length versions that invalidate stale bounds across mutations and calls, pairwise equal-length facts, and symbolic size-product equalities for tensor reshapes.
+  \item \textbf{Three-way indexing and explicit proof contracts} (\S\ref{sec:indexing}): Faber separates fatal subscripting (\code{xs[i]}), infallible optional lookup (\code{xs.get(i)}), and error-channel lookup (\code{xs.at(i)}) plus \code{xs.slice(a, b)}. Static proofs discharge compile-time error handlers on the host and physically elide per-lane bounds checks and fault buffers in compiled GPU device kernels.
+  \item \textbf{First-class policy generics (\code{<via P>}) inside three-stratum generics} (\S\ref{sec:policy}--\S\ref{sec:stratified}): generic parameter lists are stratified into types (including seven contextual numeric-family markers), natural \code{size} extents, and closed compile-time \code{via} policy domains. Exhaustive \code{match P} dispatch and \code{P ≡ a} predicates are verified at definition time and folded away before lowering, while policy parameters forward directly into built-in reductions, scans, sorts, and conversions.
+  \item \textbf{Unified clause-based iteration} (\S\ref{sec:iteration}): \code{for}, \code{reduce} (with mathematical shorthands \code{∑}, \code{∏}, \code{∀}, \code{∃}), \code{scan}, and \code{sort} share one clause grammar (\code{from}, \code{exclusive}/\code{inclusive}, lockstep \code{with}, \code{at}, \code{while}/\code{until}, and \code{if} filters). Loop heads directly seed the interval and narrowing pass so indexed body accesses discharge without redundant guards.
+\end{enumerate}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.55cm and 0.45cm,
+    box/.style={draw=rulecol, thick, rounded corners=3pt, fill=codebg, font=\footnotesize\sffamily, align=center, inner sep=5pt, text=ink},
+    core/.style={draw=accent, thick, rounded corners=3pt, fill=white, font=\footnotesize\sffamily, align=center, inner sep=6pt, text=ink},
+    arr/.style={-{Stealth[length=2.2mm]}, thick, color=accent}
+  ]
+    \node[box, text width=3.5cm] (prod) {\textbf{Surface Producers}\\
+      \scriptsize\code{if} / \code{assert} / \code{∈} guards\\
+      \code{for} / \code{reduce} / \code{with} heads\\
+      \code{const}/\code{let size}, \code{<via P>}};
+    \node[core, right=of prod, text width=4.3cm] (core) {\textbf{Solver-Free Local Fact Layer}\\
+      \scriptsize Null/union narrowing\\
+      Single-endpoint intervals + versions\\
+      Equal-length \& size-product facts\\
+      Closed policy domains (HIR)};
+    \node[box, right=of core, text width=4.2cm] (cons) {\textbf{Static \& Lowering Consumers}\\
+      \scriptsize Host \code{at}/\code{slice} (\code{E1137} discharge)\\
+      GPU KIR check \& fault elision\\
+      Branch-free \code{via} specialization\\
+      Verified \code{.view<...>()} reshapes};
+    \draw[arr] (prod) -- (core);
+    \draw[arr] (core) -- (cons);
+  \end{tikzpicture}
+  \caption{Dataflow of Faber's solver-free local static-fact layer across high-level IR (HIR), mid-level IR (MIR), and kernel IR (KIR).}
+  \label{fig:arch}
+\end{figure}
+
+\paragraph{Notation Primer.}
+All listings use Faber's default English (\code{en}) reader locale\footnote{Faber's numbered companion series covers orthogonal subsystems: Paper~00 (published overview), Paper~01 (published GPU scaling), Paper~03 (published lexical semiotics and localized syntax), and reserved companion reports Papers~05 (IR pipeline), 06 (cross-target benchmarks), 07 (destination-owned numerics), 09 (memory and effects), 10 (compile-time automatic differentiation), and 12 (empirical authoring evaluation).} and type-first declarations (\code{let T x ← e} for immutable bindings, \code{mut T x ← e} for mutable bindings, \code{let \_ x ← e} for inferred types, and \code{const T X = e} for compile-time constants). Callers echo \code{mut} and \code{size} explicitly at call sites (e.g., \code{peek\_and\_grow(mut nums, 1)}). Key operators and shorthands used throughout are:
+\begin{itemize}[leftmargin=1.6em,itemsep=1.5pt]
+  \item \textbf{Assignment, conversion, and control:} \code{←} runtime assign vs.\ \code{=} compile-time constant/default; \code{↤} convert-assign into a typed destination; \code{↦} explicit value conversion; \code{→} return type; \code{⇥} failable error channel; \code{⊥} inline error-channel fallback (alternative to \code{do \{ ... \} catch err \{ ... \}}); \code{⇇} sink write (\code{console.out ⇇ "§\textbackslash n"(x)}, importing \code{"norma:console"} from the \code{norma:*} standard library, where \code{§} is a positional format placeholder); \code{∴} single-expression return (\code{if c ∴ e}); and \code{when c then a else b} for expression-level conditionals.
+  \item \textbf{Types, comparisons, and literals:} \code{∪} union/optional types (\code{T ∪ none}, value \code{null}); \code{∩} interface-bound intersection; \code{≡}/\code{≢} exact equality/inequality; \code{≺}, \code{≼}, \code{≻}, \code{≽} scalar ordering; \code{∧} \emph{bitwise} AND (boolean conjunction is the keyword \code{and}); \code{‥}/\code{…} half-open/inclusive ranges; \code{∈} range or policy-domain membership; \code{empty} typed empty collection literal; \code{tf32[...]} / \code{tf64[...]} shorthand for \code{tensor<f32, [...]>} / \code{tensor<f64, [...]>} (indexed with double brackets \code{t[[r, c]]}); and \code{@ public} for exported declarations.
+\end{itemize}
+Faber compiles through a high-level IR (HIR), a mid-level IR (MIR) targeting host Cranelift JIT/AOT codegen, and a kernel IR (KIR) targeting GPU and CPU device backends.
+
+\paragraph{Scope, Verification, and Non-Claims.}
+Every semantic rule, all 66 cited diagnostic codes, the GPU Metal shader lowering receipts, and all five runnable \code{.fab} programs in this report are verified live against \code{faber 1.33.0}. We make four explicit non-claims upfront:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \emph{No wall-clock or corpus-coverage benchmarks:} We report structural codegen receipts (emitted GPU shader guards and branch-free specialized functions), not empirical runtime speedups or whole-corpus proof-coverage rates.
+  \item \emph{Not an SMT solver or dependent type system:} Facts never cross function call boundaries, nonlinear arithmetic and general inter-variable inequality graphs are unmodeled, and the analyzer fails closed whenever a proof exceeds local rules.
+  \item \emph{Honest host vs.\ device split:} On the host native Cranelift backend in \code{faber 1.33.0}, static indexing proofs discharge compile-time error-channel handlers (\code{E1137}) rather than eliding runtime bounds checks; physical bounds-check and fault-buffer elimination occurs in GPU KIR lowering.
+  \item \emph{Focused subsystem scope:} Lexical semiotics, four-IR architecture, exact arbitrary-width numerics, memory/effects, and compile-time automatic differentiation (AD) are covered in sibling reports and referenced only where they intersect the local static-fact layer.
+\end{itemize}

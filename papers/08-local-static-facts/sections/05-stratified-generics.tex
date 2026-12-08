@@ -1,0 +1,60 @@
+\needspace{6\baselineskip}
+\section{Stratified Generics}
+\label{sec:stratified}
+
+Generic systems diverge sharply on how they separate types, array extents, and compile-time behavioral choices. Zig unifies all three into arbitrary \code{comptime} values~\cite{zig2026reference}, deferring body checking until instantiation; full dependently typed languages unify values and types inside a single universe~\cite{demoura2021lean4}, introducing definitional equality and proof terms into ordinary signatures. Faber instead partitions generic parameter lists into \textbf{three strictly ordered strata} inside \code{<...>}:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Type stratum:} ordinary type parameters (\code{T}, optionally constrained by \code{implements C1 ∩ C2}) and \emph{seven} contextual numeric-family parameters (\code{float F}, \code{signed I}, \code{unsigned U}, \code{bits B}, \code{word W}, \code{page P}, \code{decimal D}).
+  \item \textbf{Size stratum:} natural-number extent parameters (\code{size N}), instantiated by static \code{const size} constants or runtime write-once \code{let size} witnesses.
+  \item \textbf{Policy stratum:} compile-time policy parameters (\code{via P}, \code{via P ∈ Domain}, \S\ref{sec:policy}).
+\end{enumerate}
+
+The ordering Type~$\to$~Size~$\to$~Policy is enforced at parse time: placing a type parameter after \code{size} fails with \code{E0337}, placing a type or \code{size} parameter after \code{via} fails with \code{E0334}, and non-trailing parameter defaults across the entire list fail with \code{E0332}. Numeric-family markers cannot carry \code{implements} bounds, and each marker keyword is contextual: writing \code{<float>} without a following identifier declares an ordinary type parameter named \code{float}.
+
+\subsection{Seven Contextual Numeric-Family Markers}
+
+Because Faber separates exact arbitrary-width integers (\code{inf}), store-policy-wrapped and range-constrained numerics (such as \code{saturating<u8, 0 ‥ 8>}), fixed-width hardware integers, raw bit vectors, and fixed-scale decimals (\code{decimal[W, S]} with bit width \code{W} and decimal scale \code{S}, companion Paper~07), generic numeric code frequently needs to range over a hardware representation family without admitting bare host defaults or policy-wrapped cells. Table~\ref{tab:numeric-markers} enumerates all seven numeric-family parameter markers verified live in \code{faber 1.33.0}, along with both their argument-site and default-site refusal codes.
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabularx}{\linewidth}{L{0.14\linewidth} L{0.31\linewidth} L{0.27\linewidth} Y}
+    \toprule
+    \textbf{Marker} & \textbf{Admitted Witnesses} & \textbf{Refused Examples} & \textbf{Diagnostics (arg / default)} \\
+    \midrule
+    \code{float F} & IEEE binary floats (\code{f16}, \code{bf16}, \code{f32}, \code{f64}) & \code{i32}, bare \code{float}, \code{float[E, M]}, policy floats & \code{E1140} / \code{E1139} \\
+    \code{signed I} & Concrete signed widths (\code{i8}--\code{i512}, \code{signed[W]}, $W \in 2\text{..}65535$) & bare \code{int}, \code{inf}, \code{u32}, policy/ranged & \code{E1252} / \code{E1251} \\
+    \code{unsigned U} & Concrete unsigned widths (\code{u8}--\code{u512}, \code{unsigned[W]}, $W \in 1\text{..}65535$) & bare \code{unsigned}, \code{i32}, policy/ranged & \code{E1299} / \code{E1297} \\
+    \code{bits B} & Raw bit widths (\code{b8}--\code{b512}, \code{bits[W]}, \code{words[N]}) & numeric integers (\code{u8}, \code{i32}) & \code{E1110} / \code{E1109} \\
+    \code{word W} & 32-bit-aligned raw bit widths (\code{words[N]}, \code{b32}--\code{b512}, \code{bits[32*N]}) & byte-sized \code{b8}, numeric types & \code{E1308} / \code{E1307} \\
+    \code{page P} & Page-aligned buffer widths (\code{pages[N]}) & raw \code{b32}, numeric types & \code{E1222} / \code{E1221} \\
+    \code{decimal D} & Concrete decimal widths (\code{d64}, \code{decimal[S]}, \code{decimal[W, S]}) & bare \code{decimal}, floats, integers & \code{E1806} / \code{E1805} \\
+    \bottomrule
+  \end{tabularx}
+  \caption{The seven contextual numeric-family type parameter markers in Stratum~1 (all positive witnesses and both arg/default refusals live-probed on \code{faber 1.33.0}).}
+  \label{tab:numeric-markers}
+\end{table}
+
+\subsection{Static \code{const size} vs.\ Runtime \code{let size} Witnesses}
+
+Stratum~2 separates \code{size} (the exact naturals $\{0, 1, 2, \dots\}$) from signed \code{int}. A programmer supplies a \code{size} value in one of two ways:
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Compile-time constant (\code{const size K = 3}):} requires \code{const} (bare top-level \code{size N = 4} is \code{E0314}), compile-time \code{=} (\code{let size N = 4} is \code{E0315}), and a literal-led constant initializer (\code{const size N = X} is \code{E0316}).
+  \item \textbf{Write-once runtime witness (\code{let size M ← n}):} snapshots a runtime integer expression once into an immutable natural extent. Mutable \code{mut size} is refused at parse time (\code{E0313}), and an uninitialized \code{let size N} is refused (\code{E0317}). If the runtime expression evaluates to a negative integer, execution traps fatally (exit status~70 on the Cranelift JIT backend, not caught by \code{do/catch}); zero is a legal extent. Once bound, mutating the source variable \code{n} never alters \code{M}.
+\end{itemize}
+
+Both \code{const size} and \code{let size} instantiate \code{<size N>} generic parameters uniformly. Call sites normally infer \code{T}, numeric families, and \code{size N} from argument or expected result types; explicit size arguments require the \code{size} marker (\code{tag\_head<string, f64, size 2, via twice>}, refusing unmarked \code{f<2>()} with \code{E1570}), and an unconstrained \code{size N} absent from value parameters and expected return type fails with \code{E1332}.
+
+\subsection{Definition-Time vs.\ Specialization-Time Checking}
+
+Stratification creates a clear two-phase checking contract. At \textbf{definition time}, the compiler validates parameter ordering, defaults, numeric-family membership, \code{implements} interface bounds (\code{E1148}), bounded policy domains and exhaustive \code{match P}, and structural type correctness of the generic body. At \textbf{specialization time}, width-dependent constant stores (for example, \code{let I x ← 200} succeeds for \code{i16} and fails with \code{E1069} for \code{i8}), exact-width bitcasts (\code{E1347}), decimal/bits literal fits, and policy-forwarded reduction/scan/conversion legality are checked on each concrete instance. Both host functions and GPU \code{kernel} declarations support full stratified \code{<float F, size N, via P>} specialization.
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/04_stratified_generics.fab}
+  \caption{Stratified generics across all three strata (\code{examples/04\_stratified\_generics.fab}). Verified \code{stdout} (\code{faber 1.33.0}): \code{f32=1.5}, \code{f64=8.5}, \code{100 -2}, \code{11}, \code{M=4 n=14 len=4}.}
+  \label{lst:stratified}
+\end{listing}
+
+Listing~\ref{lst:stratified} exercises all three strata together. \code{tag\_head} combines an unconstrained type \code{T}, a binary float \code{float F}, a natural extent \code{size N}, and a defaulted inline policy \code{via M ∈ [unit, twice] = unit}, guarding \code{xs.length() ≡ 0} so zero-length tensors return safely rather than trapping on \code{xs[[0]]}. \code{midpoint<signed I>} computes \code{(a + b) / 2} using exact host intermediate arithmetic on sub-64-bit widths, so \code{midpoint(100 ↦ i8, 100 ↦ i8)} returns \code{100} without overflowing \code{i8} (verified at both \code{127} and \code{-128} extremes; we note a pinned \code{faber 1.33.0} specialization defect in \S\ref{sec:conclusion} where generic \code{midpoint<i64>} traps on \code{i64} minimum extremes even though non-generic concrete arithmetic succeeds). \code{low\_nibble<bits B, unsigned U>} illustrates specialization-time width enforcement: instantiating \code{B} and \code{U} at matching widths (\code{b8}/\code{u8} or \code{b16}/\code{u16}) succeeds, whereas mismatched bit widths (\code{b8} with \code{u16}) fail at specialization time with \code{E1347}. Finally, \code{let size M ← n} snapshots \code{4} before \code{n ← n + 10}, so \code{tf32[M] \{\}} constructs a zero-initialized length-4 tensor whose extent flows into \code{tensor\_len}.

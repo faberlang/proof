@@ -1,0 +1,80 @@
+\needspace{6\baselineskip}
+\section{Three-Way Indexing, Contracts, and Device Proven Indexing}
+\label{sec:indexing}
+
+A core design problem in systems languages is conflating three distinct programmer intentions behind a single bracket syntax: (1)~trapping on an out-of-bounds bug, (2)~probing a possibly absent slot, and (3)~recovering from an expected bounds error through a structured error channel. Faber surfaces all three explicitly across lists, text, and maps, and connects them directly to the intraprocedural fact layer of \S\ref{sec:narrowing}:
+
+\begin{enumerate}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Direct subscripting (\code{xs[i]} / \code{t[[r, c]]}):} returns \code{T} directly and traps fatally if out of bounds (runtime fault code \code{ERR019}, exit status~70 on the native Cranelift JIT backend).
+  \item \textbf{Infallible optional lookup (\code{xs.get(i)}):} never traps and never uses the error channel; returns \code{T ∪ none} (\code{char ∪ none} on text, \code{V ∪ none} on maps).
+  \item \textbf{Contract-checked lookup (\code{xs.at(i)}) and windowing (\code{xs.slice(a, b)}):} declare a failable error channel (\code{⇥ string}). Outside \code{main} (which acts as an implicit top-level error sink), calling either without a local handler (\code{⊥ default}, \code{do/catch}, or an enclosing \code{⇥} function) fails compilation with \code{E1137}---\emph{unless} the intraprocedural analyzer statically proves \code{0 ≼ i ≺ xs.length()} (for \code{at}) or \code{0 ≼ a ≼ b ≼ xs.length()} (for \code{slice}).
+\end{enumerate}
+
+\subsection{Error-Channel Discharge, Bounded Lists, and Shape Contracts}
+
+Window ordering \code{a ≼ b} on \code{xs.slice(a, b)} is discharged by three local rules without a solver: disjoint constant intervals, constant offsets from a common base binding (\code{i + c1} vs.\ \code{i + c2}), or an upper endpoint of \code{a} matching the exact constant, immutable binding, or versioned container length of \code{b}. If a programmer still writes an explicit \code{⊥} or \code{do/catch} around a proven call, it remains legal and participates normally. Note two verified scope boundaries in \code{faber 1.33.0}: map lookups \code{m.at(k)} are never discharged by interval facts, and count-based list methods \code{take(k)}, \code{take\_last(k)}, and \code{drop(k)} remain unconditionally failable (\code{E1137}) even under a dominating \code{0 ≼ k and k ≼ xs.length()} guard.
+
+Static length facts also compose with container types and tensor views. Length-ranged lists \code{list<T, [lo … hi]>} with minimum length $\code{lo} \ge 1$ refine \code{first()}, \code{last()}, \code{remove\_first()}, and \code{remove\_last()} from \code{T ∪ none} to bare \code{T} (while removals still report minimum-length violations on \code{⇥}). Similarly, symbolic tensor reshapes \code{x.view<tf32[QD]>()} require either matching normalized axis products or a dominating size-product equality (\code{assert H * DH ≡ QD} or \code{if H * DH ≡ QD}); omitting the proof fails compilation with \code{E1274}.
+
+\begin{listing}[htbp]
+  \VerbatimInput{examples/02_three_way_indexing.fab}
+  \caption{Three-way indexing, discharged \code{slice}/\code{at} contracts, bounded lists, and reshape proof (\code{examples/02\_three\_way\_indexing.fab}). Verified \code{stdout}: \code{10}, \code{20 none}, \code{30 -1}, \code{[20, 30]}, \code{[]}, \code{[]}, \code{18}, \code{[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}.}
+  \label{lst:indexing}
+\end{listing}
+
+Listing~\ref{lst:indexing} exercises all four mechanisms: \code{safe\_slice} discharges \code{xs.slice(lo, hi)} under a three-part guard (handling boundary \code{slice(3, 3)} and inverted \code{slice(2, 1)} cleanly), \code{assert\_read} discharges \code{xs.at(idx)} via a dominating \code{assert} (trapping with exit status~70 if violated), \code{try\_read} handles an unproven \code{xs.at(idx)} inline with \code{⊥ -1}, \code{span\_sum} adds non-optional \code{first() + last()} on \code{list<int, [1 … 4]>}, and \code{merge\_heads} proves a symbolic reshape via \code{assert H * DH ≡ QD}.
+
+\subsection{Host vs.\ GPU Device Proven-Index Lowering}
+
+When dynamic bracket accesses (\code{xs[i]} or \code{t[[r, c]]}) have every coordinate statically proven in range ($0 \le c_k < \text{axis}_k$, matching rank, no range/spread subscripts), the semantic pass records the site as a \emph{statically proven index} and propagates that tag into MIR (for indexed stores, nested read proofs are suppressed and only the outer target bracket is proved after evaluating the right-hand side).
+
+We emphasize an important architectural split in \code{faber 1.33.0} between host execution and device kernels, summarized in Table~\ref{tab:host-vs-gpu}:
+
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+  \item \textbf{Host native Cranelift backend:} Proven-index discharge on \code{at}/\code{slice} acts as a \emph{compile-time totality contract} that removes error-handling boilerplate (\code{E1137}), not runtime bounds checks inside the intrinsic. Although MIR carries the proven-index tag, host Cranelift lowering in \code{1.33.0} defers unchecked host indexing to avoid duplicating checked runtime helpers and runtime element-type tag checks (routing proven \code{list<f64>} to a typed cell helper that still checks bounds and type tags, while all other host containers lower identically to unchecked-index sites).
+  \item \textbf{Device kernels (Metal, CUDA/PTX, AMD/HSACO, and CPU device kernels):} Shared KIR lowering operates uniformly before emitting Metal, CUDA/PTX, AMD/HSACO, or CPU-device Cranelift code. In a default-tier kernel (\code{kernel f(...)}), an unproven dynamic tensor index emits advisory warning \code{W0053}, allocates an atomic device fault buffer (\code{kir\_fault}) and fault-recording helper, and emits two explicit per-lane bounds checks. When the index is statically proven---by a loop coordinate (\code{for from x at [i]}) or a dominating guard (\code{if 0 ≼ k and k ≺ 8})---KIR lowering \emph{physically elides} both bounds comparisons, omits the fault buffer and fault helper completely when no unproven checks remain, lowers proven-only index address arithmetic to wrapping instructions without overflow traps, and enables 4-wide vector load widening on proven unit-stride inner loops over \code{f32}, \code{i32}, \code{u32}, \code{u8}, \code{f16}, and \code{bf16} buffers.
+  \item \textbf{Explicit \code{unsafe} kernel tier:} Declaring \code{kernel f(...) unsafe} suppresses \code{W0053} and omits all unproven device buffer bounds checks without a static proof (leaving out-of-bounds behavior undefined, while preserving source-written guards).
+\end{itemize}
+
+\begin{table}[htbp]
+  \centering
+  \footnotesize
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabularx}{\linewidth}{L{0.25\linewidth} L{0.20\linewidth} L{0.18\linewidth} Y}
+    \toprule
+    \textbf{Context / Tier} & \textbf{Diagnostic} & \textbf{Fault Buffer} & \textbf{Emitted Bounds Checks (\mbox{\code{faber 1.33.0}})} \\
+    \midrule
+    Host \code{xs.at(i)} unproven & Error \code{E1137} (unless handled) & N/A (error channel) & Runtime bounds check in intrinsic; requires \code{⊥}, \code{do/catch}, or \code{⇥}. \\
+    Host \code{xs.at(i)} / \code{xs[i]} proven & Clean (zero warnings) & N/A (host runtime) & Discharges \code{E1137}; host Cranelift still checks bounds at runtime. \\
+    GPU kernel default, unproven \mbox{\code{x[[k]]}} & Warning \code{W0053} & Emitted (\code{kir\_fault}) & Emits \code{v6 < 0l} and \code{v6 >= 8l} guards calling \code{kir\_fault\_write}. \\
+    GPU kernel default, proven \mbox{\code{x[[k]]}} & Clean (zero warnings) & \textbf{Omitted} & \textbf{Elided:} direct \code{b\_b0[...]} read inside user guard; wrapping index math enabled. \\
+    GPU kernel \code{unsafe}, unproven \mbox{\code{x[[k]]}} & Clean (\code{W0053} off) & \textbf{Omitted} & \textbf{Elided} without proof (out-of-bounds is undefined). \\
+    \bottomrule
+  \end{tabularx}
+  \caption{Verified host vs.\ GPU device lowering of proven and unproven dynamic indices in \code{faber 1.33.0}, confirmed via live \code{faber build --target metal-text} shader inspection on \code{y[[i]] ← x[[k]]} over \code{tf32[8]}.}
+  \label{tab:host-vs-gpu}
+\end{table}
+
+Figure~\ref{fig:metal-receipt} reproduces the verbatim Metal Shading Language (C++) output from \code{faber build --target metal-text} for an 8-element kernel \code{for from x at [i] thread lane \{ y[[i]] ← x[[k]] \}} (where \code{b\_b0}/\code{b\_b1} are the input/output device buffers and \code{kir\_stage\_scalar\_0} is scalar parameter \code{k}). Even in the unproven variant, the loop-seeded write \code{b\_b1[v3]} emits zero bounds checks, while the unguarded read \code{x[[k]]} emits \code{W0053}, a \code{device atomic\_uint* kir\_fault} kernel parameter, and both \code{v6 < 0l} and \code{v6 >= 8l} checks. Wrapping the assignment in \code{if 0 ≼ k and k ≺ 8} silences \code{W0053} and removes both compiler bounds checks and the entire \code{kir\_fault} parameter and helper from the emitted shader.
+
+\begin{figure}[htbp]
+\begin{Verbatim}[fontsize=\scriptsize,frame=lines,framesep=3pt,rulecolor=\color{rulecol},formatcom=\normalfont\ttfamily]
+// (a) Default tier, unproven x[[k]] (emits W0053 + device atomic_uint* kir_fault parameter):
+const long v6 = ((long)kir_stage_scalar_0);
+if ((v6 < 0l))  { kir_fault_write(kir_fault, kir_f_want, 2147483649u, ulong(v6)); return; }
+if ((v6 >= 8l)) { kir_fault_write(kir_fault, kir_f_want, 2147483649u, ulong(v6)); return; }
+const float v7 = b_b0[v6];
+b_b1[v3] = v7;
+
+// (b) Default tier, proven via `if 0 ≼ k and k ≺ 8` (zero warnings; kir_fault parameter omitted):
+if (v12) {
+    const float v13 = b_b0[((long)kir_stage_scalar_0)];
+    b_b1[v3] = v13;
+}
+\end{Verbatim}
+\caption{Verbatim Metal Shading Language (C++) excerpt emitted by \code{faber build --target metal-text} (\code{faber 1.33.0}) contrasting unproven vs.\ statically proven \code{y[[i]] ← x[[k]]} over \code{tf32[8]}.}
+\label{fig:metal-receipt}
+\end{figure}
+
+\paragraph{Shifted Stencil Views.}
+For neighbor stencils on GPU grids, Faber complements explicit guards with shifted tensor views: \code{x.shift([offset]).edge<P>()} resolves boundary reads via a built-in (\code{clamp}, \code{wrap}) or custom edge policy, keeping all accesses at the lane's proven coordinate \code{[i, j]}. Unlike the trailing \code{<via P>} policy stratum of \S\ref{sec:policy}, \code{.edge<P>()} uses a type-stratum policy marker checked via a constraint-propagation pass over function bodies so built-in edge markers never leak into runtime value types, and the resulting view is borrowed (preventing direct escape with \code{E1572}).
