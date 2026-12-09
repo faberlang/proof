@@ -22,6 +22,7 @@ Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com
 
 - `simulations/` — 10 end-to-end physical and numerical simulations with compact reference oracles
 - `inference/` — SmolLM2-360M inference throughput rungs and Python `f64` references
+- `audio/` — Audio/speech model workloads and kernel parity benchmarks (`cohere-transcribe` on top of `gradus:*`)
 - `bench/` — Cross-target fixed-work benchmarks (`faber perf bench`)
 - `training/` — Autograd and training throughput rungs
 - `stencil/` — Finite-volume shallow-water stencil throughput rungs

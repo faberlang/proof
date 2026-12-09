@@ -1,0 +1,210 @@
++++ toml
+locale = "en"
+category = "gemm"
+summary = "Cohere Transcribe 2.0 Nano Conformer encoder half-step Macaron SwiGLU FFN block (M=138 frames, D=768, F=2304): RMSNorm, gate/up sequence GEMMs, SwiGLU, down GEMM, and 0.5x residual add."
+work = "N encoder FFN passes over M audio frames (21.2 MB weights, 3 * 2 * M * 768 * 2304 FLOPs)"
+
+[case]
+args = ["2", "138", "0"]
+
++++ faber
+# Audio parity rung: Cohere Transcribe 2.0 Nano Conformer encoder Macaron
+# half-step SwiGLU FFN block (`M` frames, `D = 768`, `F = 2304`, matching the
+# ~6 s clip shape `M=138, N=2304, K=768` and `N=768, K=2304` in cohere-metal).
+#
+#   faber run --device metal --library-home .. audio/cohere-transcribe/encoder-gemm/main.fab -- <n> <M> <form>
+#   faber run --device cpu   --library-home .. audio/cohere-transcribe/encoder-gemm/main.fab -- <n> <M> <form>
+#
+# `form`:
+#   0  row-major `[out, in]` weights via `gradus:decode_step.matmul_nt_gemm`
+#   1  transposed `[in, out]` weights via `gradus:decode_split.matmul_nn_gemm`
+
+import from "norma:console"
+import from "gradus:decode_step" let ds
+import from "gradus:decode_split" let dsplit
+
+const f32 NORM_EPS = 1.0e-5
+
+@ public
+kernel fill_weight<size N, size K>(mut tensor<f32, [N, K]> fw, i32 seed) → void {
+    for from fw at [r, c] thread lane {
+        fw[[r, c]] ← (((r * 7 + c * 3 + seed) % 11 ↦ f32) - (5.0 ∷ f32)) * (0.02 ∷ f32)
+    }
+}
+
+@ public
+kernel fill_weight_t<size K, size N>(mut tensor<f32, [K, N]> fwt, i32 seed) → void {
+    for from fwt at [c, r] thread lane {
+        fwt[[c, r]] ← (((r * 7 + c * 3 + seed) % 11 ↦ f32) - (5.0 ∷ f32)) * (0.02 ∷ f32)
+    }
+}
+
+@ public
+kernel fill_norm<size D>(mut tensor<f32, [D]> fnw, i32 seed) → void {
+    for from fnw at [j] thread lane {
+        fnw[[j]] ← (1.0 ∷ f32) + (((j * 5 + seed) % 7 ↦ f32) - (3.0 ∷ f32)) * (0.01 ∷ f32)
+    }
+}
+
+@ public
+kernel fill_frames<size M>(mut tensor<f32, [M, 768]> fr) → void {
+    for from fr at [t, j] thread lane {
+        fr[[t, j]] ← (((j * 5 + t * 11 + 1) % 13 ↦ f32) - (6.0 ∷ f32)) * (0.125 ∷ f32)
+    }
+}
+
+@ public
+kernel scaled_residual_add_batch<size M, size D>(tensor<f32, [M, D]> a, tensor<f32, [M, D]> b, mut tensor<f32, [M, D]> out, f32 scale) → void {
+    for from out at [t, j] thread lane {
+        out[[t, j]] ← scale.fma(b[[t, j]], a[[t, j]])
+    }
+}
+
+# -------------------------------------------------------------------------
+# Independent Host f64 Verification (full 2304-wide intermediate + 32 strided
+# output channels per checked frame so verification stays fast under clif-jit)
+# -------------------------------------------------------------------------
+
+fn verify_frame<size M>(int t, tensor<f32, [M, 768]> hout) → int {
+    mut list<f64> h ← empty
+
+    for exclusive 768 let j {
+        h.append((((j * 5 + t * 11 + 1) % 13 ↦ f64) - 6.0) * 0.125)
+    }
+
+    mut f64 ss ← 0.0
+    for from h let v {
+        ss ← ss + v * v
+    }
+
+    let f64 inv ← 1.0 / (ss / 768.0 + 0.00001).sqrt()
+    mut list<f64> xn ← empty
+    for exclusive 768 let j {
+        let f64 nw ← 1.0 + (((j * 5 + 7) % 7 ↦ f64) - 3.0) * 0.01
+        xn.append(h[j] * inv * nw)
+    }
+
+    mut list<f64> act ← empty
+    for exclusive 2304 let f {
+        mut f64 g ← 0.0
+        mut f64 u ← 0.0
+        let int f7 ← f * 7
+        for exclusive 768 let c {
+            let f64 xc ← xn[c]
+            let int fc ← f7 + c * 3
+            let f64 wg ← (((fc % 11) ↦ f64) - 5.0) * 0.02
+            let f64 wu ← ((((fc + 1) % 11) ↦ f64) - 5.0) * 0.02
+            g ← g + wg * xc
+            u ← u + wu * xc
+        }
+        act.append((g / (1.0 + (-g).exp())) * u)
+    }
+
+    mut int mismatches ← 0
+    for exclusive 32 let di {
+        let int d ← di * 23
+        let int d7 ← d * 7
+        mut f64 acc ← 0.0
+        for exclusive 2304 let f {
+            let f64 wd ← ((((d7 + f * 3 + 2) % 11) ↦ f64) - 5.0) * 0.02
+            acc ← acc + wd * act[f]
+        }
+        let f64 want ← h[d] + 0.5 * acc
+        let f64 got ← hout[[t, d]] ↦ f64
+        let f64 tol ← 0.0005 + 0.0005 * want.abs()
+        if ¬ (got.finite() and want.finite() and (got - want).abs() ≼ tol) {
+            mismatches ↑
+        }
+    }
+
+    return mismatches
+}
+
+@ cli { name = "encoder-gemm" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = frames }
+@ operand { type = int, binding = form }
+main args args {
+    let int n ← args.n
+    let int frames ← args.frames
+    let int form ← args.form
+    let size M ← frames
+    let i32 rows ← frames ↦ i32
+
+    mut tensor<f32, [2304, 768]> wg ← tf32[2304, 768] {}
+    mut tensor<f32, [2304, 768]> wu ← tf32[2304, 768] {}
+    mut tensor<f32, [768, 2304]> wd ← tf32[768, 2304] {}
+    mut tensor<f32, [768, 2304]> tg ← tf32[768, 2304] {}
+    mut tensor<f32, [768, 2304]> tu ← tf32[768, 2304] {}
+    mut tensor<f32, [2304, 768]> td ← tf32[2304, 768] {}
+
+    if form ≡ 0 {
+        fill_weight(mut wg, 0 ∷ i32)
+        fill_weight(mut wu, 1 ∷ i32)
+        fill_weight(mut wd, 2 ∷ i32)
+    }
+    else {
+        fill_weight_t(mut tg, 0 ∷ i32)
+        fill_weight_t(mut tu, 1 ∷ i32)
+        fill_weight_t(mut td, 2 ∷ i32)
+    }
+
+    mut tensor<f32, [768]> fnorm ← tf32[768] {}
+    fill_norm(mut fnorm, 7 ∷ i32)
+    mut tensor<f32, [size M, 768]> hin ← tf32[size M, 768] {}
+    fill_frames(mut hin)
+
+    mut tensor<f32, [size M, 768]> xn ← tf32[size M, 768] {}
+    mut tensor<f32, [size M, 2304]> gate ← tf32[size M, 2304] {}
+    mut tensor<f32, [size M, 2304]> up ← tf32[size M, 2304] {}
+    mut tensor<f32, [size M, 2304]> act ← tf32[size M, 2304] {}
+    mut tensor<f32, [size M, 768]> dn ← tf32[size M, 768] {}
+    mut tensor<f32, [size M, 768]> hout ← tf32[size M, 768] {}
+
+    do device {
+        for exclusive n {
+            ds.rmsnorm_batch(hin, fnorm, mut xn, NORM_EPS)
+
+            if form ≡ 0 {
+                ds.matmul_nt_gemm(wg, xn, mut gate)
+                ds.matmul_nt_gemm(wu, xn, mut up)
+            }
+            else {
+                dsplit.matmul_nn_gemm(xn, tg, mut gate)
+                dsplit.matmul_nn_gemm(xn, tu, mut up)
+            }
+
+            ds.swiglu_batch(gate, up, mut act, rows)
+
+            if form ≡ 0 {
+                ds.matmul_nt_gemm(wd, act, mut dn)
+            }
+            else {
+                dsplit.matmul_nn_gemm(act, td, mut dn)
+            }
+
+            scaled_residual_add_batch(hin, dn, mut hout, 0.5 ∷ f32)
+        }
+    }
+    catch err {
+        panic err
+    }
+
+    mut int mismatches ← 0
+    let list<int> check_rows ← [0, frames / 2, frames - 1]
+
+    for from check_rows let t {
+        mismatches ← mismatches + verify_frame(t, hout)
+    }
+
+    console.out ⇇ "unit encoder_ffn_block\n"
+    console.out ⇇ "bytes_per_unit 21233664\n"
+    console.out ⇇ "launches_per_unit 6\n"
+    console.out ⇇ "mismatches §\n"(mismatches)
+}
+
++++ text stdout
+unit encoder_ffn_block
+bytes_per_unit 21233664
+launches_per_unit 6
+mismatches 0
