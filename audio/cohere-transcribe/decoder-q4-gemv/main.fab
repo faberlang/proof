@@ -1,0 +1,295 @@
++++ toml
+locale = "en"
+category = "quant"
+summary = "Cohere Transcribe 2.0 Nano decoder LM-head (16384x1024) on-device f16->GroupAffine 4-bit (group_size=32, f16 scales/biases) quantization and 4 selectable GEMV forms (Split-K, slab, fused pre-RMSNorm, checked baseline), repeated N times."
+work = "N 4-bit group-32 affine 16384x1024 decoder projections; each unit reads 10.56 MB (8.39 MB packed nibbles + 2.10 MB f16 scales/biases + 69.6 KB activations)"
+
+[case]
+args = ["2", "0"]
+
++++ faber
+# Audio parity rung: Cohere Transcribe 2.0 Nano decoder 4-bit group-32 affine
+# linear projection (LM head shape 16384x1024, group_size=32, f16 scales/biases).
+#
+#   faber run --device metal --library-home .. audio/cohere-transcribe/decoder-q4-gemv/main.fab -- <n> <form>
+#   faber run --device cpu   --library-home .. audio/cohere-transcribe/decoder-q4-gemv/main.fab -- <n> <form>
+#
+# Exercises on-device f16 -> GroupAffine 4-bit quantization (`quantize_f16_4bit_scales`,
+# `quantize_f16_4bit_pack_u32`, `quantize_f16_4bit_pack_u8`) and four GEMV forms
+# imported from `gradus:quant/group_affine`:
+#   0  specialized unsafe group-32 u32 Split-K (KParts=16) + combine
+#   1  specialized unsafe group-32 u32 single-launch 1D slab
+#   2  fused pre-RMSNorm + group-32 u32 single-launch GEMV (models decoder NORM=true path)
+#   3  checked generic GroupAffine 4-bit u32 f16 Split-K baseline
+
+import from "norma:console"
+
+import from "gradus:quant/group_affine" let ga
+
+const f32 NORM_EPS = 1.0e-5
+
+# -------------------------------------------------------------------------
+# 1. Deterministic On-Device Input Generators
+# -------------------------------------------------------------------------
+
+@ public
+kernel synth_f16_weights<size R, size C>(mut tensor<f16, [R, C]> out, i32 seed) → void {
+    for from out at [r, c] thread lane {
+        let i32 ri ← r ↦ i32
+        let i32 ci ← c ↦ i32
+        let i32 v ← ((ri * 37 + ci * 13 + seed) % 61) - 30
+        out[[r, c]] ← ((v ↦ f32) * (0.015625 ∷ f32)) ↦ f16
+    }
+}
+
+@ public
+kernel synth_f32_vec<size N>(mut tensor<f32, [N]> out, i32 seed) → void {
+    for from out at [i] thread lane {
+        let i32 ii ← i ↦ i32
+        let i32 a ← (ii * 19 + seed) % 65521
+        out[[i]] ← (((a ↦ f32) + (0.5 ∷ f32)) * (0.7123 ∷ f32)).sin() * (0.25 ∷ f32)
+    }
+}
+
+@ public
+kernel synth_norm_vec<size N>(mut tensor<f32, [N]> out, i32 seed) → void {
+    for from out at [i] thread lane {
+        let i32 ii ← i ↦ i32
+        let i32 a ← (ii * 11 + seed) % 17
+        out[[i]] ← (0.75 ∷ f32) + (a ↦ f32) * (0.03125 ∷ f32)
+    }
+}
+
+# -------------------------------------------------------------------------
+# 2. Host Verification Helpers (FNV-1a & Independent f64 Reference Dot)
+# -------------------------------------------------------------------------
+
+fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
+    mut wrapping<u64> h ← 14695981039346656037
+
+    for exclusive R let r {
+        for exclusive C let c {
+            let wrapping<u64> v ← (t[[r, c]] ↦ u64) ↦ wrapping<u64>
+            h ← (h ⊻ v) * 1099511628211
+        }
+    }
+
+    return h ↦ u64
+}
+
+fn fnv1a_u8_as_u32_2d<size R, size C>(tensor<u8, [R, C]> t) → u64 {
+    mut wrapping<u64> h ← 14695981039346656037
+    let int words ← C / 4
+
+    for exclusive R let r {
+        for exclusive words let w {
+            let int b0 ← t[[r, w * 4]] ↦ int
+            let int b1 ← t[[r, w * 4 + 1]] ↦ int
+            let int b2 ← t[[r, w * 4 + 2]] ↦ int
+            let int b3 ← t[[r, w * 4 + 3]] ↦ int
+            let int word ← b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+            let wrapping<u64> v ← (word ↦ u64 ⊥ 0 ∷ u64) ↦ wrapping<u64>
+            h ← (h ⊻ v) * 1099511628211
+        }
+    }
+
+    return h ↦ u64
+}
+
+fn fnv1a_f16_2d<size R, size C>(tensor<f16, [R, C]> t) → u64 {
+    mut wrapping<u64> h ← 14695981039346656037
+
+    for exclusive R let r {
+        for exclusive C let c {
+            let u16 bits ← (t[[r, c]] ↦ b16) ↦ u16
+            let wrapping<u64> v ← (bits ↦ u64) ↦ wrapping<u64>
+            h ← (h ⊻ v) * 1099511628211
+        }
+    }
+
+    return h ↦ u64
+}
+
+fn verify_decoder_gemv(tensor<u32, [16384, 128]> w, tensor<f16, [16384, 32]> scales, tensor<f16, [16384, 32]> biases, tensor<f32, [1024]> x, tensor<f32, [1024]> norm_w, tensor<f32, [16384]> y, bool apply_norm) → int {
+    mut list<f64> x_eff ← empty
+
+    if apply_norm {
+        mut f64 ss ← 0.0
+
+        for exclusive 1024 let j {
+            let f64 xv ← x[[j]] ↦ f64
+            ss ← ss + xv * xv
+        }
+
+        let f64 inv_rms ← 1.0 / (ss / 1024.0 + (NORM_EPS ↦ f64)).sqrt()
+
+        for exclusive 1024 let j {
+            x_eff.append((x[[j]] ↦ f64) * inv_rms * (norm_w[[j]] ↦ f64))
+        }
+    }
+    else {
+        for exclusive 1024 let j {
+            x_eff.append(x[[j]] ↦ f64)
+        }
+    }
+
+    mut int mismatches ← 0
+
+    # Verify 32 strided rows across [0..16384) in exact f64.
+    for exclusive 32 let ri {
+        let int row ← ri * 509
+        mut f64 acc ← 0.0
+
+        for exclusive 32 let g {
+            let f64 s ← scales[[row, g]] ↦ f64
+            let f64 b ← biases[[row, g]] ↦ f64
+            mut f64 g_qx ← 0.0
+            mut f64 g_x ← 0.0
+
+            for exclusive 4 let wi {
+                let int word ← w[[row, g * 4 + wi]] ↦ int
+                let int j_base ← g * 32 + wi * 8
+
+                for exclusive 8 let k {
+                    let int q ← (word ⇒ (k * 4)) ∧ 15
+                    let f64 xv ← x_eff[j_base + k]
+                    g_qx ← g_qx + (q ↦ f64) * xv
+                    g_x ← g_x + xv
+                }
+            }
+
+            acc ← acc + s * g_qx + b * g_x
+        }
+
+        let f64 got ← y[[row]] ↦ f64
+        let f64 tol ← 0.0005 + 0.0005 * acc.abs()
+
+        if ¬ (got.finite() and acc.finite() and (got - acc).abs() ≼ tol) {
+            mismatches ↑
+        }
+    }
+
+    return mismatches
+}
+
+# -------------------------------------------------------------------------
+# 3. Entry Point (corpus-ramp contract)
+# -------------------------------------------------------------------------
+
+@ cli { name = "decoder-q4-gemv" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = form }
+main args args {
+    let int n ← args.n
+    let int form ← args.form
+
+    # Setup 1: 256x128 on-device quantization parity check (u32 vs u8 packing + scales/biases hashes)
+    mut tensor<f16, [256, 128]> src256 ← tf16[256, 128] {}
+    synth_f16_weights(mut src256, 17 ∷ i32)
+
+    mut tensor<f16, [256, 4]> s256 ← tf16[256, 4] {}
+    mut tensor<f16, [256, 4]> b256 ← tf16[256, 4] {}
+    mut tensor<u32, [256, 16]> w256_u32 ← tu32[256, 16] {}
+    mut tensor<u8, [256, 64]> w256_u8 ← tu8[256, 64] {}
+
+    do device {
+        ga.quantize_f16_4bit_scales(src256, mut s256, mut b256, 32 ∷ i32)
+        ga.quantize_f16_4bit_pack_u32(src256, s256, b256, mut w256_u32, 32 ∷ i32)
+        ga.quantize_f16_4bit_pack_u8(src256, s256, b256, mut w256_u8, 32 ∷ i32)
+    }
+    catch err {
+        panic err
+    }
+
+    let u64 h_w256_u32 ← fnv1a_u32_2d(w256_u32)
+    let u64 h_w256_u8 ← fnv1a_u8_as_u32_2d(w256_u8)
+    let u64 h_s256 ← fnv1a_f16_2d(s256)
+    let u64 h_b256 ← fnv1a_f16_2d(b256)
+
+    # Setup 2: Full Cohere Transcribe 2.0 Nano LM head [16384, 1024] quantized on-device
+    mut tensor<f16, [16384, 1024]> src_head ← tf16[16384, 1024] {}
+    mut tensor<f16, [16384, 32]> s_head ← tf16[16384, 32] {}
+    mut tensor<f16, [16384, 32]> b_head ← tf16[16384, 32] {}
+    mut tensor<u32, [16384, 128]> w_head ← tu32[16384, 128] {}
+    mut tensor<f32, [1024]> x_vec ← tf32[1024] {}
+    mut tensor<f32, [1024]> norm_w ← tf32[1024] {}
+
+    do device {
+        synth_f16_weights(mut src_head, 107 ∷ i32)
+        ga.quantize_f16_4bit_scales(src_head, mut s_head, mut b_head, 32 ∷ i32)
+        ga.quantize_f16_4bit_pack_u32(src_head, s_head, b_head, mut w_head, 32 ∷ i32)
+        synth_f32_vec(mut x_vec, 31 ∷ i32)
+        synth_norm_vec(mut norm_w, 53 ∷ i32)
+    }
+    catch err {
+        panic err
+    }
+
+    mut tensor<f32, [16384, 16]> partials ← tf32[16384, 16] {}
+    mut tensor<f32, [16384]> y_out ← tf32[16384] {}
+
+    # Timed ramp region: N repetitions of the selected 16384x1024 decoder GEMV form
+    if form ≡ 0 {
+        do device {
+            for exclusive n {
+                ga.linear_matvec_4bit_u32_f16_g32_part(w_head, s_head, b_head, x_vec, mut partials)
+                ga.linear_matvec_u32_combine(partials, mut y_out)
+            }
+        }
+        catch err {
+            panic err
+        }
+    }
+    elif form ≡ 1 {
+        do device {
+            for exclusive n {
+                ga.linear_matvec_4bit_u32_f16_g32_slab(w_head, s_head, b_head, x_vec, mut y_out)
+            }
+        }
+        catch err {
+            panic err
+        }
+    }
+    elif form ≡ 2 {
+        do device {
+            for exclusive n {
+                ga.linear_matvec_rmsnorm_4bit_u32_f16_g32(w_head, s_head, b_head, x_vec, norm_w, mut y_out, NORM_EPS)
+            }
+        }
+        catch err {
+            panic err
+        }
+    }
+    else {
+        do device {
+            for exclusive n {
+                ga.linear_matvec_4bit_u32_f16_part(w_head, s_head, b_head, x_vec, mut partials, 32 ∷ i32)
+                ga.linear_matvec_u32_combine(partials, mut y_out)
+            }
+        }
+        catch err {
+            panic err
+        }
+    }
+
+    let int mismatches ← verify_decoder_gemv(w_head, s_head, b_head, x_vec, norm_w, y_out, form ≡ 2)
+
+    console.out ⇇ "unit decoder_q4_gemv\n"
+    console.out ⇇ "bytes_per_unit 10555392\n"
+    console.out ⇇ "flops_per_unit 33554432\n"
+    console.out ⇇ "quant_256x128_u32 §\n"(h_w256_u32)
+    console.out ⇇ "quant_256x128_u8 §\n"(h_w256_u8)
+    console.out ⇇ "scales_256x4_f16 §\n"(h_s256)
+    console.out ⇇ "biases_256x4_f16 §\n"(h_b256)
+    console.out ⇇ "mismatches §\n"(mismatches)
+}
+
++++ text stdout
+unit decoder_q4_gemv
+bytes_per_unit 10555392
+flops_per_unit 33554432
+quant_256x128_u32 12377667912660297239
+quant_256x128_u8 12377667912660297239
+scales_256x4_f16 12418013047713379217
+biases_256x4_f16 8773144206587714405
+mismatches 0
