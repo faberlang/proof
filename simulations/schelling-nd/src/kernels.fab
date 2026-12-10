@@ -1,59 +1,22 @@
 +++ toml
 locale = "en"
 
-+++ faber
-# Schelling segregation on a d-dimensional torus: device kernels.
-#
-# Shape laws this module obeys (each one probed on the reference, CPU and
-# Metal routes at this compiler state; see GAPS.md for the receipts):
-#   * every kernel is a lane kernel over the tensor it mutates, writing
-#     only its own coordinate - sequential kernels admit exactly one mut
-#     buffer and only trivially-branchy bodies decompose on the device
-#     image, so the point-writes (apply, who, cid transfer, pos) are also
-#     lane-per-cell scans;
-#   * all control flow lives inside lane bodies; preambles are constants;
-#   * no conversions inside lanes at all: integer state is i32, float
-#     state is f32, colours and cells meet only through same-type
-#     comparisons (u8->f32, f32->int and u64 words are all refused or
-#     miscompiled on some route);
-#   * rank-2 tensors are indexed only at a lane's own coordinate
-#     (the neighbour table), every other index is a direct read, a loop
-#     variable or a literal;
-#   * no randomness on the device: the host splitmix64 stream builds the
-#     placement, the per-round visit order and the per-round cell order;
-#     a mover takes the empty satisfying cell with the least rank in the
-#     round order (uniform over the satisfying set; argmin's first-index
-#     tie law keeps every route identical).
-#
-# State (all rank-1):
-#   board  i32 [C]   0 empty, 1 / 2 colours; C = side^d
-#   cnt_a  f32 [C]   occupied neighbours of colour 1
-#   cnt_b  f32 [C]   occupied neighbours of colour 2
-#   pos    i32 [A]   agent -> cell; A = 9C/10
-#   who    i32 [C]   cell -> agent, -1 = empty
-#   thr    f32 [A]   per-agent threshold numerator (read-only)
-#   sat_c  f32 [C]   satisfaction of each cell's occupant
-#   cid_c  f32 [C]   cascade id riding the occupant (root cell), -1 none
-#   prio   f32 [C]   per-move scratch: rank of each candidate cell
-#   tgt    i32 [1]   per-visit pick, -1 = no move
-#   info_u i32 [3]   per-visit scratch: mover colour, from cell, agent
-#   info_f f32 [1]   per-visit scratch: mover threshold numerator
-#   ctr    f32 [1]   cumulative move counter
-#   log_to i32 [R]   sparse log: destination per global visit row
-#   log_cid f32 [R]  sparse log: cascade id per global visit row
-# Read-only tables (host): visit i32 [A], order f32 [C], nbr i32 [C, OFF].
++++ latex explain
+\section*{Schelling Segregation on a $d$-Dimensional Torus: Device Kernels}
 
-# Coordinate adjacency: every neighbourhood in this simulation is
-# symmetric, so "is lane cell y next to v?" is answered from the cells'
-# axis coordinates (six f32 tensors, unused axes zero; consts = {L, R,
-# mode}): wrapped per-axis delta, Chebyshev distance for Moore/square
-# (cheb <= R) or the exactly-one-axis test for von Neumann. Count updates
-# retain wrapped-offset multiplicity: they count signed per-axis offsets that
-# reach each endpoint, rather than collapsing a wrapped cell to one neighbour.
-# All exact small-integer f32 (< 2^24); wrapped offsets are reduced by guarded
-# integer loops, avoiding runtime division and conversions in lanes.
-# Per-visit probe, integer part (lane over the 3-slot scratch): mover
-# colour, from cell, agent index; colour 0 flags "no move this visit".
+Dimension-blind device kernels for Schelling segregation on a $d$-dimensional torus of $C = L^d$ cells and $A = \lfloor 9C/10 \rfloor$ agents.
+
+\paragraph{Adjacency \& Multiplicity.}
+Every neighbourhood is symmetric and evaluated directly from six exact small-integer \texttt{f32} coordinate tensors ($< 2^{24}$, unused axes zero) using \texttt{consts} $= (L, R, \text{mode})$: Chebyshev distance $\|\Delta\|_\infty \le R$ for Moore/square neighbourhoods, or the single-axis unit-step test for von Neumann. Wrapped-offset counts preserve multiplicity (counting signed per-axis offsets reaching each endpoint).
+
+\paragraph{State \& Deterministic Move Selection.}
+Host \texttt{splitmix64} supplies the initial placement, per-round agent visit order \texttt{visit}, and per-round cell preference ranks \texttt{order}. Each dissatisfied mover selects the empty satisfying cell of minimum rank via \texttt{argmin} (first-index tie break ensures bit-identical trajectories across routes). Rank-1 device tensors store \texttt{board} ($0/1/2$), colour-neighbour counts (\texttt{cnt\_a}, \texttt{cnt\_b}), agent/cell maps (\texttt{pos}, \texttt{who}), satisfaction (\texttt{sat\_c}), cascade IDs (\texttt{cid\_c}), per-visit scratch (\texttt{prio}, \texttt{tgt}, \texttt{info\_u}, \texttt{info\_f}), move counter \texttt{ctr}, and sparse move logs (\texttt{log\_to}, \texttt{log\_cid}).
+
+\paragraph{Route Portability Constraints.}
+Every kernel is a lane scan writing only its own coordinate with no type conversions or runtime divisions inside lanes (guarded integer loops reduce wrapped offsets).
+
++++ faber
+# Per-visit integer probe over 3-slot scratch (colour 0 flags no move).
 @ public
 kernel probe_u<size A, size C>(tensor<i32, [A]> visit, tensor<i32, [C]> board, tensor<f32, [C]> cnt_a, tensor<f32, [C]> cnt_b, tensor<i32, [A]> pos, f32 den, tensor<f32, [A]> thr, u32 k, mut tensor<i32, [3]> info_u) → void {
     let f32 zero ← 0.0
