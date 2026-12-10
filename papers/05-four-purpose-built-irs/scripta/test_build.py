@@ -322,6 +322,15 @@ exit "${{HYGIENE_RC:-0}}"
         self.assertEqual((out_dir / "main.pdf").read_text(encoding="utf-8"), NEW_PDF)
         self.assertEqual(list(out_dir.glob(".paper-pdf-out.*")), [])
 
+    def test_directory_at_resolved_paper_pdf_out_is_rejected(self) -> None:
+        out_dir = self.tmp / "out-dir-conflict"
+        (out_dir / "main.pdf").mkdir(parents=True)
+        result = self.run_build("--unverified", PAPER_PDF_OUT=str(out_dir))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing directory", result.stderr)
+        self.assertEqual(list((out_dir / "main.pdf").iterdir()), [])
+        self.assertEqual(list(out_dir.glob(".paper-pdf-out.*")), [])
+
     def test_missing_log_file_refuses_to_publish(self) -> None:
         self.write_script(
             self.bindir / "tectonic",

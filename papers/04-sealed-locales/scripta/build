@@ -88,27 +88,74 @@ if [ ! -f "$FONT_DIR/JuliaMono-Regular.ttf" ]; then
   trap - EXIT
 fi
 
-fetch_font() {
-  local filename="$1"
-  local url="$2"
-  if [ ! -f "$FONT_DIR/$filename" ]; then
-    echo "[build] Downloading $filename..."
-    curl -fsSL -o "$FONT_DIR/$filename" "$url"
+sha256_file() {
+  local path="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$path" | awk '{print $NF}'
+  else
+    echo "error: sha256sum, shasum, or openssl is required to verify font checksums" >&2
+    exit 69
   fi
 }
 
+fetch_font() {
+  local filename="$1"
+  local url="$2"
+  local expected_sha256="$3"
+  local dest="$FONT_DIR/$filename"
+  local actual_sha256=""
+
+  if [ -f "$dest" ]; then
+    actual_sha256="$(sha256_file "$dest")"
+    if [ "$actual_sha256" = "$expected_sha256" ]; then
+      return 0
+    fi
+    echo "[build] Cached $filename failed SHA-256 verification (got $actual_sha256); re-downloading..." >&2
+  else
+    echo "[build] Downloading $filename..."
+  fi
+
+  local tmp_font
+  tmp_font="$(mktemp "$FONT_DIR/.${filename}.XXXXXX")"
+  if ! curl -fsSL -o "$tmp_font" "$url"; then
+    rm -f "$tmp_font"
+    return 1
+  fi
+  actual_sha256="$(sha256_file "$tmp_font")"
+  if [ "$actual_sha256" != "$expected_sha256" ]; then
+    rm -f "$tmp_font"
+    echo "error: SHA-256 mismatch for $filename (expected $expected_sha256, got $actual_sha256)" >&2
+    exit 1
+  fi
+  chmod 0644 "$tmp_font"
+  mv -f "$tmp_font" "$dest"
+}
+
+NOTO_CJK_REV="f8d157532fbfaeda587e826d4cd5b21a49186f7c"
+NOTO_FONTS_REV="ffebf8c1ee449e544955a7e813c54f9b73848eac"
+
 fetch_font "NotoSansMonoCJKsc-Regular.otf" \
-  "https://github.com/notofonts/noto-cjk/raw/main/Sans/Mono/NotoSansMonoCJKsc-Regular.otf"
+  "https://raw.githubusercontent.com/notofonts/noto-cjk/${NOTO_CJK_REV}/Sans/Mono/NotoSansMonoCJKsc-Regular.otf" \
+  "ec04cc376b34887cedbdf84074e2e226ed2761eeabdcb9173fc1dd7bfd153ef7"
 fetch_font "NotoSansMonoCJKsc-Bold.otf" \
-  "https://github.com/notofonts/noto-cjk/raw/main/Sans/Mono/NotoSansMonoCJKsc-Bold.otf"
+  "https://raw.githubusercontent.com/notofonts/noto-cjk/${NOTO_CJK_REV}/Sans/Mono/NotoSansMonoCJKsc-Bold.otf" \
+  "a452fedfc0619e43e080b7b861ce34cbd3ec4fbcea495bf8c402a5a02a5dcbdc"
 fetch_font "NotoSansMonoCJKtc-Regular.otf" \
-  "https://github.com/notofonts/noto-cjk/raw/main/Sans/Mono/NotoSansMonoCJKtc-Regular.otf"
+  "https://raw.githubusercontent.com/notofonts/noto-cjk/${NOTO_CJK_REV}/Sans/Mono/NotoSansMonoCJKtc-Regular.otf" \
+  "82a040aed900bba51b5990bc158a86b264c8ad5071a2d8911e8696350e0794b3"
 fetch_font "NotoSansDevanagari-Regular.ttf" \
-  "https://github.com/notofonts/noto-fonts/raw/main/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf"
+  "https://raw.githubusercontent.com/notofonts/noto-fonts/${NOTO_FONTS_REV}/hinted/ttf/NotoSansDevanagari/NotoSansDevanagari-Regular.ttf" \
+  "385e78e6359a9d88a0f243d53b1209d7548361ba2194e2b9ec779bcaa7e8949d"
 fetch_font "NotoSansArabic-Regular.ttf" \
-  "https://github.com/notofonts/noto-fonts/raw/main/hinted/ttf/NotoSansArabic/NotoSansArabic-Regular.ttf"
+  "https://raw.githubusercontent.com/notofonts/noto-fonts/${NOTO_FONTS_REV}/hinted/ttf/NotoSansArabic/NotoSansArabic-Regular.ttf" \
+  "ceea25b464a656dc3b26849bab9356740401af62aedf1bfa8b7f0d9b75925b1b"
 fetch_font "NotoSansThai-Regular.ttf" \
-  "https://github.com/notofonts/noto-fonts/raw/main/hinted/ttf/NotoSansThai/NotoSansThai-Regular.ttf"
+  "https://raw.githubusercontent.com/notofonts/noto-fonts/${NOTO_FONTS_REV}/hinted/ttf/NotoSansThai/NotoSansThai-Regular.ttf" \
+  "404ddfb5ed0aaa6b6ec8a85700d682978992062d67da93903967b56cbd9a4acc"
 
 BUILD_TMP="$(mktemp -d -t faber-paper04-build.XXXXXX)"
 PUBLISHED_PDF="$PAPER_DIR/04-sealed-locales.pdf"
@@ -253,12 +300,20 @@ mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
 STAGE_FILE=""
 
 if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
-  EXPORT_DIR="$(dirname "$PAPER_PDF_OUT")"
+  dest_pdf="$PAPER_PDF_OUT"
+  if [ -d "$dest_pdf" ]; then
+    dest_pdf="${dest_pdf%/}/main.pdf"
+  fi
+  if [ -d "$dest_pdf" ]; then
+    echo "error: PAPER_PDF_OUT resolves to an existing directory: $dest_pdf" >&2
+    exit 1
+  fi
+  EXPORT_DIR="$(dirname "$dest_pdf")"
   mkdir -p "$EXPORT_DIR"
   EXPORT_STAGE_FILE="$(mktemp "$EXPORT_DIR/.paper04-export.XXXXXX")"
   cp "$BUILD_TMP/main.pdf" "$EXPORT_STAGE_FILE"
   chmod 0644 "$EXPORT_STAGE_FILE"
-  mv -f "$EXPORT_STAGE_FILE" "$PAPER_PDF_OUT"
+  mv -f "$EXPORT_STAGE_FILE" "$dest_pdf"
   EXPORT_STAGE_FILE=""
 fi
 echo "[build] Wrote $PUBLISHED_PDF"

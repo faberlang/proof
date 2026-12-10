@@ -203,10 +203,6 @@ else
   echo "[build] Skipping PDF listing extraction: pdftotext not found (unverified build)" >&2
 fi
 
-if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
-  cp "$BUILD_TMP/main.pdf" "$PAPER_PDF_OUT"
-fi
-
 # 6. Public repository hygiene gate
 "$PROOF_DIR/scripta/check-public-hygiene"
 
@@ -216,4 +212,22 @@ cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
 chmod 0644 "$STAGE_FILE"
 mv -f "$STAGE_FILE" "$PUBLISHED_PDF"
 STAGE_FILE=""
+
+if [ -n "${PAPER_PDF_OUT:-}" ] && [ -f "$BUILD_TMP/main.pdf" ]; then
+  dest_pdf="$PAPER_PDF_OUT"
+  if [ -d "$dest_pdf" ]; then
+    dest_pdf="${dest_pdf%/}/main.pdf"
+  fi
+  if [ -d "$dest_pdf" ]; then
+    echo "error: PAPER_PDF_OUT resolves to an existing directory: $dest_pdf" >&2
+    exit 1
+  fi
+  out_dir="$(dirname "$dest_pdf")"
+  mkdir -p "$out_dir"
+  STAGE_FILE="$(mktemp "$out_dir/.paper03-export.XXXXXX")"
+  cp "$BUILD_TMP/main.pdf" "$STAGE_FILE"
+  chmod 0644 "$STAGE_FILE"
+  mv -f "$STAGE_FILE" "$dest_pdf"
+  STAGE_FILE=""
+fi
 echo "[build] Wrote $PUBLISHED_PDF"
