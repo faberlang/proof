@@ -13,6 +13,7 @@ from pathlib import Path
 BUILD = Path(__file__).resolve().parent / "build"
 
 HOST_TOOLS = (
+    "awk",
     "basename",
     "bash",
     "cat",
@@ -31,6 +32,15 @@ HOST_TOOLS = (
     "tr",
     "wc",
 )
+
+EXPECTED_FONT_SHA256 = {
+    "NotoSansMonoCJKsc-Regular.otf": "ec04cc376b34887cedbdf84074e2e226ed2761eeabdcb9173fc1dd7bfd153ef7",
+    "NotoSansMonoCJKsc-Bold.otf": "a452fedfc0619e43e080b7b861ce34cbd3ec4fbcea495bf8c402a5a02a5dcbdc",
+    "NotoSansMonoCJKtc-Regular.otf": "82a040aed900bba51b5990bc158a86b264c8ad5071a2d8911e8696350e0794b3",
+    "NotoSansDevanagari-Regular.ttf": "385e78e6359a9d88a0f243d53b1209d7548361ba2194e2b9ec779bcaa7e8949d",
+    "NotoSansArabic-Regular.ttf": "ceea25b464a656dc3b26849bab9356740401af62aedf1bfa8b7f0d9b75925b1b",
+    "NotoSansThai-Regular.ttf": "404ddfb5ed0aaa6b6ec8a85700d682978992062d67da93903967b56cbd9a4acc",
+}
 
 OLD_PDF = "published-pdf-before-this-build"
 NEW_PDF = "candidate-pdf-from-this-build"
@@ -60,18 +70,11 @@ class Paper04BuildPublicationTest(unittest.TestCase):
         )
 
         # Pre-seed the font cache so tests never download from the network.
-        fonts = self.tmp / "papers root" / ".cache" / "fonts"
-        fonts.mkdir(parents=True)
-        for name in (
-            "JuliaMono-Regular.ttf",
-            "NotoSansMonoCJKsc-Regular.otf",
-            "NotoSansMonoCJKsc-Bold.otf",
-            "NotoSansMonoCJKtc-Regular.otf",
-            "NotoSansDevanagari-Regular.ttf",
-            "NotoSansArabic-Regular.ttf",
-            "NotoSansThai-Regular.ttf",
-        ):
-            (fonts / name).write_bytes(b"")
+        self.fonts = self.tmp / "papers root" / ".cache" / "fonts"
+        self.fonts.mkdir(parents=True)
+        (self.fonts / "JuliaMono-Regular.ttf").write_bytes(b"")
+        for name, digest in EXPECTED_FONT_SHA256.items():
+            (self.fonts / name).write_text(f"{digest}\n", encoding="utf-8")
 
         shutil.copy2(BUILD, self.paper / "scripta" / "build")
         (self.paper / "scripta" / "build").chmod(0o755)
@@ -88,11 +91,29 @@ class Paper04BuildPublicationTest(unittest.TestCase):
 
         self.call_log = self.tmp / "calls.log"
         self.verifier_log = self.tmp / "verifier.log"
+        self.probes_log = self.tmp / "probes.log"
+        self.tectonic_log = self.tmp / "tectonic.log"
         self.bibtex_log = self.tmp / "bibtex.log"
 
         self.write_script(
-            self.bindir / "tectonic",
+            self.bindir / "sha256sum",
             """#!/bin/sh
+content="$(cat "$1")"
+case "$content" in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+    printf '%s  %s\n' "$content" "$1"
+    ;;
+  *)
+    printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$1"
+    ;;
+esac
+""",
+        )
+
+        self.write_script(
+            self.bindir / "tectonic",
+            f"""#!/bin/sh
+printf 'tectonic\\n' >> "{self.tectonic_log}"
 outdir=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -179,8 +200,17 @@ esac
         self.write_script(
             self.bindir / "python3",
             f"""#!/bin/sh
-printf '%s\\n' "$@" > "{self.verifier_log}"
-exit "${{VERIFIER_RC:-0}}"
+case "$1" in
+  *verify-prose-probes.py)
+    printf '%s\\n' "$@" > "{self.probes_log}"
+    exit "${{PROSE_PROBE_RC:-0}}"
+    ;;
+  *verify-pdf-listings.py)
+    printf '%s\\n' "$@" > "{self.verifier_log}"
+    exit "${{VERIFIER_RC:-0}}"
+    ;;
+esac
+exit 0
 """,
         )
 
@@ -271,10 +301,59 @@ exit "${{HYGIENE_RC:-0}}"
 
     def test_prose_probe_gate_failure_keeps_old_pdf(self) -> None:
         (self.paper / "scripta" / "verify-prose-probes.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-        result = self.run_build(VERIFIER_RC="1")
+        result = self.run_build(PROSE_PROBE_RC="1")
         self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.probes_log.is_file(), "verify-prose-probes.py should have been invoked")
+        self.assertFalse(self.tectonic_log.is_file(), "LaTeX compilation must not run after prose probe failure")
+        self.assertFalse(self.verifier_log.is_file(), "listing verifier must not run after prose probe failure")
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
         self.assertFalse(self.call_log.is_file())
+
+    def test_directory_paper_pdf_out_writes_main_pdf_cleanly(self) -> None:
+        out_dir = self.tmp / "out-dir"
+        out_dir.mkdir()
+        result = self.run_build("--unverified", PAPER_PDF_OUT=str(out_dir))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((out_dir / "main.pdf").read_text(encoding="utf-8"), NEW_PDF)
+        self.assertEqual(list(out_dir.glob(".paper04-export.*")), [])
+
+    def test_directory_at_resolved_paper_pdf_out_is_rejected(self) -> None:
+        out_dir = self.tmp / "out-dir-conflict"
+        (out_dir / "main.pdf").mkdir(parents=True)
+        result = self.run_build("--unverified", PAPER_PDF_OUT=str(out_dir))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("existing directory", result.stderr)
+        self.assertEqual(list((out_dir / "main.pdf").iterdir()), [])
+        self.assertEqual(list(out_dir.glob(".paper04-export.*")), [])
+
+    def test_tampered_cached_font_redownloads_and_rejects_bad_checksum(self) -> None:
+        target_font = self.fonts / "NotoSansThai-Regular.ttf"
+        target_font.write_text("tampered\n", encoding="utf-8")
+        self.write_script(
+            self.bindir / "curl",
+            """#!/bin/sh
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "${CURL_PAYLOAD:-bad}" > "$out"
+""",
+        )
+        # Bad download checksum fails closed without replacing the cached file or publishing.
+        failed = self.run_build("--unverified", CURL_PAYLOAD="still-tampered")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("SHA-256 mismatch", failed.stderr)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+
+        # Valid download checksum repairs the cache and allows the build to succeed.
+        valid_digest = EXPECTED_FONT_SHA256["NotoSansThai-Regular.ttf"]
+        repaired = self.run_build("--unverified", CURL_PAYLOAD=valid_digest)
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        self.assertEqual(target_font.read_text(encoding="utf-8").strip(), valid_digest)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), NEW_PDF)
 
     def test_xelatex_fallback_preserves_bibinputs(self) -> None:
         (self.bindir / "tectonic").unlink()

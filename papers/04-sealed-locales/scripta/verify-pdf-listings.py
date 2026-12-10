@@ -72,6 +72,15 @@ def main() -> int:
             print(f"error: xeCJK collapsed mandatory space in inline CJK code span ({collapsed!r})", file=sys.stderr)
             return 1
 
+    normalized_text = re.sub(r"\s+", " ", pdf_text)
+    for expected in ("整数 经由", "经由 向下取整", "@ 内核 函数"):
+        if expected not in normalized_text:
+            print(
+                f"error: expected spaced inline CJK code span missing from extracted PDF text ({expected!r})",
+                file=sys.stderr,
+            )
+            return 1
+
     blocks = extract_numbered_listings(pdf_text)
     standalone = sorted(args.examples_dir.glob("*.fab"))
     pkg_sources = sorted((args.examples_dir / "polyglot_pkg" / "src").glob("*.fab"))

@@ -12,6 +12,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -468,6 +469,8 @@ def main() -> int:
         cat_bin = shutil.which("cat")
         grep_bin = shutil.which("grep")
         check(cat_bin is not None and grep_bin is not None, "cat and grep are required for mock plugin probes")
+        cat_cmd = shlex.quote(cat_bin)
+        grep_cmd = shlex.quote(grep_bin)
         bindir = tmp / "bin"
         bindir.mkdir()
         write_plugin(
@@ -478,9 +481,9 @@ if [ "$1" = "capabilities" ]; then
   printf '{{"protocol_version":1,"target":"demo","input_tiers":[{{"tier":"hir","schema_version":157}}]}}\\n'
   exit 0
 fi
-payload="$("{cat_bin}")"
-printf '%s' "$payload" | "{grep_bin}" -Fq '+++ sexp hir' || exit 2
-printf '%s' "$payload" | "{grep_bin}" -Fq '(header 157 7637414796451477971)' || exit 2
+payload="$({cat_cmd})"
+printf '%s' "$payload" | {grep_cmd} -Fq '+++ sexp hir' || exit 2
+printf '%s' "$payload" | {grep_cmd} -Fq '(header 157 7637414796451477971)' || exit 2
 printf '; demo verified hir 157\\n'
 """,
         )
@@ -492,9 +495,9 @@ if [ "$1" = "capabilities" ]; then
   printf '{{"protocol_version":1,"target":"mirdemo","input_tiers":[{{"tier":"mir","schema_version":2}}]}}\\n'
   exit 0
 fi
-payload="$("{cat_bin}")"
-printf '%s' "$payload" | "{grep_bin}" -Fq '+++ sexp mir' || exit 2
-printf '%s' "$payload" | "{grep_bin}" -Fq '(schema 2)' || exit 2
+payload="$({cat_cmd})"
+printf '%s' "$payload" | {grep_cmd} -Fq '+++ sexp mir' || exit 2
+printf '%s' "$payload" | {grep_cmd} -Fq '(schema 2)' || exit 2
 printf '; mirdemo verified mir 2\\n'
 """,
         )
@@ -506,9 +509,9 @@ if [ "$1" = "capabilities" ]; then
   printf '{{"protocol_version":1,"target":"kirdemo","input_tiers":[{{"tier":"kir","schema_version":1}}],"kir_target":"metal"}}\\n'
   exit 0
 fi
-payload="$("{cat_bin}")"
-printf '%s' "$payload" | "{grep_bin}" -Fq '+++ sexp kir' || exit 2
-printf '%s' "$payload" | "{grep_bin}" -Fq '("schema" (number 1))' || exit 2
+payload="$({cat_cmd})"
+printf '%s' "$payload" | {grep_cmd} -Fq '+++ sexp kir' || exit 2
+printf '%s' "$payload" | {grep_cmd} -Fq '("schema" (number 1))' || exit 2
 printf '; kirdemo verified kir 1\\n'
 """,
         )

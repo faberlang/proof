@@ -86,6 +86,7 @@ class BuildPublicationTest(unittest.TestCase):
 
         self.call_log = self.tmp / "calls.log"
         self.verifier_log = self.tmp / "verifier.log"
+        self.verified_pdf_copy = self.tmp / "verified-candidate.pdf"
         self.bibtex_log = self.tmp / "bibtex.log"
 
         self.write_script(
@@ -168,6 +169,13 @@ esac
             self.bindir / "python3",
             f"""#!/bin/sh
 printf '%s\\n' "$@" > "{self.verifier_log}"
+case "$1" in
+  *verify-pdf-listings.py)
+    if [ -f "$2" ]; then
+      cat "$2" > "{self.verified_pdf_copy}"
+    fi
+    ;;
+esac
 exit "${{VERIFIER_RC:-0}}"
 """,
         )
@@ -283,6 +291,7 @@ exit "${{HYGIENE_RC:-0}}"
         candidate = Path(argv[1])
         self.assertEqual(candidate.name, "main.pdf")
         self.assertNotEqual(candidate.parent, self.paper)
+        self.assertEqual(self.verified_pdf_copy.read_text(encoding="utf-8"), NEW_PDF)
         self.assertFalse(candidate.exists(), "the candidate should be discarded after publication")
 
     def test_listing_gate_failure_keeps_published_pdf(self) -> None:
@@ -404,6 +413,57 @@ exec "{real_cp}" "$@"
         search_path = self.read_bibtex_log()["bibinputs"].split(":")
         self.assertEqual(search_path[0], str(self.paper))
         self.assertEqual(search_path[1:], [str(inherited)])
+
+
+    def test_real_hygiene_gate_tolerates_concurrent_staging_file(self) -> None:
+        repo_root = Path(__file__).resolve().parents[3]
+        hygiene_src = repo_root / "scripta" / "check-public-hygiene"
+        gitignore_src = repo_root / ".gitignore"
+
+        work = self.tmp / "git-repo"
+        (work / "scripta").mkdir(parents=True)
+        (work / "papers" / "00-introducing-faber").mkdir(parents=True)
+        shutil.copy2(hygiene_src, work / "scripta" / "check-public-hygiene")
+        (work / "scripta" / "check-public-hygiene").chmod(0o755)
+        shutil.copy2(gitignore_src, work / ".gitignore")
+        (work / "papers" / "00-introducing-faber" / "main.tex").write_text("clean\n", encoding="utf-8")
+
+        subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+        subprocess.run(["git", "add", ".gitignore", "scripta/check-public-hygiene", "papers/00-introducing-faber/main.tex"], cwd=work, check=True)
+
+        # Simulate an in-flight atomic staging file from a concurrent Paper 00 build.
+        staging = work / "papers" / "00-introducing-faber" / ".00-introducing-faber.abc123"
+        staging.write_bytes(b"%PDF-1.5\n")
+
+        res = subprocess.run(
+            ["python3", str(work / "scripta" / "check-public-hygiene")],
+            cwd=work,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Also verify check-public-hygiene handles a disappearing untracked file (TOCTOU race).
+        vanishing = work / "vanishing-temp.txt"
+        vanishing.write_text("clean\n", encoding="utf-8")
+        # Wrap git ls-files output by deleting after listing via a quick import test:
+        code = (
+            "import importlib.machinery, importlib.util, pathlib, sys\n"
+            f"script = pathlib.Path({str(work / 'scripta' / 'check-public-hygiene')!r})\n"
+            "loader = importlib.machinery.SourceFileLoader('hygiene', str(script))\n"
+            "spec = importlib.util.spec_from_loader('hygiene', loader)\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "loader.exec_module(mod)\n"
+            "orig_read = pathlib.Path.read_text\n"
+            "def racing_read(self, *a, **kw):\n"
+            "    if self.name == 'vanishing-temp.txt':\n"
+            "        raise FileNotFoundError(self)\n"
+            "    return orig_read(self, *a, **kw)\n"
+            "pathlib.Path.read_text = racing_read\n"
+            "sys.exit(mod.main())\n"
+        )
+        res2 = subprocess.run(["python3", "-c", code], cwd=work, capture_output=True, text=True)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
 
 
 if __name__ == "__main__":
