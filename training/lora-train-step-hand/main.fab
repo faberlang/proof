@@ -7,29 +7,15 @@ work = "N complete 2-layer frozen-base LoRA SFT steps (2 microbatches x T = 16, 
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: end-to-end 2-layer frozen-base LoRA SFT step, hand-written.
-#
-#   faber run --device metal training/lora-train-step-hand/main.fab -- <n>
-#
-# Twin of lora-train-step-ad: identical L = 2 frozen-base geometry (T = 16 per
-# microbatch, M = 2 microbatches with 6 + 4 = 10 active response tokens,
-# D = 64, F = 160, R = 8, V = 128, LoRA scale = 0.25), identical closed-form
-# frozen weights / trainable adapters / AdamW moments, identical valid-token-
-# weighted microbatch accumulation, global L2 clip (limit = 0.25), adapter-only
-# out-of-place AdamW, host f64 loss and central FD directional oracle, and
-# identical stdout.
-#
-# Frozen base weights (never differentiated, zero dW_base/dE/dW_lm/dgamma work):
-#   - E [128, 64], W_lm [64, 128], gf [64]
-#   - Layer 0..1: gamma [64], W_gate [64, 160], W_up [64, 160], W_down [160, 64]
-# Trainable LoRA adapters (12 matrices = 10,752 params):
-#   - Layer 0..1: A_g [64, 8], B_g [8, 160], A_u [64, 8], B_u [8, 160],
-#                 A_d [160, 8], B_d [8, 64]
-#
-# Floor: compute (9,601,024 useful matmul FLOPs per unit across 2 microbatches:
-#   2 * (2,572,288 forward + 2,228,224 useful backward)).
++++ latex explain
+\section*{2-Layer Frozen-Base LoRA SFT Step (Hand-Written)}
 
+Hand-written twin of \texttt{lora-train-step-ad} over $L = 2$ frozen-base layers ($T = 16$, $M = 2$ microbatches with $10$ active response tokens, $D = 64$, $F = 160$, $r = 8$, $V = 128$, scale $0.25$).
+
+\paragraph{Frozen vs.\ Trainable Parameters.}
+Base weights ($E, W_{\mathrm{lm}}, g_f$, and per-layer $\gamma, W_{\mathrm{gate}}, W_{\mathrm{up}}, W_{\mathrm{down}}$) are never differentiated; only the 12 LoRA adapter matrices ($10{,}752$ params) accumulate gradients across microbatches, undergo global $L_2$ clipping ($L = 0.25$), and update via out-of-place AdamW ($9.60\,\mathrm{MFLOP}$ useful matmul work per unit). Verified against host \texttt{f64} loss and central finite-difference directional derivatives. Run with \texttt{faber run --device metal training/lora-train-step-hand/main.fab -- <n>}.
+
++++ faber
 const f32 LORA_SCALE = 0.25
 
 const f32 TOTAL_VALID = 10.0

@@ -7,65 +7,22 @@ work = "N layers of global-norm clipping; each reads the 118 MB of gradients twi
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: global gradient-norm clipping over one decoder layer, hand-written.
-#
-#   faber run --device metal training/grad-clip-lane/main.fab -- <n>
-#
-# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
-# [2560, 960], down [960, 2560]: 9,830,400 f32 gradients, kept as seven separate
-# tensors. One unit is two dependent phases:
-#
-#   1. norm = sqrt(sum over all seven gradients of g^2)
-#   2. every gradient g becomes g * min(1, limit / norm), into a separate buffer
-#
-# with limit 1024. The inputs give a norm of about 1466, so the scale is about
-# 0.698 and clipping really happens.
-#
-# Lane kernels, 7 + 1 + 1 + 7 = 16 launches and NO host round trip:
-#   `part_sq` (7 launches, one per tensor): P = 65536 lanes laid out as 1024 row
-#     groups by 64 column lanes. Lane p walks rows p / 64, + 1024, ... and in each
-#     row columns p % 64, + 64, ..., so 64 adjacent lanes read 64 consecutive
-#     floats, and sums the squares of its share into its own [P] tensor (a flat
-#     walk with `i / C` and `i % C` is refused: "kernel integer extent unknown is
-#     not proven to fit the portable range"). P matters: measured 2026-11-09 on
-#     an Apple M5 Max (AC), P = 8192 gives 0.50 ms per unit (the partial
-#     launches read at 70-100 GB/s, too few threads in flight) and P = 65536
-#     gives 0.26 ms;
-#   `combine` (1 launch): 512 lanes, lane j sums entries j, j + 512, ... of all
-#     seven partial tensors into `mid[j]`;
-#   `finish` (1 launch, two lanes; a thread loop may write only its own
-#     coordinate, so each lane sums the 512 values itself): lane 0 stores the
-#     norm and lane 1 the scale min(1, limit / norm) in a [2] tensor;
-#   `scale_lane` (7 launches, one lane per element): reads the scale from the
-#     [2] tensor on the device and writes g * scale.
-# The scale never leaves the device. grad-clip-expr needs 21 launches and a host
-# round trip for the same unit; the gap between the two is the cost of the
-# whole-tensor form plus that round trip.
-#
-# The unit is out of place: the clipped gradients go to separate buffers and the
-# gradients are never changed, so every unit does the same work and the output
-# is the same for every n. Per unit the gradients are read twice (the norm, then
-# the scale) and written once: 9,830,400 x 4 bytes x 3 = 117,964,800 bytes.
-# Floor: memory bandwidth, plus one dependent phase.
-#
-# Inputs are closed-form dyadic patterns: g = (b - 6) / 8 with b = (5r + 11c + 3
-# layer) mod 13, so 64 g^2 is an integer and the host recompute of the norm is
-# an exact integer sum.
-#
-# Oracle: the norm and the scale involve a square root and a division, so the
-# result is inexact. After the timed units the host recomputes the norm from the
-# patterns (exact integer sum of 64 g^2, then an f64 square root) and prints
-# how many values miss a tolerance. The norm is checked at relative 1e-5: the
-# device sums 9.8 M squares in f32 in a three-level order, whose rounding error
-# is about 1e-6 relative, and a wrong term (a missing tensor, a wrong scale)
-# moves the norm by 10% or more. Every clipped entry is checked at abs <= 1e-9 +
-# 1e-5 * abs(ref): the entries are g * 0.698, at least 0.087 in magnitude when
-# non-zero and exactly zero when g is zero, so the relative 1e-5 admits the
-# norm's f32 error but not an unclipped gradient (30% off). The check reads each
-# output through `flatten()`, because a host index read of a device tensor costs
-# about 0.2 us.
++++ latex explain
+\section*{Global Gradient-Norm Clipping (Lane Form)}
 
+Hand-written global $L_2$ gradient clipping over one SmolLM2-360M decoder layer's seven gradient tensors ($9{,}830{,}400$ \texttt{f32} elements, $117.96\,\mathrm{MB}$ out-of-place traffic per unit):
+\[
+\|g\|_2 = \sqrt{\sum_{k=1}^{7}\sum_{i,j} g_{k,i,j}^2}, \qquad
+g'_k = \min\!\left(1,\, \frac{L}{\|g\|_2}\right) g_k, \qquad L = 1024.
+\]
+
+\paragraph{Zero Host Round-Trip Form.}
+Sixteen launches keep the clipping scale on-device: seven \texttt{part\_sq} passes ($P = 65{,}536$ coalesced lanes), one 512-lane \texttt{combine}, one 2-lane \texttt{finish} storing $(\|g\|_2, \text{scale})$ in a $[2]$ device tensor, and seven \texttt{scale\_lane} passes.
+
+\paragraph{Verification.}
+Dyadic inputs make $64 g^2$ an exact integer; host \texttt{f64} recompute checks $\|g\|_2$ to relative $10^{-5}$ and every clipped entry to $10^{-9} + 10^{-5}|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal training/grad-clip-lane/main.fab -- <n>}.
+
++++ faber
 import from "gradus:optimize" let opt
 import from "norma:console"
 

@@ -7,41 +7,19 @@ work = "N SwiGLU backwards of [256, 2560]; reads g, u, dh and writes dg, du (13.
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: the SwiGLU activation's backward, hand-written.
-#
-#   faber run --device metal training/swiglu-backward-hand/main.fab -- <n>
-#
-# SmolLM2-360M's feed-forward activation over T = 256 tokens of F = 2560
-# channels. The forward is h = silu(g) * u with silu(g) = g * sigmoid(g). Given
-# the saved inputs g and u and the upstream gradient dh, one unit computes
-#
-#   s  = sigmoid(g) = 1 / (1 + exp(-g))
-#   dg = dh * u * s * (1 + g * (1 - s))      (d silu / dg = s * (1 + g * (1 - s)))
-#   du = dh * g * s
-#
-# as a single lane kernel, one lane per element, with both outputs stored by the
-# same lane: one launch per unit. (The whole-tensor spelling would need two
-# `⇇` statements, and a kernel with two whole-tensor outputs is refused on
-# Metal, so the twin `swiglu-backward-ad` is where that shows.) Per unit the
-# kernel reads g, u and dh and writes dg and du: 5 x 4 x 256 x 2560 = 13,107,200
-# bytes. Floor: memory bandwidth. At that size a unit is ~25 us at 546 GB/s, so
-# launch cost may matter. Every unit starts from the same inputs and writes the
-# same buffers; a unit never feeds the next.
-#
-# Inputs are closed-form patterns: g = ((7t + 3c) mod 13) / 2 - 3 (range
-# [-3, 3]), u = ((5t + 11c) mod 7) / 4 - 3/4, dh = ((3t + 5c) mod 9) / 8 - 1/2.
-#
-# Oracle: sigmoid is inexact, so after the timed units the host recomputes dg and
-# du in f64 for every element (both tensors are flattened to lists first: a host
-# read of a device tensor costs ~0.2 us per element) and prints how many fall
-# outside abs <= 1e-6 + 1e-4 * abs(ref). Why this tolerance: the entries are
-# about 0.01 to 0.4, f32 rounding of ~8 operations through one exponential is
-# a few 1e-8, and dg crosses zero near g = -1.28 where 1 + g (1 - s) cancels, so
-# a pure relative test is too tight there; a wrong term (a missing factor,
-# s instead of 1 - s) moves entries by 1e-2 or more and is counted. The formula
-# was cross-checked against MLX autograd on the same inputs.
++++ latex explain
+\section*{SwiGLU Activation Backward (Hand-Written)}
 
+Single-launch fused lane kernel for SmolLM2-360M SwiGLU backward ($T = 256$, $F = 2560$, $13.11\,\mathrm{MB}$ traffic per unit). For forward $h = \operatorname{silu}(g)\odot u$ with $s = \sigma(g) = (1 + e^{-g})^{-1}$:
+\begin{align*}
+\mathrm{d}g &= \mathrm{d}h \cdot u \cdot s\,\bigl(1 + g(1 - s)\bigr), &
+\mathrm{d}u &= \mathrm{d}h \cdot g \cdot s.
+\end{align*}
+
+\paragraph{Verification.}
+Host \texttt{f64} oracle checks all elements of $\mathrm{d}g$ and $\mathrm{d}u$ against $|y - y_{\mathrm{ref}}| \le 10^{-6} + 10^{-4}|y_{\mathrm{ref}}|$ (handling cancellation near $g \approx -1.28$). Run with \texttt{faber run --device metal training/swiglu-backward-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:mlp" let mlp
 import from "norma:console"
 

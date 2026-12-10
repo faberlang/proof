@@ -7,41 +7,18 @@ work = "N 3-pass looped-block forward + hand BPTT backward units over [16, 32] t
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: 3-pass shared-weight looped middle core + depthwise AttnRes backward, written by hand.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/looped-layer-backward-hand/main.fab -- <n>
-#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
-#
-# Twin of looped-layer-backward-ad over the exact same Inkling-2-Mini 3-pass looped core
-# (`PhysicalLayer != Visit`) + depthwise AttnRes architecture:
-#   T = 16 tokens, D = 32 hidden width, H = 64 MLP width, 3 visits sharing ONE weight set:
-#     gamma    : [32]      shared RMSNorm scale (eps = 1e-5; 12 accumulations across 3 passes)
-#     q_res    : [32, 3]   shared depthwise AttnRes query vectors (9 accumulations)
-#     w_forget : [32, 32]  shared cross-pass tanh forget controller weight (3 accumulations)
-#     w_gain   : [32, 32]  shared cross-pass tanh gain controller weight (3 accumulations)
-#     w1       : [32, 64]  shared MLP up projection (3 accumulations)
-#     w2       : [64, 32]  shared MLP down projection (3 accumulations)
-#
-# Hand-written BPTT-in-depth advantages over -ad:
-#   1. Native device `v.tanh()` in both forward (`ctrl_blend_fwd_lane`) and backward
-#      (`ctrl_blend_bwd_lane`), avoiding -ad's `(exp(z) - exp(-z)) ⊘ (exp(z) + exp(-z))`
-#      workaround for AIR's missing `"tanh"` intrinsic.
-#   2. Fused depthwise AttnRes forward (`attnres_fwd_lane`: score + 3-way softmax + weighted sum
-#      in 1 launch) and fused AttnRes backward (`attnres_bwd_lane` + `attnres_dq_lane`), with
-#      zero mask/broadcast selector matrices (`m0/m1/m2`, `p0/p1/p2`).
-#   3. Reuses forward saved activations (`inv_rms`, `alpha`, `z1`, `fz`, `gz`) directly in
-#      backward without recomputing forward passes (avoiding `radix#2641` recomputation).
-#   4. Fused residual + RMSNorm backward and explicit `dW = dW_pass2 + dW_pass1 + dW_pass0`
-#      accumulation into one shared physical gradient bundle.
-#
-# Work accounting per unit (identical to looped-layer-backward-ad):
-#   Semantic matmul FLOPs (forward + backward across 3 passes) = 1,852,416
-#
-# Out-of-place contract & oracle: identical to looped-layer-backward-ad; stdout is identical
-# for n = 1 and n = 2, and all 8 gradient tensors match host f64 BPTT (itself verified against
-# central finite differences in `+++ faber test`).
++++ latex explain
+\section*{3-Pass Shared-Weight Looped Core + Depthwise AttnRes Backward (Hand-Written)}
 
+Hand-written BPTT-in-depth twin of \texttt{looped-layer-backward-ad} over the Inkling-2-Mini 3-pass looped middle core ($T = 16$, $D = 32$, $H = 64$), where three visits share one physical weight set ($\gamma \in \mathbb{R}^{32}$, $q_{\mathrm{res}} \in \mathbb{R}^{32\times 3}$, $W_{\mathrm{forget}}, W_{\mathrm{gain}} \in \mathbb{R}^{32\times 32}$, $W_1 \in \mathbb{R}^{32\times 64}$, $W_2 \in \mathbb{R}^{64\times 32}$).
+
+\paragraph{Hand-Written Optimizations.}
+Uses native device \texttt{tanh()}, fused depthwise AttnRes forward/backward without broadcast selector masks, saved forward activations (\texttt{inv\_rms}, \texttt{alpha}, \texttt{z1}, \texttt{fz}, \texttt{gz}) without forward recomputation, and explicit accumulation $\mathrm{d}W = \mathrm{d}W_2 + \mathrm{d}W_1 + \mathrm{d}W_0$. Semantic matmul work is $1{,}852{,}416\,\mathrm{FLOP}$ per unit.
+
+\paragraph{Verification.}
+All 8 gradient tensors match the host \texttt{f64} BPTT oracle (itself verified against central finite differences in \texttt{+++ faber test}). Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/looped-layer-backward-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:looped_bwd" let looped
 import from "gradus:rmsnorm_bwd" let rn
 

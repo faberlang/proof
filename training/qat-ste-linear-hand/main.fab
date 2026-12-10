@@ -7,56 +7,20 @@ work = "N QAT/STE linear backwards of [256, 960] x [960, 2560] (G = 16, int4 sym
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: QAT / Straight-Through Estimator (STE) linear backward, hand-written.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/qat-ste-linear-hand/main.fab -- <n>
-#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
-#
-# Forcing models: Inkling NVFP4/MXFP8 QAT and Flint 4-bit lm_head healing.
-# Twin: qat-ste-linear-ad, same shapes, inputs, oracle, and stdout.
-#
-# Quantization-Aware Training (QAT) over an F32 master weight W_master [960, 2560]
-# grouped into contiguous 16-element micro-blocks along N (160 groups per row,
-# 153,600 groups total, matching NVFP4 block granularity) with symmetric 4-bit
-# integer levels q in [-7, +7] and clipped-absmax scaling (clip = 0.875):
-#
-#   amax_g  = max_{j in 0..16} |W_master[k, 16*g + j]|
-#   limit_g = 0.875 * amax_g
-#   s_g     = limit_g / 7.0 = 0.125 * amax_g        (exact dyadic power-of-two)
-#   q       = clamp(round_half_even(W_master / s_g), -7, 7)
-#   W_q     = q * s_g
-#   Y       = X ⋅ W_q
-#
-# Hand-written Clipped Straight-Through Estimator (STE) backward:
-#   1. `group_scales`  : per-group absmax scale s_g [960, 160] (1 lane/group)
-#   2. `quant_apply`   : W_q [960, 2560] and clip mask [960, 2560] (1 lane/weight)
-#   3. `grad_x`        : dX = dY ⋅ W_q⊺        (1,258,291,200 FLOP)
-#   4. `grad_w`        : dW_q = X⊺ ⋅ dY        (1,258,291,200 FLOP)
-#   5. `apply_ste_mask`: dW_master = dW_q ⊙ mask   (2,457,600 FLOP)
-#
-# Comparison vs `qat-ste-linear-ad`:
-#   - `-hand` writes the entire QAT/STE step explicitly (`group_scales`,
-#     `quant_apply`, right-transposed `grad_x`, `grad_w`, `apply_ste_mask`).
-#   - `-ad` must keep quantization and STE masking outside AIR (no `abs`,
-#     `max`, `round`, `clamp`, `detach`, or custom-VJP in `@ radix backward`),
-#     calling `@ radix backward` only on bare `X ⋅ W_q`.
-#   - Compare runtime launch counts and device time between twins via
-#     `faber run --device metal --stats --library-home "$LIBRARY_HOME" <file> -- <n>`.
-#
-# Floor: compute. Useful backward work: 2,519,040,000 FLOP (two [256, 960, 2560]
-# GEMMs + STE mask, plus ~17.2 M ops for group quantization). Compulsory bytes:
-# read W_master (9.83 MB), X (0.98 MB), dY (2.62 MB); write dX (0.98 MB),
-# dW_master (9.83 MB) = 24,248,320 bytes.
-#
-# Oracle: W_master is chosen so every element's scaled value |w / s| stays
-# >= 0.011 away from any half-integer tie and |w| stays >= 0.011 away from the
-# clip threshold (zero f32/f64 rounding flips across all 2,457,600 weights;
-# exactly 353,948 weights = 14.40% are clipped). Every dX entry is an exact
-# multiple of 1/2048 and every dW_master entry an exact multiple of 1/64. The
-# host recomputes scales, W_q, mask, and sampled rows of dX and dW_master in
-# f64 and verifies 0 outside tolerance alongside full-tensor checksums.
++++ latex explain
+\section*{QAT / Straight-Through Estimator Linear Backward (Hand-Written)}
 
+Hand-written twin of \texttt{qat-ste-linear-ad} for block-16 symmetric 4-bit Quantization-Aware Training over $W_{\mathrm{master}} \in \mathbb{R}^{960\times 2560}$ ($153{,}600$ micro-blocks along $N$, $T = 256$, clip factor $0.875$):
+\begin{align*}
+s_g &= \frac{0.875}{7}\,\max_{j \in [0,16)} |W_{\mathrm{master}}[k, 16g + j]| = 0.125\,\mathrm{amax}_g, \\
+q &= \operatorname{clamp}\bigl(\operatorname{round\_half\_even}(W_{\mathrm{master}} / s_g),\, -7,\, 7\bigr), \qquad
+W_q = q\,s_g.
+\end{align*}
+
+\paragraph{Clipped STE Backward \& Verification.}
+Five stages compute per-group scales $s_g$, quantized weights $W_q$ with clip mask $M$, $\mathrm{d}X = \mathrm{d}Y W_q^\top$, $\mathrm{d}W_q = X^\top \mathrm{d}Y$, and $\mathrm{d}W_{\mathrm{master}} = \mathrm{d}W_q \odot M$ ($2.519\,\mathrm{GFLOP}$, $24.25\,\mathrm{MB}$ compulsory bytes). Inputs stay $\ge 0.011$ away from half-integer ties and clip boundaries (zero \texttt{f32}/\texttt{f64} flips; $14.40\%$ clipped), making $\mathrm{d}X$ exact multiples of $1/2048$ and $\mathrm{d}W_{\mathrm{master}}$ exact multiples of $1/64$. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/qat-ste-linear-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:quant/qat" let qat
 
 @ public

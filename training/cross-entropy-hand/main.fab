@@ -7,45 +7,19 @@ work = "N losses and logit gradients of [256, 49152] logits"
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: softmax cross-entropy and its logit gradient, hand-written.
-#
-#   faber run --device metal training/cross-entropy-hand/main.fab -- <n>
-#
-# SmolLM2-360M's output layer: T = 256 rows of V = 49,152 logits, one integer
-# target id per row. One unit is
-#
-#   loss      = mean over rows of (logsumexp(row) - row[target])
-#   dlogits   = (softmax(row) - onehot(target)) / T
-#
-# in three launches: partial row statistics (P = 256 lanes per row, each lane
-# striding the row and keeping a running max and a rescaled sum of
-# exponentials in one pass), a per-row combine that also writes the row's
-# logsumexp and loss, and one element-wise pass that writes the gradient with a
-# single exponential per element. A unit reads the logits twice and writes the
-# gradient once; the floor counted here is one read and one write,
-# 2 x 4 x T x V bytes. The row stride and P below are the literal 256 in
-# `row_part` and `row_fin`. Every unit starts from the same logits and writes
-# the same buffers, so no unit feeds the next.
-#
-# `.softmax()` is not used: measured 2026-11-09 on an Apple M5 Max (battery),
-# `pr ⇇ lg.softmax()` alone costs 26 ms per [256, 49152] unit (2.4 ms at 16384
-# wide, under 0.05 ms at 4096), where this whole unit takes 0.2-0.6 ms. The
-# shared row-statistics body rescans W / 128 elements for every output element,
-# so its cost grows with the square of the row width.
-#
-# Exponentials and logarithms are not exact, so the case checks itself: after
-# the timed units the host recomputes loss and gradient in f64 from the same
-# closed-form logits and prints the loss to three decimals as an integer and
-# how many elements miss the tolerance. The loss is checked at abs <= 1e-4 +
-# 1e-4 * abs(ref). The gradient is checked at abs <= 1e-9 + 1e-4 * abs(ref)
-# instead: its entries are about p / T, near 1e-7, so the training ladder's
-# proposed abs term of 1e-4 would pass an all-zero gradient except at the
-# target entries.
-#
-# Logits are ((t * 7 + v * 3) % 11) / 4 - 1.25, so each row holds 11 distinct
-# values; the target of row t is (t * 977 + 13) % V.
++++ latex explain
+\section*{Softmax Cross-Entropy \& Logit Gradient (Hand-Written)}
 
+SmolLM2-360M output-layer cross-entropy over $T = 256$ rows of $V = 49{,}152$ logits with integer targets $y_t$:
+\[
+\mathcal{L} = \frac{1}{T}\sum_{t=0}^{T-1}\bigl(\operatorname{logsumexp}(\mathbf{z}_t) - z_{t,y_t}\bigr), \qquad
+\mathrm{d}z_{t,v} = \frac{\operatorname{softmax}(\mathbf{z}_t)_v - \mathbf{1}_{v = y_t}}{T}.
+\]
+
+\paragraph{Launch Structure \& Verification.}
+Three launches avoid quadratic rescanning in generic \texttt{.softmax()}: $P = 256$ strided lanes per row accumulate online $(\max, \sum e^{z-m})$ (\texttt{row\_part}), \texttt{row\_fin} combines partials into logsumexp and row loss, and an elementwise pass writes $\mathrm{d}\mathbf{z}$ with one exponential per element ($2 \times 4 T V$ compulsory bytes). Host \texttt{f64} oracle checks loss at $10^{-4} + 10^{-4}|y_{\mathrm{ref}}|$ and gradients at $10^{-9} + 10^{-4}|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal training/cross-entropy-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:loss" let loss_mod
 import from "norma:console"
 

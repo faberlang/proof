@@ -7,65 +7,29 @@ work = "N 4-stream mHC residual backwards over [256, 4, 512] with 8 Sinkhorn-Kno
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: 4-stream mHC (Manifold-Constrained Hyper-Connections) residual
-# mixing backward with Sinkhorn-Knopp Birkhoff-polytope projection, hand-written.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/mhc-residual-backward-hand/main.fab -- <n>
-#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
-#
-# Forcing model: DeepSeek-V4.1-Flash mHC residual connections (S = 4 parallel
-# streams). Representative scale: T = 256 tokens, S = 4 streams, D = 512 hidden
-# width (H has shape [256, 4, 512], 524,288 f32 elements = 2.10 MB).
-#
-# Forward pass:
-#   1. Birkhoff-polytope projection via K = 8 unrolled Sinkhorn-Knopp iterations:
-#        P^(0) = exp(M_raw)                                   [4, 4]
-#        for k = 0 .. 7:
-#          R^(k)[i, j]   = P^(k)[i, j] / sum_c P^(k)[i, c]    (row normalize)
-#          P^(k+1)[i, j] = R^(k)[i, j] / sum_r R^(k)[r, j]    (col normalize)
-#        M = P^(8)   (doubly stochastic: all row and column sums = 1)
-#   2. Multi-stream residual + branch mixing:
-#        u[t, d]          = sum_j H_pre[j] * H[t, j, d]       [256, 512]
-#        y[t, d]          = silu(u[t, d]) = u * sigmoid(u)    [256, 512]
-#        H_out[t, i, d]   = sum_j M[i, j] * H[t, j, d] + H_post[i] * y[t, d]
-#
-# Backward pass (given upstream gradient dH_out[256, 4, 512]):
-#   - Branch & stream mixing gradients:
-#       dy[t, d]         = sum_i dH_out[t, i, d] * H_post[i]
-#       du[t, d]         = dy[t, d] * silu'(u[t, d])
-#       dH[t, j, d]      = sum_i M[i, j] * dH_out[t, i, d] + H_pre[j] * du[t, d]
-#       dM[i, j]         = sum_{t, d} dH_out[t, i, d] * H[t, j, d]
-#       dH_pre[j]        = sum_{t, d} du[t, d] * H[t, j, d]
-#       dH_post[i]       = sum_{t, d} dH_out[t, i, d] * y[t, d]
-#   - Exact reverse through all 8 Sinkhorn-Knopp iterations:
-#       for k = 7 down to 0:
-#         dR^(k)[i, j]   = (dP^(k+1)[i, j] - sum_r dP^(k+1)[r, j] * P^(k+1)[r, j]) / c^(k)[j]
-#         dP^(k)[i, j]   = (dR^(k)[i, j]   - sum_c dR^(k)[i, c]   * R^(k)[i, c])   / r^(k)[i]
-#       dM_raw[i, j]     = dP^(0)[i, j] * P^(0)[i, j]
-#
-# Compulsory bytes per unit: read H, dH_out, M_raw, H_pre, H_post; write dH,
-# dM_raw, dH_pre, dH_post: 3 * (256 * 4 * 512 * 4) + 2 * (16 + 4 + 4) * 4 =
-# 6,291,648 bytes. Floor: memory bandwidth (with launch latency on the small
-# 4 x 4 Sinkhorn stages). Every unit starts from the same inputs and writes the
-# same gradient buffers; a unit never feeds the next.
-#
-# Closed-form inputs:
-#   H[t, s, d]      = ((t * 7 + s * 13 + d * 3) % 11 - 5) / 5          in [-1.0, 1.0]
-#   dH_out[t, s, d] = ((t * 5 + s * 11 + d * 7 + 1) % 9 - 4) / 8       in [-0.5, 0.5]
-#   M_raw[r, c]     = ((r * 5 + c * 3 + 2) % 9 - 4) / 4                in [-1.0, 1.0]
-#   H_pre[s]        = 0.2 + 0.05 * s                                   in [0.2, 0.35]
-#   H_post[s]       = 0.4 + 0.1 * s                                    in [0.4, 0.7]
-#
-# Oracle: after the timed units, the host recomputes all four gradients in f64
-# (and the `+++ faber test` section checks the host analytic Sinkhorn+mixing
-# formula against central finite differences).
-#   - dH (524,288 entries): tol abs <= 1e-5 + 1e-4 * abs(ref)
-#   - dM_raw (16 entries), dH_pre (4), dH_post (4): these sum 131,072 f32 terms
-#     with cancellation across tokens, so f32 reduction rounding is ~1e-3 relative
-#     to the sum of absolute terms (~30,000); tol abs <= 1e-3 + 2e-4 * abs(ref).
-# Every gradient tensor is flattened before host reads.
++++ latex explain
+\section*{4-Stream mHC Residual Mixing Backward (Hand-Written)}
 
+Hand-written backward for 4-stream Manifold-Constrained Hyper-Connections ($T = 256$, $S = 4$, $D = 512$, $6.29\,\mathrm{MB}$ compulsory traffic per unit) with $K = 8$ unrolled Sinkhorn--Knopp Birkhoff-polytope iterations.
+
+\paragraph{Forward \& Backward Equations.}
+Starting from $P^{(0)} = \exp(M_{\mathrm{raw}})$, alternating row/column normalizations $R^{(k)}_{i,j} = P^{(k)}_{i,j} / r^{(k)}_i$ and $P^{(k+1)}_{i,j} = R^{(k)}_{i,j} / c^{(k)}_j$ yield doubly stochastic $M = P^{(8)}$. Stream mixing computes
+\[
+u_{t,d} = \sum_j H_{\mathrm{pre},j} H_{t,j,d}, \qquad
+y_{t,d} = \operatorname{silu}(u_{t,d}), \qquad
+H^{\mathrm{out}}_{t,i,d} = \sum_j M_{i,j} H_{t,j,d} + H_{\mathrm{post},i}\,y_{t,d}.
+\]
+The backward pass computes $(\mathrm{d}H, \mathrm{d}M, \mathrm{d}H_{\mathrm{pre}}, \mathrm{d}H_{\mathrm{post}})$ and reverses all 8 Sinkhorn steps:
+\begin{align*}
+\mathrm{d}R^{(k)}_{i,j} &= \frac{\mathrm{d}P^{(k+1)}_{i,j} - \sum_r \mathrm{d}P^{(k+1)}_{r,j} P^{(k+1)}_{r,j}}{c^{(k)}_j}, &
+\mathrm{d}P^{(k)}_{i,j} &= \frac{\mathrm{d}R^{(k)}_{i,j} - \sum_c \mathrm{d}R^{(k)}_{i,c} R^{(k)}_{i,c}}{r^{(k)}_i},
+\end{align*}
+finishing with $\mathrm{d}M_{\mathrm{raw}} = \mathrm{d}P^{(0)} \odot P^{(0)}$.
+
+\paragraph{Verification.}
+Host \texttt{f64} oracle (cross-checked against central finite differences in \texttt{+++ faber test}) verifies $\mathrm{d}H$ ($10^{-5} + 10^{-4}|y_{\mathrm{ref}}|$) and reduced parameters $\mathrm{d}M_{\mathrm{raw}}, \mathrm{d}H_{\mathrm{pre}}, \mathrm{d}H_{\mathrm{post}}$ ($10^{-3} + 2\times 10^{-4}|y_{\mathrm{ref}}|$). Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/mhc-residual-backward-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:mhc_bwd" let mhc
 
 const size T = 256

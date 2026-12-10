@@ -7,58 +7,18 @@ work = "N complete decoder layer forward + AD backward + AdamW steps at T = 16, 
 [case]
 args = ["1"]
 
++++ latex explain
+\section*{Complete Decoder Layer Step (AD Form)}
+
+AD twin of \texttt{train-layer-hand} ($T = 16$, $D = 96$, $H_q = 6$, $H_{\mathrm{kv}} = 2$, $d_h = 16$, $F = 256$; $9.62\,\mathrm{MFLOP}$ useful work per unit) chaining modular \texttt{@ radix backward} companions (\texttt{rmsnorm}, \texttt{projection}, \texttt{rope\_q}/\texttt{rope\_k}, \texttt{attend\_group}, \texttt{swiglu}) with small lane kernels for residuals, GQA head packing, MSE loss, and out-of-place AdamW.
+
+\paragraph{Modular AD Rationale \& Verification.}
+Modular companions avoid current compiler limits on monolithic multi-stage \texttt{@ radix backward} kernels (large-signature \texttt{TypeId} ICE, composed reduction/transpose KIR restrictions, and missing device AD for reshape/slice). Verified against host \texttt{f64} forward loss, directional finite-difference gradient (tolerance-checked for Metal FMA rounding), and AdamW parameter updates. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/train-layer-ad/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:lora" let lora
 import from "gradus:loss" let loss
 import from "gradus:optimize" let opt
-
-# Training rung: one complete decoder layer step (forward + backward + AdamW), from AD with `gradus:*` helpers.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/train-layer-ad/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# Twin of train-layer-hand: identical geometry (T = 16, D = 96, H_q = 6,
-# H_kv = 2, head_dim = 16, F = 256), identical closed-form inputs and weights,
-# identical out-of-place AdamW update, and identical host f64 loss and directional
-# finite-difference gradient oracle. The directional gradient is checked at
-# tolerance against its f64 reference (4.1483) instead of an exact scaled
-# integer, because legal FMA and reduction-order differences on Metal `f32`
-# flip the rounded `dir_grad_e4` between 41482 and 41483.
-#
-# Form: every differentiable sub-block of the decoder layer is written as a
-# forward kernel under `@ radix { lane = "air" }` with `@ radix backward`, and
-# the layer backward chains the compiler-generated companions:
-#   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
-#   - `projection`   -> `projection_backward`   (`x ⋅ w`, generic over M, K, N)
-#   - `rope_q` / `rope_k` -> `rope_q_backward` / `rope_k_backward`
-#                                               (`x ⊙ c + x ⋅ p ⊙ s`)
-#   - `attend_group` -> `attend_group_backward` (`(q ⋅ kt * 0.25 + m).softmax() ⋅ v`)
-#   - `swiglu`       -> `swiglu_backward`       (`g.silu() ⊙ u`)
-# Small lane kernels handle residual additions, head packing/unpacking between
-# [16, 96] / [16, 32] and the 2 KV groups ([48, 16] and [16, 16]), K transpose,
-# MSE loss + upstream gradient, and out-of-place AdamW.
-#
-# Compiler gaps documented (why modular AD companions instead of one monolithic
-# whole-layer `@ radix backward` kernel):
-#   1. Monolithic 16-parameter decoder-layer `@ radix backward` kernel panics in
-#      `crates/radix-types/src/types.rs:574` (`index out of bounds` on TypeId).
-#   2. Composing `rms_norm` + `silu` + `⋅` + residual inside one `@ radix backward`
-#      kernel fails KIR lowering on both CPU and Metal with:
-#      `E_DEVICE_UNSUPPORTED: lane kernel form not lowered to KIR: an axis
-#      reduction whose result is not of the reduced shape`.
-#   3. Differentiating scalar `(diff ⊙ diff).mean() * 0.5` fails KIR lowering on
-#      both CPU and Metal with:
-#      `E_DEVICE_UNSUPPORTED: lane kernel form not lowered to KIR: a read
-#      resource with no source parameter`.
-#   4. Putting `k.transpose()` inside `attend_group` fails KIR lowering on both
-#      CPU and Metal with:
-#      `E_DEVICE_UNSUPPORTED: lane kernel form not lowered to KIR: a kernel body
-#      that is not one operation`.
-#   5. `TensorReshape` / `.slice()` lack device AD lowering, so RoPE uses the
-#      block-diagonal permutation product and GQA packs/unpacks the 2 KV groups
-#      with lane kernels.
-#
-# Floor: compute (9,619,968 useful FLOPs per unit, matching train-layer-hand).
 
 const size T = 16
 

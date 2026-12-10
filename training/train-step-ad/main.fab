@@ -7,53 +7,19 @@ work = "N complete 2-layer LM AD training steps at T = 16 (14 active), V = 128, 
 [case]
 args = ["1"]
 
++++ latex explain
+\section*{End-to-End 2-Layer LM Training Step (AD Form)}
+
+AD twin of \texttt{train-step-hand} ($L = 2$, $T = 16$ with $14$ active targets, $V = 128$, $D = 48$, $3$ Q / $1$ KV heads of $16$, $F = 128$; $5.49\,\mathrm{MFLOP}$ useful work per unit). Chains modular \texttt{@ radix backward} companions (\texttt{embed} via $\mathrm{onehot}\cdot E$, \texttt{rmsnorm}, \texttt{projection}, \texttt{rope\_q}/\texttt{rope\_k}, \texttt{attend\_group}, \texttt{swiglu}) and explicitly sums tied embedding gradients $\mathrm{d}E = \mathrm{d}E_{\mathrm{unembed}} + \mathrm{d}E_{\mathrm{embed}}$.
+
+\paragraph{Modular AD Rationale.}
+Masked cross-entropy uses lane kernels (avoiding \texttt{ce\_bwd} KIR row-op limits and supporting per-token masking), embedding uses $\mathrm{onehot}\cdot E$ (no KIR lowering for \texttt{TensorScatterAdd}), and sub-blocks stay modular for the same reasons as \texttt{train-layer-ad}. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/train-step-ad/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:lora" let lora
 import from "gradus:lora_block" let lb
 import from "gradus:loss" let loss
 import from "gradus:optimize" let opt
-
-# Training rung: end-to-end L-layer LM training step, from AD with `gradus:*` helpers.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/train-step-ad/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# Twin of train-step-hand: identical L = 2 SmolLM2-ratio geometry (T = 16 with
-# 14 active targets, V = 128, D = 48, 3 Q / 1 KV heads of 16, F = 128), identical
-# closed-form tokens/weights/moments, identical global-norm clipping and
-# out-of-place AdamW, identical host f64 loss and directional/tied FD oracles,
-# and identical stdout.
-#
-# Form: every differentiable LM stage is written as a forward kernel under
-# `@ radix { lane = "air" }` with `@ radix backward`, and the step chains the
-# compiler-generated companions:
-#   - `embed`        -> `embed_backward`        (`onehot ⋅ table`)
-#   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
-#   - `projection`   -> `projection_backward`   (`x ⋅ w`, generic over M, K, N;
-#                                                used for all 14 layer projections
-#                                                AND the tied lm_head `hn ⋅ E^T`)
-#   - `rope_q` / `rope_k` -> `rope_q_backward` / `rope_k_backward`
-#   - `attend_group` -> `attend_group_backward` (`(q ⋅ kt * 0.25 + m).softmax() ⋅ v`)
-#   - `swiglu`       -> `swiglu_backward`       (`g.silu() ⊙ u`)
-# Tied weight gradient accumulation explicitly sums `dE_unembed` (from the tied
-# `lm_head` `projection_backward`) and `dE_embed` (from `embed_backward`).
-#
-# Compiler gaps documented (why modular AD companions + lane cross-entropy/clip):
-#   1. `logits.cross_entropy(oh)` backward companion fails KIR lowering on both
-#      CPU and Metal with: `E_DEVICE_UNSUPPORTED: a row operation inside a
-#      larger kernel body (source function ce_bwd)`, and does not accept a
-#      per-token loss mask. Masked next-token cross-entropy and its logit
-#      gradient therefore use two small lane kernels.
-#   2. `table.gather(ids)` backward generates `TensorScatterAdd`, which has no
-#      CPU/Metal KIR lowering yet, so embedding AD uses `onehot ⋅ table`
-#      (matching embedding-backward-ad).
-#   3. Monolithic multi-stage `@ radix backward` kernels hit the same compiler
-#      gaps documented in train-layer-ad (radix-types TypeId ICE on large
-#      signatures; KIR `an axis reduction whose result is not of the reduced
-#      shape` when composing `rms_norm` with `silu`/`⋅`; KIR `a kernel body that
-#      is not one operation` when `k.transpose()` appears inside `attend_group`).
-#
-# Floor: compute (5,491,200 useful FLOPs per unit, matching train-step-hand).
 
 const size L = 2
 

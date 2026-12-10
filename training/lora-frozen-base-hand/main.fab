@@ -7,62 +7,26 @@ work = "N frozen-base LoRA backwards of [256, 960] x [960, 2560] + rank-16 adapt
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: frozen-base LoRA backward, hand-written (zero dW_base work).
-#
-#   faber run --device metal training/lora-frozen-base-hand/main.fab -- <n>
-#
-# Forcing models: Flint INT4 / Inkling-2-Mini fine-tuning and QLoRA.
-# Twin: lora-frozen-base-ad, same shapes, inputs, oracle, and stdout.
-#
-# Forward pass for one SmolLM2-360M FFN projection ([K, N] = [960, 2560]) over
-# T = 256 tokens with frozen base weight W_base and trainable rank-16 adapters
-# A [960, 16] and B [16, 2560] (56,320 trainable params = 2.29% of W_base's
-# 2,457,600 params; scale = alpha / r = 4 / 16 = 0.25):
-#
-#   Y = X ⋅ W_base + 0.25 * ((X ⋅ A) ⋅ B)
-#
-# Optimal frozen-base backward computes ONLY (dX, dA, dB) and performs ZERO
-# work and ZERO allocation for dW_base = X⊺ ⋅ dY:
-#
-#   H       = X ⋅ A                 [256, 960] ⋅ [960, 16]    =     7,864,320 FLOP
-#   Hs      = 0.25 * H              [256, 16]                 =         4,096 FLOP
-#   dH_raw  = dY ⋅ B⊺               [256, 2560] ⋅ [2560, 16]  =    20,971,520 FLOP
-#   dH      = 0.25 * dH_raw         [256, 16]                 =         4,096 FLOP
-#   dB      = Hs⊺ ⋅ dY              [16, 256] ⋅ [256, 2560]   =    20,971,520 FLOP
-#   dA      = X⊺ ⋅ dH               [960, 256] ⋅ [256, 16]    =     7,864,320 FLOP
-#   dX_lora = dH ⋅ A⊺               [256, 16] ⋅ [16, 960]     =     7,864,320 FLOP
-#   dX_base = dY ⋅ W_base⊺          [256, 2560] ⋅ [2560, 960] = 1,258,291,200 FLOP
-#   dX      = dX_base + dX_lora     [256, 960]                =       245,760 FLOP
-#   Total useful FLOPs                                        = 1,324,081,152 FLOP
-#
-# FLOPs & bytes comparison vs `lora-frozen-base-ad` (unselected `@ radix backward`):
-#   - `-hand` useful FLOPs:   1.324 GFLOP (6 matmuls: 1 large + 5 small).
-#   - `-ad` executed FLOPs:   3.861 GFLOP (9 matmuls: 3 large + 6 small, 2.92x):
-#     pays +1.258 GFLOP for dead dW_base = X⊺ ⋅ dY, +1.258 GFLOP replaying
-#     unused X ⋅ W_base, and +20.97 MFLOP replaying unused H ⋅ B.
-#   - `-hand` param grad mem: 225,280 bytes (dA 61.4 KB + dB 163.8 KB).
-#   - `-ad` param grad mem:   10,055,680 bytes (+9.83 MB dead dW_base = 44.6x).
-#   - Compulsory bytes:       read X (0.98 MB), W_base (9.83 MB), A (61 KB),
-#     B (164 KB), dY (2.62 MB); write dX (0.98 MB), dA (61 KB), dB (164 KB)
-#     = 14,870,528 bytes (~14.87 MB).
-#   - Measure runtime launch counts, peak allocation, and device time against
-#     `-ad` via `faber run --device metal --stats <file> -- <n>`.
-#
-# QLoRA note (group-affine INT4 frozen base):
-#   Because W_base is never differentiated here, replacing f32 W_base (9.83 MB)
-#   with a group-32 affine INT4 base (1.23 MB packed nibbles + 0.61 MB scales
-#   and zeros = 1.84 MB, 5.3x smaller) only changes the single `dX_base` step
-#   to dequantize W_base into tiles on the fly, keeping zero dW_base traffic.
-#   This twin keeps f32 W_base so `-ad` and `-hand` share one exact oracle.
-#
-# Floor: compute. All inputs are small dyadic multiples of 1/4 or 1/8 and
-# scale = 0.25, so every entry of dX, dA, and dB is an exact multiple of 1/2048
-# in f32 under any summation order (max |f32 - f64| == 0). The program prints
-# exact weighted integer checksums over all elements of dX, dA, dB (times 2048)
-# AND verifies 100% of dA, 100% of dB, and 8 evenly-spaced rows of dX directly
-# against a host f64 oracle (0 outside tolerance).
++++ latex explain
+\section*{Frozen-Base LoRA Backward (Hand-Written)}
 
+Hand-written twin of \texttt{lora-frozen-base-ad} for one SmolLM2-360M FFN projection ($T = 256$, $K = 960$, $N = 2560$, adapter rank $r = 16$, scale $\alpha / r = 0.25$):
+\[
+Y = X W_{\mathrm{base}} + 0.25\,(X A) B.
+\]
+
+\paragraph{Zero-$\mathrm{d}W_{\mathrm{base}}$ Backward.}
+Computes only $(\mathrm{d}X, \mathrm{d}A, \mathrm{d}B)$ with zero work or allocation for $\mathrm{d}W_{\mathrm{base}}$:
+\begin{align*}
+H &= X A, & H_s &= 0.25\,H, & \mathrm{d}H &= 0.25\,(\mathrm{d}Y B^\top), \\
+\mathrm{d}B &= H_s^\top \mathrm{d}Y, & \mathrm{d}A &= X^\top \mathrm{d}H, & \mathrm{d}X &= \mathrm{d}Y W_{\mathrm{base}}^\top + \mathrm{d}H A^\top.
+\end{align*}
+Total useful work is $1.324\,\mathrm{GFLOP}$ ($14.87\,\mathrm{MB}$ compulsory bytes; $225.3\,\mathrm{KB}$ adapter gradients vs.\ $10.06\,\mathrm{MB}$ when differentiating $W_{\mathrm{base}}$).
+
+\paragraph{Verification.}
+Dyadic inputs make every entry of $\mathrm{d}X, \mathrm{d}A, \mathrm{d}B$ an exact multiple of $1/2048$ in \texttt{f32}, verified via exact weighted integer checksums and host \texttt{f64} recomputation. Run with \texttt{faber run --device metal training/lora-frozen-base-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:lora" let lora
 import from "norma:console"
 
