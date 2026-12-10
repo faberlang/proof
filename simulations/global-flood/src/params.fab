@@ -1,16 +1,19 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Global Flood: Parameters, Clock \& Flip Profile}
+
+Binary64 run parameters, device clock layout, and crust-flip kinematics profile. Because 8-byte scalar kernel parameters lack a CPU device encoding, both the run parameters and the device-resident clock travel as 32-slot \texttt{f64} tensors (\texttt{prm} and \texttt{clock}).
+
+\paragraph{Physical Parameters.}
+\begin{itemize}
+  \item \textbf{Body-Tide Factor:} $\gamma = 1 + k_2 - h_2 \approx 0.694$ (IERS 2010 degree-2 Love numbers; $\gamma = 1$ is the rigid limit).
+  \item \textbf{Flip Profile:} Pole at $(-13.5^\circ, 32^\circ)$ with a configurable duration (default $24\,\mathrm{h}$, core duration $= \text{duration} / 3$, peak angular rate $\approx 0.75\,\Omega_\oplus$).
+  \item \textbf{Rest Spin Axis:} Defaults to $+\hat{\mathbf{z}}$; rotated $45^\circ$ in the Williamson-2 probe so steady flow crosses panel seams and corners.
+\end{itemize}
+
 +++ faber
-# Global flood: run parameters, the device parameter block, the device clock,
-# and the host-side crust-flip profile.
-#
-# Binary64 only. Every value a kernel reads is f64. Kernel scalar parameters
-# of 8-byte types have no CPU device encoding (only 32-bit scalars), so the
-# run parameters travel to the device as one f64 tensor of PRM_SIZE slots,
-# read as `prm[params.PRM_…]`, exactly as the clock does. Kernels take
-# `tensor<f64, [32]> prm` and `tensor<f64, [32]> clock`; the literal 32 in a
-# kernel signature is PRM_SIZE / CLOCK_SIZE.
 
 # --- Corpus-size run -----------------------------------------------------------
 
@@ -135,19 +138,13 @@ const i32 PRM_AXIS = 18
 @ public
 const i32 PRM_SPIN = 21
 
-# The elastic body-tide factor gamma = 1 + k2 - h2 (IERS 2010 degree-2
-# Love numbers): the ocean feels the full centrifugal change, the ground
-# rises by h2 and the deformed rock adds k2 of gravity, so the
-# effective-bed change scales by gamma ~ 0.694. 1.0 is the rigid bound.
+# Elastic body-tide factor gamma = 1 + k2 - h2 (~0.694; 1.0 = rigid).
 @ public
 const i32 PRM_GAMMA = 24
 
 # --- Device clock (f64, CLOCK_SIZE slots) -----------------------------------------
 
-# One f64 tensor holds the device-resident clock, as in A2. `advance` rewrites
-# it each step and `wave_speed` writes the CFL signal into it; the host reads
-# it only on its readback schedule. Time is one f64 (A2's whole + fraction
-# split existed only for f32).
+# Single f64 device-resident clock (no whole/fraction split needed in f64).
 @ public
 const int CLOCK_SIZE = 32
 
@@ -217,11 +214,7 @@ class FlipProfile {
     let float duration_seconds
 }
 
-# Pole (-13.5, 32) as in A2. The flip duration is a run value (A2's own
-# 1.5 h profile was 16x faster than the crust can take: its peak rate ran
-# ~12x Earth's spin and the centrifugal potential swung by hundreds of km;
-# the default here is an end-to-end flip around 24 hours, peak rate about
-# 0.75x Earth's spin).
+# Pole (-13.5, 32), default 24 h flip (peak rate ~0.75x Earth's spin).
 const float POLE_LAT = -13.5
 
 const float POLE_LON = 32.0

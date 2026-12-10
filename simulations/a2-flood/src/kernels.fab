@@ -1,48 +1,23 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{A2 Flood Solver: Device Kernels}
+
+Finite-volume shallow-water kernels for the \texttt{data-gulf-2000} crust-flip profile on a uniform grid. Each cell stores $\mathbf{q} = (h, hu, hv, z)$ where $z$ is the effective bed and rows run north-to-south ($hv > 0$ southward).
+
+\paragraph{Numerical Scheme.}
+\begin{itemize}
+  \item \textbf{Reconstruction \& Fluxes:} Minmod MUSCL slopes on $(h, \eta, u, v)$ dropping to first order beside dry cells, Audusse et al.~(2004) hydrostatic reconstruction, and HLL numerical fluxes.
+  \item \textbf{Open Boundaries:} Characteristic Riemann-invariant ghosts combining the outgoing interior invariant $u + 2c$ with the undisturbed far-field incoming invariant $u - 2c$ streaming at $-\dot{\theta}(\mathbf{a} \times \mathbf{r})$.
+  \item \textbf{Time Integration \& Forces:} Two-stage SSP Runge--Kutta with Euler force $-R(\boldsymbol{\alpha} \times \hat{\mathbf{n}})$, Coriolis rotation plus curvature, Manning friction, and periodic centrifugal-potential updates to the effective bed $z$.
+  \item \textbf{Device Clock:} Maximum wave speed is reduced via \texttt{reduce via max} into the device-resident clock tensor; \texttt{advance} computes $\Delta t$ and frame kinematics on-device with whole/fractional seconds in \texttt{f32}.
+\end{itemize}
+
+\paragraph{Device Form \& Math Tier.}
+All per-cell kernels use \texttt{shift(...).edge<clamp>()} stencil views with open-edge lane guards, and launch entries use \texttt{@ kernel relaxed} for fast \texttt{/} and \texttt{sqrt}. Unused donor paths (order-1 Euler, wall ghosts, coast forcing, bulge term) are omitted.
+
 +++ faber
-# A2 flood solver: device kernels.
-#
-# Port of src/solver/shader.ts (flood-regional-sim b00944a) for the
-# data-gulf-2000 crust-flip profile: finite volume on a uniform grid,
-# hydrostatic reconstruction (Audusse et al. 2004), HLL fluxes, minmod MUSCL
-# on h, eta, u, v with first order beside dry cells, two-stage SSP
-# Runge-Kutta, open characteristic ghosts at the domain edge, and the
-# crust-flip forces. State per cell is vec4(h, hu, hv, z); rows run north to
-# south, so hv > 0 is southward flow. z is the effective bed.
-#
-# Written in the target device form:
-#   * every per-cell pass is `for from t at [i, j] thread lane let v { … }`
-#     writing only its own coordinate;
-#   * extents are runtime (`size H, size W` signatures, one `kernel` per
-#     signature);
-#   * the CFL signal is a `reduce via max` whose result is written into the
-#     device-resident clock, and the clock is advanced by the `advance`
-#     kernel, so dt is produced and consumed on the device;
-#   * every neighbor read is a `shift(...).edge<clamp>()` view read at the
-#     lane's own coordinate, so the stencil radius is a constant the compiler
-#     sees and a view read carries no bounds check; the open edge is a
-#     guard on the lane coordinate against the extent (`j ≺ 2`, `j ≽ W - 2`)
-#     that replaces the clamped slot with the characteristic ghost value.
-#
-# Math tier (kernel-math-tiers ruling, 2026-10-28): the launch entries are
-# `@ kernel relaxed`, so their `/` and `sqrt` use the fast forms and A2 keeps
-# the speed the 2026-10-27 tolerance ruling gave it (default tier: correctly
-# rounded division, about twice the solve time). The helper functions called
-# from them are inlined into the entry and take its tier.
-#
-# Dead for this profile and therefore not ported: order-1 `euler`, the wall
-# (mirrored) ghost path, coast forcing (`force`, `coastLevel`: both coasts are
-# walls), envelopes, the bulge term (bulge = 0), `sums`/`lattice` sampling and
-# the dry/rest initial modes. The donor's diagnostic atomics (velocity max,
-# most-negative-depth) never feed back into h and are not ported.
-#
-# Time-step bookkeeping differs from the donor in one way that cannot change a
-# value: the donor reduces the next dt's wave speed with atomicMax into a
-# buffer that `advance` reads and zeroes; here `wave_speed` overwrites the same
-# slot with the maximum over the freshly written state, which is the same
-# number.
 
 import from "./params"
 
@@ -249,11 +224,7 @@ kernel far_velocity<size GH, size GW>(params.Params p, tensor<vector<f32, size 4
 
 # --- Ghost cells and the stencil lines ----------------------------------------
 
-# Open-edge ghost d cells out from edge cell e (bed elev el_e, kind kd_e, at
-# column/row (ex, ey)), whose inward neighbor is inner (el_i, kd_i). nrm is the
-# unit normal pointing out of the grid. Characteristic boundary: the outgoing
-# Riemann invariant u + 2c comes from inside, the incoming u - 2c from the
-# undisturbed far field.
+# Characteristic open-edge ghost d cells out from edge cell e.
 kernel open_ghost<size GH, size GW>(params.Params p, tensor<vector<f32, size 4>, [GH, GW, 3]> geo, tensor<f32, [24]> clock, vector<f32, size 4> e, vector<f32, size 4> inner, f32 el_e, u8 kd_e, f32 el_i, u8 kd_i, i32 ex, i32 ey, vector<f32, size 2> nrm, f32 d) → vector<f32, size 4> {
     let f32 z_e ← z_static(p, el_e, kd_e)
     let f32 tilt_e ← e[3] - z_e
@@ -315,10 +286,7 @@ class Line {
     let vector<f32, size 4> p2
 }
 
-# The x axis of cell (i, j). Each shifted view clamps to the edge column, so
-# a slot past the grid already reads its edge cell; the ghost guards name the
-# inner cell (column 1 or W - 2, which is the lane's own cell or a neighbor)
-# and the distance out.
+# Clamped shifts already read the edge cell; guards substitute open-edge ghosts.
 kernel line_x<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f32, size 4>, [H, W]> src, tensor<f32, [H, W]> elev, tensor<u8, [H, W]> kinds, tensor<vector<f32, size 4>, [GH, GW, 3]> geo, tensor<f32, [24]> clock, vector<f32, size 4> c, i32 i, i32 j) → Line {
     let tensor<vector<f32, size 4>, [H, W]> s_w2 ← src.shift([0, -2]).edge<clamp>()
     let tensor<vector<f32, size 4>, [H, W]> s_w1 ← src.shift([0, -1]).edge<clamp>()
@@ -584,12 +552,7 @@ kernel init_state<size H, size W>(params.Params p, tensor<f32, [H, W]> elev, ten
     }
 }
 
-# A `reduce` body may call an inlinable `@ kernel` free function (rule 12.7,
-# landed): the private helper `speed_of` is analysed as inlined, so no hand
-# inlining of vel/speed_of is needed.
-#
-# The CFL signal: the maximum wave speed over the state, written into the
-# device-resident clock. Nothing reads it on the host.
+# CFL signal written directly into the device-resident clock.
 @ public
 kernel wave_speed<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [H, W]> state, mut tensor<f32, [24]> clock) relaxed → void {
     clock[CLK_SPEED] ← reduce via max from state at [i, j] thread lane let s {
@@ -597,16 +560,8 @@ kernel wave_speed<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [
     } coalesce 0.0
 }
 
-# question: how a device-resident dt / clock is expressed. Written as a plain
-# `mut` tensor mutated by a kernel with no `filum` loop (one sequential lane),
-# because rule 13 keeps residency out of the type and a kernel result stays on
-# the device. The alternative is a `mut` genus or a scalar return value held
-# in a device-resident local; neither layout is pinned here.
-#
-# Advance the clock one step. One lane: the new dt comes from the wave speed
-# the previous step wrote, and the frame kinematics for the step are computed
-# here once. Time is a whole-seconds part plus a fraction so f32 never loses
-# the step.
+# Single-lane mut-tensor clock keeps residency out of the type (rule 13).
+# Time is split into whole + fractional seconds so f32 never loses small dt.
 @ public
 kernel advance(params.Params p, mut tensor<f32, [24]> clock) relaxed → void {
     let f32 dt_prev ← clock[CLK_DT]
@@ -644,9 +599,7 @@ kernel advance(params.Params p, mut tensor<f32, [24]> clock) relaxed → void {
     clock[19] ← al_end[2]
 }
 
-# Centrifugal potential: move the effective bed of the current state by the
-# flip part (the bulge part is zero for this profile). In place: each lane
-# rewrites only the z of its own cell.
+# Update effective bed z in place for the crust-flip centrifugal potential.
 @ public
 kernel potential<size H, size W, size GH, size GW>(params.Params p, tensor<f32, [H, W]> elev, tensor<u8, [H, W]> kinds, tensor<vector<f32, size 4>, [GH, GW, 3]> geo, tensor<f32, [24]> clock, mut tensor<vector<f32, size 4>, [H, W]> state) relaxed → void {
     let vector<f32, size 3> spin ← spin_axis(p, clock[CLK_THETA]) * p.omega0
@@ -674,9 +627,7 @@ kernel stage1<size H, size W, size GH, size GW>(params.Params p, tensor<f32, [H,
     }
 }
 
-# SSP-RK2 stage 2: state = finish((state + stage + dt L(stage, alEnd)) / 2).
-# `stage` holds the stage-1 result; `state` still holds the start of the step
-# and is updated in place at each lane's own coordinate.
+# SSP-RK2 stage 2 updates `state` in place at each lane's own coordinate.
 @ public
 kernel stage2<size H, size W, size GH, size GW>(params.Params p, tensor<f32, [H, W]> elev, tensor<u8, [H, W]> kinds, tensor<vector<f32, size 4>, [GH, GW, 3]> geo, tensor<f32, [24]> clock, tensor<vector<f32, size 4>, [H, W]> stage, mut tensor<vector<f32, size 4>, [H, W]> state) relaxed → void {
     let f32 dt ← clock[CLK_DT]

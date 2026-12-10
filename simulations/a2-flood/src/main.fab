@@ -1,24 +1,18 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{A2 Flood Solver: Launch Graph}
+
+Corpus-size entry point for the regional crust-flip shallow-water solver. A synthetic $N \times N$ grid ($N = 8$ by default, $2000\,\mathrm{m}$ cells) is constructed on the host with no external input files and advanced for $S$ steps (default $S = 20$) using the same device launch graph as the full acceptance workload.
+
+\paragraph{Launch Graph.}
+The device-resident clock is seeded by \texttt{init\_state} and \texttt{wave\_speed}. Each step executes \texttt{advance} (computing $\Delta t$ from the previous maximum wave speed), \texttt{potential} every 10th step, \texttt{stage1}, \texttt{stage2}, and \texttt{wave\_speed} with no host readback between steps. State tensor \texttt{a} is updated in place by stage 2 from scratch tensor \texttt{b}.
+
+\paragraph{Invocation \& Verification.}
+Run with \texttt{faber run --device interpreter|cpu|metal|cuda simulations/a2-flood -- [STEPS [GRID]]}. After the loop, a single depth readback prints depths quantized to whole metres ($\lfloor h \rfloor$) and the final $\Delta t$ in centiseconds (grids larger than $16$ print a compact wet-count and max-depth summary). The quantization matches the independent binary64 oracle in \texttt{reference/} across all devices.
+
 +++ faber
-# A2 flood solver: the corpus-size run (the launch graph).
-#
-#   faber run --device interpreter simulations/a2-flood
-#   faber run --device cpu --threads 2 simulations/a2-flood
-#   faber run --device metal simulations/a2-flood
-#   faber run --device cuda simulations/a2-flood -- [STEPS [GRID]]
-#
-# The synthetic 8 x 8 grid is built on the host (no input files), the 20-step
-# solve is exactly the acceptance program's launch graph with this member's
-# tiny-run params, and the one depth readback prints a summary quantized to
-# whole metres (floor) plus the final device-chosen time step in centiseconds.
-# Optional positional arguments override STEPS (default 20) and synthetic square
-# GRID extent (default 8; grids larger than 16 print a compact wet/max-depth
-# summary instead of per-cell depths).
-# The quantization is the contract with the independent binary64 reference in
-# `reference/`: the f32 device computation and the reference agree far inside
-# half a quantum, so both print the same bytes on every route.
 
 import from "norma:process"
 
@@ -89,19 +83,13 @@ main args args {
     let tensor<vector<f32, size 4>, [size GH, size GW, 3]> geo ← grid.geo_nodes() ↦ tensor<vector<f32, size 4>, [size GH, size GW, 3]>
     let params.Params p ← params.make_params(meta, params.flip_profile())
 
-    # --- Device-resident state -----------------------------------------------
-    # a: the state; b: stage 1. Stage 2 updates a in place, so a and b never
-    # swap.
+    # Stage 2 updates `a` in place from `b`, so `a` and `b` never swap.
     mut tensor<vector<f32, size 4>, [size H, size W]> a ← tensor<vector<f32, size 4>, [size H, size W]> {}
     mut tensor<vector<f32, size 4>, [size H, size W]> b ← tensor<vector<f32, size 4>, [size H, size W]> {}
     mut tensor<f32, [24]> clock ← tf32[24] {}
     mut tensor<f32, [size H, size W]> depth ← tf32[size H, size W] {}
 
-    # --- Launch graph ----------------------------------------------------------
-    # The same graph as the acceptance program: the clock is seeded by
-    # `init_state` + `wave_speed`, and each step runs `advance` (dt from the
-    # previous wave speed), `potential` every 10th step, `stage1`, `stage2`
-    # and `wave_speed`, with no host read between steps.
+    # No host readback between steps; clock stays device-resident.
     do device {
         kernels.init_state(p, elev, kinds, mut a)
         kernels.init_state(p, elev, kinds, mut b)

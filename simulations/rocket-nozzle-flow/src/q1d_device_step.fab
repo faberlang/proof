@@ -1,6 +1,17 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Quasi-1D Device Time Integration \& Batched Stride}
+
+Normalized \texttt{f32} RK2 time integrator controlled by an \texttt{f64} host clock and event schedule.
+
+\paragraph{Batched Stride Fast Path.}
+Between scheduled diagnostic, snapshot, or horizon events, a host launch loop executes multiple whole steps with all accept/halt verdicts (\texttt{step\_verdict} and \texttt{commit\_candidate}) evaluated on-device: a step is accepted only when the resident boundary summary passed, both RK2 stages are admissible, endpoint states are valid, the CFL $\Delta t$ is positive and finite, and no earlier step in the stride halted. The host reads the per-stride log once and replays accepted $\Delta t$ bits in order; any device halt or event crossing restores the backup state and falls back to the one-step controller for retries and event clipping.
+
+\paragraph{Boundary Diagnostics.}
+Flattened 14-slot per-step diagnostics record stage-0 and stage-1 left/right mass, momentum, and energy fluxes (6 entries each) followed by the two integrated $p\,\mathrm{d}A$ momentum sources. Fixed 32-block partials keep the momentum source resident across $\le 1024$ cells.
+
 +++ faber
 import from "./q1d_device_fields" let device_fields
 
@@ -12,9 +23,7 @@ import from "./q1d_boundary" let boundary
 
 import from "./q1d_report"
 
-# Boundary diagnostics are flattened per accepted step in normalized units:
-# first RK2 stage [mass L/R, momentum L/R, energy L/R], second [same six], then
-# the stage-0 and stage-1 integrated p dA sources for the momentum budget.
+
 @ public
 class StepBatchResult {
     let bool complete
@@ -235,11 +244,7 @@ kernel gather_step_diagnostics<size F, size L>(tensor<f32, [F]> current_mass_flu
     }
 }
 
-# The batched step's accept condition, computed identically by every lane
-# from the same reduced device values. A stride step is acceptable only when
-# the resident state passed its boundary summary, both RK2 stages produced
-# admissible cells, the endpoint states are valid, the CFL dt is positive and
-# finite, and no earlier step in the stride halted.
+# Computed identically by every lane from reduced device values.
 kernel step_accepts<size L>(tensor<f32, [1]> stage_maximum, tensor<f32, [1]> candidate_maximum, tensor<i32, [2]> boundary_summary, tensor<i32, [2]> endpoint_validity, tensor<f32, [1]> dt_lane, tensor<i32, [L]> status_log, i32 k) → bool {
     let f32 zero ← 0.0
     let f32 finite_limit ← 3.4028234e38
@@ -701,11 +706,7 @@ fn advance_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f32, [
     return batch_result(accepted_steps ≡ requested_steps and ¬ batch_failed, accepted_steps, requested_dt, last_trial_dt, last_retries, accepted_dt, retry_counts, boundary_diagnostics, batch_issue)
 }
 
-# A single call owns one resident RK2 workspace for the full segment. The
-# explicit seed carries the global clock and convergence history across bounded
-# continuation segments; the caller's tensors are the exact f32 checkpoint.
-# Failures land in the result fields; the error channel carries only a
-# can't-happen stride failure (the argument checks upstream rule those out).
+# Owns one resident RK2 workspace for the segment; failures land in result fields.
 @ public
 fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f32, [N]> momentum_x, mut tensor<f32, [N]> total_energy, tensor<f32, [N]> center_x, tensor<f32, [F]> face_x, tensor<f32, [F]> face_area, tensor<f32, [N]> cell_volume, f32 gamma, f32 stagnation_pressure, f32 stagnation_density, f32 back_pressure, i32 order, CaseRunOptions options, CaseRunSeed seed) → CaseBatchResult ⇥ string {
     mut CaseBatchResult result ← empty_case_batch_result()
@@ -920,16 +921,7 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
     let f64 normalized_mdot_choked ← options.mdot_choked_scale
 
     while accepted_steps ≺ options.max_steps and segment_steps ≺ options.segment_steps and time ≺ options.horizon and ¬ failed and ¬ finished {
-        # ---- Batched stride: the clean fast path. ----
-        # One host launch loop runs whole steps with every step decision made
-        # on the device (step_verdict + commit_candidate), so no per-step
-        # value crosses to the host. The host then reads the per-stride log
-        # once and replays it: accepted steps advance the f64 clock in the
-        # same order and with the same dt bits the one-step controller would
-        # have produced. The stride is bounded to stop before the next
-        # diagnostic, snapshot or horizon event; a logged halt (a step the
-        # device would retry) or a crossing falls through to the one-step
-        # controller, which owns retries, event clipping and sampling.
+        # Batched stride fast path; halts or event crossings fall through to the one-step controller.
         if ¬ initial_snapshot_pending and result.accepted_dt.length() ≻ 0 {
             let f64 next_event ← minimum_f64(options.horizon, minimum_f64(next_diagnostic_time, next_snapshot_time))
             let f64 remaining ← next_event - time

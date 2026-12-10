@@ -1,27 +1,24 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Global Flood Solver: Launch Graph}
+
+Corpus-size entry point for the whole-sphere cubed-sphere shallow-water solver. The cubed-sphere grid, seam/ghost tables, and aquaplanet terrain are constructed on-device, initialized at rest, and integrated for $S$ steps (default $S = 100$, cubed-sphere face resolution $C_N$ with default $N = 8$).
+
+\paragraph{Time-Step Launch Graph.}
+Each step uses Strang-split Coriolis rotation around two SSP-RK2 stages:
+\begin{enumerate}
+  \item \texttt{advance} and \texttt{kinematics} update the device-resident clock and frame rotation; \texttt{potential} refreshes the effective bed and face sills.
+  \item Half-step Coriolis rotation (\texttt{combine} mode 2) maps \texttt{ha} $\to$ \texttt{hb}.
+  \item Two SSP-RK2 stages evaluate \texttt{flux\_x}, \texttt{flux\_y}, \texttt{rhs\_x}, \texttt{rhs\_y}, and \texttt{combine} (modes 0 and 1), followed by the second half-step Coriolis rotation (mode 3) back into \texttt{ha}.
+  \item \texttt{cell\_rate} and \texttt{wave\_speed} reduce the CFL signal into the device clock without host readback.
+\end{enumerate}
+
+\paragraph{Invocation \& Verification.}
+Run with \texttt{faber run [--device cpu|cuda|interpreter] simulations/global-flood -- [STEPS [N]]}. Every printed summary is quantized and checked against the independent binary64 reference in \texttt{reference/}.
+
 +++ faber
-# Global flood: the corpus-size run.
-#
-#   faber run simulations/global-flood                  (cpu, threaded)
-#   faber run --device cpu --threads 4 simulations/global-flood
-#   faber run --device cuda simulations/global-flood -- [STEPS [N]]
-#   faber run --device interpreter simulations/global-flood
-#
-# Optional positional arguments override STEPS (default 100) and cubed-sphere
-# face resolution N (default 8 -> C8; e.g. 16, 32, 64).
-#
-# The full launch graph (PLAN.md): the grid, tables and aquaplanet are
-# built on the device, the state starts at rest, and the solve loop runs
-# two SSP-RK2 stages per step -- fluxes once per stage into the face
-# planes, rhs_x / rhs_y / combine for the stage, the CFL signal from the
-# finished step -- for STEPS steps (the default 24 h flip barely starts
-# in them: 100 steps cover 6000 s of its onset at the 60 s dt cap). The
-# centrifugal potential refreshes the effective bed and sills every step,
-# after the kinematics. Every printed number is
-# quantized and checked against the independent binary64 reference in
-# `reference/` on both devices.
 
 import from "norma:console"
 import from "norma:process"
@@ -158,14 +155,7 @@ main args args {
         sphere.ghost_interp_tables(prm, mut dr_r0, mut dr_r1, mut dr_c0, mut dr_c1, mut wtx, mut wty)
         sphere.seam_mirrors(prm, mut mx_row, mut mx_col, mut mx_code, mut my_row, mut my_col, mut my_code)
         sphere.neighbour_tables(prm, src_row, src_col, mut fe_col, mut fn_row, mut nW_col, mut nE_col, mut nS_row, mut nN_row)
-        # The aquaplanet writes the same bed value to every lane, ghosts and
-        # corners included, so it can write `bed_static` directly and a ghost
-        # gather would reproduce the same plane. Likewise `init_state` writes
-        # a uniform depth and zero momentum everywhere, so `ha` is already the
-        # gathered initial state. These shortcuts hold only for this uniform
-        # entry point: prepared terrain (per-cell values) and the sibling
-        # probes still need `fill_ghosts` to fill their edge ghosts, and the
-        # ghost source tables and the checks below stay in place.
+        # Uniform aquaplanet/rest init already populates ghosts; prepared terrain still needs fill_ghosts.
         terrain.aquaplanet(recipe, mut bed_static, mut sill_static_x, mut open_x, mut sill_static_y, mut open_y)
         kernels.check_tables(prm, src_row, src_col, kind, mx_row, mx_col, mx_code, my_row, my_col, my_code, nx, ny, nz, area, x_len, y_len, mut ghost_ok, mut mirror_ok)
         kernels.init_state(prm, bed_static, mut ha, mut hax, mut hay, mut haz)
@@ -188,13 +178,7 @@ main args args {
     let list<f64> ck0 ← clock.flatten()
     let list<f64> st0 ← stats.flatten()
 
-    # --- The solve loop: Strang splitting per step -- half the Coriolis
-    # rotation before the two SSP-RK2 stages and half after (combine in
-    # rotation mode). Fixed buffer roles: ha carries the step's start and
-    # finish, hb is the rotated start (u0) and the stage-2 base, hc the
-    # stage-2 output; no call ever takes one tensor in two slots, so no
-    # GF14 copies. Initial snapshots precede the loop; the final report reads
-    # back after the loop.
+    # Fixed buffer roles (ha/hb/hc) ensure no call aliases one tensor in two slots (GF14).
     do device {
         for exclusive steps let step {
             # Strang pre-half: hb = R(dt/2, Omega_start) ha.
@@ -217,10 +201,7 @@ main args args {
             kernels.wave_speed(scratch, mut clock)
             kernels.advance(prm, mut clock)
             kernels.kinematics(prm, mut clock)
-            # The centrifugal potential, every step right after the
-            # kinematics: its theta is exactly the state the next
-            # iteration's stages see (POTENTIAL_EVERY is 1 here; A2's
-            # 10-step cadence needs a device-visible step counter).
+            # Refresh centrifugal potential immediately after kinematics so stages see the new theta.
             kernels.potential(prm, clock, src_row, src_col, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, ha, bed_static, sill_static_x, sill_static_y, nx, ny, nz, mut bed, mut sill_x, mut sill_y)
         }
     }

@@ -1,41 +1,27 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{3D Tokamak Fusion Alpha-Particle Containment}
+
+Single-source portable workload scaling from CPU and Apple Metal (\texttt{type Real = f32}) to multi-GPU CUDA clusters (\texttt{--device cuda --partitions 8}, \texttt{f32} or \texttt{f64}) with zero source changes.
+
+\paragraph{Physics Model.}
+\begin{itemize}
+  \item \textbf{Equilibrium:} D-shaped Solov'ev Grad--Shafranov poloidal flux $\psi(R, Z)$ with analytical derivatives tabulated on-device in a $65 \times 65$ $C^1$ bicubic Hermite table (guaranteeing $\nabla \cdot \mathbf{B}_{\mathrm{pol}} = 0$ to machine precision).
+  \item \textbf{3D TF Ripple:} Non-axisymmetric 18-coil toroidal field ripple evaluated via Chebyshev angle multiplication from $(x/R, y/R)$ with no transcendental calls in the orbit loop.
+  \item \textbf{Orbit Integrator \& Invariants:} Relativistic $3.5\,\mathrm{MeV}$ D--T alpha-particle Boris pusher with optional counter-based pitch-angle scattering and electron-drag slowing-down (\texttt{coll\_bps > 0}). For $\texttt{ripple\_bps} = \texttt{coll\_bps} = 0$, both kinetic energy $K$ and canonical toroidal angular momentum
+  \[
+  P_\phi = (x u_y - y u_x) + \psi(R, Z)
+  \]
+  are conserved.
+  \item \textbf{First Wall:} D-shaped diverted boundary with 12-iteration bisection impact localization and a 4-quadrant poloidal wall census.
+\end{itemize}
+
+\paragraph{Owned-Slab Layout \& Verification.}
+Each particle bank $k$ is initialized on-device as a flattened 1D owned slab ($8N$ reals: $(x, y, z, u_x, u_y, u_z, u_0^2, P_{\phi,0})$). Multi-epoch ping-pong SoA arrays and 256-particle hierarchical block reductions ($B = N / 256$) keep all large buffers slab-partitioned without cross-GPU gathers. A host \texttt{f64} oracle independently integrates boundary particles straddling every 8-way partition seam (16 particles, or 32 when $\texttt{banks} \ge 2$) without reading back full $[N]$ slabs.
+
 +++ faber
-# Scalable 3D Tokamak Fusion Alpha-Particle Containment Simulation
-#
-# Single-source portable Faber workload scaling from a low-end M1 Mac Mini
-# (Metal, FP32) through M5 Max Laptop/Studio to 1x and 8x NVIDIA B300 SXM6
-# clusters (`--device cuda --partitions 8`, 2.31 TB aggregate HBM3e) with zero
-# source changes and one prebuilt `faber` binary.
-#
-# Precision toggle (one line):
-#   - `type Real = f32` : runs on CPU, Apple Metal (M1..M5), and CUDA (1x..8x B300)
-#   - `type Real = f64` : native IEEE binary64 on CPU and datacenter CUDA clusters
-#
-# Physics model:
-#   - D-shaped Solov'ev Grad-Shafranov equilibrium psi(R, Z) with exact analytical
-#     derivatives stored in a 65x65 C1 bicubic Hermite flux table built on-device
-#     (zero host table upload; div(B_pol) = 0 to machine precision).
-#   - 3D non-axisymmetric 18-coil toroidal field (TF) ripple via exact Chebyshev
-#     angle multiplication from (x/R, y/R) (zero transcendental calls in the loop).
-#     With ripple_bps = 0 and coll_bps = 0, both kinetic energy K and canonical
-#     toroidal angular momentum P_phi = (x*uy - y*ux) + psi(R, Z) are conserved.
-#   - Relativistic 3.5 MeV D-T alpha Boris integrator with optional counter-based
-#     pitch-angle scattering and electron-drag slowing-down (`coll_bps > 0`).
-#   - D-shaped diverted tokamak first wall with 12-iteration bisection impact
-#     localization and 4-quadrant poloidal wall census.
-#
-# Multi-GPU owned-slab layout (`--partitions 1|2|4|8`):
-#   - Every particle bank `k` is a 1D-flattened owned slab (`SFlat = N * 8` reals)
-#     initialized deterministically on-device.
-#   - Multi-epoch ping-pong SoA state arrays (`px..pphi_d`, length `N`) and
-#     256-particle hierarchical block reductions (`[B]`, `B = N / 256`) keep 100%
-#     of large buffers `Verdict::Slab` with zero `forced_by reduction` and zero
-#     avoidable cross-GPU gathers.
-#   - Host `f64` oracle independently integrates 16 boundary/seam particles
-#     straddling every 8-way GPU partition seam (32 particles when banks >= 2)
-#     without reading back multi-GB `[N]` slabs over PCIe.
 
 import from "norma:console"
 
@@ -48,9 +34,7 @@ type Real = f32
 # Equilibrium grid: 65 x 65 over R in [1.8, 4.2], Z in [-1.8, 1.8].
 const int GRID_N = 65
 
-# -------------------------------------------------------------------------
-# 1. Deterministic Counter-Based PRNG (Exact Match Between Device & Host)
-# -------------------------------------------------------------------------
+
 
 kernel hash_u32(u32 p, u32 seed, u32 lane) → u32 {
     let wrapping<u32> x0 ← (p ↦ wrapping<u32>) * 2654435761 + (seed ↦ wrapping<u32>) * 668265263 + (lane ↦ wrapping<u32>) * 374761393
@@ -68,9 +52,7 @@ kernel rand_unit(u32 p, u32 seed, u32 lane) → Real {
     return ((mant ↦ Real) + 0.5) * (0.000000059604644775390625 ↦ Real)
 }
 
-# -------------------------------------------------------------------------
-# 2. Solov'ev Grad-Shafranov Equilibrium & On-Device Bicubic Hermite Table
-# -------------------------------------------------------------------------
+
 
 kernel eval_psi_analytic(Real r, Real z) → Real {
     let Real r2 ← r * r
@@ -99,15 +81,7 @@ kernel init_field_table(tensor<u8, [4225]> dom, mut tensor<Real, [4225]> tab_psi
     }
 }
 
-# -------------------------------------------------------------------------
-# 3. On-Device Owned-Slab Particle Bank Generator (SFlat = N * 8)
-# -------------------------------------------------------------------------
-#
-# Per-particle 8-element layout at `base = p * 8`:
-#   0..2 : initial Cartesian position (x, y, z) inside D-shaped core
-#   3..5 : initial 3.5 MeV alpha relativistic 4-velocity (ux, uy, uz), |u| = 0.40
-#   6    : initial u2 = ux^2 + uy^2 + uz^2
-#   7    : initial canonical toroidal momentum P_phi0 = (x*uy - y*ux) + psi(R, Z)
+
 
 @ public
 kernel init_bank_slab<size SFlat>(tensor<u8, [SFlat]> dom, mut tensor<Real, [SFlat]> slab, i32 seed) unsafe → void {
@@ -171,9 +145,7 @@ kernel init_bank_slab<size SFlat>(tensor<u8, [SFlat]> dom, mut tensor<Real, [SFl
     }
 }
 
-# -------------------------------------------------------------------------
-# 4. D-Shaped First Wall Geometry & 3D Boris Orbit Integration
-# -------------------------------------------------------------------------
+
 
 kernel wall_metric(Real r, Real z) → Real {
     let Real wr ← (r - 3.0) * (0.9523809523809523 ↦ Real)
@@ -188,9 +160,7 @@ kernel wall_quadrant(Real r, Real z) → Real {
     return when r ≺ 3.0 then 3.0 ↦ Real else 4.0 ↦ Real
 }
 
-# Exact 18-coil TF magnetic field + C1 bicubic Hermite Solov'ev poloidal field.
-# Evaluates (Bx, By, Bz) at Cartesian midpoint (mx, my, mz) using pre-scaled
-# Hermite table entries and shared 1D cubic basis weights.
+
 kernel eval_field_xyz(tensor<Real, [4225]> tab_psi, tensor<Real, [4225]> tab_pr, tensor<Real, [4225]> tab_pz, tensor<Real, [4225]> tab_prz, Real mx, Real my, Real mz, Real mr, Real ripple_amp) → vector<Real, [3]> {
     let Real inv_dr ← 26.666666666666668 ↦ Real
     let Real inv_dz ← 17.77777777777778 ↦ Real
@@ -569,14 +539,7 @@ kernel step_next_epoch<size N, size SFlat>(tensor<Real, [SFlat]> bank_slab, tens
     }
 }
 
-# -------------------------------------------------------------------------
-# 5. Hierarchical Owned-Slab Block Reduction + Boundary Seam Capture
-# -------------------------------------------------------------------------
-#
-# Each lane `b` reduces 256 contiguous particles `base = b * 256 .. base + 255`
-# into compact `[B]` summary arrays (zero `forced_by reduction` on `[N]` slabs!)
-# and captures the exact first (`base`) and last (`base + 255`) particles of each
-# block so the host verifies all 8-way GPU partition seams without reading `[N]`.
+# 256-particle block reduction avoids forced_by reduction on [N] slabs and captures seam particles.
 
 @ public
 kernel reduce_blocks<size B, size N>(tensor<Real, [N]> px, tensor<Real, [N]> py, tensor<Real, [N]> pz, tensor<Real, [N]> wall, tensor<Real, [N]> done, tensor<Real, [N]> edrift, tensor<Real, [N]> pdrift, mut tensor<Real, [B]> blk_m0, mut tensor<Real, [B]> blk_m1, mut tensor<Real, [B]> blk_m2, mut tensor<Real, [B]> blk_m3, mut tensor<Real, [B]> blk_m4, mut tensor<Real, [B]> blk_steps, mut tensor<Real, [B]> blk_max_e, mut tensor<Real, [B]> blk_max_pphi, mut tensor<Real, [B]> blk_fx, mut tensor<Real, [B]> blk_fy, mut tensor<Real, [B]> blk_fz, mut tensor<Real, [B]> blk_fw, mut tensor<Real, [B]> blk_fd, mut tensor<Real, [B]> blk_lx, mut tensor<Real, [B]> blk_ly, mut tensor<Real, [B]> blk_lz, mut tensor<Real, [B]> blk_lw, mut tensor<Real, [B]> blk_ld) unsafe → void {
@@ -647,9 +610,7 @@ kernel reduce_blocks<size B, size N>(tensor<Real, [N]> px, tensor<Real, [N]> py,
     }
 }
 
-# -------------------------------------------------------------------------
-# 6. Independent Host f64 Seam Oracle (Zero Multi-GB Slab Readback)
-# -------------------------------------------------------------------------
+
 
 fn host_hash_u32(u32 p, u32 seed, u32 lane) → u32 {
     let wrapping<u32> x0 ← (p ↦ wrapping<u32>) * 2654435761 + (seed ↦ wrapping<u32>) * 668265263 + (lane ↦ wrapping<u32>) * 374761393
@@ -892,9 +853,7 @@ fn verify_bank_seams<size B>(int num_blocks, int total_steps, f64 ripple_amp, f6
     return bad
 }
 
-# -------------------------------------------------------------------------
-# 7. Entry Point (M1 Mac Mini -> M5 Max -> 1x B300 -> 8x B300 Cluster)
-# -------------------------------------------------------------------------
+
 
 main args args {
     mut int particles ← 65536
