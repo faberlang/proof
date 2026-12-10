@@ -240,15 +240,27 @@ static void bench(const char* label, int P, uint64_t total_rows, int warmup, int
 }
 
 int main(int argc, char** argv) {
-    int n_gpus = 0;
-    CUDA_CHECK(cudaGetDeviceCount(&n_gpus));
-    enable_all_p2p(n_gpus);
     const char* mode = "--rtx5070";
     int reps = 3;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--rtx5070") == 0 || std::strcmp(argv[i], "--2x") == 0 || std::strcmp(argv[i], "--b300") == 0) mode = argv[i];
-        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--reps") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --reps requires an integer >= 1\n");
+                return 1;
+            }
+            char* end = nullptr;
+            long v = std::strtol(argv[++i], &end, 10);
+            if (*end != '\0' || v < 1 || v > 1000000000L) {
+                fprintf(stderr, "error: --reps must be an integer >= 1 (got '%s')\n", argv[i]);
+                return 1;
+            }
+            reps = int(v);
+        }
     }
+    int n_gpus = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&n_gpus));
+    enable_all_p2p(n_gpus);
     if (std::strcmp(mode, "--rtx5070") == 0) {
         printf("=== nvcc -O3 NVLink Stencil (P=1, reps=%d) ===\n", reps);
         bench("rows=1024", 1, 1024, 10, 50, reps);

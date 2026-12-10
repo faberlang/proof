@@ -614,8 +614,17 @@ static int run_frame_self_test() {
     };
     FrameStepper stepper = FrameStepper::init();
     double max_rel_err = 0.0;
+    bool all_finite = true;
     auto check_val = [&](double got, double want) {
+        if (!std::isfinite(got) || !std::isfinite(want)) {
+            all_finite = false;
+            return;
+        }
         double rel = fabs(got - want) / fmax(fabs(want), 1e-30);
+        if (!std::isfinite(rel)) {
+            all_finite = false;
+            return;
+        }
         if (rel > max_rel_err) max_rel_err = rel;
     };
     FrameStep fs600{}, fs601{};
@@ -634,7 +643,7 @@ static int run_frame_self_test() {
         }
     }
     bool continuity_ok = (fabs(fs601.om_s[0] - fs600.om_e[0]) == 0.0) && (fs600.om_s[0] != fs600.om_e[0]);
-    bool ok = (max_rel_err < 1e-12) && continuity_ok;
+    bool ok = all_finite && (max_rel_err < 1e-12) && continuity_ok;
     printf(
         "JSON: {\"self_test\":\"dynamic_crust_flip_consecutive\",\"ok\":%s,"
         "\"checked_steps\":[600,601],\"dt_s\":60.0,\"max_rel_err\":%.3e,\"continuity_ok\":%s,"
@@ -644,23 +653,56 @@ static int run_frame_self_test() {
     return ok ? 0 : 1;
 }
 
+static bool parse_int_arg(const char* name, const char* raw, int min_val, int& out) {
+    if (!raw || raw[0] == '\0') {
+        fprintf(stderr, "error: %s requires an integer value\n", name);
+        return false;
+    }
+    char* end = nullptr;
+    long v = std::strtol(raw, &end, 10);
+    if (*end != '\0' || v < min_val || v > 1000000000L) {
+        fprintf(stderr, "error: %s must be an integer >= %d (got '%s')\n", name, min_val, raw);
+        return false;
+    }
+    out = int(v);
+    return true;
+}
+
 int main(int argc, char** argv) {
     std::string rungs_s = "64,256,512,1024,1536";
     int warmup = 3, steps = 10, reps = 3;
     bool self_test = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--rungs") == 0 && i + 1 < argc) rungs_s = argv[++i];
-        else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--steps") == 0 && i + 1 < argc) steps = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--self-test") == 0) self_test = true;
+        if (std::strcmp(argv[i], "--rungs") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "error: --rungs requires a value\n"); return 1; }
+            rungs_s = argv[++i];
+        } else if (std::strcmp(argv[i], "--warmup") == 0) {
+            if (i + 1 >= argc || !parse_int_arg("--warmup", argv[++i], 0, warmup)) return 1;
+        } else if (std::strcmp(argv[i], "--steps") == 0) {
+            if (i + 1 >= argc || !parse_int_arg("--steps", argv[++i], 1, steps)) return 1;
+        } else if (std::strcmp(argv[i], "--reps") == 0) {
+            if (i + 1 >= argc || !parse_int_arg("--reps", argv[++i], 1, reps)) return 1;
+        } else if (std::strcmp(argv[i], "--self-test") == 0) {
+            self_test = true;
+        }
     }
     if (self_test) return run_frame_self_test();
-    printf("=== Global Flood CUDA C++ Baseline (nvcc -O3, f64, reps=%d) ===\n", reps);
+    std::vector<int> rungs;
     std::stringstream ss(rungs_s);
     std::string tok;
     while (std::getline(ss, tok, ',')) {
-        if (!tok.empty()) bench_rung(std::atoi(tok.c_str()), warmup, steps, reps);
+        if (tok.empty()) continue;
+        int n = 0;
+        if (!parse_int_arg("--rungs element", tok.c_str(), 1, n)) return 1;
+        rungs.push_back(n);
+    }
+    if (rungs.empty()) {
+        fprintf(stderr, "error: --rungs must contain at least one positive integer\n");
+        return 1;
+    }
+    printf("=== Global Flood CUDA C++ Baseline (nvcc -O3, f64, reps=%d) ===\n", reps);
+    for (int n : rungs) {
+        bench_rung(n, warmup, steps, reps);
     }
     return 0;
 }

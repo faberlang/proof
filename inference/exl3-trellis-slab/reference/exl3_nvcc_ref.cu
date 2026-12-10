@@ -255,16 +255,29 @@ static void bench_mp(const char* label, int P, uint32_t total_rows, uint32_t lay
 }
 
 int main(int argc, char** argv) {
+    int reps = 3;
+    int force_b300 = -1;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--b300") == 0) force_b300 = 1;
+        else if (std::strcmp(argv[i], "--rtx5070") == 0) force_b300 = 0;
+        else if (std::strcmp(argv[i], "--reps") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --reps requires an integer >= 1\n");
+                return 1;
+            }
+            char* end = nullptr;
+            long v = std::strtol(argv[++i], &end, 10);
+            if (*end != '\0' || v < 1 || v > 1000000000L) {
+                fprintf(stderr, "error: --reps must be an integer >= 1 (got '%s')\n", argv[i]);
+                return 1;
+            }
+            reps = int(v);
+        }
+    }
     int n_gpus = 0;
     CUDA_CHECK(cudaGetDeviceCount(&n_gpus));
     enable_all_p2p(n_gpus);
-    bool run_b300 = (n_gpus >= 8);
-    int reps = 3;
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--b300") == 0) run_b300 = true;
-        else if (std::strcmp(argv[i], "--rtx5070") == 0) run_b300 = false;
-        else if (std::strcmp(argv[i], "--reps") == 0 && i + 1 < argc) reps = std::atoi(argv[++i]);
-    }
+    bool run_b300 = (force_b300 < 0) ? (n_gpus >= 8) : (force_b300 == 1);
     if (!run_b300) {
         printf("=== EXL3 nvcc -O3 (P=1 12 GB ladder, reps=%d) ===\n", reps);
         bench_mp("16Kx16Kx16",   1,   16384, 16, 10, 40, reps);
