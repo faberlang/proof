@@ -7,24 +7,28 @@ work = "N layers of 7 GEMVs; each layer reads 39.3 MB of weights"
 [case]
 args = ["2"]
 
-+++ faber
-# Inference rung: one decoder layer's projections, as the `⇇ ⋅` glyph.
-#
-#   faber run --device metal inference/clean-room/gemv-layer/main.fab -- <n>
-#
-# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
-# [2560, 960], down [960, 2560]: 9.8 M f32 weights, 39.3 MB. The seven GEMVs
-# are seven launches. Next to gemv-output-head (one large GEMV), this rung shows
-# what launch count and smaller matrices cost; next to gemv-layer-lane, what
-# the GEMV form costs. 39.3 MB can sit in a large last-level cache, so this
-# rung may beat DRAM bandwidth; gemv-token reads distinct weights per layer.
-#
-# The projections read fixed inputs (x for the six 960-wide ones, h for down)
-# rather than each other's outputs, which keeps every output exact: weights are
-# multiples of 1/4 in [-1.25, 1.25], inputs multiples of 1/8 in [-0.75, 0.75].
-# Each projection prints its own checksum: every output element times its
-# row weight (row % 89 + 1), summed.
++++ latex explain
+\section*{Decoder Layer GEMVs (\texttt{⇇ ⋅} Glyph)}
 
+Clean-room rung isolating the seven linear projections of one SmolLM2-360M
+decoder layer as \texttt{⇇ ⋅} glyph GEMVs ($7$ launches):
+$W_q, W_o \in \mathbb{R}^{960 \times 960}$,
+$W_k, W_v \in \mathbb{R}^{320 \times 960}$,
+$W_g, W_u \in \mathbb{R}^{2560 \times 960}$, and
+$W_d \in \mathbb{R}^{960 \times 2560}$ ($9.8\text{ M}$ \texttt{f32} weights,
+$39.3\text{ MB}$ total). Because $39.3\text{ MB}$ can reside in last-level
+cache, this rung isolates launch count and matrix size relative to
+\texttt{gemv-output-head} and GEMV lowering relative to \texttt{gemv-layer-lane}.
+
+\paragraph{Exact Dyadic Oracle.}
+Invocation: \texttt{faber run --device <metal|cpu> inference/clean-room/gemv-layer/main.fab -- <n>}.
+All projections read fixed inputs ($x$ for $960$-wide projections, $h$ for
+down) with dyadic weights in $\frac{1}{4}\mathbb{Z} \cap [-1.25, 1.25]$ and
+inputs in $\frac{1}{8}\mathbb{Z} \cap [-0.75, 0.75]$, so every output is exact
+in \texttt{f32} regardless of summation order. Each projection prints its
+row-weighted checksum $\sum_r (r \bmod 89 + 1)\,y_r$.
+
++++ faber
 @ public
 kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {

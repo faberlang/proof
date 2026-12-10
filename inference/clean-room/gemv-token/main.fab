@@ -7,22 +7,23 @@ work = "N tokens of 225 GEMVs; each token reads 1.45 GB of weights"
 [case]
 args = ["1"]
 
-+++ faber
-# Inference rung: every GEMV of one decode token, as the `⇇ ⋅` glyph.
-#
-#   faber run --device metal inference/clean-room/gemv-token/main.fab -- <n>
-#
-# SmolLM2-360M: 32 layers, each with q and o [960, 960], k and v [320, 960],
-# gate and up [2560, 960], down [960, 2560], then the [49152, 960] output head.
-# Every layer has its own weights, held as lists of tensors the way Inferentia
-# holds them, so a token streams 1.45 GB from memory: the whole f32 model
-# except the norms. That is the bandwidth floor of a decode token, and this
-# rung is how close the GEMVs alone come to it, in 225 launches.
-#
-# Inputs are fixed (x for the 960-wide projections and the head, h for down)
-# so every output is exact; layer l's projections use seeds 7l .. 7l + 6.
-# Each projection prints the sum over layers of its row-weighted checksums.
++++ latex explain
+\section*{Full Decode Token GEMVs (\texttt{⇇ ⋅} Glyph, 32 Layers + Head)}
 
+Clean-room rung streaming every GEMV of a 32-layer SmolLM2-360M decode token:
+$32$ layers with distinct weight tensors ($q, o \in \mathbb{R}^{960\times 960}$,
+$k, v \in \mathbb{R}^{320\times 960}$, $g, u \in \mathbb{R}^{2560\times 960}$,
+$d \in \mathbb{R}^{960\times 2560}$) plus the $[49152, 960]$ output head
+($1.45\text{ GB}$ total weight reads across $225$ launches), establishing the
+GEMV bandwidth floor for one decode token.
+
+\paragraph{Invocation \& Exact Oracle.}
+\texttt{faber run --device <metal|cpu> inference/clean-room/gemv-token/main.fab -- <n>}.
+Inputs are fixed ($x$ for $960$-wide projections and head, $h$ for down);
+layer $\ell$ uses seeds $7\ell \dots 7\ell + 6$, and each projection prints
+the sum over layers of its exact row-weighted checksums.
+
++++ faber
 @ public
 kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {

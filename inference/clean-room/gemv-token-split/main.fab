@@ -7,21 +7,19 @@ work = "N tokens of 225 split GEMVs (450 launches); each token reads 1.45 GB of 
 [case]
 args = ["1"]
 
++++ latex explain
+\section*{Full Decode Token GEMVs (Split-K Form, 32 Layers + Head)}
+
+Same 32-layer SmolLM2-360M weights ($1.45\text{ GB}$), fixed dyadic inputs
+(layer $\ell$ seeds $7\ell \dots 7\ell + 6$), and exact row-weighted checksum
+oracle as \texttt{gemv-token}, replacing each \texttt{⇇ ⋅} glyph with
+Gradus's split-K pair ($P = 64$ strided lanes per row + partial combine),
+giving $450$ launches per token.
+
+\paragraph{Invocation.}
+\texttt{faber run --device <metal|cpu> inference/clean-room/gemv-token-split/main.fab -- <n>}.
+
 +++ faber
-# Inference rung: every GEMV of one decode token, in current Gradus's split-K form.
-#
-#   faber run --device metal inference/clean-room/gemv-token-split/main.fab -- <n>
-#
-# The same weights, inputs and oracle as gemv-token; the GEMV is Gradus's wide
-# decode form (`gradus:decode_step.gemv_part`, P = 64 lanes per row, lane p
-# summing inputs p, p + 64, ...), then a launch that adds the 64 partials, as
-# in gemv-layer-split. 32 layers of seven projections plus the output head is
-# 450 launches and 1.45 GB of weight reads per token.
-
-# Inputs are fixed (x for the 960-wide projections and the head, h for down)
-# so every output is exact; layer l's projections use seeds 7l .. 7l + 6.
-# Each projection prints the sum over layers of its row-weighted checksums.
-
 @ public
 kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
