@@ -867,11 +867,11 @@ def main(argv: list[str] | None = None) -> int:
         drift: list[str] = []
         for split_name in SPLIT_NAMES:
             target = out_dir / "data" / split_name / "test.jsonl"
-            expected = serialize_jsonl(tables[split_name])
+            expected = serialize_jsonl(tables[split_name]).encode("utf-8")
             if not target.is_file():
                 drift.append(f"missing {target}")
                 continue
-            actual = target.read_text(encoding="utf-8")
+            actual = target.read_bytes()
             if actual != expected:
                 drift.append(f"drift in {target}")
         if drift:
@@ -885,7 +885,7 @@ def main(argv: list[str] | None = None) -> int:
     for split_name in SPLIT_NAMES:
         split_path = out_dir / "data" / split_name / "test.jsonl"
         split_path.parent.mkdir(parents=True, exist_ok=True)
-        split_path.write_text(serialize_jsonl(tables[split_name]), encoding="utf-8")
+        split_path.write_bytes(serialize_jsonl(tables[split_name]).encode("utf-8"))
 
     if args.write_card:
         write_preview_dataset_card(out_dir, receipt_paths, args.repo_root, faber_release)

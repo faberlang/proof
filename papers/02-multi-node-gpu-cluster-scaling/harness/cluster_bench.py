@@ -51,6 +51,11 @@ if str(_PREWORK_DIR) not in sys.path:
 
 import cluster_smoke as cs  # noqa: E402
 
+DEFAULT_FABER_URL = (
+    "https://github.com/faberlang/releases/releases/download/"
+    "faber-edge/faber-v1.35.0-x86_64-unknown-linux-gnu.tar.gz"
+)
+
 SCHEMA_VERSION = 2
 SCHEMA_NAME = "paper02-cluster-bench-v2"
 
@@ -2988,7 +2993,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--api-key-file", type=str, default="", help="Path to file containing the Bearer API key")
     ap.add_argument("--image", type=str, default=os.environ.get("CLUSTER_IMAGE", ""), help="Container image with CUDA, Python 3, curl, git (or CLUSTER_IMAGE)")
     ap.add_argument("--dns-suffix", type=str, default=os.environ.get("CLUSTER_DNS_SUFFIX", ""), help="Optional internal DNS suffix fallback")
-    ap.add_argument("--faber-url", type=str, default=cs.DEFAULT_FABER_URL, help="HTTPS release tarball URL for Linux faber binary (expects .sha256 sidecar)")
+    ap.add_argument("--faber-url", type=str, default=DEFAULT_FABER_URL, help="HTTPS release tarball URL for Linux faber binary (expects .sha256 sidecar)")
     ap.add_argument("--proof-ref", type=str, default="main", help="Git branch or tag of faberlang/proof to clone on cloud pods")
 
     # Cluster topology & cost controls
