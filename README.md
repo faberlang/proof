@@ -1,6 +1,6 @@
 # Proof — Real-World Faber Workloads & Benchmarks
 
-**Proof** is the public benchmark and workload suite for [Faber](https://faberlang.dev). It hosts real-world Faber programs, physical simulations, SmolLM2 inference, autograd/training workloads, and CPU/GPU benchmarks verified against prebuilt `faber` binaries.
+**Proof** is the public benchmark and workload suite for [Faber](https://faberlang.org). It hosts real-world Faber programs, physical simulations, SmolLM2 inference, autograd/training workloads, and CPU/GPU benchmarks verified against prebuilt `faber` binaries.
 
 > **Experimental.** Like Faber itself, this repository is experimental until Faber 2; workloads and interfaces change as the language evolves.
 
@@ -16,7 +16,7 @@ Built automatically from LaTeX sources and published inline via [GitHub Pages](h
 
 ## Install `faber`
 
-Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com/faberlang/releases/releases/latest) (documentation at [faberlang.dev](https://faberlang.dev)), and ensure `faber` is on your `PATH` (or set `FABER_BIN=/path/to/faber`).
+Install a prebuilt `faber` binary from [`faberlang/releases`](https://github.com/faberlang/releases/releases/latest) (documentation at [faberlang.org](https://faberlang.org)), and ensure `faber` is on your `PATH` (or set `FABER_BIN=/path/to/faber`).
 
 ## Suite Layout
 
