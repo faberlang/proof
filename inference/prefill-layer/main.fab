@@ -7,53 +7,37 @@ work = "N prompts of T tokens through one layer; 39.3 MB of weights each"
 [case]
 args = ["1", "64", "0"]
 
++++ latex explain
+\section*{SmolLM2-360M Prefill Layer ($T$-Token Prompt)}
+
+Whole-prompt prefill over $T$ tokens ($D = 960$, $H_q = 15$, $H_{kv} = 5$,
+$d_h = 64$, $F = 2560$, $39.3\text{ MB}$ of weights) imported from
+\texttt{gradus:decode\_step} and \texttt{gradus:decode\_split}. Every step
+processes all $T$ rows at once in $18$ device launches regardless of $T$
+(tokens/s $=$ units/s $\times T$).
+
+\paragraph{Computation \& Launch Schedule (18 Launches).}
+Prompt rows are $X_{t,j} = (((5j + 11t + 1) \bmod 13) - 6) / 8$ for
+$t \in \{0,\dots,T-1\}$ against an empty $T$-row KV cache:
+\texttt{norm\_rows} (1), $q/k/v$ GEMMs (3), \texttt{rope\_rows} $q/k$ (2),
+\texttt{kv\_write\_rows} (1), causally masked $[15T, T]$
+\texttt{scores\_rows}/\texttt{row\_softmax}/\texttt{context\_rows} (3), $o$
+GEMM + \texttt{add\_rows} (2), \texttt{norm\_rows} (1), gate/up GEMMs +
+\texttt{swiglu\_rows} (3), down GEMM + \texttt{add\_rows} (2).
+
+\paragraph{Selectable Forms.}
+Invocation: \texttt{faber run --device <metal|cpu> --library-home .. inference/prefill-layer/main.fab -- <n> <T> <form>}.
+\begin{description}
+  \item[\texttt{0}] Weights stored $[\mathrm{out}, \mathrm{in}]$ (decode layout); multiplies by a transposed view (\texttt{matmul\_nt\_gemm}). In-place on Metal/CUDA ($18$ launches); CPU/multi-partition materializes $7$ transposed temporaries.
+  \item[\texttt{1}] Weights stored $[\mathrm{in}, \mathrm{out}]$ (training layout); plain product $Y = X W$ (\texttt{matmul\_nn\_gemm}).
+\end{description}
+
+\paragraph{Verification.}
+Host \texttt{f64} reference checks every K/V cache row ($0 \le t < T$) and
+output rows $t \in \{0, \lfloor T/2 \rfloor, T - 1\}$ within row-scaled
+tolerance $|y_{t,j} - \hat{y}_{t,j}| \le 10^{-5} + 10^{-4}\max_k |\hat{y}_{t,k}|$.
+
 +++ faber
-# Inference rung: prefill, one decoder layer over a whole prompt, importing
-# `gradus:decode_step` and `gradus:decode_split` (requires `faberlang/gradus`
-# main at or after `73f7800e`).
-#
-#   faber run --device metal --library-home .. inference/prefill-layer/main.fab -- <n> <T> <form>
-#
-# decode-layer runs one token; a prompt of T tokens through it is T launch chains.
-# Here every step runs over all T rows at once, positions 0 .. T - 1 against an
-# empty cache of T rows:
-#
-#   norm_rows                              1   x.rms_norm(axis 1, ...)
-#   q, k, v products                       3   [T, 960] ⋅ W per projection
-#   rope_rows q, k                         2   row t at position t
-#   kv_write_rows                          1   every cache row, the cache as the lane domain
-#   scores_rows, row_softmax,
-#   context_rows                           3   [15 T, T] scores masked past each row's position
-#   o product, add_rows                    2
-#   norm_rows                              1
-#   gate, up products, swiglu_rows         3
-#   down product, add_rows                 2
-#                                         18 launches, whatever T is
-#
-# `form` picks how a product meets its weight:
-#   0  the weight is stored [out, in], the layout the decode GEMV glyph reads (and
-#      Gradus keeps), and the kernel multiplies by a transposed view:
-#      `let _ wt ← w.transpose()` then `y ⇇ x ⋅ wt`;
-#   1  the weight is stored [in, out] (the training gemm-layer layout) and
-#      the kernel is the plain product `y ⇇ x ⋅ w`.
-# Both must print the same; comparing their times prices the transposed view. On
-# Metal and CUDA a form 0 product reads w in place, column by column, in its one
-# launch, so both forms run 18 launches and cost about the same. The CPU device and a
-# multi-partition run first copy each weight into a transposed temporary (7 more
-# launches per unit).
-#
-# SmolLM2-360M shapes and closed-form weights as in decode-layer (seeds 0 .. 8);
-# prompt row t is x[t, j] = (((j * 5 + t * 11 + 1) % 13) - 6) / 8. T is a run-time
-# size (the header's 64, or `--extra "<T> <form>"`).
-#
-# The case checks itself in f64 from the same formulas: every K/V cache row (all T
-# positions: projections, RoPE, the cache write) and the output rows 0, T / 2 and
-# T - 1 (attention and the MLP), each element within 1e-5 + 1e-4 * max|ref row|.
-# One unit is one prompt: tokens per second is units per second times T.
-
-# ---------------------------------------------------------------------------
-# Fills.
-
 import from "norma:console"
 import from "gradus:decode_step" let ds
 import from "gradus:decode_split" let dsplit
@@ -86,11 +70,6 @@ kernel fill_rows<size T>(mut tensor<f32, [T, 960]> fr) → void {
         fr[[t, j]] ← (((j * 5 + t * 11 + 1) % 13 ↦ f32) - 6.0) * 0.125
     }
 }
-
-# Layer kernels are imported directly from `gradus:decode_step` and `gradus:decode_split`.
-
-# ---------------------------------------------------------------------------
-# Host reference, in f64, from the same closed forms.
 
 fn weight(int r, int c, int seed) → f64 {
     return (((r * 7 + c * 3 + seed) % 11 ↦ f64) - 5.0) * 0.02

@@ -7,30 +7,30 @@ work = "N attention steps at a fixed context length"
 [case]
 args = ["2", "512"]
 
++++ latex explain
+\section*{Split-K Decode Attention (One Layer)}
+
+Lane-split variant of \texttt{attention-decode} using the same SmolLM2-360M
+GQA geometry ($H_q = 15$, $H_{kv} = 5$, $d_h = 64$) and closed-form inputs,
+importing split-K kernels from \texttt{gradus:decode\_step} and
+\texttt{gradus:decode\_split}.
+
+\paragraph{Launch Schedule (6 Launches).}
+\begin{description}
+  \item[\texttt{attn\_scores}] Lanes $[\mathrm{head}, t]$: $s_{h,t} = \frac{1}{\sqrt{64}}\,q_h \cdot k_{\lfloor h/3 \rfloor, t}$.
+  \item[\texttt{softmax\_part}] Lanes $[\mathrm{head}, p]$ ($0 \le p < 64$): partial $(\max, \sum e^{\cdot})$ over positions $p, p+64, \dots$
+  \item[\texttt{softmax\_fin}] Lanes $[\mathrm{head}]$: merge the $64$ partial $(\max, \sum)$ pairs.
+  \item[\texttt{softmax\_probabilities}] Lanes $[\mathrm{head}, t]$: normalize $p_{h,t} = e^{s_{h,t}-m_h}/Z_h$.
+  \item[\texttt{context\_part}] Lanes $[p, j]$ ($0 \le p < 16$): partial $\sum_{t \equiv p \pmod{16}} p_{h,t}\,v_{\lfloor h/3 \rfloor, t}$.
+  \item[\texttt{context\_fin}] Lanes $[j]$: sum the $16$ context partials.
+\end{description}
+
+\paragraph{Invocation \& Verification.}
+Run as \texttt{faber run --device <metal|cpu> --library-home .. inference/attention-decode-split/main.fab -- <n> <context>}.
+Every output element is checked against the independent host \texttt{f64}
+reference within $|y - \hat{y}| \le 10^{-5} + 10^{-4}|\hat{y}|$.
+
 +++ faber
-# Inference rung: decode attention for one layer, split across lanes.
-#
-#   faber run --device metal --library-home .. inference/attention-decode-split/main.fab -- <n> <context>
-#
-# The same inputs and self-check as attention-decode, importing the split-K
-# attention and softmax kernels from `gradus:decode_step` and
-# `gradus:decode_split` (requires `faberlang/gradus` main at or after `73f7800e`):
-#
-#   attn_scores            lanes [head, position]: Q . K dot products
-#   softmax_part           lanes [head, p]: max and sum of exp over positions p, p + 64, ...
-#   softmax_fin            lanes [head]: merge the 64 partial (max, sum) pairs
-#   softmax_probabilities  lanes [head, position]: one exp per score
-#   context_part           lanes [p, j]: sum over positions p, p + 16, ... of prob * V
-#   context_fin            lanes [j]: add the 16 partials
-#
-# Six launches instead of three.
-
-# Exponentials are not exact, so this case checks itself: after the device
-# steps, the host recomputes the attention in f64 from the same closed-form
-# inputs and compares every context element at Gradus's decode tolerance,
-# abs <= 1e-5 + 1e-4 * abs(ref). The output is the same for every `n` and
-# every context length.
-
 import from "norma:console"
 import from "gradus:decode_step" let ds
 import from "gradus:decode_split" let dsplit

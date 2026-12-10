@@ -7,32 +7,41 @@ work = "N NVFP4 group-16 4096x4096 linear projections; each unit reads 9.47 MB (
 [case]
 args = ["2", "0"]
 
-+++ faber
-# Inference rung: NVFP4 dual-scaled 4-bit quantization (Blackwell native format).
-#
-#   faber run --device metal --library-home .. inference/nvfp4-linear/main.fab -- <n> <form>
-#   faber run --device cuda  --library-home .. inference/nvfp4-linear/main.fab -- <n> <form>
-#
-# Imports the device-neutral NVFP4 codec probes, unpackers, dequantization probes,
-# and all four GEMV forms from `gradus:quant/dual_scaled_fp4` (requires
-# `faberlang/gradus` main at or after `6072d519` / #452), keeping only
-# synthetic input generation, timing harness, and independent host f64
-# verification here:
-#   0  specialized u32 (8 nibbles/word) G=16 Split-K (unsafe, KParts=16) + fast FP8 bit decode
-#   1  specialized u8  (ModelOpt raw)   G=16 Split-K (unsafe, KParts=16) + fast FP8 bit decode
-#   2  output-sharded 1D-lane u32 G=16 GEMV (unsafe, 1 launch, multi-GPU --partitions ready)
-#   3  checked dual_scaled_fp4 u8 Split-K baseline (runtime group_size)
++++ latex explain
+\section*{NVFP4 Dual-Scaled 4-Bit Linear Projection}
 
+Inference rung for Blackwell-native \texttt{NVFP4} dual-scaled 4-bit
+quantization ($4096 \times 4096$, group size $G = 16$) imported from
+\texttt{gradus:quant/dual\_scaled\_fp4}.
+
+\paragraph{Computation.}
+Each group of $16$ \texttt{E2M1} nibbles carries an \texttt{FP8 E4M3FN}
+micro-scale $s_{r,g}$ combined with a per-tensor \texttt{f32} scale $\alpha$:
+\[
+  y_r = \alpha \sum_{g=0}^{255} s_{r,g} \sum_{k=0}^{15} \operatorname{e2m1}(q_{r,16g+k})\,x_{16g+k}.
+\]
+
+\paragraph{Selectable Forms.}
+Invocation: \texttt{faber run --device <metal|cuda|cpu> --library-home .. inference/nvfp4-linear/main.fab -- <n> <form>}.
+\begin{description}
+  \item[\texttt{0}] Specialized \texttt{u32} (8 nibbles/word) $G=16$ Split-K (unsafe, $K_{\mathrm{parts}}=16$) + fast FP8 bit decode.
+  \item[\texttt{1}] Specialized \texttt{u8} (ModelOpt raw) $G=16$ Split-K (unsafe, $K_{\mathrm{parts}}=16$) + fast FP8 bit decode.
+  \item[\texttt{2}] Output-sharded 1D-lane \texttt{u32} $G=16$ GEMV (unsafe, 1 launch, \texttt{--partitions} ready).
+  \item[\texttt{3}] Checked \texttt{dual\_scaled\_fp4} \texttt{u8} Split-K baseline (runtime \texttt{group\_size}).
+\end{description}
+
+\paragraph{Verification.}
+Setup hashes exhaustive 16-state \texttt{E2M1} and 256-state \texttt{FP8 E4M3FN}
+codecs plus $256 \times 256$ dequantization in both \texttt{u32} and
+\texttt{u8} layouts; post-run checks $32$ strided rows in exact \texttt{f64}.
+
++++ faber
 import from "norma:console"
 
 import from "gradus:quant/dual_scaled_fp4" let fp4
 
 const list<f32, size 8> REF_E2M1_MAG = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 const f32 GLOBAL_SCALE = 0.1875
-
-# -------------------------------------------------------------------------
-# 1. Deterministic On-Device Data Generators
-# -------------------------------------------------------------------------
 
 @ public
 kernel synth_nvfp4_u32<size R, size WCols>(tensor<u32, [R, WCols]> dom, mut tensor<u32, [R, WCols]> out, i32 seed) → void {
@@ -104,10 +113,6 @@ kernel synth_f32_vec<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, i32
         out[[i]] ← (((a ↦ f32) + (0.5 ∷ f32)) * (0.7123 ∷ f32)).sin() * (0.25 ∷ f32)
     }
 }
-
-# -------------------------------------------------------------------------
-# 2. Host Verification Helpers (FNV-1a & Independent f64 Reference Dot)
-# -------------------------------------------------------------------------
 
 fn fnv1a_u32_1d<size N>(tensor<u32, [N]> t) → u64 {
     mut wrapping<u64> h ← 14695981039346656037
@@ -192,10 +197,6 @@ fn verify_nvfp4_output_flat(tensor<u32, [2097152]> w_flat, tensor<u8, [1048576]>
 
     return mismatches
 }
-
-# -------------------------------------------------------------------------
-# 3. Entry Point (corpus-ramp contract)
-# -------------------------------------------------------------------------
 
 @ cli { name = "nvfp4-linear" }
 @ operand { type = int, binding = n }

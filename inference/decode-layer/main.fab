@@ -7,45 +7,36 @@ work = "N layer steps at a fixed context; 39.3 MB of weights each"
 [case]
 args = ["2", "64"]
 
++++ latex explain
+\section*{Complete SmolLM2-360M Decode Layer}
+
+One complete SmolLM2-360M transformer decoder layer ($D = 960$, $H_q = 15$,
+$H_{kv} = 5$, $d_h = 64$, $F = 2560$, rotate-half RoPE with $\theta = 10^5$,
+RMSNorm $\varepsilon = 10^{-5}$) imported from \texttt{gradus:decode\_step}.
+
+\paragraph{Computation \& Launch Schedule (19 Launches / Step).}
+Each step processes position $\mathrm{pos} = \text{context} - 1$ against a
+prefilled KV cache:
+\begin{align*}
+  x_1 &= \operatorname{RMSNorm}(h; \gamma_a), \qquad
+  q, k, v = W_q x_1,\; W_k x_1,\; W_v x_1, \\
+  h_1 &= h + W_o \operatorname{GQA}(\operatorname{RoPE}(q), K_{\le \mathrm{pos}}, V_{\le \mathrm{pos}}), \\
+  x_2 &= \operatorname{RMSNorm}(h_1; \gamma_f), \qquad
+  h^{\mathrm{out}} = h_1 + W_d \bigl(\operatorname{SiLU}(W_g x_2) \odot (W_u x_2)\bigr).
+\end{align*}
+Launches: \texttt{rms\_norm} (1), $q/k/v$ GEMVs (3), \texttt{rope\_half} $q/k$
+(2), \texttt{kv\_write} (1), \texttt{scores}/\texttt{softmax}/\texttt{context\_part}/\texttt{context\_fin}
+(4; positions $> \mathrm{pos}$ masked to $-3\times 10^{38}$), $o$ GEMV +
+residual (2), \texttt{rms\_norm} (1), gate/up GEMVs + \texttt{swiglu} (3),
+down GEMV + residual (2).
+
+\paragraph{Invocation \& Verification.}
+Run as \texttt{faber run --device <metal|cpu> --library-home .. inference/decode-layer/main.fab -- <n> <context>}.
+After the timed steps, an independent host \texttt{f64} reference recomputes
+all $960$ outputs from the same closed-form weight/cache patterns and checks
+$|y_j - \hat{y}_j| \le 10^{-5} + 10^{-4}|\hat{y}_j|$.
+
 +++ faber
-# Inference rung: one complete decoder layer, importing `gradus:decode_step`.
-#
-#   faber run --device metal --library-home .. inference/decode-layer/main.fab -- <n> <context>
-#
-# The pieces the other rungs measure alone, composed: every GEMV is the `⇇ ⋅` glyph
-# (gemv-layer), attention's softmax is `.softmax()` copied into a reused buffer (`⇇`) over the run-time-sized
-# scores (softmax-decode form 3) and its context product is split-K
-# (attention-decode-split), and the small steps are one lane kernel each. One step processes the token at position
-# `context - 1` against a cache whose earlier rows are prefilled, so every step is
-# the same work and the output is the same for every `n`. The step is 19
-# launches:
-#
-#   rms_norm                          1   attention norm (`rms_norm`)
-#   gemv q, k, v                      3
-#   rope_half q, k                    2
-#   kv_write                          1   row `pos` of both caches
-#   scores, softmax, context_part,
-#   context_fin                       4   scores past `pos` are masked to
-#                                         -3.0e38, so `.softmax()` gives them 0
-#   gemv o, residual_add              2
-#   rms_norm                          1   ffn norm
-#   gemv gate, up, swiglu             3
-#   gemv down, residual_add           2
-#
-# SmolLM2-360M shapes: hidden 960, 15 query heads and 5 KV heads of width 64
-# (group 3), ffn 2560, rotate-half RoPE with ln(theta) = ln(100000), RMSNorm eps
-# 1e-5. Weights, norm weights, the input and the cache rows are closed-form
-# patterns (see `weight`, `norm_weight`, `key_row`, `value_row`), so the host can
-# rebuild them.
-#
-# The math is not exact (rsqrt, exp, sin, cos), so the case checks itself: after
-# the timed steps the host recomputes the layer in f64 from the same formulas and
-# prints how many of the 960 outputs fall outside the decode tolerance,
-# abs <= 1e-5 + 1e-4 * abs(ref).
-
-# ---------------------------------------------------------------------------
-# Fills: the closed-form weights, norms, input and cache rows.
-
 import from "norma:console"
 import from "gradus:decode_step" let ds
 
@@ -83,11 +74,6 @@ kernel fill_values<size C>(mut tensor<f32, [C, 320]> fv, i32 fvseed) → void {
         fv[[c, j]] ← (((c * 3 + j * 5 + fvseed) % 17 ↦ f32) - 8.0) * 0.0625
     }
 }
-
-# Layer kernels are imported directly from `gradus:decode_step`.
-
-# ---------------------------------------------------------------------------
-# Host reference, in f64, from the same closed forms.
 
 fn outside_tolerance(f64 got, f64 want) → bool {
     let _ got_bits ← (got ↦ b64) ↦ u64
