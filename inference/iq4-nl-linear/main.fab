@@ -7,28 +7,40 @@ work = "N IQ4_NL block-32 4096x4096 linear projections; each unit reads 9.47 MB 
 [case]
 args = ["2", "0"]
 
-+++ faber
-# Inference rung: GGML IQ4_NL 4-bit non-linear quantization (block-32, 18 B/block).
-#
-#   faber run --device metal --library-home .. inference/iq4-nl-linear/main.fab -- <n> <form>
-#   faber run --device cuda  --library-home .. inference/iq4-nl-linear/main.fab -- <n> <form>
-#
-# Imports the device-neutral IQ4_NL codebook, block layout, dequantization, and
-# linear GEMV kernels from `gradus:quant/iq4_nl` (requires `faberlang/gradus`
-# `main` at or after `33306ba7` / PR #446), keeping only synthetic input
-# generation, timing harness, and independent host f64 verification here:
-#   - Form 0: specialized u32-packed IQ4_NL Split-K (unsafe, KParts=16)
-#   - Form 1: raw u8-packed 18-byte GGML block Split-K (unsafe, KParts=16)
-#   - Form 2: output-sharded 1D-lane u32 slab GEMV (unsafe, 1 launch, --partitions ready)
-#   - Form 3: checked 1-lane-per-row baseline over tensor<IQ4_NL, [4096, 128]>
++++ latex explain
+\section*{GGML \texttt{IQ4\_NL} 4-Bit Non-Linear Linear Projection}
 
+Inference rung for GGML \texttt{IQ4\_NL} non-linear 4-bit quantization
+($4096 \times 4096$, block size $32$, $18\text{ B}$/block: one \texttt{f16}
+scale $d$ plus $16$ bytes of nibble indices into the 16-entry
+\texttt{kvalues\_iq4nl} lookup table $L$) imported from
+\texttt{gradus:quant/iq4\_nl}.
+
+\paragraph{Computation.}
+For each output row $r \in \{0,\dots,4095\}$ and $128$ blocks of $32$ weights:
+\[
+  y_r = \sum_{b=0}^{127} d_{r,b} \sum_{k=0}^{31} L\bigl[q_{r,32b+k}\bigr]\,x_{32b+k},
+  \qquad q_{r,j} \in \{0,\dots,15\}.
+\]
+
+\paragraph{Selectable Forms.}
+Invocation: \texttt{faber run --device <metal|cuda|cpu> --library-home .. inference/iq4-nl-linear/main.fab -- <n> <form>}.
+\begin{description}
+  \item[\texttt{0}] Specialized \texttt{u32}-packed \texttt{IQ4\_NL} Split-K (unsafe, $K_{\mathrm{parts}} = 16$).
+  \item[\texttt{1}] Raw \texttt{u8}-packed 18-byte GGML block Split-K (unsafe, $K_{\mathrm{parts}} = 16$).
+  \item[\texttt{2}] Output-sharded 1D-lane \texttt{u32} slab GEMV (unsafe, 1 launch, \texttt{--partitions} ready).
+  \item[\texttt{3}] Checked 1-lane-per-row baseline over \texttt{tensor<IQ4\_NL, [4096, 128]>}.
+\end{description}
+
+\paragraph{Verification.}
+Setup hashes the 16-entry codebook and $256 \times 256$ dequantization parity
+across \texttt{u32}, raw 18-byte \texttt{u8}, and \texttt{IQ4\_NL} struct
+layouts; post-run checks $32$ strided rows in exact \texttt{f64}.
+
++++ faber
 import from "norma:console"
 
 import from "gradus:quant/iq4_nl" let iq4_nl
-
-# -------------------------------------------------------------------------
-# 1. Deterministic On-Device Data Generators
-# -------------------------------------------------------------------------
 
 @ public
 kernel synth_iq4_u32<size R, size WCols>(tensor<u32, [R, WCols]> dom, mut tensor<u32, [R, WCols]> out, i32 seed) → void {
@@ -103,10 +115,6 @@ kernel synth_f32_vec<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, i32
     }
 }
 
-# -------------------------------------------------------------------------
-# 2. Host Verification Helpers (FNV-1a & Independent f64 Reference Dot)
-# -------------------------------------------------------------------------
-
 const list<f32, size 16> REF_KVALUES_IQ4NL = [
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
     1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
@@ -175,10 +183,6 @@ fn verify_iq4_nl_output_flat(tensor<u32, [2097152]> w_flat, tensor<f16, [524288]
 
     return mismatches
 }
-
-# -------------------------------------------------------------------------
-# 3. Entry Point (corpus-ramp contract)
-# -------------------------------------------------------------------------
 
 @ cli { name = "iq4-nl-linear" }
 @ operand { type = int, binding = n }

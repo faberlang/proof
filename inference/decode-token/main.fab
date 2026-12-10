@@ -7,38 +7,34 @@ work = "N tokens at a fixed context; 1.45 GB of weights each"
 [case]
 args = ["1", "64", "0"]
 
++++ latex explain
+\section*{Complete SmolLM2-360M Decode Token (32 Layers + Head)}
+
+Full 32-layer SmolLM2-360M decode token imported from
+\texttt{gradus:decode\_step}: $32$ sequential decoder layers (each with its
+own weight and KV-cache tensors), final RMSNorm, LM-head GEMV, and on-device
+\texttt{argmax}:
+\[
+  19 \times 32 + 3 = 611\text{ launches/token}, \qquad 1.45\text{ GB weights/token}.
+\]
+(\texttt{bytes\_per\_unit} counts weights only; KV-cache reads come on top.)
+
+\paragraph{Invocation \& Readback Mode.}
+Run as \texttt{faber run --device <metal|cpu> --library-home .. inference/decode-token/main.fab -- <n> <context> <readback>}.
+Setting \texttt{readback = 1} reads each token ID back to the host after
+\texttt{argmax} (streaming decode); \texttt{readback = 0} runs the full
+$n$-token chain unbroken on device so the time delta prices per-token host
+readback.
+
+\paragraph{Seed Schedule \& Verification.}
+Layer $\ell \in \{0,\dots,31\}$ uses seeds $13\ell + 0 \dots 13\ell + 10$;
+the output head uses seed $5000$ and its norm uses seed $4001$. To verify
+composition without host-recomputing all $32$ layers, the host checks: (1)
+layer $31$ in \texttt{f64} from its downloaded input, (2) $507$ sampled head
+rows from the downloaded final hidden state, and (3) the device
+\texttt{argmax} against the downloaded logits (lowest index on ties).
+
 +++ faber
-# Inference rung: one complete decode token, importing `gradus:decode_step`.
-#
-#   faber run --device metal --library-home .. inference/decode-token/main.fab -- <n> <context> <readback>
-#
-# decode-layer 32 times, each layer on its own weights and caches (held in lists
-# of tensors, as Inferentia holds them), then the final RMSNorm, the output head
-# as one `⇇ ⋅` GEMV and `reduce via argmax` on the device: 19 * 32 + 3 = 611
-# launches and 1.45 GB of weight reads per token. Every token processes position
-# `context - 1` from the same input, so every token is the same work and the
-# output is the same for every `n`.
-#
-# `readback` 1 reads each token's id on the host after its argmax, as a streaming
-# decode must (to stream, detokenize and stop at an end token); 0 never reads
-# between tokens, so the device runs the chain unbroken. The output is the same
-# either way; the time difference is the cost of a host read per token
-# (`scripta/corpus-ramp --case decode-token --extra "64 1"`).
-#
-# Compare with Gradus's decode-token-bench-metal (its wide path) and with the
-# weight-read floor: 1.45 GB at the device's bandwidth. `bytes_per_unit` counts
-# weights only, so the ramp's GB/s is weight bandwidth; cache reads come on top.
-#
-# Layer l uses seeds 13 * l + 0 .. 13 * l + 10 (as decode-layer's layer 0 uses
-# 0 .. 10); the head uses seed 5000 and its norm seed 4001. A full host recompute
-# of 32 layers would dominate every run, so the case checks what composition can
-# break: the last layer, recomputed in f64 from its downloaded input; 507 sampled
-# head rows, from the downloaded final hidden state; and the device argmax
-# against the argmax of the downloaded logits.
-
-# ---------------------------------------------------------------------------
-# Fills: the closed-form weights, norms, input and cache rows.
-
 import from "norma:console"
 import from "gradus:decode_step" let ds
 
@@ -76,11 +72,6 @@ kernel fill_values<size C>(mut tensor<f32, [C, 320]> fv, i32 fvseed) → void {
         fv[[c, j]] ← (((c * 3 + j * 5 + fvseed) % 17 ↦ f32) - 8.0) * 0.0625
     }
 }
-
-# Layer and head kernels are imported directly from `gradus:decode_step`.
-
-# ---------------------------------------------------------------------------
-# Host reference, in f64, from the same closed forms.
 
 fn outside_tolerance(f64 got, f64 want) → bool {
     let _ got_bits ← (got ↦ b64) ↦ u64

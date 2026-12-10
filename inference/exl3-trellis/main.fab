@@ -7,27 +7,44 @@ work = "N EXL3 K=4 MUL1 4096x4096 linear projections; each unit reads 8.42 MB (8
 [case]
 args = ["2", "0"]
 
-+++ faber
-# Inference rung: EXL3 trellis-coded quantization (QTIP / ExLlamaV3 codec).
-#
-#   faber run --device metal --library-home .. inference/exl3-trellis/main.fab -- <n> <form>
-#   faber run --device cuda  --library-home .. inference/exl3-trellis/main.fab -- <n> <form>
-#
-# Imports the device-neutral EXL3 codec, tile reconstruction, block-128 FWHT,
-# and Split-K GEMV kernels from `gradus:quant/exl3`, keeping only synthetic
-# input generation, timing harness, and independent host f64 verification here:
-#   - Form 0: specialized K=4 MUL1 Split-K (unsafe) + pre/post FWHT-128
-#   - Form 1: specialized K=4 MUL1 Split-K GEMV only (unsafe, no FWHT)
-#   - Form 2: output-tile-sharded [TN, TK*32] Split-K K=4 MUL1 GEMV (slab layout)
-#   - Form 3: generic runtime-K checked K=4 MUL1 Split-K + pre/post FWHT-128
++++ latex explain
+\section*{EXL3 Trellis-Coded Quantization ($4096 \times 4096$)}
 
+Inference rung for EXL3 trellis-coded quantization (QTIP / ExLlamaV3 codec)
+importing the device-neutral procedural codebooks (\texttt{3INST},
+\texttt{MCG}, \texttt{MUL1}), $16 \times 16$ tail-biting tile reconstruction,
+block-128 FWHT, and Split-K GEMV kernels from \texttt{gradus:quant/exl3}.
+
+\paragraph{Computation.}
+With $M = K = 4096$ ($256 \times 256$ tiles of $16 \times 16$ weights at
+$K_{\mathrm{bpw}} = 4$ bits/weight, $8{,}421{,}376\text{ B}$/unit,
+$33{,}554{,}432$ FLOPs/unit) and normalized block-128 Walsh--Hadamard
+transform $\mathcal{H}_{128} = \frac{1}{\sqrt{128}} H_{128}$:
+\[
+  x_{\mathrm{had}} = \mathcal{H}_{128}(x \odot s_U), \qquad
+  y_{\mathrm{raw}} = W_{\mathrm{MUL1}}\,x_{\mathrm{had}}, \qquad
+  y = \mathcal{H}_{128}(y_{\mathrm{raw}}) \odot s_V.
+\]
+
+\paragraph{Selectable Forms.}
+Invocation: \texttt{faber run --device <metal|cuda|cpu> --library-home .. inference/exl3-trellis/main.fab -- <n> <form>}.
+\begin{description}
+  \item[\texttt{0}] Specialized $K=4$ \texttt{MUL1} Split-K (unsafe) + pre/post FWHT-128.
+  \item[\texttt{1}] Specialized $K=4$ \texttt{MUL1} Split-K GEMV only (unsafe, no post-FWHT).
+  \item[\texttt{2}] Output-tile-sharded $[T_N, T_K \cdot 32]$ Split-K $K=4$ \texttt{MUL1} GEMV (slab layout).
+  \item[\texttt{3}] Generic runtime-$K$ checked $K=4$ \texttt{MUL1} Split-K + pre/post FWHT-128.
+\end{description}
+
+\paragraph{Verification.}
+Setup checks all $65{,}536$ codebook states (\texttt{3INST}, \texttt{MCG},
+\texttt{MUL1}) and exact $256 \times 256$ tile reconstructions via FNV-1a
+checksums; post-run verification checks pre-FWHT, decoded GEMV output, and
+(for forms $0, 3$) post-FWHT against an independent \texttt{f64} host reference.
+
++++ faber
 import from "norma:console"
 
 import from "gradus:quant/exl3" let exl3
-
-# -------------------------------------------------------------------------
-# 1. Deterministic On-Device Data Generators
-# -------------------------------------------------------------------------
 
 @ public
 kernel synth_trellis<size TK, size TN, size W>(tensor<u32, [TK, TN, W]> dom, mut tensor<u32, [TK, TN, W]> out, i32 seed) → void {
@@ -84,10 +101,6 @@ kernel synth_sign_scale<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, 
         }
     }
 }
-
-# -------------------------------------------------------------------------
-# 2. Host Checksum & Closed-Form f64 Verification Helpers
-# -------------------------------------------------------------------------
 
 fn fnv1a_u16_1d<size N>(tensor<u16, [N]> xs) → u64 {
     mut wrapping<u64> h ← 14695981039346656037

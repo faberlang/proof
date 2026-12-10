@@ -7,22 +7,31 @@ work = "N attention steps at a fixed context length"
 [case]
 args = ["2", "512"]
 
-+++ faber
-# Inference rung: decode attention for one layer, importing `gradus:decode_step`.
-#
-#   faber run --device metal --library-home .. inference/attention-decode/main.fab -- <n> <context>
-#
-# SmolLM2-360M: 15 query heads share 5 KV heads (3 per group), head width 64.
-# One decode step at position `context - 1` reads the whole K and V cache,
-# 2 x context x 320 f32, and runs three launches via `gradus:decode_step`
-# (`attn_scores`, `row_softmax`, `attn_context`).
-#
-# Exponentials are not exact, so this case checks itself: after the device
-# steps, the host recomputes the attention in f64 from the same closed-form
-# inputs and compares every context element at Gradus's decode tolerance,
-# abs <= 1e-5 + 1e-4 * abs(ref). The output is the same for every `n` and
-# every context length.
++++ latex explain
+\section*{Decode Attention (One Layer)}
 
+Single-layer grouped-query decode attention for SmolLM2-360M ($H_q = 15$ query
+heads sharing $H_{kv} = 5$ KV heads, group size $3$, head width $d_h = 64$)
+imported from \texttt{gradus:decode\_step}.
+
+\paragraph{Computation.}
+At decode position $L - 1$ ($L = \text{context}$), one step reads the full
+$K, V \in \mathbb{R}^{L \times 320}$ caches ($2 L \cdot 320$ \texttt{f32}
+elements) across three launches (\texttt{attn\_scores}, \texttt{row\_softmax},
+\texttt{attn\_context}):
+\[
+  s_{h,t} = \frac{1}{\sqrt{64}}\, q_h \cdot k_{\lfloor h/3 \rfloor, t}, \qquad
+  p_{h,t} = \frac{e^{s_{h,t} - m_h}}{\sum_{\tau=0}^{L-1} e^{s_{h,\tau} - m_h}}, \qquad
+  o_h = \sum_{t=0}^{L-1} p_{h,t}\, v_{\lfloor h/3 \rfloor, t}.
+\]
+
+\paragraph{Invocation \& Verification.}
+Run as \texttt{faber run --device <metal|cpu> --library-home .. inference/attention-decode/main.fab -- <n> <context>}.
+After the timed loop, the host recomputes attention in \texttt{f64} from the
+same closed-form inputs and checks every output element against
+$|y - \hat{y}| \le 10^{-5} + 10^{-4}|\hat{y}|$.
+
++++ faber
 import from "norma:console"
 import from "gradus:decode_step" let ds
 

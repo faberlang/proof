@@ -7,23 +7,33 @@ work = "N passes across EXL3 K=4 MUL1 (layers x rows x 16384) owned-slab weight 
 [case]
 args = ["2", "4096", "2"]
 
-+++ faber
-# EXL3 Multi-GPU Owned-Slab Trellis Linear Projection (ExLlamaV3 / QTIP Codec)
-#
-# Imports the device-neutral EXL3 procedural codebooks, block-128 FWHT, and
-# 32-row warp-coalesced owned-slab Split-K kernels from `gradus:quant/exl3`,
-# keeping only owned-slab synthetic data generation, timing harness, and
-# independent host f64 seam verification here.
++++ latex explain
+\section*{EXL3 Multi-GPU Owned-Slab Trellis Projection ($K = 16384$)}
 
+Scalable owned-slab EXL3 $K=4$ \texttt{MUL1} linear projection importing
+procedural codebooks, block-128 FWHT, and 32-row warp-coalesced Split-K
+kernels from \texttt{gradus:quant/exl3}.
+
+\paragraph{Layout \& Computation.}
+Each weight bank stores $L$ layers of $R \times 16384$ trellis-coded weights
+flattened in output-tile-major 1D slab order ($33.6\text{ MB}$ to
+$16.1\text{ GB}$ per slab; default $R = 4096, L = 2 \Rightarrow 67.21\text{ MB}$).
+For each layer $\ell$, pre-FWHT transforms $x \in \mathbb{R}^{16384}$,
+Split-K ($K_{\mathrm{parts}} = 16$) computes $y_{\mathrm{raw}} = W^{(\ell)} x_{\mathrm{had}}$,
+and post-FWHT applies $y = \mathcal{H}_{128}(y_{\mathrm{raw}}) \odot s_V$.
+
+\paragraph{Zero-Readback Seam Verification.}
+Weights are initialized from a closed-form 32-bit hash matched on the host,
+allowing $23$ multi-GPU partition-seam rows on bank $0$ (and the final bank
+when $L \ge 2$) plus the full $16{,}384$-element pre-FWHT activation to be
+verified in \texttt{f64} without copying multi-GB weight slabs over PCIe.
+
++++ faber
 import from "norma:console"
 
 import from "norma:process"
 
 import from "gradus:quant/exl3" let exl3
-
-# -------------------------------------------------------------------------
-# 1. Owned-Slab Deterministic Device Weight & Activation Generators
-# -------------------------------------------------------------------------
 
 # Closed-form 32-bit hash matching host_synth_word exactly so seam rows can be
 # verified on the host without copying multi-GB w_slab back over PCIe.
@@ -67,10 +77,6 @@ kernel synth_sign_scale<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, 
         }
     }
 }
-
-# -------------------------------------------------------------------------
-# 2. Independent Host f64 Seam Oracle (No Weight Readback)
-# -------------------------------------------------------------------------
 
 fn fnv1a_u16_1d<size N>(tensor<u16, [N]> xs) → u64 {
     mut wrapping<u64> h ← 14695981039346656037
@@ -207,10 +213,6 @@ fn verify_seams_f64<size Out>(int rows, tensor<f32, [Out]> y, list<f64> x_had, u
 
     return bad
 }
-
-# -------------------------------------------------------------------------
-# 3. Entry Point (corpus-ramp & multi-GPU owned-slab scaling contract)
-# -------------------------------------------------------------------------
 
 @ cli { name = "exl3-trellis-slab" }
 @ operand { type = int, binding = n }

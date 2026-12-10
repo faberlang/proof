@@ -7,32 +7,46 @@ work = "N MXFP4/MXFP8 4096x4096 linear projections; form 0 (MXFP4 G=32) reads 8.
 [case]
 args = ["2", "0"]
 
-+++ faber
-# Inference rung: OCP MXFP4 & MXFP8 microscaling quantization (including DeepSeek 2D 128x128).
-#
-#   faber run --device metal --library-home .. inference/mxfp8-mxfp4-linear/main.fab -- <n> <form>
-#   faber run --device cuda  --library-home .. inference/mxfp8-mxfp4-linear/main.fab -- <n> <form>
-#
-# Imports the device-neutral UE8M0/FP8/E2M1 probes, dequantization probes, and
-# all four GEMV forms from `gradus:quant/block_fp4` and `gradus:quant/block_fp8`
-# (requires `faberlang/gradus` main at or after `1e61e33c`),
-# keeping only synthetic input generation, timing harness, and independent host
-# f64 verification here:
-#   0  specialized MXFP4 u32 (8 nibbles/word) G=32 Split-K (unsafe, KParts=16) + bit-shift UE8M0
-#   1  specialized MXFP8 u32 (4 bytes/word)   G=32 Split-K (unsafe, KParts=16) + bit-rebiasing FP8 + bit-shift UE8M0
-#   2  DeepSeek-style 2D block-scaled MXFP8 u32 (128x128 blocks, 1 KB scales) Split-K (unsafe, KParts=16)
-#   3  checked block_fp8 u32 G=32 Split-K baseline (runtime block_rows/block_cols)
++++ latex explain
+\section*{OCP MXFP4 \& MXFP8 Microscaling Linear Projection}
 
+Inference rung for OCP microscaling \texttt{MXFP4} (E2M1, $G = 32$),
+\texttt{MXFP8} (E4M3FN, $G = 32$), and DeepSeek-style 2D $128 \times 128$
+block-scaled \texttt{MXFP8} ($4096 \times 4096$) imported from
+\texttt{gradus:quant/block\_fp4} and \texttt{gradus:quant/block\_fp8}.
+
+\paragraph{Computation.}
+Each microscaling block carries an unsigned 8-bit exponent-only
+\texttt{UE8M0} scale $s = 2^{e - 127}$:
+\[
+  y_r = \sum_{b} 2^{e_{r,b} - 127} \sum_{k \in B_b} \operatorname{decode}(q_{r,k})\,x_k,
+\]
+where $\operatorname{decode}$ maps 4-bit \texttt{E2M1} nibbles (form $0$) or
+8-bit \texttt{FP8 E4M3FN} bytes (forms $1$--$3$), with 1D $G = 32$ blocks
+(forms $0, 1, 3$) or 2D $128 \times 128$ blocks (form $2$, $1\text{ KB}$ of
+scales for the full matrix).
+
+\paragraph{Selectable Forms.}
+Invocation: \texttt{faber run --device <metal|cuda|cpu> --library-home .. inference/mxfp8-mxfp4-linear/main.fab -- <n> <form>}.
+\begin{description}
+  \item[\texttt{0}] Specialized \texttt{MXFP4} \texttt{u32} (8 nibbles/word), $G=32$ Split-K (unsafe, $K_{\mathrm{parts}}=16$).
+  \item[\texttt{1}] Specialized \texttt{MXFP8} \texttt{u32} (4 bytes/word), $G=32$ Split-K (unsafe, $K_{\mathrm{parts}}=16$).
+  \item[\texttt{2}] DeepSeek 2D $128 \times 128$ block-scaled \texttt{MXFP8} \texttt{u32} Split-K (unsafe, $K_{\mathrm{parts}}=16$).
+  \item[\texttt{3}] Checked \texttt{block\_fp8} \texttt{u32} $G=32$ Split-K baseline (runtime \texttt{block\_rows}/\texttt{block\_cols}).
+\end{description}
+
+\paragraph{Verification.}
+Setup hashes exhaustive 256-state \texttt{UE8M0}, 256-state \texttt{E4M3FN},
+and 16-state \texttt{E2M1} codecs plus $256 \times 256$ dequantizations;
+post-run checks strided output rows in exact \texttt{f64}.
+
++++ faber
 import from "norma:console"
 
 import from "gradus:quant/block_fp4" let bf4
 import from "gradus:quant/block_fp8" let bf8
 
 const list<f32, size 8> REF_E2M1_MAG = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-
-# -------------------------------------------------------------------------
-# 1. Deterministic On-Device Data Generators
-# -------------------------------------------------------------------------
 
 kernel map_finite_fp8_byte(u32 raw) → u32 {
     let u32 b ← raw ∧ 255 ∷ u32
@@ -145,10 +159,6 @@ kernel synth_f32_vec<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> out, i32
         out[[i]] ← (((a ↦ f32) + (0.5 ∷ f32)) * (0.7123 ∷ f32)).sin() * (0.25 ∷ f32)
     }
 }
-
-# -------------------------------------------------------------------------
-# 2. Host Verification Helpers (FNV-1a & Independent f64 Reference Dot)
-# -------------------------------------------------------------------------
 
 fn fnv1a_u32_1d<size N>(tensor<u32, [N]> t) → u64 {
     mut wrapping<u64> h ← 14695981039346656037
@@ -318,10 +328,6 @@ fn verify_mxfp8_2d_output(tensor<u32, [4194304]> w_flat, tensor<u8, [1024]> s_fl
 
     return mismatches
 }
-
-# -------------------------------------------------------------------------
-# 3. Entry Point (corpus-ramp contract)
-# -------------------------------------------------------------------------
 
 @ cli { name = "mxfp8-mxfp4-linear" }
 @ operand { type = int, binding = n }
