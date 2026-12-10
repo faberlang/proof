@@ -1,45 +1,39 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{1D Integer Diffusion (Primary Shift-View Variant)}
+
+Complete 1D three-point Jacobi diffusion solve over an integer tensor
+(\texttt{numba-diffusion1d}). Allocation, deterministic initialization, all
+timesteps with exact per-step sums, and final-field materialization are included
+within each timed solve; printing and checking occur after timing.
+
+\paragraph{Recurrence and Exactness.}
+Interior cells $i \in \{1, \dots, n-2\}$ are initialized to
+\[
+  u_0[i] = (31 i + 7 i^2 + 19) \bmod 256,
+\]
+with homogeneous Dirichlet boundaries $u[0] = u[n-1] = 0$ maintained at every
+step. Each step updates interior cells via integer floor division:
+\[
+  v[i] = \left\lfloor \frac{u[i-1] + u[i+1]}{2} \right\rfloor.
+\]
+By induction $u[i] \in [0, 255]$ and $u[i-1] + u[i+1] \le 510$, so \texttt{i32}
+never overflows and every output is exact. Neighbor reads use clamped shift
+views (\texttt{u.shift([-1]).edge<clamp>()}) bound outside the loop, and the
+per-step total uses the whole-tensor fold \texttt{v.sum() $\mapsto$ i64}
+(bounded by $255 n \le 2^{25}$).
+
+\paragraph{Oracle.}
+The \texttt{+++ text stdout} section below records the exact reference output
+for \texttt{faber run . -- 9 4} (9 cells, 4 steps, no samples). Passing a third
+argument (\texttt{samples}) prints per-sample wall-clock timings before the
+outputs.
+
 +++ faber
 import from "norma:time"
 
-# Diffusion1d, primary Faber implementation (scenario: numba-diffusion1d).
-#
-# What this is: one complete 1D three-point diffusion solve over an integer
-# field — allocation, deterministic initialization, every timestep with its
-# exact per-step sum, and final-field materialization belong to one solve;
-# printing and independent checking happen after timing. This is the 1D
-# sibling of numba-heat2d with the neighbor reads written as shift views
-# (PATTERNS.md P5): `u.shift([-1]).edge<clamp>()` bound before the loop and
-# read at the lane's own coordinate — not bracket neighbor reads.
-#
-# Recurrence (Jacobi 3-point, the 1D sibling of heat2d's four-neighbor
-# average): with zero boundaries kept at every step,
-#     v[i] = (u[i-1] + u[i+1]) / 2        (integer floor division)
-# The field is initialized to u0[i] = (31⋅i + 7⋅i² + 19) mod 256 on interior
-# cells; values stay in [0, 255] by induction (two neighbors sum to ≼ 510),
-# so i32 never overflows and every output is an exact integer. The per-step
-# sum is the whole-tensor library fold `v.sum() ↦ i64` (P10): boundaries are
-# zero, so the whole-tensor sum equals the interior sum, and its value is
-# bounded by 255⋅n ≼ 2^25 — proven to fit the i32 fold before the widening
-# store (P12/P13: the declared bound makes the check unnecessary).
-#
-# What the scenario tests: how efficiently this Faber application delivers
-# the solve against the idiomatic serial Numba baseline (see the scenario
-# README for the contract, budgets and receipts). Per-step totals plus the
-# complete final field are printed so every cell and every step is
-# observable. A fused-update/sum Numba baseline is a permitted schedule
-# difference recorded in the README; this implementation runs the stencil
-# pass and the sum fold as two passes per step.
-#
-# Oracle: the `+++ text stdout` section above the program is the exact output
-# of the reference invocation
-#     faber run . -- 9 4
-# (9 cells, 4 steps, no samples). With a third argument (samples N) the
-# program prints wall-clock timings per sample before the outputs; timings
-# are measurements, not oracle material. Independent checking against the
-# Numba baseline is the scenario checker's job, per the README.
 fn initialize<size n>(mut tensor<i32, [n]> field) → void {
     for from field at [i] thread lane let current {
         if i ≡ 0 or i ≡ n - 1 {

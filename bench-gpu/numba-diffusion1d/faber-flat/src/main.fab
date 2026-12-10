@@ -1,23 +1,23 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{1D Integer Diffusion (Flat-List Variant)}
+
+Same recurrence, inputs, outputs, and timing boundary as the primary
+\texttt{../faber/} package:
+\[
+  v[i] = \left\lfloor \frac{u[i-1] + u[i+1]}{2} \right\rfloor, \qquad
+  u[0] = u[n-1] = 0.
+\]
+Uses two flat \texttt{list<i32>} ping-pong buffers with a fused update-and-sum
+pass per step (accumulating the per-step total in \texttt{i64}) and no tensor
+machinery on the hot path, testing whether the flat-host shape from
+\texttt{numba-heat2d} generalizes to 1D.
+
 +++ faber
 import from "norma:time"
 
-# Diffusion1d, flat-list variant (scenario: numba-diffusion1d).
-#
-# Same recurrence, inputs, outputs and timing boundary as the primary
-# `../faber/` package (see its header for the contract), expressed in the
-# numba-heat2d flat-list champion shape: two flat `list<i32>` ping-pong
-# buffers, fused update/sum in one pass per step, boundary cells written
-# zero every step, no tensor machinery on the hot path. The neighbor sum of
-# two cells in [0, 255] is at most 510, so i32 never overflows and the floor
-# division by two is exact; the per-step total accumulates in i64.
-#
-# This variant exists to answer the scenario's question — whether heat2d's
-# flat-host lessons generalize to one dimension — against the primary's
-# shift-view lane shape. Both are measured; neither is quoted from the MIR
-# runner (correctness oracle only, A2).
 fn solve(int cells, int steps, mut list<i64> output) → void {
     mut list<i32> a ← []
     mut list<i32> b ← []

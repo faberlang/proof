@@ -1,6 +1,17 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Quasi-1D Device Spatial Operator}
+
+Assembles left and right conservative face states from cell-centered primitive
+reconstruction and characteristic exterior boundary states, evaluates HLLE face
+fluxes, and computes finite-volume residuals. Provides both a host-checked entry
+point (refusing invalid endpoint states by name for the one-step controller) and
+an unchecked entry point that writes endpoint validity into
+\texttt{boundary\_summary} so the batched-stride path can decide acceptance
+entirely on the device.
+
 +++ faber
 import from "./gas"
 
@@ -12,9 +23,6 @@ import from "./q1d_flux" let hlle
 
 import from "./q1d_residual" let finite_volume
 
-# One lane per face assembles the two conservative states adjacent to that
-# shared face. Primitive reconstruction is cell-shaped; boundary states are
-# already conservative and replace only the physical exterior side.
 @ public
 kernel face_conserved_component<size N, size F>(tensor<f32, [N]> rho_left_face, tensor<f32, [N]> velocity_left_face, tensor<f32, [N]> pressure_left_face, tensor<f32, [N]> rho_right_face, tensor<f32, [N]> velocity_right_face, tensor<f32, [N]> pressure_right_face, tensor<f32, [N]> inlet_component, tensor<f32, [N]> outlet_component, f32 gamma, i32 component, i32 side, mut tensor<f32, [F]> output) → void {
     for from output at [face] thread lane let unused {
@@ -83,8 +91,6 @@ kernel boundary_validity_summary<size N>(tensor<i32, [N]> inlet_validity, tensor
     }
 }
 
-# The checked one-call spatial operator: run the flow and refuse an invalid
-# endpoint state by name, exactly as the one-step controller consumes it.
 @ public
 fn spatial_operator<size N, size F>(tensor<f32, [N]> density, tensor<f32, [N]> momentum_x, tensor<f32, [N]> total_energy, tensor<f32, [N]> center_x, tensor<f32, [F]> face_x, tensor<f32, [F]> face_area, tensor<f32, [N]> cell_volume, f32 gamma, f32 stagnation_pressure, f32 stagnation_density, f32 back_pressure, i32 order, mut tensor<f32, [N]> cell_pressure, mut tensor<f32, [F]> mass_flux, mut tensor<f32, [F]> momentum_flux, mut tensor<f32, [F]> energy_flux, mut tensor<f32, [N]> density_rhs, mut tensor<f32, [N]> momentum_rhs, mut tensor<f32, [N]> energy_rhs) → void ⇥ string {
     mut tensor<i32, [2]> boundary_summary ← ti32[2] {}
@@ -123,10 +129,6 @@ fn spatial_operator<size N, size F>(tensor<f32, [N]> density, tensor<f32, [N]> m
     return
 }
 
-# The spatial operator without the host boundary check: the endpoint summary
-# lands in `boundary_summary` for a device-side verdict. The batched stride
-# calls this so a step decision never crosses to the host; the checked wrapper
-# above keeps the one-step behavior byte for byte.
 @ public
 fn spatial_operator_flow<size N, size F>(tensor<f32, [N]> density, tensor<f32, [N]> momentum_x, tensor<f32, [N]> total_energy, tensor<f32, [N]> center_x, tensor<f32, [F]> face_x, tensor<f32, [F]> face_area, tensor<f32, [N]> cell_volume, f32 gamma, f32 stagnation_pressure, f32 stagnation_density, f32 back_pressure, i32 order, mut tensor<f32, [N]> cell_pressure, mut tensor<f32, [F]> mass_flux, mut tensor<f32, [F]> momentum_flux, mut tensor<f32, [F]> energy_flux, mut tensor<f32, [N]> density_rhs, mut tensor<f32, [N]> momentum_rhs, mut tensor<f32, [N]> energy_rhs, mut tensor<i32, [2]> boundary_summary, mut tensor<i32, [N]> inlet_validity, mut tensor<i32, [N]> outlet_validity, mut tensor<f32, [N]> left_face_x, mut tensor<f32, [N]> right_face_x, mut tensor<f32, [N]> rho_left, mut tensor<f32, [N]> velocity_left, mut tensor<f32, [N]> pressure_left, mut tensor<f32, [N]> rho_right, mut tensor<f32, [N]> velocity_right, mut tensor<f32, [N]> pressure_right, mut tensor<f32, [N]> inlet_density, mut tensor<f32, [N]> inlet_momentum, mut tensor<f32, [N]> inlet_energy, mut tensor<f32, [N]> outlet_density, mut tensor<f32, [N]> outlet_momentum, mut tensor<f32, [N]> outlet_energy, mut tensor<f32, [F]> density_left, mut tensor<f32, [F]> momentum_left, mut tensor<f32, [F]> energy_left, mut tensor<f32, [F]> density_right, mut tensor<f32, [F]> momentum_right, mut tensor<f32, [F]> energy_right) → void ⇥ string {
     if N ≡ 0 {

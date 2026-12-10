@@ -1,10 +1,27 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{2D Gray--Scott Reaction--Diffusion Benchmark}
+
+Regular-work benchmark driver accepting \texttt{CASE STEPS DT SHAPE}, where
+\texttt{CASE} $\in \{\text{coupled}, \text{diffusion}, \text{equilibrium}, \text{reaction}\}$
+and \texttt{SHAPE} selects the periodic domain mesh (including half- and
+quarter-spacing refinements of the $33 \times 35$ \texttt{medium} physical
+domain, where seed rectangles keep their physical size and $\Delta t$ scales
+with $h^2$).
+
+\paragraph{Linear Stability Guard.}
+For the five-point periodic Laplacian with largest diffusivity $D_{\max}$ and
+grid spacing $h$, the explicit linear diffusion stability condition is
+\[
+  \Delta t \, D_{\max} \frac{2}{h^2} \le \frac{1}{2}.
+\]
+At $h = 1$ this reduces to $\Delta t \cdot 0.16 \le 0.25$. This check guards
+linear diffusion stability only and does not prove nonlinear stability or
+positivity.
+
 +++ faber
-# Gray–Scott regular-work fixture. The executable accepts:
-#   CASE STEPS DT SHAPE
-# where CASE is coupled|diffusion|equilibrium|reaction and SHAPE is small|medium.
 import from "./kernels"
 
 fn distance_on_torus(int a, int b, int extent) → int {
@@ -133,10 +150,6 @@ fn simulate_medium(string selected_case, i32 case_id, int steps, float host_dt) 
     }
 }
 
-# Phase-2 refinement rungs: the same physical domain as `medium` (33 by 35
-# units), mesh refined to half and quarter spacing. The seed rectangles keep
-# their physical size, so their cell thresholds double per refinement, and the
-# frozen rates stay dimensionless because the time step scales with h squared.
 fn simulate_refine1(string selected_case, i32 case_id, int steps, float host_dt) → void {
     mut tensor<f32, [66, 70]> current_u ← tf32[66, 70] {}
     mut tensor<f32, [66, 70]> current_v ← tf32[66, 70] {}
@@ -228,11 +241,7 @@ main args args {
         panic "dt must be finite, positive, and no greater than 0.25"
     }
 
-    # The five-point periodic linear bound is dt * D * (2 / h^2) <= 1/2 for the
-    # largest diffusivity. At the frozen spacing h = 1 this is the historical
-    # `dt * 0.16 <= 0.25` check; the refined shapes carry their own spacing, so
-    # the bound tightens with the square of h. This linear check does not prove
-    # nonlinear stability or guarantee positivity.
+    # Linear diffusion bound only; does not guarantee nonlinear stability or positivity.
     mut float grid_h ← 1.0
 
     if selected_shape ≡ "refine1" {

@@ -1,41 +1,32 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Elementwise Float32 Array Addition}
+
+Primary Faber benchmark (\texttt{numpy-array-add}) computing contiguous
+elementwise addition \texttt{o $\leftarrow$ a + b} on rank-one \texttt{f32}
+tensors via the whole-tensor library operation with no per-element host loop.
+
+\paragraph{Inputs and Exactness.}
+For zero-based index $i$,
+\begin{align*}
+  a[i] &= ((1103515245\,i + 12345) \bmod 8192) - 4096, \\
+  b[i] &= ((2654435761\,i + 987654321) \bmod 8192) - 4096.
+\end{align*}
+Both operands are integers in $[-4096, 4095]$, so every sum lies in
+$[-8192, 8190]$ and is exactly representable in \texttt{f32}, verified by exact
+equality with no tolerance.
+
+\paragraph{Timing Boundary and Oracle.}
+Input construction runs once per process untimed; each timed solve comprises
+fresh output allocation, elementwise addition, and one consuming read at the
+middle index. The \texttt{+++ text stdout} section below records the exact
+output of \texttt{faber run . -- 32} (32 elements, no samples).
+
 +++ faber
 import from "norma:time"
 
-# Array-add, primary Faber implementation (scenario: numpy-array-add).
-#
-# What this is: one contiguous float32 elementwise array addition, written as
-# the whole-tensor library operation (PATTERNS.md P10): `let o ← a + b` on two
-# rank-one tensors. No per-element host loop exists anywhere in this program —
-# the runtime owns the traversal, and the two bulk list→tensor conversions are
-# the only other data movement.
-#
-# What the scenario tests: how efficiently this Faber application delivers the
-# summed array against the idiomatic NumPy baseline (`a + b`, fresh output;
-# see the scenario README for the contract, budgets and receipts). The complete
-# output is printed after timing so every element is observable.
-#
-# Inputs (shared, deterministic, no random generator): with zero-based i,
-#   a[i] = ((1103515245⋅i + 12345) mod 8192) − 4096
-#   b[i] = ((2654435761⋅i + 987654321) mod 8192) − 4096
-# Both are integers in [−4096, 4095], so every sum lies in [−8192, 8190] and is
-# exactly representable in float32: the scenario is checked by exact integer
-# equality, with no float tolerance anywhere.
-#
-# Timing boundary (identical on both competitors): input construction happens
-# once per process, untimed; one timed solve = fresh output tensor allocation
-# + the elementwise add + one consuming touch read at the middle index.
-# Flatten and printing happen after timing.
-#
-# Oracle: the `+++ text stdout` section above the program is the exact output
-# of the reference invocation
-#     faber run . -- 32
-# (32 elements, no samples). With a second argument (samples N) the program
-# prints wall-clock timings per sample before the outputs; timings are
-# measurements, not oracle material. Independent checking against the NumPy
-# baseline is the scenario checker's job, per the README.
 fn input_a(int n) → list<f32> {
     mut list<f32> values ← empty
 
