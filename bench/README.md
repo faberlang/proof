@@ -64,7 +64,7 @@ Cases are grouped by feature: each names a `category`, and `corpus.toml`'s
 | collections | [queue-priority](queue-priority/main.fab) | a binary min-heap over a pre-sized `list<int>`: sift-up insert, sift-down extract | 4,096 inserts, 1.5 M extract-and-insert rounds (34.2 M swap levels) |
 | types | [genus-particles](genus-particles/main.fab) | class objects, `mut` fields, methods | 18 M method calls |
 | types | [union-shapes](union-shapes/main.fab) | a union dispatched with `match` | 7 M dispatches |
-| types | [optional-lookup](optional-lookup/main.fab) | `T ∪ none`, `get`, `coalesce`, `?.` | 2.6 M lookups |
+| types | [optional-lookup](optional-lookup/main.fab) | `T ∪ none`, `get`, `coalesce`, `?` | 2.6 M lookups |
 | control | [call-fibonacci](call-fibonacci/main.fab) | function calls (recursive `fib(34)`) | 18.5 M calls |
 | control | [recursion-tree](recursion-tree/main.fab) | recursive build and walk of class nodes | 100 trees of 32,767 nodes |
 | control | [error-channel](error-channel/main.fab) | `⇥`, `throw`, `do`/`catch`, `⊥` | 4.8 M failable calls |
