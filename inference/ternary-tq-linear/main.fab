@@ -154,6 +154,7 @@ fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
     return h ↦ u64
 }
 
+@ public
 fn verify_tq2_output_flat(
     tensor<u32, [1048576]> qs_flat,
     tensor<f16, [65536]> s_flat,
@@ -205,6 +206,7 @@ fn verify_tq2_output_flat(
     return mismatches
 }
 
+@ public
 fn verify_tq1_output_flat(
     tensor<u32, [851968]> payload_flat,
     tensor<f16, [65536]> s_flat,
@@ -481,3 +483,26 @@ tq2_rec_256x256_blk 15100379452117353253
 tq1_rec_256x256_u32 5033308980979319589
 tq1_rec_256x256_blk 5033308980979319589
 mismatches 0
+
++++ faber test
+test "GEMV verifiers reject NaN and Infinity outputs" {
+    let tensor<u32, [1048576]> w2 ← tu32[1048576] {}
+    let tensor<u32, [851968]> w1 ← tu32[851968] {}
+    let tensor<f16, [65536]> s ← tf16[65536] {}
+    let tensor<f32, [4096]> x ← tf32[4096] {}
+    mut tensor<f32, [4096]> y ← tf32[4096] {}
+
+    # Exact zero output matches zero scales and activations.
+    assert verify_tq2_output_flat(w2, s, x, y) ≡ 0
+    assert verify_tq1_output_flat(w1, s, x, y) ≡ 0
+
+    # NaN in a sampled row (row 0 = 0 * 127) counts as a mismatch in both verifiers.
+    y[[0]] ← NaN ↦ f32
+    assert verify_tq2_output_flat(w2, s, x, y) ≡ 1
+    assert verify_tq1_output_flat(w1, s, x, y) ≡ 1
+
+    # +Infinity in a sampled row counts as a mismatch in both verifiers.
+    y[[0]] ← ((2139095040 ∷ u32) ↦ b32) ↦ f32
+    assert verify_tq2_output_flat(w2, s, x, y) ≡ 1
+    assert verify_tq1_output_flat(w1, s, x, y) ≡ 1
+}

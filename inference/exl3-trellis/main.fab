@@ -181,51 +181,57 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
         }
     }
 
-    for exclusive 16 let c {
-        let int c_lo ← c % 8
-        let int c_hi ← c / 8
-        mut f64 acc ← 0.0
+    # Verify output tile 0 and nonzero output tile 137 (rows 0..15 and 2192..2207)
+    # so axis-0 slab indexing and splitk_slab_combine are checked on nonzero tiles.
+    let list<int> check_tiles ← [0, 137]
 
-        for exclusive 256 let tk {
-            let int k_base ← tk * 16
+    for from check_tiles let tn {
+        for exclusive 16 let c {
+            let int c_lo ← c % 8
+            let int c_hi ← c / 8
+            mut f64 acc ← 0.0
 
-            for exclusive 4 let q {
-                mut u32 idx0 ← 0 ∷ u32
-                mut u32 idx1 ← 0 ∷ u32
-                mut u32 idx2 ← 0 ∷ u32
-                mut u32 idx3 ← 0 ∷ u32
+            for exclusive 256 let tk {
+                let int k_base ← tk * 16
 
-                if c_hi ≡ 0 {
-                    let int w_base ← (c_lo * 4 + q + 31) % 32
-                    let int w_next ← (w_base + 1) % 32
-                    let u32 a ← trellis[[tk, 0, w_base]]
-                    let u32 b ← trellis[[tk, 0, w_next]]
-                    let b32 ab ← a ↦ b32
-                    let b32 bb ← b ↦ b32
-                    idx3 ← (bb ⇒ 16) ↦ u32 ∧ 65535 ∷ u32
-                    idx2 ← (ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32 ∧ 65535 ∷ u32
-                    idx1 ← (ab ⇐ 8 ∨ bb ⇒ 24) ↦ u32 ∧ 65535 ∷ u32
-                    idx0 ← (ab ⇐ 4 ∨ bb ⇒ 28) ↦ u32 ∧ 65535 ∷ u32
+                for exclusive 4 let q {
+                    mut u32 idx0 ← 0 ∷ u32
+                    mut u32 idx1 ← 0 ∷ u32
+                    mut u32 idx2 ← 0 ∷ u32
+                    mut u32 idx3 ← 0 ∷ u32
+
+                    if c_hi ≡ 0 {
+                        let int w_base ← (c_lo * 4 + q + 31) % 32
+                        let int w_next ← (w_base + 1) % 32
+                        let u32 a ← trellis[[tk, tn, w_base]]
+                        let u32 b ← trellis[[tk, tn, w_next]]
+                        let b32 ab ← a ↦ b32
+                        let b32 bb ← b ↦ b32
+                        idx3 ← (bb ⇒ 16) ↦ u32 ∧ 65535 ∷ u32
+                        idx2 ← (ab ⇐ 12 ∨ bb ⇒ 20) ↦ u32 ∧ 65535 ∷ u32
+                        idx1 ← (ab ⇐ 8 ∨ bb ⇒ 24) ↦ u32 ∧ 65535 ∷ u32
+                        idx0 ← (ab ⇐ 4 ∨ bb ⇒ 28) ↦ u32 ∧ 65535 ∷ u32
+                    }
+                    else {
+                        let int w_idx ← (c_lo * 4 + q) % 32
+                        let u32 a ← trellis[[tk, tn, w_idx]]
+                        idx3 ← a ∧ 65535 ∷ u32
+                        idx2 ← a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
+                        idx1 ← a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
+                        idx0 ← a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32
+                    }
+
+                    let int k0 ← k_base + q * 2
+                    acc ← acc + host_mul1_f64(idx0) * (xhad4k[[k0]] ↦ f64) + host_mul1_f64(idx1) * (xhad4k[[k0 + 1]] ↦ f64) + host_mul1_f64(idx2) * (xhad4k[[k0 + 8]] ↦ f64) + host_mul1_f64(idx3) * (xhad4k[[k0 + 9]] ↦ f64)
                 }
-                else {
-                    let int w_idx ← (c_lo * 4 + q) % 32
-                    let u32 a ← trellis[[tk, 0, w_idx]]
-                    idx3 ← a ∧ 65535 ∷ u32
-                    idx2 ← a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
-                    idx1 ← a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32
-                    idx0 ← a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32
-                }
-
-                let int k0 ← k_base + q * 2
-                acc ← acc + host_mul1_f64(idx0) * (xhad4k[[k0]] ↦ f64) + host_mul1_f64(idx1) * (xhad4k[[k0 + 1]] ↦ f64) + host_mul1_f64(idx2) * (xhad4k[[k0 + 8]] ↦ f64) + host_mul1_f64(idx3) * (xhad4k[[k0 + 9]] ↦ f64)
             }
-        }
 
-        let f64 got ← yraw4k[[c]] ↦ f64
-        let f64 tol ← 0.001 + 0.0005 * acc.abs()
+            let f64 got ← yraw4k[[tn * 16 + c]] ↦ f64
+            let f64 tol ← 0.001 + 0.0005 * acc.abs()
 
-        if (got - acc).abs() ≻ tol {
-            mismatches ↑
+            if ¬ (got.finite() and acc.finite() and (got - acc).abs() ≼ tol) {
+                mismatches ↑
+            }
         }
     }
 
@@ -256,12 +262,11 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
 # 3. Entry Point (corpus-ramp contract)
 # -------------------------------------------------------------------------
 
-@ cli { name = "exl3-trellis" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = form }
-main args args {
-    let int n ← args.n
-    let int form ← args.form
+@ public
+fn run_exl3(int n, int form) → void {
+    if form ≺ 0 or form ≻ 3 {
+        panic "exl3-trellis: unsupported form (expected 0..3)"
+    }
 
     # Setup 1: Exhaustive 65,536-state codebook bit-exactness check (native u16 buffers)
     let tensor<u32, [65536]> dom64k ← tu32[65536] {}
@@ -371,16 +376,23 @@ main args args {
 
     let bool check_post ← form ≡ 0 or form ≡ 3
     let int mismatches ← verify_k4_output(w_k4, x4k, suh4k, svh4k, xhad4k, yraw4k, y4k, check_post)
-    console.print("unit exl3_linear")
-    console.print("bytes_per_unit 8421376")
-    console.print("flops_per_unit 33554432")
-    console.print("cb_3inst §"(h_3inst))
-    console.print("cb_mcg §"(h_mcg))
-    console.print("cb_mul1 §"(h_mul1))
-    console.print("rec_k3_mcg §"(h_rec_k3_mcg))
-    console.print("rec_k3_mul1 §"(h_rec_k3_mul1))
-    console.print("rec_k4_mul1 §"(h_rec_k4_mul1))
-    console.print("mismatches §"(mismatches))
+    console.out ⇇ "unit exl3_linear\n"
+    console.out ⇇ "bytes_per_unit 8421376\n"
+    console.out ⇇ "flops_per_unit 33554432\n"
+    console.out ⇇ "cb_3inst §\n"(h_3inst)
+    console.out ⇇ "cb_mcg §\n"(h_mcg)
+    console.out ⇇ "cb_mul1 §\n"(h_mul1)
+    console.out ⇇ "rec_k3_mcg §\n"(h_rec_k3_mcg)
+    console.out ⇇ "rec_k3_mul1 §\n"(h_rec_k3_mul1)
+    console.out ⇇ "rec_k4_mul1 §\n"(h_rec_k4_mul1)
+    console.out ⇇ "mismatches §\n"(mismatches)
+}
+
+@ cli { name = "exl3-trellis" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = form }
+main args args {
+    run_exl3(args.n, args.form)
 }
 
 +++ text stdout
