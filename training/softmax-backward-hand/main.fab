@@ -7,57 +7,19 @@ work = "N softmax backwards over 15 heads of [256, 256] probabilities"
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{Causal Attention Softmax Backward (Hand-Written)}
+
+Hand-written softmax backward over $15$ attention heads flattened to $[R, T] = [3840, 256]$ (matching \texttt{softmax-backward-ad}, imported from \texttt{gradus:softmax\_bwd}):
+\[
+\mathrm{d}x_{r,c} = y_{r,c}\left(\mathrm{d}y_{r,c} - \sum_{c'=0}^{T-1} \mathrm{d}y_{r,c'}\,y_{r,c'}\right).
+\]
+
+\paragraph{Launch Structure \& Verification.}
+Three launches ($11.80\,\mathrm{MB}$ traffic): 8-lane strided \texttt{dot\_part}, per-row \texttt{finish}, and elementwise \texttt{dx\_pass}. Host \texttt{f64} oracle verifies all $983{,}040$ entries against $|y - y_{\mathrm{ref}}| \le 10^{-8} + 10^{-4}|y_{\mathrm{ref}}|$, including exact zeros above the causal diagonal. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/softmax-backward-hand/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:softmax_bwd" let sm
-
-# Training rung: attention softmax backward (imported from `gradus:softmax_bwd`).
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/softmax-backward-hand/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# One decoder layer's attention probabilities: 15 heads of T x T rows, T = 256,
-# causal (probability zero above the diagonal). Given the forward probabilities y
-# and the upstream gradient dy, one unit writes
-#
-#   dx[row, c] = y[row, c] * (dy[row, c] - sum over c' of dy[row, c'] * y[row, c'])
-#
-# for every row. A unit reads y and dy and writes dx: 3 x 4 x 15 x 256 x 256 =
-# 11,796,480 bytes. Floor: bandwidth (about 22 us at 546 GB/s). The three 3.9 MB
-# tensors fit in cache, so the unit can run faster than the DRAM figure suggests
-# and launch cost matters as much as bytes.
-#
-# The 15 heads are folded into rows: tensors are [R, T] with R = 15 * 256 = 3840,
-# row r being head r / 256, query position r % 256. The twin softmax-backward-ad
-# uses the same layout because the generated backward needs a rank 2 tensor
-# (its row reduction refuses rank 3: "tensor sum_axis requires rank 1 or 2").
-#
-# Form: three launches. `dot_part` runs P = 8 lanes per row, each striding
-# the row for its share of sum(dy * y) so neighbouring lanes read neighbouring
-# floats; P = 8 was the least of P = 4, 8, 16 and 32 measured on 2026-11-09.
-# `finish` sums the eight partials once per row into a row-dot buffer;
-# `dx_pass` is one lane per element and writes y * (dy - dots[r]), so no lane
-# repeats the eight-term reduction.
-#
-# The scores that y comes from are masked with a large negative fill, as
-# inference/decode-token does: score(h, t, c) = ((7h + 3t + 5c) % 13) / 4
-# - 1.5 for c <= t, and -3.0e38 above the diagonal. y is made once, before the
-# timed units, by `.softmax()` over the scores; the timed work starts from y.
-# dy(h, t, c) = ((5h + 11t + 3c) % 7) / 8 - 0.375 everywhere, masked or not, as an
-# upstream gradient on the full probability matrix is.
-#
-# The result is inexact (exp in y, f32 sums), so the case checks itself after the
-# timed units: the host recomputes y and dx for every row in f64 from the closed
-# forms, over all 983,040 entries (read as one flattened list), and prints how
-# many fall outside abs <= 1e-8 + 1e-4 * abs(ref). Why this tolerance: a dx
-# entry is y * (dy - dot) with y about 1/(t + 1), so entries run from 0.2 (early
-# rows) to 1e-3 (late rows) and cancel to near zero where dy is close to dot.
-# The f32 error of exp and of the 256-term sums is a few 1e-7 relative. Measured
-# on Metal the worst entry uses 14% of the allowance (largest absolute error 1.4e-8,
-# on an entry of about 0.2), so the bound is loose enough for f32 and tight
-# enough that a wrong term is counted: a dot scaled by 1.001 misses 46,098
-# entries and an all-zero dx misses 492,583. The absolute floor 1e-8 is far under
-# typical entries, so it cannot hide an all-zero dx. Entries above the diagonal
-# must be exactly zero within the floor.
 
 const size T = 256
 

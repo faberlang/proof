@@ -7,25 +7,17 @@ work = "N layers of 7 native mixed-precision AdamW updates; 275 MB per layer"
 [case]
 args = ["1"]
 
++++ latex explain
+\section*{Native BF16 Mixed-Precision AdamW}
+
+Fused mixed-precision AdamW over one SmolLM2-360M decoder layer's seven weight tensors (imported from \texttt{gradus:optimize}). Master weights $p$ and moments $m, v$ remain in \texttt{f32}, gradients $g$ arrive as native \texttt{tensor<bf16, [R, C]>}, and each fused lane kernel widens $g \mapsto \texttt{f32}$, updates $(p', m', v')$, and narrows $p' \mapsto \texttt{bf16}$ into $p_h$ in a single pass (7 launches per layer, retiring the \texttt{u32} bit-pack workaround).
+
+\paragraph{Verification.}
+Matches the SmolLM2-360M shapes, dyadic inputs, and host \texttt{f64} tolerances of \texttt{adamw-layer-mixed-expr} (\texttt{f32} state at \texttt{ATOL} $+$ \texttt{RTOL}$|y_{\mathrm{ref}}|$, \texttt{bf16} copy at $10^{-6} + 2^{-8}|y_{\mathrm{ref}}|$). Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/bf16-native-adamw/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:optimize" let opt
 import from "norma:kernel"
-
-# Training rung: native mixed-precision AdamW over one decoder layer's seven weight tensors (imported from `gradus:optimize`).
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/bf16-native-adamw/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# Retires the u32 bit-pack workaround in adamw-layer-mixed-expr / -lane:
-# master weights p and moments m, v stay in f32, gradients g arrive in native
-# `tensor<bf16, [R, C]>`, and each fused lane kernel widens `g[[r, c]] ↦ f32`,
-# updates f32 `(pn, mn, vn)`, and narrows `next_p ↦ bf16` into `ph` in one pass
-# (7 launches per layer instead of 35 in -expr or 14 in -lane).
-#
-# Same SmolLM2-360M shapes, closed-form dyadic inputs, and host f64 recompute
-# tolerances as adamw-layer-mixed-expr (f32 state at `kernel.ATOL + kernel.RTOL
-# * |ref|`, bf16 copy at `1e-6 + 2^-8 * |ref|`). Runs and passes on both
-# `--device cpu` (clif-jit) and `--device metal`.
 
 @ public
 kernel fill_param<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {

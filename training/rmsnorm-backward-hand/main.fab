@@ -7,69 +7,20 @@ work = "N RMSNorm backwards over [256, 960]"
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{RMSNorm Backward (Hand-Written)}
+
+Hand-written RMSNorm backward for SmolLM2-360M ($T = 256$, $D = 960$, $\varepsilon = 10^{-5}$, imported from \texttt{gradus:rmsnorm\_bwd}). With $r_t = \bigl(\frac{1}{D}\sum_j x_{t,j}^2 + \varepsilon\bigr)^{-1/2}$ and $s_t = \sum_j \mathrm{d}y_{t,j} g_j x_{t,j}$:
+\begin{align*}
+\mathrm{d}x_{t,j} &= \mathrm{d}y_{t,j} g_j r_t - \frac{x_{t,j} r_t^3 s_t}{D}, &
+\mathrm{d}g_j &= \sum_{t=0}^{T-1} \mathrm{d}y_{t,j} x_{t,j} r_t.
+\end{align*}
+
+\paragraph{Launch Structure \& Verification.}
+Five launches ($2.96\,\mathrm{MB}$ compulsory traffic): 32-lane strided \texttt{row\_part}, \texttt{row\_fin}, \texttt{dx\_pass}, plus two-stage column reduction \texttt{dg\_part} ($32 \times 960$ blocks unrolling 8 tokens) and \texttt{dg\_fin}. Host \texttt{f64} oracle verifies all $245{,}760$ $\mathrm{d}x$ entries ($2\times 10^{-7} + 10^{-6}|y_{\mathrm{ref}}|$) and all $960$ $\mathrm{d}g$ entries ($5\times 10^{-6} + 5\times 10^{-6}|y_{\mathrm{ref}}|$). Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/rmsnorm-backward-hand/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:rmsnorm_bwd" let rn
-
-# Training rung: RMSNorm backward, hand-written (imported from `gradus:rmsnorm_bwd`).
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/rmsnorm-backward-hand/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# One norm of the decoder at SmolLM2-360M's width: T = 256 tokens of D = 960,
-# eps = 1e-5. Forward y[t, j] = x[t, j] * r[t] * g[j] with r[t] = 1 / sqrt(mean over
-# j of x[t, j]^2 + eps). Given x, g and the upstream gradient dy, one unit writes
-#
-#   dx[t, j] = dy[t, j] * g[j] * r[t] - x[t, j] * r[t]^3 * s[t] / D,
-#              s[t] = sum over j of dy[t, j] * g[j] * x[t, j]
-#   dg[j]    = sum over t of dy[t, j] * x[t, j] * r[t]
-#
-# dx needs a row reduction (r and s over the 960 columns of a token); dg is a
-# column reduction, summing down the 256 tokens, the other direction from the row
-# work. A unit reads x and dy and writes dx (3 x 4 x 256 x 960 = 2,949,120 bytes)
-# plus g and dg (2 x 3,840): 2,956,800 bytes. Floor: bandwidth, about 5.4 us at
-# 546 GB/s. The working set is under 3 MB and stays in cache; an empty dependent
-# launch costs 0.9 us (inference launch-chain), so the five launches below carry
-# about 4.5 us of the unit before any kernel runs a lane.
-#
-# Form: five launches. `row_part` runs P = 32 lanes per token, each striding the
-# row for its share of sum(x^2) and sum(dy * g * x); `row_fin` is a lane per token
-# that combines the 32 partials into r and the dx correction coefficient
-# r^3 * s / D; `dx_pass` is a lane per element. The column sum is a second pair
-# of kernels, the same split-and-combine as the row work: `dg_part` is a lane per
-# (row block, column) that adds 8 consecutive tokens (32 blocks x 960 columns, so
-# 30,720 lanes and neighbouring lanes read neighbouring columns), and `dg_fin` is
-# a lane per column adding the 32 block sums. There are no atomics to use: the
-# language's atomic cell is i32 or u32 only. A single kernel with a lane per
-# column and a serial loop over the 256 tokens (960 lanes) is the simpler form;
-# measured 2026-11-09 on an Apple M5 Max, AC power, quiet GPU, as the ramp's unit
-# cost, the unit takes 19.9 us with it against 13.0 us with the two-stage sum,
-# because 960 lanes do not fill the GPU. The 8 tokens of a block are written as eight
-# terms, not a loop, because a loop's trip counter has a different integer type
-# from the lane's block index, and an index built from a loop counter is refused
-# as a wide intermediate (SEM008 nucleum_wide_intermediate: "kernel intermediate
-# extent -2061584302080..245759 exceeds the integer intermediate range").
-# Refusals met on the way to this form, all recorded: a host `x.reshape(..)` of a
-# device tensor ("clif-jit declined the host half of this kernel program: runtime
-# call Collection(TensorReshape)"); a reshape inside a kernel ("lane kernel has no
-# carried lane-domain source identity"); a nested `for from` inside a lane kernel
-# ("lane kernel statement other than assign: Construct ...").
-#
-# Inputs are closed-form: x(t, j) = ((7t + 3j + 1) % 13) / 4 - 1.5, g(j) = 1 +
-# (((5j + 2) % 7) - 3) / 16, dy(t, j) = ((5t + 11j + 3) % 9) / 8 - 0.5. Every unit
-# reads the same inputs and rewrites the same dx and dg; no unit feeds the next.
-#
-# The result is inexact (sqrt, f32 sums), so the case checks itself after the timed
-# units: the host recomputes r, dx and dg in f64 from the closed forms for all
-# 245,760 dx entries and all 960 dg entries (both read as flattened lists) and
-# prints how many fall outside the tolerance. dx: abs <= 2e-7 + 1e-6 * abs(ref).
-# dx entries run up to 0.65, so an f32 ulp is 6e-8 and the worst measured error is
-# about 1e-7 (the bound passes at half of this floor and relative term); the bound
-# is tight enough to catch a dx correction coefficient off by 1e-4 and an eps of
-# 2e-5 or 0 instead of 1e-5 (218,453 entries miss), and it cannot pass an
-# all-zero dx. dg: abs <= 5e-6 + 5e-6 * abs(ref): each dg entry sums 256 terms of
-# about 0.3, so the f32 error is up to about 1e-6, the smallest |dg| is about 9e-4,
-# and the bound passes at a fifth of this floor and relative term, so an all-zero
-# dg or one missing a single token's term (960 entries miss) is counted.
 
 const size T = 256
 

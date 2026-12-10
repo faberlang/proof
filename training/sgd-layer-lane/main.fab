@@ -7,31 +7,15 @@ work = "N layers of 7 SGD updates; each layer reads 78.7 MB and writes 39.3 MB"
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: the SGD update over one decoder layer's weights.
-#
-#   faber run --device metal training/sgd-layer-lane/main.fab -- <n>
-#
-# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
-# [2560, 960], down [960, 2560]: 9,830,400 f32 weights, kept as seven separate
-# tensors as a real model keeps them, so one unit is seven launches.
-# Each update is a lane kernel written by hand, one lane per element:
-# `out[[r, c]] ← p[[r, c]] - lr * g[[r, c]]`.
-# The gap between this rung and sgd-layer-expr is the cost of the whole-tensor form alone.
-#
-# The unit is out of place: p' = p - lr * g is written to a separate buffer and
-# p and g are never changed, so every unit does the same work, reads the same
-# values and the output is the same for every n. Per unit that is 9,830,400
-# weights x (4 bytes read of p + 4 read of g + 4 written of p') = 117,964,800
-# bytes. Floor: memory bandwidth.
-#
-# Inputs are chosen so the update is exact in f32: p[r, c] = (a - 5) / 4 with
-# a = (7r + 3c + layer) mod 11; g[r, c] = (b - 6) / 8 with
-# b = (5r + 11c + 3 layer) mod 13; lr = 1/8. Then 64 p' = 16 (a - 5) - (b - 6),
-# an exact integer. Each tensor's checksum is the sum over every element of
-# 64 p' times (c mod 89 + 1) times (r mod 89 + 1), computed on the host after
-# the timed units. reference.py computes the same integers independently.
++++ latex explain
+\section*{SGD Layer Update (Lane Form)}
 
+Hand-written out-of-place SGD update $p' = p - \eta g$ over one SmolLM2-360M decoder layer's seven weight tensors ($9{,}830{,}400$ \texttt{f32} weights, 7 launches and $117.96\,\mathrm{MB}$ per unit, bandwidth-bound).
+
+\paragraph{Exact Verification.}
+Dyadic inputs $p = (a - 5)/4$, $g = (b - 6)/8$, and $\eta = 1/8$ make $64 p' = 16(a - 5) - (b - 6)$ an exact integer in \texttt{f32}, verified by weighted integer checksums matching \texttt{reference.py}. Run with \texttt{faber run --device metal training/sgd-layer-lane/main.fab -- <n>}.
+
++++ faber
 import from "gradus:optimize" let opt
 import from "norma:console"
 

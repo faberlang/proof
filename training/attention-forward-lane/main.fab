@@ -7,78 +7,21 @@ work = "N attention forwards; 126.3 MFLOP (causal half) and 2.6 MB of compulsory
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: one layer's attention forward over T tokens, as hand-written lane kernels.
-#
-#   faber run --device metal training/attention-forward-lane/main.fab -- <n>
-#
-# SmolLM2-360M: 15 query heads share 5 KV heads (3 per group), head width 64,
-# T = 256 tokens (fixed in the source: the oracle depends on it). Per head
-#
-#   S = Q . K^T / 8,  keys j > i excluded,  P = softmax(S) along j,  O = P . V
-#
-# One unit is the whole layer's attention forward: Q [5, 3, T, 64] (KV group, head
-# within the group, query, width), K and V [5, T, 64] in, O [5, 3, T, 64] out; head
-# (g, j) reads KV head g. Every unit reads the same inputs and rewrites the same
-# buffers, so no unit feeds the next and the output is the same for every n. Same
-# inputs and same output values as the sibling attention-forward-expr, which writes
-# the unit as whole-tensor statements.
-#
-# Floor: compute plus bandwidth.
-#   flops_per_unit  = 126,320,640 = 15 heads x 2 products x 2 x 64 x 32,896,
-#     where 32,896 = T (T + 1) / 2 is the causal count of (query, key) pairs.
-#     The lane kernels walk only j <= i, so this is the work they do.
-#   bytes_per_unit  = 2,621,440 = 4 x 64 x (15 T read Q + 2 x 5 T read K, V +
-#     15 T write O), the compulsory traffic of a fused kernel. The [5, 3, T, T]
-#     score and probability matrices (3.9 MB each) stay in cache and are not
-#     counted.
-#   At 12 TFLOP/s the compute floor is 10 us, at 546 GB/s the bandwidth floor 5 us.
-#
-# Form: five launches, each a lane per output element, no mask tensor (a causal row
-# is the loop bound j <= i):
-#
-#   scores      lane per (g, h, i, j <= i): 64-term dot of q[g, h, i] and k[g, j], x 0.125
-#   row_part    8 lanes per (g, h, i): online max and sum over every 8th key j <= i
-#   row_fin     lane per (g, h, i): combine the 8 partials into max and sum
-#   probs       lane per (g, h, i, j <= i): exp(s - max) / sum
-#   context     lane per (g, h, i, d): sum over j <= i of p[g, h, i, j] * v[g, j, d]
-#
-# Why this shape, measured on an Apple M5 Max (AC, 2026-11-10, one launch looped
-# alone, us per unit):
-#  - The KV group is a coordinate of the lane domain ([5, 3, T, ...]), not `h / 3`
-#    computed in the lane. With `g ← h / 3` the index `k[[g, j, d]]` cannot be proven
-#    in range (WARN033 unproven_kernel_index: "it stays checked (one compare per
-#    lane, fatal on a miss)"; `↦ 0 ‥ 5` on it gives SEM008 nucleum_extent_unproven)
-#    and the same case took scores 74 -> 25 us, context 87 -> 64 us.
-#  - row_part / row_fin against one lane per row (3,840 lanes, serial): 6.4 us
-#    against 29 us (the cross-entropy-hand and softmax-wide-lane pattern).
-#  - `row_part` keeps one WARN033 (`s[[g, h, i, c]]` with a `while` counter): one
-#    compare per lane on a 4.9 us launch.
-#  - Final launches: scores 25, row_part 4.9, row_fin 1.5, probs 6.2, context 64.
-#  - Tried and not kept: K transposed first so the lanes of `scores` read
-#    consecutive floats (74 -> 64 us before the bounds-check fix, plus a launch);
-#    context split into four key chunks with a combine launch: the strided
-#    `while j <= i` form fails SEM008 nucleum_wide_intermediate ("kernel
-#    intermediate extent -137438953472..81919 exceeds the integer intermediate
-#    range") and the chunked form needs `i32` and `int` mixed (SEM011), so it was
-#    not built. `context` is 245,760 lanes each walking up to 256 keys: it is the
-#    long pole.
-#
-# Oracle: the same as attention-forward-expr. The scores are exact in f32 (q is a
-# multiple of 1/4 in [-1.5, 1.5], k a multiple of 1/4 in [-1.25, 1.25], 64-term sums
-# of products of multiples of 1/16 stay far below 2^24 / 16, and x 0.125 is a power
-# of two), so only exp, the normalizing sum and the P . V accumulation round. After
-# the timed units the host recomputes every output element in f64 from the same
-# closed forms (all 15 x 256 x 64 = 245,760, read through `flatten()` because a host
-# index read of a device tensor costs about 0.2 us) and prints how many fall outside
-# abs <= 1e-6 + 1e-4 * abs(ref). Why this tolerance: the output is a
-# probability-weighted mean of values in [-0.5, 0.5], so entries are up to 0.5 and
-# cancel to 0 in places; f32 error in exp, the 256-term sums and the products is about
-# 1e-7 relative to the 0.5-sized terms, so abs 1e-6 has a 5-10 fold margin, and the
-# 1e-4 relative term still counts a wrong term. Measured with mutated copies: a score
-# scale of 0.12512 (0.1% off) misses 221,096 of 245,760 entries, and row statistics that
-# leave out the diagonal key miss 241,900.
++++ latex explain
+\section*{Causal GQA Attention Forward (Lane Form)}
 
+Hand-written lane-kernel causal GQA forward for one SmolLM2-360M layer ($G = 5$ KV groups $\times 3$ query heads, $D = 64$, $T = 256$, scale $s = 1/8$):
+\[
+S = \frac{1}{8}\,Q K^\top \quad (j \le i), \qquad P = \operatorname{softmax}_j(S), \qquad O = P V.
+\]
+
+\paragraph{Launch Structure \& Cost.}
+Five mask-free launches (causal bound $j \le i$ in loop limits) with explicit KV-group domain $[5, 3, T, \dots]$ to avoid runtime bounds checks: \texttt{scores}, 8-way strided \texttt{row\_part}, \texttt{row\_fin}, \texttt{probs}, and \texttt{context}. Work per unit is $126.32\,\mathrm{MFLOP}$ and $2.62\,\mathrm{MB}$ compulsory traffic.
+
+\paragraph{Verification.}
+Scores are exact in \texttt{f32}; host \texttt{f64} oracle recomputes all $245{,}760$ output entries (read via \texttt{flatten()}) against $|y - y_{\mathrm{ref}}| \le 10^{-6} + 10^{-4}|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal training/attention-forward-lane/main.fab -- <n>}.
+
++++ faber
 import from "gradus:attention_gqa" let gqa
 import from "norma:console"
 

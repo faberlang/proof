@@ -7,56 +7,15 @@ work = "N hybrid Muon+AdamW layer updates (fused lane kernels + matmul split, ze
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: hybrid Muon (2D projections) + AdamW (1D norms) optimizer step, lane-fused form.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/muon-layer-lane/main.fab -- <n>
-#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
-#
-# Twin of muon-layer-expr over the exact same scaled decoder layer:
-#   Muon 2D parameter group (7 matrices, 36,864 f32 weights):
-#     q, o      : [64, 64]   (square, R = C)
-#     k, v      : [32, 64]   (wide,   R < C)
-#     gate, up  : [128, 64]  (tall,   R > C -> fused normalize+transpose before NS5,
-#                             fused transpose-back+update after NS5)
-#     down      : [64, 128]  (wide,   R < C)
-#   AdamW 1D parameter group (2 norm vectors, 128 f32 weights):
-#     attn_norm, mlp_norm : [64]
-#
-# Where -lane improves on -expr:
-#   1. ZERO host round-trips: Frobenius norm is reduced on-device (`frob_row_sq` -> `frob_inv_norm`
-#      writing `1 / (sqrt(sumsq) + eps)` into a [1] device tensor) and consumed directly on-device
-#      by `norm_scale_wide` / `norm_transpose_tall`.
-#   2. Fused orientation + scaling: for tall matrices (`gate, up [128, 64]`), `norm_transpose_tall`
-#      fuses Frobenius scaling and transpose into one launch, and `muon_update_tall` fuses
-#      transpose-back + decoupled weight decay + scaled update into one launch (no `tmp_norm` or
-#      `tmp_orth` buffers).
-#   3. Fused Newton-Schulz elementwise kernels: `ns_poly_b_lane` fuses `b_ns * A + c_ns * A2` and
-#      `ns_step_x_lane` fuses `a_ns * X + B ⋅ X` as single-pass lane kernels alongside the fast `⋅`
-#      GEMM body for the 3 matmuls per iteration.
-#   4. Flattened `class` kernel ABI for 1D AdamW: `adamw_1d_lane(mut AdamW1D64 st, AdamWHypers hp)`
-#      passes the entire 1D parameter-group state (7 tensors) and hyperparameters (9 scalars) as
-#      nominal `class` parameters directly to the device kernel, fusing all 3 AdamW writes into
-#      1 launch per norm vector instead of 3.
-#
-# Compiler gaps exposed by this rung:
-#   1. Self-product refusal in KIR (`a ⇇ x ⋅ x.transpose()` and `a2 ⇇ a ⋅ a`):
-#      Same E_DEVICE_UNSUPPORTED (`a product whose operands share a buffer`) as -expr, so
-#      `xt` and `ac` stay distinct scratch buffers.
-#   2. Size-generic `class` kernel parameters fail clif-jit ABI synthesis:
-#      `kernel adamw_1d_lane<size D>(mut AdamW1D<D> st, AdamWHypers hp)` fails CODEGEN001:clif-policy
-#      (`ABI synthesis failed: indexed kernel resource must be device view`). Using concrete
-#      `class AdamW1D64` compiles and runs on both clif-jit (CPU) and Metal.
-#   3. Module-wide generic monomorphization cap of 64:
-#      Same `PKG001:invalid_mir_generic_monomorphization_limit_exceeded_64` cap as -expr when
-#      ~20 size-generic functions are instantiated across 4 layer shapes.
-#
-# Work accounting per unit (identical to muon-layer-expr):
-#   Newton-Schulz matmul FLOPs: 58,327,040
-#   Compulsory parameter/state traffic: 740,864 bytes
-#
-# Out-of-place contract & oracle: identical to muon-layer-expr; stdout is identical for n = 1 and n = 2.
++++ latex explain
+\section*{Hybrid Muon + AdamW Optimizer Step (Lane-Fused Form)}
 
+Lane-fused twin of \texttt{muon-layer-expr} over a scaled decoder layer: seven 2D Muon projections ($q, o \in \mathbb{R}^{64\times 64}$; $k, v \in \mathbb{R}^{32\times 64}$; $\text{gate}, \text{up} \in \mathbb{R}^{128\times 64}$; $\text{down} \in \mathbb{R}^{64\times 128}$; $36{,}864$ weights) and two 1D AdamW norm vectors ($64$ each). Work per unit is $58.33\,\mathrm{MFLOP}$ of Newton--Schulz matmuls and $740.9\,\mathrm{KB}$ compulsory state traffic.
+
+\paragraph{Fused Lane Design.}
+Eliminates host round-trips via on-device Frobenius normalization, fuses transpose with scaling/update for tall matrices, fuses Newton--Schulz polynomial combinations alongside fast GEMM products, and passes 1D AdamW state via a concrete \texttt{class AdamW1D64} kernel ABI (avoiding size-generic class ABI synthesis failure on \texttt{clif-jit} and keeping distinct scratch buffers for self-products). Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/muon-layer-lane/main.fab -- <n>}.
+
++++ faber
 import from "gradus:muon" let muon
 import from "gradus:optimize" let opt
 

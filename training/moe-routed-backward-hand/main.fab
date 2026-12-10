@@ -7,83 +7,18 @@ work = "N routed MoE backwards (128 tokens, 16 experts, top-2, SwiGLU F = 256); 
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: sigmoid-gated top-k routed MoE backward with loss-free
-# load-balancing bias update, hand-written.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/moe-routed-backward-hand/main.fab -- <n>
-#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
-#
-# Forcing models: Inkling-2-Mini (128 experts), Flint (256 experts),
-# DeepSeek-V4.1-Flash (552B MoE). Representative scale so both clif-jit and
-# Metal run fast while verifying every single element against a host f64 oracle:
-#   T = 128 tokens, D = 256 hidden width, E = 16 experts, top_k = 2,
-#   expert SwiGLU FFN width F = 256, bias step gamma = 0.001, target load = 16.
-#
-# Forward pass:
-#   1. Router logits and sigmoid affinities:
-#        r = X ⋅ W_router                          [128, 16]
-#        s = sigmoid(r) = 1 / (1 + exp(-r))        [128, 16]
-#   2. Top-2 selection using bias for SELECTION ONLY (DeepSeek-V3 / Inkling rule):
-#        a[t, e] = s[t, e] + bias[e]
-#        (i0[t], i1[t]) = argtop2_e(a[t, e])       (tie-break: lower expert id)
-#        w0[t] = s[t, i0[t]] / (s[t, i0[t]] + s[t, i1[t]])
-#        w1[t] = s[t, i1[t]] / (s[t, i0[t]] + s[t, i1[t]])
-#   3. Loss-free load-balancing bias update (non-gradient):
-#        count[e]     = #{ t : i0[t] == e or i1[t] == e }
-#        bias_next[e] = bias[e] + gamma * sign(16 - count[e])
-#   4. Routed per-expert SwiGLU FFN on the T * top_k = 256 active slots only:
-#        for slot k in {0, 1}, e = i_k[t]:
-#          g[t, k] = X[t] ⋅ W_gate[e]
-#          u[t, k] = X[t] ⋅ W_up[e]
-#          h[t, k] = silu(g[t, k]) * u[t, k]
-#          o[t, k] = h[t, k] ⋅ W_down[e]
-#        Y[t] = w0[t] * o[t, 0] + w1[t] * o[t, 1]
-#
-# Backward pass (given upstream dY[128, 256]):
-#   - Router gradients (through normalized unbiased sigmoid weights of selected
-#     experts only; bias is detached and receives no gradient):
-#       dw_k[t]    = sum_d dY[t, d] * o[t, k, d]
-#       dot_w[t]   = dw0[t] * w0[t] + dw1[t] * w1[t]
-#       ds_k[t]    = (dw_k[t] - dot_w[t]) / (s[t, i0[t]] + s[t, i1[t]])
-#       dr[t, e]   = ds_k[t] * s[t, e] * (1 - s[t, e])   if e == i_k[t], else 0
-#       dW_router  = X⊺ ⋅ dr
-#       dX_router  = dr ⋅ W_router⊺
-#   - Per-expert SwiGLU gradients (exact 0 for unselected experts and tokens):
-#       do_k[t]    = w_k[t] * dY[t]
-#       dh[t, k]   = do_k[t] ⋅ W_down[e]⊺
-#       (dg, du)   = swiglu_bwd(g, u, dh)
-#       dX_expert[t] += dg[t, k] ⋅ W_gate[e]⊺ + du[t, k] ⋅ W_up[e]⊺
-#       dW_down[e]   += h[t, k]⊺ ⋅ do_k[t]
-#       dW_gate[e]   += X[t]⊺ ⋅ dg[t, k]
-#       dW_up[e]     += X[t]⊺ ⋅ du[t, k]
-#   - Total input gradient: dX = dX_router + dX_expert.
-#
-# Faber kernel note on dynamic expert indexing:
-#   Indexing `w_gate[[e, d, f]]` with a runtime `i32` loaded from `top_idx`
-#   fails `SEM008:nucleum_wide_intermediate`, and converting through a ranged
-#   `trapping<i32, 0 ‥ 16>` passes CPU but refuses Metal
-#   (`kernel_target_requirements_not_met`). The routed kernels below match the
-#   selected expert with `for exclusive 16 let e { if (e ↦ i32) ≡ target { … } }`,
-#   which keeps every tensor index statically proven (zero WARN033) and executes
-#   the inner 256-wide dot product only for the single matched expert.
-#
-# Closed-form inputs route 14 experts (counts ranging from 9 to 34, both above
-# and below mean load 16), leave experts 14 and 15 completely unselected
-# (testing exact zero gradient), flip 27 tokens' top-2 choice via `bias`, and
-# maintain a minimum top-2 margin > 2e-4 so CPU f32, Metal f32, and host f64
-# select identical experts on every token.
-#
-# Compulsory bytes per unit: 25,591,936 B (read X, dY, W_router, bias, 3 x W_e;
-# write dX, dW_router, bias_next, 3 x dW_e). Routed FLOPs per unit: 305,135,616
-# (router 3.15 M + expert SwiGLU fwd 100.66 M + bwd 201.33 M).
-#
-# Oracle: host f64 recompute verifies every single element of dX (32,768),
-# dW_router (4,096), dW_gate / dW_up / dW_down (1,048,576 each), bias_next (16),
-# active/unselected expert counts, and exact 0.0 on all unselected expert weights.
-# Tolerance: abs <= 1e-5 + 2e-4 * abs(ref) for gradients (f32 accumulation over
-# 256 channels and up to 34 routed tokens), and abs <= 1e-6 for bias_next.
++++ latex explain
+\section*{Sigmoid-Gated Top-$k$ Routed MoE Backward (Hand-Written)}
 
+Hand-written routed MoE backward with loss-free load-balancing bias update ($T = 128$, $D = 256$, $E = 16$ experts, $\text{top-}k = 2$, SwiGLU width $F = 256$, $\gamma = 10^{-3}$, target load $16$; $305.14\,\mathrm{MFLOP}$ and $25.59\,\mathrm{MB}$ compulsory traffic per unit).
+
+\paragraph{Routing, Bias Update \& Backward.}
+Router affinities $s = \sigma(X W_{\mathrm{router}})$ select top-2 experts $(i_0, i_1) = \operatorname{argtop2}_e(s_{t,e} + b_e)$ using detached bias $b$ for selection only, while combining outputs with unbiased normalized weights $w_k = s_{t,i_k} / (s_{t,i_0} + s_{t,i_1})$. Non-gradient load balancing updates $b'_e = b_e + \gamma \operatorname{sign}(16 - \mathrm{count}_e)$. The backward pass differentiates through the selected unbiased sigmoid weights and active SwiGLU expert slots only (leaving unselected experts 14 and 15 at exact $0.0$).
+
+\paragraph{Device Indexing \& Verification.}
+Routed kernels match the selected expert via a static \texttt{for exclusive 16} guard so every tensor index is statically proven (zero \texttt{WARN033}) on both CPU and Metal. Host \texttt{f64} oracle verifies every element of $\mathrm{d}X$, $\mathrm{d}W_{\mathrm{router}}$, $\mathrm{d}W_{\mathrm{gate}}$, $\mathrm{d}W_{\mathrm{up}}$, $\mathrm{d}W_{\mathrm{down}}$ ($10^{-5} + 2\times 10^{-4}|y_{\mathrm{ref}}|$), and $b'$ ($10^{-6}$). Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/moe-routed-backward-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:moe_bwd" let moe
 
 const size T = 128

@@ -7,6 +7,19 @@ work = "N complete decoder layer forward + backward + AdamW steps at T = 16, D =
 [case]
 args = ["1"]
 
++++ latex explain
+\section*{Complete Decoder Layer Step (Hand-Written)}
+
+End-to-end forward, hand-written backward, and out-of-place AdamW over one scaled SmolLM2-ratio decoder layer ($T = 16$, $D = 96$, $H_q = 6$, $H_{\mathrm{kv}} = 2$, $d_h = 16$, $F = 256$; $9$ parameter tensors totaling $98{,}496$ \texttt{f32} parameters, imported from \texttt{gradus:*}):
+\begin{align*}
+h_1 &= x + \operatorname{GQA}\bigl(\operatorname{RoPE}(\operatorname{RMSNorm}(x, g_1) W_q),\, \operatorname{RoPE}(\cdot W_k),\, \cdot W_v\bigr) W_o, \\
+y &= h_1 + \bigl(\operatorname{silu}(\operatorname{RMSNorm}(h_1, g_2) W_g) \odot (\cdot W_u)\bigr) W_d, \qquad
+\mathcal{L} = \tfrac{1}{2}\operatorname{mean}\!\bigl((y - y^*)^2\bigr).
+\end{align*}
+
+\paragraph{Cost \& Verification.}
+$9.62\,\mathrm{MFLOP}$ per unit. Verified against host \texttt{f64} forward loss, central finite-difference directional derivative ($\varepsilon = 10^{-6}$) across all 9 tensors, and host \texttt{f64} AdamW recomputation over all $98{,}496$ weights. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/train-layer-hand/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:attention_gqa" let gqa
 import from "gradus:lora" let lora
@@ -15,52 +28,6 @@ import from "gradus:loss" let loss
 import from "gradus:optimize" let opt
 import from "gradus:rmsnorm_bwd" let rn
 import from "gradus:rope_bwd" let rope_k
-
-# Training rung: one complete decoder layer step (forward + backward + AdamW), imported from `gradus:*`.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/train-layer-hand/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# Geometry (scaled SmolLM2-360M ratios so both clif-jit CPU and Metal verify exact
-# math quickly while exercising every architectural feature):
-#   T = 16 tokens, D = 96 hidden width, H_q = 6 query heads over H_kv = 2 KV heads
-#   (3:1 GQA ratio), head_dim = 16 (scale 1 / sqrt(16) = 0.25), F = 256 SwiGLU
-#   width (8/3 expansion, matching 2560 / 960), RoPE base 100000 rotate-half,
-#   RMSNorm eps = 1e-5. 9 trainable parameter tensors (98,496 f32 parameters):
-#     g1 [96], wq [96, 96], wk [96, 32], wv [96, 32], wo [96, 96],
-#     g2 [96], wg [96, 256], wu [96, 256], wd [256, 96].
-#
-# Forward per unit:
-#   xn1 = rmsnorm(x, g1)
-#   q = xn1 ⋅ wq,  k = xn1 ⋅ wk,  v = xn1 ⋅ wv
-#   qr = rope(q),  kr = rope(k)
-#   o  = causal_gqa(qr, kr, v)
-#   h1 = x + o ⋅ wo
-#   xn2 = rmsnorm(h1, g2)
-#   act = silu(xn2 ⋅ wg) ⊙ (xn2 ⋅ wu)
-#   y  = h1 + act ⋅ wd
-#   L  = 0.5 * mean((y - target)^2)
-#
-# Backward + optimizer per unit:
-#   Full hand-written backward producing gradients for all 9 parameters (and dx),
-#   followed by out-of-place AdamW (t = 10, lr = 1e-3, wd = 0.01, b1 = 0.9,
-#   b2 = 0.999, eps = 1e-8) writing updated (p', m', v') into separate output
-#   buffers so inputs are never mutated and stdout is identical for every n.
-#
-# Floor: compute.
-#   flops_per_unit = 9,619,968 = 9,437,184 (7 projections fwd + bwd) + 182,784
-#     (causal GQA 2 fwd + 5 bwd products across 6 heads, T = 16, HD = 16).
-#
-# Oracle:
-#   1. Host f64 forward loss at eps = 0 checks device loss within abs <= 1e-4 +
-#      1e-4 * abs(ref).
-#   2. Host f64 central finite-difference directional derivative
-#      (L(theta + eps*v) - L(theta - eps*v)) / (2*eps) at eps = 1e-6 along a
-#      deterministic non-zero direction v spanning all 9 parameter tensors checks
-#      sum_p dot(grad_p_dev, v_p) within abs <= 1e-4 + 5e-4 * abs(ref).
-#   3. Host f64 AdamW recompute from the device gradients checks all 98,496
-#      updated parameters within abs <= 1e-5 + 1e-5 * abs(ref).
-#   4. Quantized loss_e4 and dir_grad_e4 verify agreement with train-layer-ad.
 
 const size T = 16
 

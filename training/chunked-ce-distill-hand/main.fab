@@ -7,38 +7,19 @@ work = "N chunked masked CE + KL distillation loss and (dH, dW_lm_head) passes o
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: token-chunked masked cross-entropy + KL distillation loss,
-# hand-written kernels.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/chunked-ce-distill-hand/main.fab -- <n>
-#   (requires gradus commit 342f1679 or newer; see training/README.md for LIBRARY_HOME setup)
-#
-# Models wide-vocab language-model distillation (Inkling 201k / Flint 150k vocab
-# pattern, scaled to T = 64 tokens in C = 4 chunks of B = 16, hidden D = 32,
-# vocab V = 512 so full [T, V] logits are never materialized):
-#
-#   L = (1 / N_valid) * sum_{t valid} [
-#         alpha * CE(z_s[t], y[t])
-#       + (1 - alpha) * KL(softmax(z_t[t] / tau) || softmax(z_s[t] / tau))
-#       ]
-#
-# with alpha = 0.5, tau = 2.0, frozen teacher projection z_t = H_t ⋅ W_t,
-# student projection z_s = H_s ⋅ W_s, valid-token mask (t % 4 != 3 -> 48 valid
-# tokens, 16 masked tokens), producing:
-#   - scalar loss
-#   - dH [T, D] (exact zero on masked positions)
-#   - dW_lm_head [D, V] (accumulated across token chunks)
-#
-# Ergonomics findings exposed against origin/main:
-#   - Contiguous leading-axis slicing (issue 2704): without zero-copy `H.slice<16>(off)`
-#     or writable `dH.slice<16>(off) ⇇ ...`, each chunk uses offset-indexed lane
-#     kernels (or explicit slice copy/scatter) to read `H[off..off+B]` and write
-#     `dH[off..off+B]`.
-#   - Each chunk reuses one `[B, V]` student-logit buffer, one `[B, V]`
-#     teacher-logit buffer, and one `[B, V]` logit-gradient buffer, keeping peak
-#     logit storage at `B * V` instead of `T * V`.
++++ latex explain
+\section*{Token-Chunked Masked CE + KL Distillation (Hand-Written)}
 
+Wide-vocabulary distillation pattern scaled to $T = 64$ tokens in $C = 4$ chunks of $B = 16$, $D = 32$, $V = 512$ so full $[T, V]$ logits are never materialized:
+\[
+\mathcal{L} = \frac{1}{N_{\mathrm{valid}}} \sum_{t \text{ valid}} \Bigl[\alpha\,\mathrm{CE}(\mathbf{z}_s[t], y_t) + (1 - \alpha)\,\mathrm{KL}\!\bigl(\operatorname{softmax}(\mathbf{z}_t[t]/\tau) \,\|\, \operatorname{softmax}(\mathbf{z}_s[t]/\tau)\bigr)\Bigr],
+\]
+with $\alpha = 0.5$, $\tau = 2.0$, frozen teacher logits $\mathbf{z}_t = H_t W_t$, student logits $\mathbf{z}_s = H_s W_s$, and valid-token mask $t \bmod 4 \neq 3$ ($48$ valid tokens).
+
+\paragraph{Memory Footprint.}
+Each chunk reuses one $[B, V]$ buffer each for student logits, teacher logits, and logit gradients (keeping peak logit storage at $B V$ rather than $T V$), producing scalar loss, $\mathrm{d}H \in \mathbb{R}^{T\times D}$ (zero on masked positions), and accumulated $\mathrm{d}W_{\mathrm{lm}} \in \mathbb{R}^{D\times V}$. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/chunked-ce-distill-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:distill" let distill
 
 const size T = 64

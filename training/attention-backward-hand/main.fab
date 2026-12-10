@@ -7,47 +7,28 @@ work = "N causal GQA backwards; 315.8 MFLOP (5 causal products) and 4.3 MB compu
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: one layer's causal GQA attention backward over T tokens, hand-written.
-#
-#   faber run --device metal training/attention-backward-hand/main.fab -- <n>
-#
-# SmolLM2-360M geometry: 15 query heads share 5 KV heads (3 per group), head
-# width D = 64, T = 256 tokens (fixed in the source: the oracle depends on it).
-# Scale factor s = 1 / sqrt(64) = 0.125.
-#
-# Forward per KV group g in 0..5, head h in 0..3, query i in 0..256, key j <= i:
-#   S[g, h, i, j] = (Q[g, h, i] . K[g, j]) * 0.125
-#   P[g, h, i, j] = softmax_j(S[g, h, i, j])   (0 for j > i)
-#   O[g, h, i, d] = sum_{j <= i} P[g, h, i, j] * V[g, j, d]
-#
-# Backward (each unit recomputes S and P from Q, K, V, dO so no forward state
-# leaks between units and output is identical for every n):
-#   dP[g, h, i, j] = sum_d dO[g, h, i, d] * V[g, j, d]                (j <= i)
-#   D[g, h, i]     = sum_{j <= i} dP[g, h, i, j] * P[g, h, i, j]
-#   dS[g, h, i, j] = P[g, h, i, j] * (dP[g, h, i, j] - D[g, h, i])    (j <= i)
-#   dQ[g, h, i, d] = 0.125 * sum_{j <= i} dS[g, h, i, j] * K[g, j, d]
-#   dK[g, j, d]    = 0.125 * sum_{h=0..2} sum_{i >= j} dS[g, h, i, j] * Q[g, h, i, d]
-#   dV[g, j, d]    = sum_{h=0..2} sum_{i >= j} P[g, h, i, j] * dO[g, h, i, d]
-#
-# Floor: compute plus bandwidth.
-#   flops_per_unit = 315,801,600 = 15 heads x 5 causal products (recompute S,
-#     dP, dQ, dK, dV) x 2 x 64 x 32,896 where 32,896 = T (T + 1) / 2.
-#   bytes_per_unit = 4,259,840 = 4 x 64 x 256 x (15 Q + 5 K + 5 V + 15 dO read
-#     + 15 dQ + 5 dK + 5 dV write), compulsory traffic of a fused kernel.
-#
-# Form: nine lane kernels per unit (recompute scores, online row softmax stats
-# split into 8 partial lanes + combine, probs, dP, row dot split + combine, dS,
-# dQ, dK, dV). The KV group g is an explicit lane coordinate `[5, 3, 256, ...]`
-# so indexing K and V at `[g, ...]` is statically proven in range.
-#
-# Oracle: exponentials, divisions, and f32 accumulations are inexact, so after the
-# timed units the host recomputes dQ, dK, and dV for all 5 KV groups in f64 from
-# the same closed-form inputs and counts elements outside abs <= floor + 1e-4 *
-# abs(ref). Floor is 1e-5 for dQ (64-dim dot scaled by 0.125 over <= 256 causal
-# keys) and 5e-5 for dK and dV (summed across 3 query heads and up to 256 query
-# positions). Every non-finite value is counted outside tolerance.
++++ latex explain
+\section*{Causal GQA Attention Backward (Hand-Written)}
 
+Hand-written causal grouped-query attention backward for one SmolLM2-360M layer: $G = 5$ KV groups, $H = 3$ query heads per group ($15$ total), head dimension $D = 64$, $T = 256$ tokens, scale $s = 1/\sqrt{64} = 0.125$.
+
+\paragraph{Forward \& Backward Equations.}
+For $j \le i$:
+\begin{align*}
+S_{g,h,i,j} &= s\,\mathbf{Q}_{g,h,i}\cdot \mathbf{K}_{g,j}, &
+P_{g,h,i,j} &= \operatorname{softmax}_j(S_{g,h,i,j}), \\
+\mathrm{d}P_{g,h,i,j} &= \mathrm{d}\mathbf{O}_{g,h,i}\cdot \mathbf{V}_{g,j}, &
+D_{g,h,i} &= \sum_{j \le i} \mathrm{d}P_{g,h,i,j}\,P_{g,h,i,j}, \\
+\mathrm{d}S_{g,h,i,j} &= P_{g,h,i,j}\bigl(\mathrm{d}P_{g,h,i,j} - D_{g,h,i}\bigr), &
+\mathrm{d}\mathbf{Q}_{g,h,i} &= s\sum_{j \le i} \mathrm{d}S_{g,h,i,j}\,\mathbf{K}_{g,j}, \\
+\mathrm{d}\mathbf{K}_{g,j} &= s\sum_{h=0}^{2}\sum_{i \ge j} \mathrm{d}S_{g,h,i,j}\,\mathbf{Q}_{g,h,i}, &
+\mathrm{d}\mathbf{V}_{g,j} &= \sum_{h=0}^{2}\sum_{i \ge j} P_{g,h,i,j}\,\mathrm{d}\mathbf{O}_{g,h,i}.
+\end{align*}
+
+\paragraph{Form, Cost \& Verification.}
+Nine lane kernels per unit with explicit KV-group coordinate $[5, 3, 256, \dots]$ so KV indexing is statically proven; $315.80\,\mathrm{MFLOP}$ and $4.26\,\mathrm{MB}$ compulsory traffic per unit. Host \texttt{f64} oracle checks all elements of $\mathrm{d}Q$ ($\text{floor } 10^{-5}$) and $\mathrm{d}K, \mathrm{d}V$ ($\text{floor } 5\times 10^{-5}$, relative $10^{-4}$). Run with \texttt{faber run --device metal training/attention-backward-hand/main.fab -- <n>}.
+
++++ faber
 import from "gradus:attention_gqa" let gqa
 import from "norma:console"
 

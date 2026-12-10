@@ -7,75 +7,23 @@ work = "N embedding gradients of a [49152, 960] table over 256 tokens; each writ
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{Embedding Backward Gather-Form (Hand-Written)}
+
+Tied embedding-table gradient for SmolLM2-360M ($V = 49{,}152$, $D = 960$, $T = 256$ tokens, imported from \texttt{gradus:embedding\_bwd}):
+\[
+G_{r, c} = \sum_{t : \mathrm{id}(t) = r} \mathrm{d}E_{t, c},
+\]
+writing a fresh $[V, D]$ gradient table per unit ($190.71\,\mathrm{MB}$ total traffic: $188.74\,\mathrm{MB}$ table writes plus $1.97\,\mathrm{MB}$ scatter traffic).
+
+\paragraph{Why Gather Instead of Scatter.}
+Because \texttt{thread lane} loops may only write their own coordinate and \texttt{f32} atomics are absent, the scatter-add is inverted into two gather launches: \texttt{row\_hits} counts batch hits per vocabulary row, and \texttt{gather\_table} zeros untouched rows immediately while summing matching $\mathrm{d}E$ rows for the $89$ touched IDs.
+
+\paragraph{Verification.}
+Closed-form dyadic $\mathrm{d}E$ entries are multiples of $1/8$, making all five printed integers (\texttt{touched\_rows}, \texttt{repeated\_rows}, \texttt{untouched\_nonzero\_rows}, weighted checksum, and \texttt{abs\_sum}) exact regardless of summation order. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/embedding-backward-hand/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:embedding_bwd" let emb
-
-# Training rung: the embedding gradient of one batch (imported from `gradus:embedding_bwd`).
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/embedding-backward-hand/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# SmolLM2-360M's tied embedding table is [V = 49152, D = 960]. The backward of
-# the lookup `E[t] = table[id(t)]` over T = 256 tokens takes the upstream rows
-# dE[T, D] and builds the table gradient: row r of G is the sum of dE[t] over
-# every token t whose id is r, and zero for every id not in the batch. One unit
-# writes a fresh G, so it is the zeroing of 188.7 MB plus the scatter-add of 256
-# rows. Floor: bandwidth (a scattered write, but each row is 3.8 KB, contiguous).
-#
-# Token ids (closed form): id(t) = ((t * t + t / 4) % 97) * 499 + 7. They give 89
-# distinct ids, 69 of them used more than once (1 to 8 tokens each), so the
-# accumulation is tested; 0.18% of the table is touched and the rest stays zero.
-# Upstream rows: dE[t, c] = ((t * 5 + c * 3 + 1) % 13 - 6) / 8, multiples of 1/8
-# in [-0.75, 0.75]. Every G entry is then an exact multiple of 1/8 under any
-# summation order, so the oracle is exact. T is a constant, not an operand: the
-# checksums depend on the batch.
-#
-# Bytes per unit, 190,710,784: the full table written 188,743,680 (zero rows
-# included), plus the scatter's own traffic 1,967,104 (dE read 983,040, the 256
-# row accumulates counted as one write each 983,040, the ids 1,024). The scatter
-# alone would be 1,967,104 bytes, 1% of the unit: a unit that did not write the
-# zeros would not be bandwidth-bound at all. The floor at 546 GB/s is 0.349 ms.
-#
-# Why a gather. A `thread lane` loop may write only its own coordinate: the
-# lane at [t, c] writing g[[id, c]] is refused, `SEM010:filum_independence_unproven`,
-# "cannot prove thread iteration independence: write_not_own_coordinate". A kernel
-# cell with an atomic add does not exist for f32 (`atomic<T>` is i32 or u32 only,
-# with exchange and compare_exchange; not tried). So the scatter is turned into a
-# gather: each output element finds the tokens that name its row. Two launches:
-#   row_hits      one lane per table row: how many of the 256 ids name it.
-#   gather_table  one lane per table element: 0.0 when its row has no hit
-#                 (one read of the row's count, shared by the 960 lanes of the
-#                 row), else the sum of dE[t, c] over the tokens naming the row.
-# The ids are scanned 256 times for each of the 49,152 rows and 256 times for the
-# 89 x 960 lanes of the touched rows; the other 47 M lanes only write a zero.
-#
-# Forms timed 2026-11-09 on an Apple M5 Max (AC power, powermode 2), ms per unit,
-# each checked against this oracle:
-#   this file (row_hits + gather_table)                     0.367   95% of 546 GB/s
-#   one launch, a lane per table row zeroing and adding     0.523   67%
-#     (for from rows at [r]: write 960 zeros, then add the dE rows of its hits)
-#   one launch, a lane per table element scanning all ids  27.2      1%
-#     (12.1 G id compares per unit)
-#   grouped reduction `g ⇇ reduce via sum from de at [t, c] per [tok[t], c]`
-#     refused at the full table: "clif-jit declined: shader function
-#     `scatter_reduce` was not admitted to the device: kernel `scatter_reduce`
-#     has no device kernel: device program constructor: kernel 2 ABI synthesis
-#     failed: grid reduction partial slot count overflows u32" (the scratch is
-#     1024 partial slots per bucket, and the buckets are all 47.2 M table
-#     elements; the most a reduction takes is under 4.19 M buckets). Cut into 12
-#     column blocks of [49152, 80] (3.9 M buckets each, twelve separate gradient
-#     tensors) it runs, and two entries read back match the oracle, at 4,720 ms per unit for the 12
-#     blocks (393 ms each): 13,000 times the gather.
-# The AD twin is embedding-backward-ad.
-#
-# Oracle: reference.py computes the rows with a dictionary, independent of this
-# program. The case prints touched_rows (distinct ids, from the closed form on
-# the host), repeated_rows, untouched_nonzero_rows (rows outside the id set that
-# hold any nonzero entry, from a device kernel that sums |G| per row over the
-# whole table, so nothing is sampled; the host walks its 49,152 results),
-# checksum (touched rows only, each G * 8 times (r * 960 + c) % 89 + 1, read by
-# the host from the 89 touched rows) and abs_sum (the same rows, sum of |G * 8|).
-# All five are integers and exact.
 
 const size T = 256
 

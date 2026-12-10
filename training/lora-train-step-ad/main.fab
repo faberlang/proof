@@ -7,42 +7,15 @@ work = "N complete 2-layer frozen-base LoRA SFT AD steps (2 microbatches x T = 1
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: end-to-end 2-layer frozen-base LoRA SFT step, from AD.
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/lora-train-step-ad/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# Twin of lora-train-step-hand: identical L = 2 frozen-base geometry (T = 16 per
-# microbatch, M = 2 microbatches with 6 + 4 = 10 active response tokens,
-# D = 64, F = 160, R = 8, V = 128, LoRA scale = 0.25), identical closed-form
-# frozen weights / trainable adapters / AdamW moments, identical valid-token-
-# weighted microbatch accumulation, global L2 clip (limit = 0.25), adapter-only
-# out-of-place AdamW, host f64 loss and central FD directional oracle, and
-# identical stdout.
-#
-# Form: every differentiable LM/LoRA stage is written as a forward kernel under
-# `@ faber { lane = "air" }` with `@ faber backward`, matching `train-step-ad`:
-#   - `projection`   -> `projection_backward`   (`x ⋅ w`, generic over M, K, N;
-#                                                used for frozen base projections,
-#                                                LoRA `x ⋅ a` and `h ⋅ b`, and
-#                                                frozen `hn ⋅ w_lm`)
-#   - `lora_combine` -> `lora_combine_backward` (`base + lora * 0.25`)
-#   - `rmsnorm`      -> `rmsnorm_backward`      (`x.rms_norm(axis 1, 1e-5, g)`)
-#   - `swiglu`       -> `swiglu_backward`       (`g.silu() ⊙ u`)
-#
-# Compiler gaps documented & measured against `-hand`:
-#   1. Multi-matmul `@ faber backward` kernels (`x ⋅ w + (x ⋅ a) ⋅ b * 0.25`)
-#      are refused by KIR with `E0478: a matrix product inside a larger kernel
-#      body`, so each matmul uses the modular `projection` AD companion.
-#   2. Because `@ faber backward` lacks selected-parameter differentiation,
-#      every frozen-base `projection_backward` and `rmsnorm_backward` call
-#      computes and allocates dead gradients (dW_gate, dW_up, dW_down, dgamma,
-#      dW_lm) that are discarded. Comparing `-ad` against `-hand` measures that
-#      full-step frozen-base AD overhead.
-#
-# Floor: compute (9,437,184 useful matmul FLOPs per unit, matching -hand).
++++ latex explain
+\section*{2-Layer Frozen-Base LoRA SFT Step (AD Form)}
 
+AD twin of \texttt{lora-train-step-hand}: $L = 2$ frozen-base layers ($T = 16$ per microbatch, $M = 2$ microbatches with $6 + 4 = 10$ active response tokens, $D = 64$, $F = 160$, $r = 8$, $V = 128$, LoRA scale $0.25$), valid-token-weighted microbatch accumulation, global $L_2$ clip ($L = 0.25$), and adapter-only out-of-place AdamW ($9.44\,\mathrm{MFLOP}$ useful matmul work per unit).
+
+\paragraph{Modular AD Companions.}
+Uses \texttt{@ faber \{ lane = "air" \}} / \texttt{@ faber backward} companions (\texttt{projection}, \texttt{lora\_combine}, \texttt{rmsnorm}, \texttt{swiglu}). Because multi-matmul backward kernels hit \texttt{E0478} and \texttt{@ faber backward} lacks selected-parameter differentiation, frozen-base companions compute discarded dead gradients whose overhead is measured directly against \texttt{-hand}. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/lora-train-step-ad/main.fab -- <n>}.
+
++++ faber
 import from "gradus:embedding_bwd" let emb_k
 import from "gradus:lora" let lora
 import from "gradus:loss" let loss

@@ -7,51 +7,21 @@ work = "N RoPE backwards of q [256, 960] and k [256, 320]; 2.6 MB of gradients r
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{RoPE Backward on $Q$ and $K$ (Hand-Written)}
+
+Inverse rotary position embedding on one SmolLM2-360M layer ($15$ query heads, $5$ KV heads, $D = 64$, $T = 256$, base $100{,}000$, rotate-half layout, imported from \texttt{gradus:rope\_bwd}). For $p = j \bmod 32$ and $\theta_{t,p} = t \cdot 100000^{-p/32}$:
+\begin{align*}
+\mathrm{d}x_p &= d_p \cos \theta_{t,p} + d_{p+32} \sin \theta_{t,p}, &
+\mathrm{d}x_{p+32} &= d_{p+32} \cos \theta_{t,p} - d_p \sin \theta_{t,p}.
+\end{align*}
+
+\paragraph{Cost \& Verification.}
+Two launches ($2.62\,\mathrm{MB}$ gradient traffic; precomputed $[T, 32]$ $\cos/\sin$ tables sit in cache). Host \texttt{f64} oracle checks every entry of $\mathrm{d}q$ and $\mathrm{d}k$ against \texttt{ATOL} $+$ \texttt{RTOL}$|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/rope-backward-hand/main.fab -- <n>}.
+
 +++ faber
 import from "gradus:rope_bwd" let rope_k
 import from "norma:kernel" let kernel
-
-# Training rung: RoPE's backward on one layer's q and k gradients (imported from `gradus:rope_bwd`).
-#
-#   faber run --device metal --library-home "$LIBRARY_HOME" training/rope-backward-hand/main.fab -- <n>
-#   (see training/README.md for setting LIBRARY_HOME to the parent of gradus)
-#
-# SmolLM2-360M: q is 15 heads and k is 5 heads, each 64 wide, rotary base 100000,
-# rotate-half layout, position = token index t of T = 256. For a head, with
-# half = 32, p = j mod 32 and angle a(t, p) = t * 100000^(-p / 32), the forward
-# rotates the pairs (x[p], x[p + 32]):
-#
-#   y[p]      = x[p] cos a - x[p + 32] sin a
-#   y[p + 32] = x[p + 32] cos a + x[p] sin a
-#
-# so the backward is the inverse rotation (by -a) of the upstream gradient d:
-#
-#   dx[p]      = d[p] cos a + d[p + 32] sin a
-#   dx[p + 32] = d[p + 32] cos a - d[p] sin a
-#
-# One unit is one lane kernel per tensor (q: 245,760 lanes, k: 81,920), 2
-# launches. Each lane reads its own element, its partner half-head element and
-# one cos and one sin, and writes one element. The cos and sin tables are
-# [T, 32] and built once on the host in f64 (rounded to f32), as a training
-# framework precomputes them; they are read from cache and are not counted.
-# bytes_per_unit counts the gradient tensors only, one read and one write:
-# 2 x 4 x 256 x (960 + 320) = 2,621,440; the two kernels also read 2 x 2 x 32 KB
-# of tables per unit (2.5% more), which the twin `rope-backward-ad` cannot match
-# (see there). Floor: memory bandwidth; at 2.6 MB a unit is ~5 us at 546 GB/s,
-# below a launch's cost, so this case is expected to sit on launch latency.
-# Every unit starts from the same gradients and writes the same buffers; a unit
-# never feeds the next.
-#
-# Inputs: dq = ((5t + 3c) mod 11) / 8 - 5/8, dk = ((7t + 5c) mod 13) / 16 - 3/8.
-#
-# Oracle: cos and sin are inexact, so after the timed units the host recomputes
-# every element of dq and dk in f64 (both tensors flattened to lists first, since
-# a host read of a device tensor costs ~0.2 us per element) and prints how many
-# fall outside abs <= kernel.ATOL + kernel.RTOL * abs(ref). Why this tolerance: entries are
-# below 0.9, the tables are the f64 values rounded to f32 (relative error
-# 6e-8), the device does 2 multiplies and an add (error ~1.5e-7), so a correct
-# kernel misses nowhere, while a wrong sign, a swapped half or a wrong
-# position moves entries by 1e-2 or more.
 
 const size T = 256
 
