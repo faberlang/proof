@@ -98,11 +98,29 @@ faber run --device cuda --partitions 8 --stats-file /tmp/fusion_p8.json \
 faber run --device cpu --threads 4 simulations/fusion-containment/smoke
 faber run --device metal           simulations/fusion-containment/smoke
 
-# 5. Multi-GPU CUDA C++ reference (adjust -arch for your GPU) + CPU-only CLI tests
+# 5. Head-to-head CUDA C++ reference builds (adjust -arch for your GPU) + CPU-only CLI tests
 nvcc -O3 -arch=sm_120 simulations/fusion-containment/reference/fusion_scale.cu -o /tmp/fs_f32
-/tmp/fs_f32 33554432 256 2 6 150 0 256 1
+nvcc -O3 --use_fast_math -arch=sm_120 simulations/fusion-containment/reference/fusion_scale.cu -o /tmp/fs_f32_fast
+nvcc -O3 -DUSE_F64 -arch=sm_120 simulations/fusion-containment/reference/fusion_scale.cu -o /tmp/fs_f64
 c++ -std=c++17 -Wall -Wextra simulations/fusion-containment/reference/cli_args_test.cpp -o /tmp/cli_args_test && /tmp/cli_args_test
+
+# 6. Single-GPU interleaved head-to-head (2 rounds; f32 requires >= 12 GB VRAM for 9.42 GB peak)
+for r in 1 2; do
+  faber run --device cuda --stats-file "/tmp/faber_f32_r${r}.json" \
+    simulations/fusion-containment -- 33554432 256 2 6 150 0
+  /tmp/fs_f32      33554432 256 2 6 150 0 256 1
+  /tmp/fs_f32_fast 33554432 256 2 6 150 0 256 1
+done
+
+# 7. Single-GPU f64 head-to-head (requires >= 2 GB VRAM for 1.25 GB peak; flip line 45 of src/main.fab to `type Real = f64`)
+for r in 1 2; do
+  faber run --device cuda --stats-file "/tmp/faber_f64_r${r}.json" \
+    simulations/fusion-containment -- 4194304 256 2 2 150 0
+  /tmp/fs_f64 4194304 256 2 2 150 0 256 1
+done
 ```
+
+**VRAM requirements for head-to-head routes:** The `f32` `33.6M × 6` rung requires at least **12 GB VRAM** (`9.42 GB` resident peak), the `f64` `4.19M × 2` rung requires at least **2 GB VRAM** (`1.25 GB` peak), and the 8× B300 `262.1M × 40` / `× 200` / `f64 × 64` rungs require **359 GB / 1.70 TB / 1.12 TB** aggregate HBM across `P = 2..8` GPUs. On smaller GPUs, scale `particles` or `banks` down using the formula below.
 
 **Positional arguments for `simulations/fusion-containment`:**
 
