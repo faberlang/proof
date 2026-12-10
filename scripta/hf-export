@@ -1022,10 +1022,34 @@ def _normalize_corpus_ramp(doc: dict[str, Any], source: Path, export_commit: str
                 form_val = int(fixed_tokens[0])
 
         marginal_ms = entry.get("marginal_unit_ms")
+        bytes_per_unit = entry.get("bytes_per_unit")
         gb_per_s = entry.get("gb_per_s")
         real_gbps = float(gb_per_s) if gb_per_s is not None else None
         peak_gbps = doc.get("peak_gbps")
         pct_peak = entry.get("pct_peak")
+
+        # `mxfp8-mxfp4-linear` prints form-0 (MXFP4, 8,945,664 B) bytes for every form,
+        # so corpus-ramp imports for MXFP8 forms 1-3 carry understated bandwidth unless
+        # recomputed from each form's documented byte count (or cleared for unknown forms).
+        mxfp8_form_bytes = {
+            0: 8_945_664,
+            1: 17_334_272,
+            2: 16_811_008,
+            3: 17_334_272,
+        }
+        if base_case == "mxfp8-mxfp4-linear" and form_val is not None:
+            if form_val in mxfp8_form_bytes:
+                expected_bytes = mxfp8_form_bytes[form_val]
+                if form_val != 0 and bytes_per_unit != expected_bytes:
+                    bytes_per_unit = expected_bytes
+                    unit_s = float(unit_ms) / 1000.0
+                    real_gbps = round(expected_bytes / unit_s / 1e9, 1) if unit_s > 0 else None
+                    pct_peak = None
+            elif bytes_per_unit == mxfp8_form_bytes[0]:
+                bytes_per_unit = None
+                real_gbps = None
+                pct_peak = None
+
         if pct_peak is None and real_gbps is not None and isinstance(peak_gbps, (int, float)) and peak_gbps > 0:
             pct_peak = round((real_gbps / float(peak_gbps)) * 100.0, 1)
 
@@ -1043,7 +1067,7 @@ def _normalize_corpus_ramp(doc: dict[str, Any], source: Path, export_commit: str
             "bits_per_weight": entry.get("bits_per_weight"),
             "shape": entry.get("shape"),
             "params": entry.get("params"),
-            "bytes_per_unit": entry.get("bytes_per_unit"),
+            "bytes_per_unit": bytes_per_unit,
             "device": doc.get("hardware") or backend,
             "backend": backend,
             "partitions": entry.get("partitions"),
