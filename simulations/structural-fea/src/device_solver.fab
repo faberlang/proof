@@ -1,6 +1,14 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Structural FEA: Device PCG Solver}
+
+End-to-end single-precision (\texttt{f32}) Jacobi-preconditioned conjugate gradient (PCG) solver over the factored matrix-free elasticity operator (\texttt{partial\_samples} followed by \texttt{partial\_action}), with element-center (point 8) and 8-point Gauss von Mises stress recovery.
+
+\paragraph{Modes \& Convergence.}
+Beam mode applies the face traction and $x = 0$ clamp via \texttt{kernels.initialize}; patch mode prescribes affine exterior node displacements with zero applied load. Convergence mirrors \texttt{solve.run}: max-abs scaled residual norm checked each iteration, verified by a true-residual recomputation before acceptance. Route, thread count, and partition count are selected strictly via CLI flags.
+
 +++ faber
 import from "norma:process"
 
@@ -14,16 +22,7 @@ import from "./partial_kernels" let partial
 
 import from "./partial_prepare"
 
-# End-to-end f32 device solver: Jacobi-preconditioned conjugate gradients over
-# the factored operator (partial_samples then partial_action), with center and
-# Gauss von Mises recovery through partial_samples/partial_recover. The same
-# source runs on every route; route, worker count and partition count are run
-# flags (`faber run --device ... --threads ... --partitions ...`), never source.
-# Convergence mirrors solve.run: the scaled residual norm (max-abs scale, sum
-# of squared ratios), a recursive check each iteration, and a true-residual
-# recomputation before accepting. Beam mode takes its face load and x=0 clamp
-# from kernels.initialize; patch mode prescribes the mesh's affine boundary
-# displacement with no applied force.
+
 
 @ public
 kernel residual<size D>(tensor<f32, [D]> action, tensor<f32, [D]> force, tensor<f32, [D]> free, mut tensor<f32, [D]> out) → void {
@@ -34,10 +33,7 @@ kernel residual<size D>(tensor<f32, [D]> action, tensor<f32, [D]> force, tensor<
     }
 }
 
-# Elementwise maps and single-tensor reductions: the reduction body reads only
-# its lane element, so the pair carries no reduction-input carrier. A dot is
-# multiply_into then sum_into; a scaled norm is abs_into, max_into,
-# scaled_square_into, sum_into.
+# Single-tensor reductions read only their lane element to avoid reduction-input carriers.
 @ public
 kernel multiply_into<size D>(tensor<f32, [D]> a, tensor<f32, [D]> b, mut tensor<f32, [D]> out) → void {
     for from out at [i] thread lane let value {
@@ -114,9 +110,7 @@ kernel local_diagonal(tensor<f32, [24, 24]> stiffness, wrapping<i64> nx, wrappin
     return total
 }
 
-# Patch mode prescribes affine displacement on every exterior node and solves
-# the interior with no applied force. The fixed mask and prescribed values come
-# from the host mesh, so the kernel stays mode-free.
+# Fixed mask and prescribed affine values come from the host mesh so the kernel stays mode-free.
 @ public
 kernel initialize_patch<size D>(tensor<f32, [24, 24]> stiffness, i32 nx, i32 ny, i32 nz, i32 physical_dofs, tensor<f32, [D]> fixed_mask, tensor<f32, [D]> prescribed, mut tensor<f32, [D]> diagonal, mut tensor<f32, [D]> rhs, mut tensor<f32, [D]> free, mut tensor<f32, [D]> start) → void ⇥ string {
     for from diagonal at [d] thread lane let lane_value {

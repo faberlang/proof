@@ -1,35 +1,21 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Drone Mission: Device Flight Kernel}
+
+Single-precision (\texttt{f32}) device kernel porting \texttt{reference/drone.py}'s \texttt{fly} and \texttt{evaluate} expression-for-expression for CPU, Metal, and CUDA. Each lane executes a data-dependent \texttt{while} loop for both the nominal and motor-out missions and encodes flight termination codes ($0 = \text{ok}$, $1 = \text{pack\_collapse}$, $2 = \text{pack\_empty}$, $3 = \text{vortex\_ring}$, $4 = \text{step\_limit}$).
+
+\paragraph{Input Tensor Tables.}
+\begin{description}
+  \item[\texttt{prm} {$[A, 16]$}] Per-aircraft parameters: rotor count, motor-out loss, figure of merit, profile power factor, tip speed, reference max thrust, drag area $C_D A$, efficiency, avionics power, series cells $n_s$, plus derived disk area, base mass, pack resistance, capacity, reference voltage, and current limit.
+  \item[\texttt{ph} {$[10, 8]$}] Mission phase table: payload-carry flag, ground flag, quantity (overridden by lane distance on cruise/return), rate, ground speed, climb rate, and headwind.
+  \item[\texttt{ocv\_soc}, \texttt{ocv\_volts} {$[8]$}] Per-cell open-circuit voltage lookup curve.
+  \item[\texttt{env} {$[8]$}] Site altitude, ambient temperature, initial SoC, $\Delta t$, motor-out time, and rule thresholds (takeoff $T/W$, reserve SoC, motor-out margin).
+\end{description}
+
 +++ faber
-# Drone mission step 3: the device kernel. One lane flies one scenario, both
-# whole missions (the nominal flight, then the motor-out flight), and judges the
-# rules, with a data-dependent `while` per lane and the mission errors as int
-# codes. Port of reference/drone.py `fly` and `evaluate`, expression for
-# expression (the association order is the contract, see README.md), in f32
-# so the same kernel source runs across CPU, Metal and CUDA (Metal has no
-# native binary64).
-#
-# Tables, as tensors:
-#   prm  [A, 16]  one row per aircraft: 0 n_rotors, 1 lost_on_motor_out, 2 fm, 3 k_prof,
-#                 4 v_tip, 5 tmax_ref, 6 cda, 7 eta, 8 p_avionics, 9 ns, 10 area (derived),
-#                 11 base_kg (derived), 12 r_pack (derived), 13 cap_ah (derived),
-#                 14 v_ref (derived), 15 i_limit (derived)
-#   ph   [10, 8]  the phase table: 0 carry, 1 ground (0 or 1), 2 quantity (the cruise
-#                 and return rows are replaced by the lane's distance), 3 rate,
-#                 4 ground speed, 5 climb rate, 6 headwind
-#   ocv_soc, ocv_volts [8]  the per-cell open-circuit-voltage curve
-#   env  [8]      0 site_alt, 1 temp_c, 2 start_soc, 3 dt_s, 4 fail_t, 5 rule tw_takeoff,
-#                 6 rule reserve_soc, 7 rule margin_fail
-#
-# Error codes (per flight): 0 ok, 1 pack_collapse, 2 pack_empty, 3 vortex_ring,
-# 4 step_limit. A flight that errs stops; its statistics are not meaningful.
-#
-# The Glauert inner iteration is a private helper (analysed as inlined, like
-# the a2-flood helpers): a counted loop inside the lane body makes the kernel
-# analysis discard every carried integer fact after it — the loop join keeps
-# only facts the body left unchanged — so the phase index p would lose its
-# proof at the phase advance and the flight step would not check.
+# Private helper so its inner loop does not discard the lane's phase-index range proof.
 kernel glauert_induced(f32 vh, f32 v_air, f32 vc) → f32 {
     mut f32 vi ← vh
 
@@ -41,12 +27,7 @@ kernel glauert_induced(f32 vh, f32 v_air, f32 vc) → f32 {
     return vi
 }
 
-# The open-circuit-voltage segment lookup (the first segment with soc <= s1),
-# as a helper for the same reason as glauert_induced: its seek loop would
-# otherwise discard the phase index's range fact for the rest of the step.
-# The segments are unrolled with literal indexes: a literal read is proven, so
-# the lookup carries no per-lane bounds compare and no seek counter, and the
-# first matching segment computes the same interpolation the loop did.
+# Unrolled literal-index OCV lookup avoids both per-lane bounds checks and loop-join fact loss.
 kernel ocv_cell(f32 sc, tensor<f32, [8]> ocv_soc, tensor<f32, [8]> ocv_volts) → f32 {
     if sc ≼ ocv_soc[[1]] {
         let f32 v0 ← ocv_volts[[0]]

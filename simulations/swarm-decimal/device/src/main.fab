@@ -1,22 +1,15 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Swarm Decimal Acceptance Workload (Device Phase 2)}
+
+Device variant of \texttt{simulations/swarm-decimal} (\texttt{faber run --device cpu|metal|cuda simulations/swarm-decimal/device -- [TICKS]}) moving Phase 2 (\texttt{decide\_prey}, \texttt{decide\_pred}) into \texttt{@ kernel} lane loops while keeping Phases 1, 3, 4, 5 and SHA-256 hashing on the host.
+
+\paragraph{Exact Decimal \& Lane Contract.}
+Every store rounds half-even to scale $10^{-8}$ identically to the host reference, producing the same \texttt{== hashes}, \texttt{== summary}, and \texttt{== snapshot\_N} outputs. Inputs are packed per kind as column tensors ($P_k, Q_k$ for $(x,y,z,v_x,v_y,v_z,E)$, $F_k$ for $(x,y,z,\text{amount})$) with grid offsets \texttt{starts[g, c]} and scatter indices \texttt{gpi}/\texttt{gqi}/\texttt{gfi}. Each lane packs \texttt{state} and \texttt{claim} into one \texttt{i32} ($65536 \cdot \text{state} + \text{claim} + 1$) to stay within Metal's 31-buffer limit.
+
 +++ faber
-# Swarm acceptance workload, device variant (step 3a): src/main.fab of the parent package
-# with phase 2, the whole decision step (`decide_prey`, `decide_pred`), as `@ kernel` lane
-# loops (`decide_prey`, `decide_pred` below). Phases 1, 3, 4, 5 and the hash stay on the host.
-#
-#   faber run --device cpu|metal|cuda simulations/swarm-decimal/device -- [TICKS]
-#
-# Every number is a d64. Each `let`/`mut`/field/element assignment below is a
-# STORE (rounded half-even to scale 8 once, trapping outside the i64 range); the
-# stores are exactly the points of the README table. Expressions are never
-# rounded per operation, and comparisons (`dx*dx + dy*dy + dz*dz ≼ R2`) have no
-# slot, so they never round. The program prints marked sections from one run:
-#
-#   == hashes      "tick sha256" for ticks 0..TICKS   (reference/golden/hashes.txt)
-#   == summary     populations and state counts every 50 ticks (summary.csv)
-#   == snapshot_N  every entity at tick N, N in 0, 100, 500 (snapshot_N.csv)
 
 const int TICKS = 500
 
@@ -294,34 +287,8 @@ fn below(wrapping<u64> h, int n) → int {
     return wmod(h, n)
 }
 
-# ---- device kernels: the decision step of phase 2 ----
-#
-# decide_prey / decide_pred of src/main.fab as `@ kernel` lane loops, one lane per entity,
-# each writing only its own intent slots. The arithmetic and every store point are the
-# host's; what changes is spelling, forced by lanes or by the kernel checks:
-#   * no early `return` in a lane body: the first decided branch sets `st`, later branches
-#     run under `st ≺ 0` (they are pure reads, so the result is the host's);
-#   * `near()` returns a list; the kernel walks the same cells in the same order (z, y, x,
-#     then the grid's ids ascending) and reads the grid tensors directly;
-#   * the cell of a coordinate is `axis20_k` / `axis5_k`, a chain of edge comparisons equal to
-#     min(floor(p / 10), n - 1) (d64 → int is not a lane conversion), clamped with `.minimum`
-#     and `.maximum` so the range proof sees [0, n - 1]; grid starts and item indices are
-#     clamped the same way (identities on valid data);
-#   * integer cells that change inside a loop (the nearest-neighbour index, the neighbour
-#     count, rsqrt's exponent) are `wrapping<i32>` (an unbounded `i32` counter fails the
-#     store proof); "no neighbour" is the sentinel NONE = 2^31 - 1 instead of -1;
-#   * a decimal compared with a literal is compared with a named `const d64` (K_ZERO, K_ONE,
-#     K_E1 ...): Metal compares a literal unscaled (GAPS.md G18);
-#   * ids ascend with the index inside a kind, so the "lower id" tie-break compares indices;
-#   * the RNG draw is `unit_k`: u32 ids and tick, a `wrapping<u64>` seed constant, and the
-#     exact store `(r ↦ d64) * 0.00000001 - 1.0` for `from_raw(r - 10^8)`;
-#   * `aim_k` returns the scale `s` (0 when |d|² ≼ 0, which makes the vector 0, as the host's
-#     early return does); the caller stores `d_i * s` itself;
-#   * the state and the claim leave in one i32 (`state * 65536 + claim + 1`): a lane may store
-#     once per output tensor, and a Metal kernel has 31 buffer slots.
-# Inputs are columns packed per kind: Pk[k, i] = x y z vx vy vz energy of prey i (Qk likewise,
-# Fk = x y z amount of food); starts[g, c] is the grid start of kind g (0 prey, 1 predators,
-# 2 food) and gpi / gqi / gfi the scatter of indices.
+# Phase-2 device kernels: named d64 consts work around Metal unscaled literal compares (G18);
+# loop-mutated ints use wrapping<i32> for store proofs; state and claim share one i32 for Metal's 31-buffer limit.
 
 const wrapping<u64> SEEDW = 20261028
 
@@ -1374,11 +1341,7 @@ fn world_new() → World {
     return w
 }
 
-# ---- outputs: the state hash ----
-#
-# SHA-256 is written out here rather than taken from norma:crypto (GAPS.md G04
-# to G06: that module does not build on go, ts or python). Bytes are plain ints
-# 0..255; words are wrapping<u32>, so every add and shift reduces at its store.
+# Local SHA-256 avoids norma:crypto on targets where it does not build (G04-G06).
 
 const list<wrapping<u32>> SHA_K = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
 

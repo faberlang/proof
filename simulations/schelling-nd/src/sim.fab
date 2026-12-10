@@ -1,15 +1,18 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Schelling $d$-D Torus Simulation Driver}
+
+Shared host driver for the CLI entry and corpus smoke package. Builds $d$-dimensional torus coordinate tensors and neighbourhood offset sets:
+\begin{itemize}
+  \item \textbf{Mode 0 (Moore):} $\{-1, 0, 1\}^d \setminus \{\mathbf{0}\}$, size $3^d - 1$.
+  \item \textbf{Mode 1 (von Neumann):} $\pm \mathbf{e}_i$, size $2d$.
+  \item \textbf{Mode 2 (2D Square):} Chebyshev ball of radius $r$, size $(2r + 1)^2 - 1$.
+\end{itemize}
+Optionally calibrates the threshold mixture between $k$ and $k + 1$ so the expected initial unhappy share hits $15\%$, runs the dimension-blind device kernels, and prints the transcript mirrored by the Python oracle.
+
 +++ faber
-# The simulation driver: shared by the CLI entry (main.fab) and the corpus
-# smoke package. Prints the transcript that the Python oracle mirrors.
-#
-# The dimension sweep generalizes the dimension: the device kernels are untouched
-# (they are dimension-blind - flat board plus a host-built neighbour
-# table); this driver builds d-dimensional geometry, calibrates the
-# threshold to a ~15% initial unhappy share when asked, and computes the
-# d-dimensional metrics on the host.
 
 import from "./kernels"
 
@@ -84,14 +87,7 @@ class Offsets {
     let int count
 }
 
-# The neighbour offset table for one geometry, as flat index deltas are
-# NOT usable (wrap depends on position): each entry is a d-vector of
-# coordinate offsets; the driver converts per cell with torus wrap.
-#
-#   mode 0: Moore          - all of {-1,0,1}^d minus zero, OFF = 3^d - 1
-#   mode 1: von Neumann    - the 2d unit vectors, OFF = 2d
-#   mode 2: 2D square      - Chebyshev ball of radius r, OFF = (2r+1)^2 - 1
-#                            (the equal-neighbour-count control family)
+# Offset d-vectors (flat deltas cannot wrap across torus edges).
 fn build_offsets(int d, int mode, int radius) → Offsets {
     mut list<i32> offs ← []
 
@@ -264,11 +260,7 @@ fn run(int d, int L, int mode, int radius, int num_in, int seed_in, int cap) →
         }
     }
 
-    # --- Coordinate tensors and host-side initial counts -----------------------
-    # The device kernels test adjacency from coordinates (six f32 tensors;
-    # unused axes are zero); no C x OFF neighbour table exists anymore.
-    # consts = {L, R, vN}: R is the Chebyshev radius (1 for Moore, radius
-    # for the square control), vN = 1 exactly for the von Neumann family.
+    # Six coordinate tensors (unused axes 0) replace the C x OFF neighbour table.
     mut list<f32> cl0 ← []
     mut list<f32> cl1 ← []
     mut list<f32> cl2 ← []

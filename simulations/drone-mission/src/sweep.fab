@@ -1,24 +1,20 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Drone Mission: Device Scenario Sweep}
+
+Device-accelerated sweep driving \texttt{sweep\_kernel.fly\_scenarios}, where each lane flies both a nominal and a motor-out mission and evaluates all acceptance rules in \texttt{f32} (portable across CPU, Metal, and CUDA) while the host maintains bisection state in \texttt{f64}.
+
+\paragraph{Modes \& Invocation.}
+Run with \texttt{faber run --device cpu|reference|metal|cuda simulations/drone-mission/src/sweep.fab -- <mode> <reps>}:
+\begin{description}
+  \item[\texttt{mode 0}] Single-launch evaluation of all 972 scenarios: payload grid ($0\text{--}16\,\mathrm{kg}$, step $0.5$ at $1, 2, 3\,\mathrm{km}$) plus range grid ($0\text{--}6400\,\mathrm{m}$, step $50$ at $1, 2, 3\,\mathrm{kg}$).
+  \item[\texttt{mode 1}] Batched bisection across all 12 summary searches ($6 \times \text{aircraft} + \{0..2\text{ max payload},\, 3..5\text{ max range}\}$), probing 24 bounds on the first launch and 12 midpoints per round thereafter.
+\end{description}
+Emits marker sections \texttt{== scenarios}, \texttt{== summary}, and \texttt{== time}.
+
 +++ faber
-# Drone mission step 3: device sweep. Each lane of `sweep_kernel.fly_scenarios`
-# flies one scenario (nominal plus motor-out mission) and judges the rules.
-#
-#   faber run --device cpu|reference|metal|cuda simulations/drone-mission/src/sweep.fab -- <mode> <reps>
-#
-#   mode 0  the payload x distance x aircraft grid (payload 0..16 step 0.5 at 1/2/3 km) plus
-#           the range grid (distance 0..6400 step 50 at 1/2/3 kg): 972 scenarios, one
-#           launch; prints every scenario, then the 12 search answers read off the grid
-#   mode 1  the 12 searches as one batched bisection: a host loop of launches, one probe
-#           per search per round
-#   reps    how many times to repeat the launch (mode 0) or the whole bisection (mode 1) for timing (at least 1)
-#
-# Output sections (marked lines): `== scenarios` (CSV), `== summary` (the format of
-# reference/golden/summary.csv), `== time` (seconds, not part of the comparison).
-# The kernel stays f32 so the same source runs across CPU, Metal and CUDA
-# (Metal has no native binary64); the host holds the search state in f64 as
-# the host port does.
 import from "norma:time"
 
 import from "./data"
@@ -160,10 +156,7 @@ fn probe(list<int> ac, list<float> pay, list<float> dist, tensor<f32, [2, 16]> p
     return flags
 }
 
-# All 12 summary searches at once, as the batched bisection of sweep_torch: task
-# t = 6 * aircraft + (0..2 max_payload at the 3 distances | 3..5 max_range at the 3
-# payloads). Each round is one launch of 12 probes; the first launch probes every
-# lower and upper bound (24 lanes).
+# Batched bisection over all 12 summary searches (24 bound probes first, then 12/round).
 fn bisect(tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> ocv_soc, tensor<f32, [8]> ocv_volts, tensor<f32, [8]> env) → list<float ∪ none> {
     mut list<int> t_ac ← []
     mut list<bool> t_pay ← []
