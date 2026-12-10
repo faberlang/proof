@@ -400,9 +400,21 @@ class TestExportPreview(unittest.TestCase):
             )
             self.assertEqual(cp.returncode, 0, msg=f"dataset-lint failed:\n{cp.stdout}\n{cp.stderr}")
 
-            # Verify --check catches drift
+            # Verify --check catches CRLF-only line-ending drift byte-for-byte
             summary_path = ds_dir / "data" / "summary" / "test.jsonl"
-            summary_path.write_text(summary_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            original_summary = summary_path.read_bytes()
+            self.assertIn(b"\n", original_summary)
+            summary_path.write_bytes(original_summary.replace(b"\n", b"\r\n"))
+            rc_crlf = ep.main([
+                "--receipts", str(receipt_path),
+                "--out-dir", str(ds_dir),
+                "--repo-root", str(root),
+                "--check",
+            ])
+            self.assertEqual(rc_crlf, 1)
+
+            # Verify --check catches content drift
+            summary_path.write_bytes(original_summary + b"\n")
             rc_drift = ep.main([
                 "--receipts", str(receipt_path),
                 "--out-dir", str(ds_dir),

@@ -1203,5 +1203,13 @@ class TestReviewHardeningFixes(unittest.TestCase):
         self.assertIn("partition_count_mismatch", recs[0]["provenance_note"])
 
 
+
+class TestFaberReleaseDefault(unittest.TestCase):
+    def test_default_faber_url_pins_v1_35_0(self) -> None:
+        args = cb.build_arg_parser().parse_args([])
+        self.assertIn("faber-v1.35.0-", args.faber_url)
+        self.assertNotIn("faber-v1.34.0-", args.faber_url)
+
+
 if __name__ == "__main__":
     unittest.main()

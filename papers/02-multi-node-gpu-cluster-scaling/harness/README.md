@@ -46,7 +46,7 @@ When running with a `faber-edge` binary supporting `faber worker --join`, pass `
 
 ## Cloud Cluster Configuration & Cost-Effective Defaults
 
-No provider endpoint, container image, or credential is hardcoded. Supply them via environment variables or CLI flags:
+No provider endpoint, container image, or credential is hardcoded. Cloud runs default to `faber-v1.35.0` (override with `--faber-url`). Supply provider settings via environment variables or CLI flags:
 
 ```bash
 export CLUSTER_API_BASE="https://<cloud-pod-v2-api-host>"
