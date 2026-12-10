@@ -494,6 +494,13 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                 gpu_ms = fnum(r.get("gpu_ms_median")) if nv_status == "ok" else None
                 wall_ms = fnum(r.get("wall_ms_median")) if nv_status == "ok" else None
                 real_gbs = fnum(r.get("real_gb_per_s")) if nv_status == "ok" else None
+                rows_n = int(r["rows"])
+                layers_n = int(r["layers"])
+                fp16_gbs = (
+                    round((rows_n * 16384 * layers_n * 2 / 1e9) / (gpu_ms / 1e3), 2)
+                    if gpu_ms is not None and gpu_ms > 0
+                    else None
+                )
                 exl3_rows.append(
                     {
                         "hardware_tier": tier,
@@ -501,13 +508,13 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         "framework": "nvcc",
                         "variant": nv_key,
                         "label": r["label"],
-                        "rows": int(r["rows"]),
-                        "layers": int(r["layers"]),
+                        "rows": rows_n,
+                        "layers": layers_n,
                         "partitions": int(r["partitions"]),
                         "status": nv_status,
                         "real_gb_s_loop": real_gbs,
                         "real_gb_s_exec": None,
-                        "fp16_equiv_gb_s_loop": round(real_gbs * 4.0, 2) if real_gbs is not None else None,
+                        "fp16_equiv_gb_s_loop": fp16_gbs,
                         "loop_gpu_ms": None,
                         "exec_ms": None,
                         "gpu_ms_median": gpu_ms,
@@ -563,6 +570,13 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                 wall_ms = fnum(r.get("wall_ms_median")) if status == "ok" else None
                 vram = fnum(r.get("vram_gb_per_gpu")) if status == "ok" else None
                 row_note = r.get("error") or f"ExLlamaV3 tensor-core HMMA kernel (shape={shape_id})"
+                rows_n = int(r["rows"])
+                layers_n = int(r["layers"])
+                fp16_gbs = (
+                    round((rows_n * 16384 * layers_n * 2 / 1e9) / (gpu_ms / 1e3), 2)
+                    if gpu_ms is not None and gpu_ms > 0
+                    else None
+                )
                 exl3_rows.append(
                     {
                         "hardware_tier": tier,
@@ -570,13 +584,13 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                         "framework": "exllamav3",
                         "variant": variant,
                         "label": r["label"],
-                        "rows": int(r["rows"]),
-                        "layers": int(r["layers"]),
+                        "rows": rows_n,
+                        "layers": layers_n,
                         "partitions": int(r["partitions"]),
                         "status": status,
                         "real_gb_s_loop": real_gbs,
                         "real_gb_s_exec": None,
-                        "fp16_equiv_gb_s_loop": round(real_gbs * 4.0, 2) if real_gbs is not None else None,
+                        "fp16_equiv_gb_s_loop": fp16_gbs,
                         "loop_gpu_ms": None,
                         "exec_ms": None,
                         "gpu_ms_median": gpu_ms,
