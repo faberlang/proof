@@ -7,41 +7,16 @@ work = "N layers of 14 GEMMs over T tokens; 10.07 GFLOP per layer at T = 256"
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: one decoder layer's projection gradients, written by hand.
-#
-#   faber run --device metal training/clean-room/gemm-layer-backward-hand/main.fab -- <n>
-#
-# The backward of gemm-layer-expr. Per projection Y[T, out] = X[T, in] ⋅ W[in, out]
-# (weights stored [in, out]) and a fixed upstream gradient dY[T, out]:
-#
-#   dX[T, in]  = dY ⋅ W⊺     (the matrix W against its stored layout)
-#   dW[in, out] = X⊺ ⋅ dY    (the matrix X against its stored layout)
-#
-# Each is one `⇇ ⋅` over a transposed view bound to a local (`let _ wt ← w.transpose()`);
-# the glyph form needs the view bound before the product. q and o [960, 960],
-# k and v [960, 320], gate and up [960, 2560], down [2560, 960]. X is [T, 960]
-# for the six 960-wide projections and H is [T, 2560] for down. T is 256, fixed in
-# the source rather than an operand: the checksums depend on T and the ramp checks
-# every run against this one oracle. 14 products, 4 ⋅ T ⋅ 9,830,400 FLOP per layer.
-#
-# Floor: compute. Weights are multiples of 1/4 in [-1.25, 1.25], X multiples of
-# 1/8 in [-0.75, 0.75], dY multiples of 1/8 in [-0.375, 0.375], so every dX is an
-# exact multiple of 1/32 and every dW an exact multiple of 1/64 in f32 under any
-# summation order. Every unit starts from the same inputs and rewrites the same
-# gradient buffers; a unit never feeds the next. Each gradient prints one checksum:
-# every element times 64 times its flat index weight (index % 89 + 1), summed.
-# Twin: gemm-layer-backward-ad, which gets the same gradients from the compiler's
-# generated backward companion.
-#
-# On Metal and CUDA, dX = dY ⋅ W⊺ is one launch: the product reads W in place, with
-# no transposed copy. dW = X⊺ ⋅ dY (the transposed operand on the left) is two
-# recipes, a transpose launch into a temporary and then the product. On the CPU
-# device both are two recipes, which it runs only as one whole call:
-# the clif-jit corpus lane declines it ("cpu device: parameter 2 has no binding")
-# and reports an expected failure, like qkv-glyph. It is a device route only; time
-# and check it on Metal.
++++ latex explain
+\section*{Decoder Layer Projection Backward (Hand-Written)}
 
+Hand-written twin of \texttt{gemm-layer-backward-ad} over SmolLM2-360M's seven projections ($T = 256$, $14$ matmuls, $4 T \cdot 9{,}830{,}400\,\mathrm{FLOP}$ per layer):
+\[
+\mathrm{d}X = \mathrm{d}Y\,W^\top, \qquad \mathrm{d}W = X^\top \mathrm{d}Y.
+\]
+Each product uses \texttt{⇇ ⋅} over a locally bound transpose view. Dyadic inputs keep every $\mathrm{d}X$ an exact multiple of $1/32$ and every $\mathrm{d}W$ an exact multiple of $1/64$, verified by weighted integer checksums. Run with \texttt{faber run --device metal training/clean-room/gemm-layer-backward-hand/main.fab -- <n>}.
+
++++ faber
 @ public
 kernel fill_w<size K, size N>(mut tensor<f32, [K, N]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {

@@ -7,58 +7,12 @@ work = "N routed MoE backwards via compiler AD (128 tokens, 16 experts, top-2, S
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: sigmoid-gated top-k routed MoE backward with loss-free
-# load-balancing bias update, from compiler AD.
-#
-#   faber run --device metal training/clean-room/moe-routed-backward-ad/main.fab -- <n>
-#
-# The twin of moe-routed-backward-hand: same T = 128, D = 256, E = 16,
-# top_k = 2, F = 256, same closed-form inputs, same non-gradient loss-free
-# bias update, same host f64 oracle, and identical stdout.
-#
-# Every differentiable gradient (`dX`, `dW_router`, `dW_gate`, `dW_up`,
-# `dW_down`) is produced by two `@ radix { lane = "air" }` backward companions:
-#   1. `router_backward(x, w_router, mask, ones_te, ones_e, nil(), dw_dense)`
-#      differentiates `ms ⊘ (ms ⋅ ones_e)` where `s = exp(r) ⊘ (1 + exp(r))`
-#      and `ms = s ⊙ mask`, producing exact `(dX_router, dW_router)` with zero
-#      gradient on all unselected `(t, e)` slots (and bias detached outside AD).
-#   2. `expert_backward(x, wg_e, wu_e, wd_e, nil(), do_e)`
-#      differentiates `((x ⋅ wg_e).silu() ⊙ (x ⋅ wu_e)) ⋅ wd_e` for each expert
-#      `e`, given masked upstream `do_e[t, d] = w_dense[t, e] * dy[t, d]`,
-#      producing exact `(dX_e, dW_gate_e, dW_up_e, dW_down_e)` — including exact
-#      0.0 gradients for unselected experts where `do_e` is identically zero.
-#
-# Compiler and AIR gaps exposed by routed MoE backward:
-#   1. `TensorScatterAdd` has no device kernel plan on CPU or Metal/CUDA:
-#      differentiating `table.gather(ids)` generates `TensorScatterAdd`, which
-#      refuses both `--device cpu` and `--device metal` with:
-#        "device program constructor: kernel decomposition failed: collection op
-#         TensorScatterAdd has no kernel plan (no recipe and not an elementwise
-#         transform)"
-#      This blocks scatter-add routing backward from `gather(ids)` on device.
-#   2. No dynamic top-k / index-detachment op in AIR:
-#      selection (`argtop2(sigmoid(r) + bias)`) and the non-gradient loss-free
-#      bias update run in a device lane kernel that produces the detached binary
-#      mask `mask: [128, 16]` passed into `router_forward`.
-#   3. No grouped/ragged routed GEMM or rank-3 batched matmul in AIR:
-#      AIR requires static rank-2 shapes (`SEM010:matmul_argument_rank_must_be_two`),
-#      so expert AD loops over all E = 16 experts at full width T = 128 (`E / K
-#      = 8x` dense FLOPs vs the routed hand twin).
-#   4. No zero-copy leading-axis tensor slice `w[e]` (radix#2704):
-#      a small lane kernel copies expert `e`'s `[256, 256]` weights in and its
-#      gradients back out of the `[16, 256, 256]` parameter tensors.
-#   5. `sigmoid()` is outside v1 AIR (`SEM059:method_call`) and unary tensor
-#      negation `-r` in AIR fails CLIF (`ENGINE001: neg operand is not numeric`):
-#      router sigmoid is written algebraically as `er ⊘ (ones_te + er)` where
-#      `er = r.exp()` (safe here because `|r| < 1.1`).
-#   6. No broadcast division with `sum(axis 1)` (`SEM011:glyph_hadamard_shapes_mismatch`):
-#      normalization across experts uses `ms ⊘ (ms ⋅ ones_e)`.
-#
-# `bytes_per_unit` and `flops_per_unit` report the useful routed work (identical
-# to moe-routed-backward-hand) so both twins share one oracle and compare on
-# equal footing.
++++ latex explain
+\section*{Sigmoid-Gated Top-$k$ Routed MoE Backward (AD Form)}
 
+AD twin of \texttt{moe-routed-backward-hand} ($T = 128$, $D = 256$, $E = 16$, $\text{top-}k = 2$, $F = 256$, loss-free load-balancing bias update). Uses two \texttt{@ radix backward} companions: \texttt{router\_backward} (with detached binary routing mask from a lane kernel, algebraic sigmoid $e^r / (1 + e^r)$, and matrix normalization $m_s \oslash (m_s \mathbf{1})$) and \texttt{expert\_backward} looped across all 16 experts at full width $T$ (since AIR requires static rank-2 matmuls and lacks \texttt{TensorScatterAdd} and zero-copy leading-axis slicing). Reports useful routed FLOPs/bytes for parity with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/moe-routed-backward-ad/main.fab -- <n>}.
+
++++ faber
 const size T = 128
 
 const size D = 256

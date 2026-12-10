@@ -7,32 +7,12 @@ work = "One record-gradient companion over a nested tensor record, a tensor and 
 [case]
 args = []
 
-+++ faber
-# Training rung: a record-shaped gradient from AD.
-#
-#   faber run --target clif-jit training/clean-room/record-gradient-ad/main.fab
-#
-# The forward is `(model.enc.w ⊙ model.x).mean()` under
-# `@ radix { lane = "air" }` with `@ radix backward "record_step_backward"`.
-# The record parameter carries a nested tensor record (`enc.w`), a tensor
-# (`x`) and an integer (`step`), so its companion slot is the record
-#
-#   record<enc: record<w: tensor<f32, [2, 2]>>, x: tensor<f32, [2, 2]>, step: int>
-#
-# built from the default selection of every floating tensor leaf: both tensor
-# leaves keep their tensor cotangents and `step` forwards its original value.
-# One unit is the companion call
-#
-#   record_step_backward(model, nil(), 1.0) → (grad)
-#
-# For w = [[1, 2], [3, 4]] and x = [[5, 6], [7, 8]] the mean is 17.5 and the
-# hand-derived VJP is dw = x / 4 = [[1.25, 1.5], [1.75, 2.0]]. Its checksum is
-# dw scaled by 1000 and summed: 6500. `grad.step` forwards 7.
-#
-# A Metal or CUDA launch with a record parameter is not shown here: tensor-
-# carrying records run on the host and CPU routes only, and a buffer-per-leaf
-# device ABI is a follow-up.
++++ latex explain
+\section*{Record-Shaped Gradient from AD}
 
+Differentiates $(m.\mathrm{enc}.w \odot m.x).\mathrm{mean}()$ over a nested record \texttt{record<enc: record<w>, x, step: int>} via \texttt{@ radix backward "record\_step\_backward"}. Floating tensor leaves receive their cotangents ($\mathrm{d}w = x / 4$, checksum $6500$ scaled by $1000$) while non-differentiable integer field \texttt{step} forwards $7$ unchanged (host/CPU route). Run with \texttt{faber run --target clif-jit training/clean-room/record-gradient-ad/main.fab}.
+
++++ faber
 @ radix { lane = "air" }
 @ radix backward "record_step_backward"
 fn record_step(record<enc: record<w: tensor<f32, [2, 2]>>, x: tensor<f32, [2, 2]>, step: int> model) → f32 {

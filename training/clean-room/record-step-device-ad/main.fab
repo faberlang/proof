@@ -7,44 +7,13 @@ work = "N full 2-layer MLP forward + record-shaped AD backward + device AdamW st
 [case]
 args = ["1"]
 
++++ latex explain
+\section*{2-Layer MLP Step with Record-Shaped AD + Class-Bundled Device AdamW}
+
+AD twin of \texttt{record-step-device-hand} for the 2-layer quadratic-activation MLP ($z_1 = X W_1$, $h = z_1 \odot z_1$, $y = h W_2$, $\mathcal{L} = \operatorname{mean}((y - y^*)^2)$). Differentiates over a nested record \texttt{record<weights: record<w1, w2>, x, target, step: i32>} on the host route (device-resident record gradient ABI tracked in issue 403) and dispatches the out-of-place AdamW update on CPU or Metal via flattened \texttt{class} parameter bundles. Run with \texttt{faber run --device metal training/clean-room/record-step-device-ad/main.fab -- <n>}.
+
 +++ faber
 import from "norma:kernel"
-
-# Training rung: 2-layer MLP training step with record-shaped AD backward
-# (`@ radix backward`) over a nested record parameter, paired with flattened
-# `class`-bundled device AdamW kernels.
-#
-#   faber run --device metal training/clean-room/record-step-device-ad/main.fab -- <n>
-#
-# The twin of record-step-device-hand: same 2-layer MLP
-#   z1   = x ⋅ w1                  [16, 32] ⋅ [32, 64] -> [16, 64]
-#   h    = z1 ⊙ z1                 [16, 64]
-#   y    = h ⋅ w2                  [16, 64] ⋅ [64, 32] -> [16, 32]
-#   loss = mean((y - target)^2)    scalar
-# differentiated via `@ radix { lane = "air" }` / `@ radix backward` over the
-# nested record parameter
-#   record<weights: record<w1, w2>, x, target, step: i32>
-# forwarding `step` unchanged and feeding the generated `g.weights.w1` /
-# `g.weights.w2` cotangents directly into device-resident AdamW kernels using
-# flattened `class` bundles (issue 2682: `MlpAdamState`, `AdamCfg`, `MlpAdamOut`).
-#
-# Findings observed against origin/main:
-#   1. Device-resident record-shaped AD (issue 403): changing `fn mlp_loss` below to
-#      `kernel mlp_loss` fails on both `--device cpu` and `--device metal` with
-#      `training_record_gradient_slot_not_yet` ("device program record gradient
-#      slot: ... the device constructor allocates one buffer per tensor leaf and
-#      has no record gradient ABI yet"). Keeping `mlp_loss` as a host `fn`
-#      executes the record-shaped backward on the host route and dispatches the
-#      AdamW step on CPU or Metal with identical verified results.
-#   2. AIR activation VJP typing bug: replacing `z1 ⊙ z1` with `z1.relu()` or
-#      `z1.gelu()` causes `clif-jit` to decline with `representation mismatch
-#      Float to Tensor`, because `crates/radix-air/src/reverse_ad/vjp.rs` types
-#      scalar float literals (`relu_epsilon`, GELU constants) with `grad_ty`
-#      (the tensor type) rather than the scalar element type. `z1.tanh()` is
-#      rejected by AIR with `SEM059:method_call`.
-#
-# Every unit starts from the same parameters and writes separate output buffers
-# so stdout is identical for n = 1 and n = 2.
 
 @ public
 class AdamCfg {

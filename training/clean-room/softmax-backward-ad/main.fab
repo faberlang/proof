@@ -7,48 +7,12 @@ work = "N softmax backward companions over 15 heads of [256, 256] probabilities"
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{Causal Attention Softmax Backward (AD Form)}
+
+AD twin of \texttt{softmax-backward-hand} ($15$ heads folded to $[3840, 256]$ because rank-3 \texttt{sum\_axis} is unsupported; $11.80\,\mathrm{MB}$ traffic). Differentiates \texttt{x.softmax()} via \texttt{@ radix backward "softmax\_backward"}, recomputing $y$ from masked scores and forming $\mathrm{d}x = y \odot (\mathrm{d}y - \operatorname{rowsum}(\mathrm{d}y \odot y))$. Shares the identical host \texttt{f64} oracle with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/softmax-backward-ad/main.fab -- <n>}.
+
 +++ faber
-# Training rung: attention softmax backward, from AD.
-#
-#   faber run --device metal training/clean-room/softmax-backward-ad/main.fab -- <n>
-#
-# The twin of softmax-backward-hand: one decoder layer's attention probabilities,
-# 15 heads of T x T rows, T = 256, causal. The forward is `x.softmax()` over the
-# masked scores x (the causal mask is a large negative fill, -3.0e38 above the
-# diagonal, as inference/decode-token applies it, so the probability y
-# is exactly zero there), written once under `@ radix { lane = "air" }` with
-# `@ radix backward "softmax_backward"`. One unit calls the generated companion
-#
-#   softmax_backward(x, nil(), dy) -> dx
-#
-# with the upstream gradient dy as a tensor (the kernel returns the tensor y, so no
-# scalar loss is needed). The companion recomputes y from the scores and forms
-# dx = y * (dy - rowsum(dy * y)); the hand twin starts from y. A unit therefore reads
-# the scores and dy and writes dx, the same 3 x 4 x 15 x 256 x 256 = 11,796,480
-# bytes the hand twin counts, though the companion also runs the exponentials.
-# Floor: bandwidth.
-#
-# STATUS (2026-11-09, release build with the strict-JIT void-residual host fix): the
-# companion is correct and the case blocks one layer lower, in Metal device lowering:
-#   error[PKG001:E_DEVICE_UNSUPPORTED] ... message: device operation
-#   E_DEVICE_UNSUPPORTED failed: geometry_plan_not_covered: [("plan", "AxisReduction")]
-# The generated backward sums dy * y over each row (a `SumAxis`), the compiler
-# plans that as an `AxisReduction`, and the launch-geometry table
-# (crates/radix-mir/src/device_program/launch_geometry.rs) has no route for that
-# plan. The same refusal at a 16 x 8 shape, so it does not depend on size.
-# The clif-jit corpus lane (CPU device) reports this case as `fail` (exit 70), not
-# expected-fail: the CPU device gives the same E_DEVICE_UNSUPPORTED AxisReduction
-# refusal at run time, where the other -ad cases stop at CODEGEN001 first.
-# The stdout below is the case's self-check verdict (the program recomputes the
-# result on the host in f64; checked on 2026-11-09 at the real shape and at 16 x 8).
-# The MIR interpreter is not run to check it.
-#
-# The 15 heads are folded into rows: tensors are [R, T] with R = 15 * 256 = 3840,
-# row r being head r / 256, query position r % 256. Refusal found: the rank 3 form
-# [15, 256, 256] passes `faber check` and fails at run time with
-# "error[PKG001] tool ...: tensor sum_axis requires rank 1 or 2" (the companion's
-# row sum). The rank 2 form is what is accepted.
-#
 const size T = 256
 
 const size R = 3840

@@ -7,47 +7,15 @@ work = "N chunked masked CE + KL distillation loss and AD backward passes over T
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: token-chunked masked cross-entropy + KL distillation loss,
-# compiler-generated AD backward (`@ radix backward`).
-#
-#   faber run --device metal training/clean-room/chunked-ce-distill-ad/main.fab -- <n>
-#
-# The twin of chunked-ce-distill-hand: T = 64 tokens split into C = 4 chunks of
-# B = 16, hidden D = 32, vocab V = 512, alpha = 0.5, tau = 2.0, frozen teacher
-# projection z_t = H_t ⋅ W_t, valid-token mask (t % 4 != 3 -> 48 valid tokens,
-# 16 masked tokens). Full [T, V] logits are never materialized: each chunk runs
-# the student projection + softmax under `@ radix { lane = "air" }` with
-# `@ radix backward` companions (`chunk_ce_probs_backward` and
-# `chunk_kl_probs_backward`), feeds exact masked NLL/KL probability cotangents
-# `d_ps = -(alpha / N_valid) * onehot / ps` and `d_qs = -((1 - alpha) / N_valid)
-# * pt / qs` (exact zero for masked rows) into the generated companions, and
-# accumulates `(dH, dW_lm_head)` across the 4 chunks.
-#
-# Findings exposed against origin/main:
-#   1. Saved-intermediate friction (issue 2641): `@ radix backward` companions take
-#      `nil()` in their saves slot and provide no ABI to reuse `ps` / `qs` from
-#      the forward call, so each companion recomputes `hc ⋅ ws` and `.softmax()`
-#      from scratch on every chunk.
-#   2. Single-kernel fused CE+KL loss AD is blocked across three routes:
-#      - `kernel` with `zs.softmax().ln()` inside a single `.sum()` fails KIR
-#        lowering (`E_DEVICE_UNSUPPORTED: a row operation inside a larger kernel
-#        body`), and with three separate `.sum()` calls fails device-program
-#        validation (`buffer BufferId(17) version 1 has conflicting shapes:
-#        first 32 elements ..., second 1 elements ...`).
-#      - `fn` with `ps.ln()` is declined by the clif-jit host (`unary operation
-#        Log on Tensor`).
-#      - `zs.cross_entropy(targets)` assumes every row sums to 1 in its VJP
-#        (`(softmax(z) - targets) / B`), so it cannot represent masked rows with
-#        zero gradient, and currently declines on clif-jit (`representation
-#        mismatch Float to Tensor`).
-#      Splitting the forward probability maps (`chunk_ce_probs`, `chunk_kl_probs`)
-#      from the masked NLL/KL upstream cotangent kernel lets compiler AD run end-
-#      to-end through both softmax and LM-head matmul on both CPU and Metal.
-#   3. Contiguous chunk slicing (issue 2704): without zero-copy `H.slice<16>(off)` /
-#      writable `dH.slice<16>(off) ⇇ ...`, each chunk uses explicit slice/scatter
-#      kernels (`slice_h_chunk`, `scatter_dh_chunk`).
++++ latex explain
+\section*{Token-Chunked Masked CE + KL Distillation (AD Form)}
 
+AD twin of \texttt{chunked-ce-distill-hand} ($T = 64$ in $C = 4$ chunks of $B = 16$, $D = 32$, $V = 512$, $\alpha = 0.5$, $\tau = 2.0$, $48$ valid tokens) never materializing full $[T, V]$ logits.
+
+\paragraph{Split Probability-Map AD Design.}
+Each chunk differentiates the student projection + softmax via \texttt{chunk\_ce\_probs\_backward} and \texttt{chunk\_kl\_probs\_backward} driven by masked probability cotangents $\mathrm{d}p_s = -(\alpha / N_{\mathrm{valid}})\,\mathrm{onehot}/p_s$ and $\mathrm{d}q_s = -((1 - \alpha)/N_{\mathrm{valid}})\,p_t/q_s$ (zero on masked rows), avoiding single-kernel KIR row-op limits and unmasked \texttt{cross\_entropy} VJP assumptions. Explicit slice/scatter kernels manage chunk indexing. Run with \texttt{faber run --device metal training/clean-room/chunked-ce-distill-ad/main.fab -- <n>}.
+
++++ faber
 const size T = 64
 
 const size B = 16

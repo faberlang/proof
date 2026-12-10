@@ -7,71 +7,12 @@ work = "N QAT/STE linear backwards of [256, 960] x [960, 2560] (G = 16, int4 sym
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: QAT / Straight-Through Estimator (STE) linear backward, AD form.
-#
-#   faber run --device metal training/clean-room/qat-ste-linear-ad/main.fab -- <n>
-#
-# Forcing models: Inkling NVFP4/MXFP8 QAT and Flint 4-bit lm_head healing.
-# Twin: qat-ste-linear-hand, same shapes, inputs, oracle, and stdout.
-#
-# Quantization-Aware Training (QAT) over an F32 master weight W_master [960, 2560]
-# grouped into contiguous 16-element micro-blocks along N (160 groups per row,
-# 153,600 groups total, matching NVFP4 block granularity) with symmetric 4-bit
-# integer levels q in [-7, +7] and clipped-absmax scaling (clip = 0.875):
-#
-#   amax_g  = max_{j in 0..16} |W_master[k, 16*g + j]|
-#   limit_g = 0.875 * amax_g
-#   s_g     = limit_g / 7.0 = 0.125 * amax_g        (exact dyadic power-of-two)
-#   q       = clamp(round_half_even(W_master / s_g), -7, 7)
-#   W_q     = q * s_g
-#   Y       = X ⋅ W_q
-#
-# Clipped Straight-Through Estimator (STE) backward rule:
-#   dX        = dY ⋅ W_q⊺
-#   dW_q      = X⊺ ⋅ dY
-#   mask      = 1.0 if |W_master| <= limit_g else 0.0
-#   dW_master = dW_q ⊙ mask    (passes dW_q straight through inside the clip
-#                               range and zeroes saturated outlier entries;
-#                               setting clip = 1.0 gives pure identity STE)
-#
-# COMPILER GAP OBSERVED (no detach / stop-gradient / custom VJP / quant ops in AIR):
-#   Ideally the entire QAT forward `Y = X ⋅ ste_quant(W_master)` would live
-#   inside one `@ radix { lane = "air" }` + `@ radix backward` function via
-#   `W_q = W_master + detach(quant(W_master) - W_master)` or a custom-VJP hook.
-#   Live-tree compiler probes confirm four blocking gaps in `@ radix backward`:
-#     1. `w.abs()` inside AIR is refused: `SEM059:method_call` ("method call
-#        `abs` is outside the v1 AIR subset").
-#     2. `w.max()` inside AIR is refused by reverse AD: `PKG001`
-#        `OperationUnsupported { op: Max, issue: "reverse_ad_unsupported_op" }`.
-#     3. Per-group lane loops (`mut` / `for from ... thread lane`) inside AIR
-#        are refused: `SEM059:mutable_varia` ("`mut` bindings are outside the
-#        v1 AIR subset"), and AIR has no elementwise `round` or `clamp` op.
-#     4. AIR has no `detach` / stop-gradient intrinsic and no custom-VJP
-#        annotation to override the zero derivative of discrete quantization.
-#
-# Working hybrid AD form used here:
-#   Device lane kernels (`group_scales`, `quant_apply`) compute `(W_q, mask)`
-#   from `W_master`; `@ radix backward "qat_linear_backward"` differentiates
-#   `qat_linear(x, w_q) → x ⋅ w_q` to yield `(dX, dW_q)`; a lane kernel applies
-#   the STE clip mask `dW_master = dW_q ⊙ mask`. The main gap is expressibility:
-#   quantization and STE cannot be authored inside `@ radix backward` at all.
-#   Measure runtime launch counts and device time against `-hand` via
-#   `faber run --device metal --stats <file> -- <n>`.
-#
-# Floor: compute. Useful backward work: two [256, 960, 2560] GEMMs (2.517 GFLOP)
-# + STE clip mask (2.46 MFLOP) = 2,519,040,000 FLOP (plus ~17.2 M ops for
-# group quantization). Compulsory bytes: read W_master (9.83 MB), X (0.98 MB),
-# dY (2.62 MB); write dX (0.98 MB), dW_master (9.83 MB) = 24,248,320 bytes.
-#
-# Oracle: W_master is chosen so every element's scaled value |w / s| stays
-# >= 0.011 away from any half-integer tie and |w| stays >= 0.011 away from the
-# clip threshold (zero f32/f64 rounding flips across all 2,457,600 weights;
-# exactly 353,948 weights = 14.40% are clipped). Every dX entry is an exact
-# multiple of 1/2048 and every dW_master entry an exact multiple of 1/64. The
-# host recomputes scales, W_q, mask, and sampled rows of dX and dW_master in
-# f64 and verifies 0 outside tolerance alongside full-tensor checksums.
++++ latex explain
+\section*{QAT / Straight-Through Estimator Linear Backward (AD Form)}
 
+Hybrid AD twin of \texttt{qat-ste-linear-hand} for block-16 symmetric 4-bit QAT ($W_{\mathrm{master}} \in \mathbb{R}^{960\times 2560}$, $T = 256$, clip factor $0.875$, $2.519\,\mathrm{GFLOP}$, $24.25\,\mathrm{MB}$ compulsory bytes). Because AIR currently lacks \texttt{abs}, \texttt{max} reverse-AD, \texttt{round}/\texttt{clamp}, \texttt{detach}, and custom-VJP hooks, lane kernels compute $(W_q, \text{mask})$ and apply the STE clip mask while \texttt{@ radix backward "qat\_linear\_backward"} differentiates $Y = X W_q$. Shares exact dyadic checksums and host \texttt{f64} oracle with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/qat-ste-linear-ad/main.fab -- <n>}.
+
++++ faber
 @ radix { lane = "air" }
 @ radix backward "qat_linear_backward"
 @ public

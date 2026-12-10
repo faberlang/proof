@@ -7,64 +7,18 @@ work = "N SwiGLU backwards of [256, 2560]; reads g, u, dh and writes dg, du (13.
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: the SwiGLU activation's backward, from AD.
-#
-#   faber run --device metal training/clean-room/swiglu-backward-ad/main.fab -- <n>
-#
-# The twin of swiglu-backward-hand, same shape, inputs, tolerance and output.
-# The forward is `g.silu() ⊙ u` under `@ radix { lane = "air" }` with
-# `@ radix backward "swiglu_backward"`; it returns a tensor, so the companion
-# takes the upstream gradient dh as a tensor and no scalar loss is needed:
-#
-#   swiglu_backward(g, u, nil(), dh) → (dg, du)
-#
-# One unit is that call. The companion replays the forward and returns both
-# gradients: the gradient tuple covers every tensor parameter.
-#
-# STATUS (2026-11-09, release build with the void-residual/tuple host fix):
-#   - the stdout below is the case's self-check verdict (the program recomputes
-#     the result on the host in f64); checked at the full shape, n = 2 on
-#     2026-11-09. The MIR interpreter is not run to check it.
-#   - `faber run --device metal` stops one layer below the host:
-#       error: kernel call is missing a tensor argument for a read resource
-#     with no code or span. It is not specific to SwiGLU: any companion whose
-#     forward is purely element-wise gives the same (probed at [4, 4]:
-#     `g + u`, `g ⊙ u`, `(g ⊙ g).sum()`, `g.silu().sum()`, each with a tensor or
-#     scalar seed), while a forward holding a product (`(g ⋅ u).mean()`) runs.
-#   - The corpus clif-jit lane (CPU device) shows this case as `fail`, not
-#     expected-fail: the program compiles there and then stops at run time with
-#     ENGINE002.refused "refusing to run kernel `swiglu` on the interpreted lane
-#     engine: kernel body runtime call", exit 70, where
-#     the product-based -ad cases are refused at compile time (exit 65).
-#   - The companion yields two gradients from one call (dg, du). The hand twin
-#     writes both from one lane kernel in one launch; whether the generated
-#     companion can launch both on Metal is not reachable until the error above
-#     is fixed.
-#
-# SmolLM2-360M's feed-forward activation over T = 256 tokens of F = 2560
-# channels. The forward is h = silu(g) * u with silu(g) = g * sigmoid(g). Given
-# the saved inputs g and u and the upstream gradient dh, one unit computes
-#
-#   s  = sigmoid(g) = 1 / (1 + exp(-g))
-#   dg = dh * u * s * (1 + g * (1 - s))      (d silu / dg = s * (1 + g * (1 - s)))
-#   du = dh * g * s
-#
-# (the hand twin writes both gradients from one lane kernel in one launch).
-#
-# Inputs are closed-form patterns: g = ((7t + 3c) mod 13) / 2 - 3 (range
-# [-3, 3]), u = ((5t + 11c) mod 7) / 4 - 3/4, dh = ((3t + 5c) mod 9) / 8 - 1/2.
-#
-# Oracle: sigmoid is inexact, so after the timed units the host recomputes dg and
-# du in f64 for every element (both tensors are flattened to lists first: a host
-# read of a device tensor costs ~0.2 us per element) and prints how many fall
-# outside abs <= 1e-6 + 1e-4 * abs(ref). Why this tolerance: the entries are
-# about 0.01 to 0.4, f32 rounding of ~8 operations through one exponential is
-# a few 1e-8, and dg crosses zero near g = -1.28 where 1 + g (1 - s) cancels, so
-# a pure relative test is too tight there; a wrong term (a missing factor,
-# s instead of 1 - s) moves entries by 1e-2 or more and is counted. The formula
-# was cross-checked against MLX autograd on the same inputs.
++++ latex explain
+\section*{SwiGLU Activation Backward (AD Form)}
 
+AD twin of \texttt{swiglu-backward-hand} ($T = 256$, $F = 2560$) differentiating \texttt{g.silu() ⊙ u} via \texttt{@ radix backward "swiglu\_backward"} to produce $(\mathrm{d}g, \mathrm{d}u)$:
+\begin{align*}
+s &= \sigma(g), &
+\mathrm{d}g &= \mathrm{d}h \cdot u \cdot s\bigl(1 + g(1 - s)\bigr), &
+\mathrm{d}u &= \mathrm{d}h \cdot g \cdot s.
+\end{align*}
+Shares the identical closed-form inputs and host \texttt{f64} oracle ($10^{-6} + 10^{-4}|y_{\mathrm{ref}}|$) with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/swiglu-backward-ad/main.fab -- <n>}.
+
++++ faber
 const size T = 256
 
 const size F = 2560

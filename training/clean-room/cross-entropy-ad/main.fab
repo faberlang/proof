@@ -7,52 +7,17 @@ work = "N losses and logit gradients of [256, 49152] logits"
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: softmax cross-entropy and its logit gradient, from AD.
-#
-#   faber run --device metal training/clean-room/cross-entropy-ad/main.fab -- <n>
-#
-# The twin of cross-entropy-hand: T = 256 rows of V = 49,152 logits, loss =
-# mean over rows of (logsumexp(row) - row[target]), dlogits = (softmax(row) -
-# onehot(target)) / T. The forward is `logits.cross_entropy(onehot)` under
-# `@ radix { lane = "air" }` with `@ radix backward "loss_backward"`; one unit
-# is the forward call and the generated companion call, which yields dlogits.
-#
-# STATUS (2026-11-28, Apple M5 Max, tracked in radix#3086):
-#   - `faber check` passes cleanly (0 warnings) and `+++ faber test` passes.
-#   - Both CPU (`faber run --target clif-jit --device cpu`) and Metal
-#     (`faber run --device metal`) refuse `loss_backward` during KIR lowering
-#     (`PKG001:E_DEVICE_UNSUPPORTED`):
-#       kernel `k7` cannot launch [on cpu, which launches only] through KIR:
-#       a row operation inside a larger kernel body (source function `loss_backward`)
-#     (from `crates/radix-kir-lower/src/recipes.rs::row_operands`).
-#   - Calling primal `loss` alone without `loss_backward` is also still refused
-#     during device program construction (CPU `CODEGEN001:clif-policy`, Metal
-#     `ENGINE001:refused`):
-#       collection op TensorCruxEntropia has no kernel plan (no recipe and not an
-#       elementwise transform)
-#   - The older 2026-11-09 host void-residual refusal (`ENGINE001`) is fixed;
-#     all other `-ad` cases in `training/` now pass on both CPU and Metal.
-#   - Targets remain a one-hot f32 tensor: the AIR lane has no integer gather and
-#     `.sum(axis n)` is `SEM059:reducta_expression_unsupported` there. A unit
-#     therefore also reads the 50 MB one-hot and writes the companion's gradient
-#     for it (all zeros); the counted bytes below are the logits read and the
-#     dlogits written, matching `cross-entropy-hand`.
-#   - The `+++ text stdout` oracle below matches the f64 recompute and
-#     `cross-entropy-hand` (verified on the MIR interpreter at reduced size on
-#     2026-11-09).
-#
-# Exponentials and logarithms are not exact, so the case checks itself as the
-# hand twin does: after the timed units the host recomputes loss and gradient in
-# f64 from the same closed-form logits and prints the loss to three decimals as
-# an integer and how many elements miss the tolerance (loss: abs <= 1e-4 + 1e-4
-# * abs(ref); gradient: abs <= 1e-9 + 1e-4 * abs(ref), because its entries are
-# near 1e-7 and the ladder's proposed 1e-4 abs term would pass an all-zero
-# gradient except at the target entries).
-#
-# Logits are ((t * 7 + v * 3) % 11) / 4 - 1.25; the target of row t is
-# (t * 977 + 13) % V.
++++ latex explain
+\section*{Softmax Cross-Entropy \& Logit Gradient (AD Form)}
 
+AD twin of \texttt{cross-entropy-hand} ($T = 256$, $V = 49{,}152$):
+\[
+\mathcal{L} = \operatorname{mean}\bigl(\operatorname{logsumexp}(\mathbf{z}) - z_{y}\bigr), \qquad
+\mathrm{d}\mathbf{z} = \frac{\operatorname{softmax}(\mathbf{z}) - \mathrm{onehot}(y)}{T},
+\]
+written as \texttt{logits.cross\_entropy(onehot)} under \texttt{@ radix \{ lane = "air" \}} with \texttt{@ radix backward "loss\_backward"} (currently tracked in \texttt{radix\#3086} for KIR row-op lowering). Shares the identical closed-form logits and host \texttt{f64} tolerances ($10^{-4} + 10^{-4}|y_{\mathrm{ref}}|$ for loss, $10^{-9} + 10^{-4}|y_{\mathrm{ref}}|$ for $\mathrm{d}\mathbf{z}$). Run with \texttt{faber run --device metal training/clean-room/cross-entropy-ad/main.fab -- <n>}.
+
++++ faber
 const size T = 256
 
 const size V = 49152

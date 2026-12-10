@@ -7,81 +7,22 @@ work = "N layers of 7 AdamW updates; each layer reads 157 MB and writes 118 MB"
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{AdamW Layer Update (Whole-Tensor Form)}
+
+Whole-tensor twin of \texttt{adamw-layer-lane} over one SmolLM2-360M decoder layer ($9{,}830{,}400$ \texttt{f32} weights across 7 tensors, 21 launches per unit: three single-output whole-tensor kernels per tensor because multi-output whole-tensor kernels cannot decompose into one subchain).
+
+\paragraph{Update Equations \& Verification.}
+At step $t = 10$ ($\beta_1 = 0.9$, $\beta_2 = 0.999$, $\varepsilon = 10^{-8}$, $\lambda = 0.01$, $\eta = 10^{-3}$, precomputed scalar $d = 1 - \eta\lambda = 0.99999$):
+\begin{align*}
+m' &= \beta_1 m + (1 - \beta_1) g, &
+v' &= \beta_2 v + (1 - \beta_2) g^2, &
+p' &= d\,p - \eta\,\frac{m' / b_1}{\sqrt{v' / b_2} + \varepsilon}.
+\end{align*}
+Compulsory out-of-place traffic is $275.25\,\mathrm{MB}$ per unit ($40\,\mathrm{B}$/weight actual across 3 passes). Host \texttt{f64} oracle checks every 8th row against \texttt{ATOL} $+$ \texttt{RTOL}$|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal training/clean-room/adamw-layer-expr/main.fab -- <n>}.
+
 +++ faber
 import from "norma:kernel"
-
-# Training rung: the AdamW update over one decoder layer's weights.
-#
-#   faber run --device metal training/clean-room/adamw-layer-expr/main.fab -- <n>
-#
-# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
-# [2560, 960], down [960, 2560]: 9,830,400 f32 weights, kept as seven separate
-# tensors as a real model keeps them. One unit is 21 (three per tensor)
-# kernel launches, counted with `faber run --stats`.
-# Each tensor's update is three kernels of one whole-tensor statement each:
-# `mn ⇇ m * b1 + g * omb1`, `vn ⇇ v * b2 + (g ⊙ g) * omb2` and
-# `pn ⇇ p * decay - ((mn / bc1) ⊘ (√(vn / bc2) + eps)) * lr`:
-# tensor arithmetic over whole tensors, the language form. The compiler chooses
-# the loops, the lanes and the launches. The p'
-# kernel reads m' and v' back from memory, so the real traffic is 40 bytes per
-# weight (m: m, g in, m' out; v: v, g in, v' out; p: p, m', v' in, p' out)
-# against the 28 of bytes_per_unit below, and the GB/s the harness reports is
-# 28/40 of the bytes actually moved.
-#
-# Finding: the three statements cannot share one kernel. A kernel with two
-# `mut` output tensors written by whole-tensor statements is refused on Metal
-# and on the CPU device, even when the statements are independent, with
-#   device operation E_DEVICE_NONE_ADMITTED failed: device program constructor:
-#   kernel 2 decomposition failed: device function body stores to more than one
-#   output parameter in subchain 0 of 1 and cannot decompose (a subchain kernel
-#   has one output parameter)
-# (and, on the clif-jit corpus lane, error[CODEGEN001:clif-policy] with the same
-# reason: shader function `adamw_step` was not admitted to the device: kernel
-# `adamw_step` has no device kernel: ... stores to more than one output parameter
-# in subchain 0 of 1 and cannot decompose). The three-output spelling is
-# adamw-layer-lane's lane kernel, which stores all three in one body.
-#
-# Finding: arithmetic between two scalars inside a whole-tensor statement is
-# refused on Metal. `pn ⇇ p * (1.0 - lr * wd) - ...` (also `p * (lr * wd)`)
-# fails with
-#   device operation E_DEVICE_NONE_ADMITTED failed: kernel k2: statement 1
-#   (Assign { ... Binary { op: Mul, lhs: Place(MirPlace { base: Local(...) ...
-#   MIR-to-Metal unsupported: unassigned kernel place Local(MirLocalId(4))
-# so the host passes decay = 1 - lr wd as one scalar. Scalar-with-tensor
-# operators (`p * decay`, `mn / bc1`) are accepted.
-# The gap between this rung and adamw-layer-lane is the cost of the whole-tensor form
-# alone.
-#
-# Standard AdamW at a fixed step t = 10: beta1 0.9, beta2 0.999, eps 1e-8,
-# weight decay 0.01, lr 0.001, bias corrections bc1 = 1 - 0.9^10 and
-# bc2 = 1 - 0.999^10 (as f64 literals below).
-#   m' = beta1 m + (1 - beta1) g
-#   v' = beta2 v + (1 - beta2) g^2
-#   p' = p decay - lr (m' / bc1) / (sqrt(v' / bc2) + eps), decay = 1 - lr wd = 0.99999
-#
-# The unit is out of place: it reads p, g, m, v and writes p', m', v' to separate
-# buffers, and never changes its inputs, so every unit does the same work and the
-# output is the same for every n. Per unit that is 9,830,400 weights x (4 reads x
-# 4 bytes + 3 writes x 4 bytes) = 275,251,200 bytes. Floor: memory bandwidth.
-#
-# Inputs are closed-form dyadic patterns: p = (a - 5) / 4, a = (7r + 3c + layer)
-# mod 11; g = (b - 6) / 8, b = (5r + 11c + 3 layer) mod 13; m = (d - 2) / 16,
-# d = (3r + 7c + layer) mod 5; v = (e + 1) / 64, e = (11r + c + 2 layer) mod 7
-# (v > 0, so v' > 0).
-#
-# Oracle: AdamW has sqrt and division, so it is inexact and has no integer
-# checksum. After the timed units the host recomputes the elements of p', m' and
-# v' in every eighth row (r mod 8 = 0, all columns; the patterns' periods 11, 13, 5,
-# 7 are coprime to 8, so every residue combination is covered) in f64 from the same patterns and prints how many differ from the device
-# result by more than abs <= kernel.ATOL + kernel.RTOL * abs(ref). Why this tolerance: the
-# values are near 1 (f32 ulp about 1.2e-7) and one update moves p by about 2e-4,
-# so the absolute floor 1e-6 is ~8 ulp and the relative 1e-6 is ~8 ulp, loose
-# enough for the f32 rounding of ~10 operations and for the f32 rounding of the
-# constants (0.9, 0.999, ...), tight enough that a wrong term (it would move p
-# by 1e-5 or more) is counted. No exact or bounded integer checksum: m', v' and p'
-# all involve the inexact constants 0.9 and 0.999. Only every eighth row is checked
-# because the host reads a Metal-resident tensor at about 0.2 us per element, so a
-# full check of three 9.8 M-element sets would cost ~6 s of fixed time per run.
 
 @ public
 kernel fill_param<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
