@@ -537,7 +537,7 @@ if [ "$1" = "capabilities" ]; then
   printf '{{"protocol_version":1,"target":"refuser","input_tiers":[{{"tier":"hir","schema_version":157}}]}}\\n'
   exit 0
 fi
-"{cat_bin}" >/dev/null
+{cat_cmd} >/dev/null
 printf '{{"kind":"refusal","category":"unsupported_type","message":"target does not support this feature"}}\\n' >&2
 exit 65
 """,
