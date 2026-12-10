@@ -670,9 +670,15 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
     )
     for r in exl_v3["runs"]:
         parts = int(r["partitions"])
+        rows_n = int(r["rows"])
+        layers_n = int(r["layers"])
         real_gbs = round(float(r["real_tbs"]) * 1000.0, 2)
-        fp16_gbs = round(float(r["fp16_equiv_tbs"]) * 1000.0, 2)
         gpu_ms = fnum(r.get("gpu_ms"))
+        fp16_gbs = (
+            round((rows_n * 16384 * layers_n * 2 / 1e9) / (gpu_ms / 1e3), 2)
+            if gpu_ms is not None and gpu_ms > 0
+            else None
+        )
         wall_ms = fnum(r.get("wall_ms"))
         vram_per_gpu = fnum(r.get("vram_per_gpu_gb"))
         total_vram = round(vram_per_gpu * parts, 3) if vram_per_gpu is not None else None
@@ -683,8 +689,8 @@ def build_all_tables(manifest: dict[str, Any], sources: dict[str, dict[str, Any]
                 "framework": "exllamav3",
                 "variant": "exllamav3_shape0_cu128",
                 "label": r["label"],
-                "rows": int(r["rows"]),
-                "layers": int(r["layers"]),
+                "rows": rows_n,
+                "layers": layers_n,
                 "partitions": parts,
                 "status": "ok",
                 "real_gb_s_loop": real_gbs,
