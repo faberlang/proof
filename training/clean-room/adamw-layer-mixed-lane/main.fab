@@ -7,89 +7,16 @@ work = "N layers of 7 mixed-precision AdamW updates; each layer moves 275 MB"
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{Mixed-Precision AdamW Layer Update (Lane Bit-Packed Form)}
+
+Lane-fused twin of \texttt{adamw-layer-mixed-expr} over one SmolLM2-360M layer ($9{,}830{,}400$ weights, 14 launches per unit: \texttt{adamw\_step} reads packed \texttt{u32} \texttt{bf16} gradients and writes \texttt{f32} $(p', m', v')$, then \texttt{pack\_rows} writes the two-per-\texttt{u32} \texttt{bf16} copy of $p'$).
+
+\paragraph{Traffic \& Verification.}
+Compulsory traffic is $275.25\,\mathrm{MB}$ per unit ($32\,\mathrm{B}$/weight actual due to the second packing pass). Shares the identical dyadic inputs and host \texttt{f64} tolerances with \texttt{adamw-layer-mixed-expr}. Run with \texttt{faber run --device metal training/clean-room/adamw-layer-mixed-lane/main.fab -- <n>}.
+
 +++ faber
 import from "norma:kernel"
-
-# Training rung: the AdamW update over one decoder layer's weights, mixed precision.
-#
-#   faber run --device metal training/clean-room/adamw-layer-mixed-lane/main.fab -- <n>
-#
-# SmolLM2-360M per layer: q and o are [960, 960], k and v [320, 960], gate and up
-# [2560, 960], down [960, 2560]: 9,830,400 weights, kept as seven separate tensors as a
-# real model keeps them. One unit is 14 kernel launches (two per tensor), counted with
-# `faber run --stats`: `adamw_step`, a lane per element reading the packed gradient and
-# writing f32 p', m', v', then `pack_rows`, a lane per output word packing the bf16 copy.
-# The copy cannot be written by `adamw_step`: a word holds two elements and a lane may
-# write only its own coordinate (`SEM010 filum_independence_unproven`:
-# `write_not_own_coordinate` for a lane that writes `y[[r, cp * 2]]` and `y[[r, cp * 2 + 1]]`
-# beside its own word), so the copy costs a second launch and a re-read of p' (4 bytes per
-# weight): the passes touch 32 bytes per weight against the 28 of bytes_per_unit.
-#
-# STATUS (2026-11-28): passes on both CPU (`clif-jit`) and Metal (`--device metal`).
-# The bit-packing helpers use 32-bit `b32`/`u32` operations (avoiding bare `int`
-# `SEM008:nucleum_int_not_allowed` and 64-bit `wide-integer-carrier` refusals).
-# Native `tensor<bf16>` lane widening/narrowing now runs on CPU and Metal (wide bf16
-# loads tracked in radix#2302 / radix#2303); this case keeps the bit-packed baseline
-# until migrated to native `tensor<bf16>`.
-#
-# Historical finding (2026-11-10): Faber had no usable half-precision tensor on Metal
-# when this case was written, so the bf16 gradient and bf16 weight copy were stored
-# as bit patterns, two per u32 word. The 2026-11-10 refusals that forced this layout:
-#   * A bf16 tensor cannot be built or read in a lane kernel: narrowing
-#     (`g[[r, c]] ← v ↦ bf16`) and widening (`g[[r, c]] ↦ f32` over a bf16 tensor)
-#     both give `MIR-to-Metal unsupported: lane kernel conversion other than a 32/64-bit
-#     number to f32 or an integer widening`.
-#   * `tensor<f16, [R, C]>` as a kernel parameter gives `kernel device view element f16`
-#     (device program constructor: kernel ABI synthesis failed).
-#   * There is no whole-tensor narrowing or widening: `b ⇇ a ↦ bf16` is `SEM016
-#     tensor_to_scalar_unsupported` and `SEM010 expression_type_mismatch`.
-#   * A host that creates a `tensor<bf16>` and has a kernel write it is declined by the
-#     clif-jit host half (`device value (tensor)`); `faber run` refuses that with ENGINE001.
-# So the bf16 values are u32 tensors holding the 16 high bits of the f32, round to
-# nearest even, built and read with the b32 view and integer shifts in kernel helpers (a
-# plain `fn` is not callable from a kernel: `SEM008 nucleum_host_call ... not_a_kernel`).
-# A [R, C] bf16 tensor is stored u32 [R / 2, C]: word (rp, c) holds element [2 rp, c] in
-# its low 16 bits and [2 rp + 1, c] in its high 16 bits. The traffic is real bf16 traffic;
-# the conversions are Faber source rather than the compiler's bf16 type.
-#
-# Mixed-precision AdamW at a fixed step t = 10: beta1 0.9, beta2 0.999, eps 1e-8,
-# weight decay 0.01, lr 0.001, bias corrections bc1 = 1 - 0.9^10 and
-# bc2 = 1 - 0.999^10 (as f64 literals below), as in adamw-layer-expr.
-#   m' = beta1 m + (1 - beta1) g
-#   v' = beta2 v + (1 - beta2) g^2
-#   p' = p decay - lr (m' / bc1) / (sqrt(v' / bc2) + eps), decay = 1 - lr wd = 0.99999
-# Master weights p and the moments m, v are f32, as is every arithmetic step. The gradient
-# g arrives in bf16 and is widened to f32 on load. The step writes f32 p', m', v' and,
-# beside them, a bf16 copy of p' (round to nearest even): the weights the next forward
-# pass reads.
-#
-# The unit is out of place: it reads p, g, m, v and writes p', m', v' and the bf16 copy to
-# separate buffers, and never changes its inputs, so every unit does the same work and the
-# output is the same for every n. Per weight that is 4 + 2 + 4 + 4 = 14 bytes read and
-# 4 + 4 + 4 + 2 = 14 written: 9,830,400 weights x 28 = 275,251,200 bytes, the same figure
-# as the f32 step (the bf16 gradient saves 2 bytes, the bf16 copy costs 2). Floor: memory
-# bandwidth.
-#
-# Inputs are closed-form dyadic patterns, the same as adamw-layer-expr: p = (a - 5) / 4,
-# a = (7r + 3c + layer) mod 11; g = (b - 6) / 8, b = (5r + 11c + 3 layer) mod 13 (exact in
-# bf16, so the bf16 gradient equals the f32 one and p', m', v' equal the f32 case's);
-# m = (d - 2) / 16, d = (3r + 7c + layer) mod 5; v = (e + 1) / 64, e = (11r + c + 2 layer)
-# mod 7 (v > 0, so v' > 0).
-#
-# Oracle: AdamW has sqrt and division, so it is inexact and has no integer checksum.
-# After the timed units a kernel unpacks the bf16 copy to f32, and the host recomputes
-# the elements of p', m', v' in every eighth row (r mod 8 = 0, all columns; the
-# patterns' periods 11, 13, 5, 7 are coprime to 8, so every residue combination is covered)
-# in f64 from the same patterns and prints how many differ from the device result:
-#   * p', m', v' (f32): by more than abs <= kernel.ATOL + kernel.RTOL * abs(ref), the kernel
-#     tolerance (values near 1, f32 ulp about 1.2e-7, one update moves p by about 2e-4,
-#     so 1e-6 is ~8 ulp and 1e-6 relative is ~8 ulp; a wrong term moves p by 1e-5 or more).
-#   * the bf16 copy: by more than abs <= 1e-6 + 2^-8 * abs(ref). A round-to-nearest bf16
-#     value is within half a unit in the last place, at most 2^-8 of its magnitude, of the
-#     exact p'; the 1e-6 absorbs the f32 error of p' itself. A truncating conversion (up to
-#     2^-7), a wrong exponent or a swapped half is counted; a one-ulp rounding tie is not.
-# Only every eighth row is checked because the host reads a Metal-resident tensor at about
-# 0.2 us per element, so a full check of four 9.8 M-element sets would cost ~8 s per run.
 
 kernel bf16_bits(f32 x) → b32 {
     let b32 raw ← x ↦ b32

@@ -7,75 +7,12 @@ work = "N layers of 7 mixed-precision GEMMs over T tokens; 5.03 GFLOP per layer 
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: one decoder layer's projections forward over T tokens, X, W and Y
-# stored in bf16, products accumulated in f32, as hand-written lane kernels.
-#
-#   faber run --device metal training/clean-room/gemm-layer-bf16-lane/main.fab -- <n>
-#
-# Same shapes as gemm-layer-lane: weights [in, out]: q and o [960, 960], k and v
-# [960, 320], gate and up [960, 2560], down [2560, 960]; X is [T, 960] for the six
-# 960-wide projections and H is [T, 2560] for down. T is 256, fixed in the source.
-# 9.83 M weights, 2 ⋅ T ⋅ 9,830,400 FLOP per layer.
-#
-# STATUS (2026-11-28): passes on both CPU (`clif-jit`) and Metal (`--device metal`).
-# The bit-packing helpers use 32-bit `b32`/`u32` operations (avoiding bare `int`
-# `SEM008:nucleum_int_not_allowed` and 64-bit `wide-integer-carrier` refusals).
-# Native `tensor<bf16>` matmul and lane widening/narrowing now run on CPU and Metal
-# (wide bf16 GEMM staging is tracked in radix#2302 / radix#2303); this case keeps
-# the bit-packed baseline until migrated to native `tensor<bf16>`.
-#
-# Historical finding (2026-11-10): Faber had no usable half-precision tensor on Metal
-# when this case was written, so bf16 values were stored as bit patterns, two per u32
-# word. The 2026-11-10 refusals that forced this layout:
-#   * `tensor<bf16, [T, N]> y ⇇ x ⋅ w` (bf16 × bf16 → bf16) is refused:
-#       MIR-to-Metal unsupported: matmul requires f32 tensors or BF16-left/F32-right tensors
-#     Only a bf16 left operand over an f32 right operand is admitted, and even that
-#     fails: `tbf16[32, 64] x`, `tf32[64] w` into `tf32[32] y` (the corpus's own
-#     glyph-gemv-bf16-proof shape, run rather than checked) stops in the Metal
-#     compiler with `E_METAL_DRIVER: MSL compile failed: ... error: assigning to
-#     'bfloat' from incompatible type 'float'` at `output[out_idx] = acc;`: the
-#     output buffer is declared bfloat although the output tensor is f32.
-#   * A lane kernel cannot narrow to bf16 (`x[[r, c]] ← v ↦ bf16`) or widen from it
-#     (`a[[r, c]] ↦ f32` over a bf16 tensor):
-#       MIR-to-Metal unsupported: lane kernel conversion other than a 32/64-bit
-#       number to f32 or an integer widening
-#   * `tensor<f16, [T, K]>` as a kernel parameter: `kernel device view element f16`
-#     (device program constructor: kernel ABI synthesis failed). f16 is not a way out.
-#   * There is no whole-tensor narrowing or widening: `b ⇇ a ↦ bf16` is
-#     `SEM016 tensor_to_scalar_unsupported` and `SEM010 expression_type_mismatch`.
-#   * A host that creates a `tensor<bf16>` and has a kernel write it is declined by
-#     the clif-jit host half (`device value (tensor)`), which `faber run`
-#     turns into ENGINE001.
-# So X, W and Y are u32 tensors holding bf16 bits: the 16 high bits of the f32, round
-# to nearest even, built and read with the b32 view and integer shifts in kernel
-# helpers (a plain `fn` is not callable from a kernel: `SEM008 nucleum_host_call
-# ... not_a_kernel`). The memory traffic is real bf16 traffic (2 bytes per value);
-# the conversions are Faber source rather than the compiler's bf16 type.
-#
-# Layout: every bf16 tensor is packed along its rows, so one kernel pair serves X, W
-# and Y. A [R, C] tensor is stored as a u32 tensor [R / 2, C]: word (rp, c) holds
-# element [2 rp, c] in its low 16 bits and [2 rp + 1, c] in its high 16 bits. X is
-# x16 [T / 2, K], W is w16 [K / 2, N] and Y is y16 [T / 2, N]. A lane owns one word
-# of Y, so it computes two output rows of one column, loads each W word once for
-# both and writes only its own coordinate. The kernel is a lane per Y word with a
-# serial dot, like gemm-layer-lane.
-#
-# Floor: compute. Weights are multiples of 1/4 in [-1.25, 1.25], inputs multiples of
-# 1/8 in [-0.75, 0.75]; both are exact in bf16 (at most 4 significant bits). Every
-# result is an integer multiple of 1/32 with |32 y| <= 154, so it is exact in f32
-# under any summation order and exact in bf16 (|32 y| <= 256 needs 8 bits). The
-# results are therefore the same numbers as gemm-layer-lane's, and so are the
-# checksums. The projections read fixed inputs rather than each other's outputs.
-# After the timed units a kernel unpacks each y16 back to f32 and each projection
-# prints its own checksum: every output element times its flat index weight
-# (index % 89 + 1), summed over Y * 32. The oracle is gemm-layer-bf16-expr/reference.py,
-# shared by both twins; it also asserts that every result is exact in bf16.
-#
-# bytes_per_unit counts each projection's bf16 operands once: W (2 bytes per weight,
-# 19,660,800), X or H read for each of the seven projections (6 * 491,520 +
-# 1,310,720) and Y written (4,423,680): 28,344,320 bytes.
++++ latex explain
+\section*{BF16 Forward Layer GEMM (Lane Bit-Packed Form)}
 
+Fused lane-kernel twin of \texttt{gemm-layer-bf16-expr} over SmolLM2-360M's seven projections ($T = 256$, $9.83\,\mathrm{M}$ weights, $2 T \cdot 9{,}830{,}400\,\mathrm{FLOP}$, $28.34\,\mathrm{MB}$ compulsory \texttt{bf16} traffic). Each lane owns one packed \texttt{u32} output word holding two output rows of one column, loading each packed $W$ word once for both rows and accumulating in \texttt{f32}. Exact multiples of $1/32$ match \texttt{gemm-layer-bf16-expr/reference.py}. Run with \texttt{faber run --device metal training/clean-room/gemm-layer-bf16-lane/main.fab -- <n>}.
+
++++ faber
 kernel bf16_bits(f32 x) → b32 {
     let b32 raw ← x ↦ b32
     let u32 hi ← (raw ⇒ 16) ↦ u32

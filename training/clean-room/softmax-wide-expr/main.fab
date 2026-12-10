@@ -7,42 +7,12 @@ work = "N row softmaxes of [256, 49152] logits; each reads 50 MB and writes 50 M
 [case]
 args = ["2"]
 
-+++ faber
-# Training rung: a forward row softmax at the vocabulary width, whole-tensor form.
-#
-#   faber run --device metal training/clean-room/softmax-wide-expr/main.fab -- <n>
-#
-# SmolLM2-360M's output layer produces T = 256 rows of V = 49,152 logits. One
-# unit is the row softmax of the same logits into a buffer allocated once,
-#
-#   out ⇇ x.softmax()
-#
-# the language form: the compiler chooses the body and the launches. A unit reads
-# the logits once and writes the probabilities once; the floor counted here is
-# 2 x 4 x T x V = 100,663,296 bytes of memory traffic. It is the rung that
-# measures the row-statistics body for few, very wide rows (256 rows is below
-# the 1024 rows at which `crates/radix-mir-metal/src/emit/row_stats.rs` switches
-# a shared-statistics width to its per-row body). The sibling softmax-wide-lane
-# writes the same unit as three hand-written row kernels (the cross-entropy-hand
-# pattern); the gap between the two is the cost of the compiler's body choice.
-#
-# Every unit reads the same logits and writes the same buffer, so no unit feeds
-# the next and the output is the same for every n. Logits are the closed-form
-# pattern ((t * 7 + v * 3) % 11) / 4 - 1.25, so each row holds 11 distinct values.
-#
-# Oracle: exponentials and a division are not exact, so the case checks itself:
-# after the timed units the host recomputes every probability in f64 (the 11
-# distinct shifted exponentials are tabulated, each row's total is summed over
-# its 49,152 entries) and prints how many of the 12.6 M probabilities fall
-# outside abs <= 1e-9 + 1e-4 * abs(ref). Why this tolerance: the entries are
-# between 2e-5 and 1e-4, f32 evaluation of exp and the division is good to a few
-# 1e-7 relative, so 1e-4 relative has a 100-fold margin and still counts a wrong
-# term, and the absolute 1e-9 is under 1e-4 of the smallest entry, so an
-# all-zero output misses everywhere. A second count reports rows whose
-# probabilities do not sum to 1 within abs 1e-4. The check reads the output
-# through `flatten()`, because a host index read of a device tensor costs about
-# 0.2 us.
++++ latex explain
+\section*{Wide-Vocabulary Row Softmax (Whole-Tensor Form)}
 
+Whole-tensor forward row softmax \texttt{out ⇇ x.softmax()} over SmolLM2-360M's output layer ($T = 256$ rows of $V = 49{,}152$ logits, $100.66\,\mathrm{MB}$ compulsory traffic), benchmarking the compiler's row-statistics lowering against \texttt{softmax-wide-lane}. Host \texttt{f64} oracle checks all $12.6\,\mathrm{M}$ probabilities at $10^{-9} + 10^{-4}|y_{\mathrm{ref}}|$ and row sums within $10^{-4}$. Run with \texttt{faber run --device metal training/clean-room/softmax-wide-expr/main.fab -- <n>}.
+
++++ faber
 @ public
 kernel fill_logits(mut tensor<f32, [256, 49152]> lg) → void {
     for from lg at [t, v] thread lane let old {

@@ -7,50 +7,15 @@ work = "N 4-stream mHC residual backwards via compiler AD over 4 x 131072 with 8
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: 4-stream mHC (Manifold-Constrained Hyper-Connections) residual
-# mixing backward with Sinkhorn-Knopp Birkhoff-polytope projection, from AD.
-#
-#   faber run --device metal training/clean-room/mhc-residual-backward-ad/main.fab -- <n>
-#
-# The twin of mhc-residual-backward-hand: same S = 4 streams, T = 256 tokens,
-# D = 512 hidden width (524,288 f32 elements), same 8 Sinkhorn-Knopp iterations,
-# same closed-form inputs, same host f64 analytic oracle, and same stdout.
-#
-# Forward written once under `@ radix { lane = "air" }` with
-# `@ radix backward "mhc_backward"`:
-#
-#   mhc_backward(h, m_raw, h_pre_diag, h_post_diag, ones, nil(), dy)
-#     → (dH, dM_raw, dH_pre_diag, dH_post_diag, dOnes)
-#
-# Three compiler/AIR constraints shape how the forward is written compared to
-# the rank-3 hand twin:
-#   1. No broadcast division with `sum(axis n)` (`SEM011:glyph_hadamard_shapes_mismatch`):
-#      `p0 ⊘ p0.sum(axis 1).reshape([4, 1])` is refused because `⊘` requires
-#      identical operand shapes (and `reshape` returns a borrowed view,
-#      `SEM057:tensor_view_escape`). Each Sinkhorn row/column normalization is
-#      expressed as exact same-shape arithmetic via a [4, 4] all-ones matrix:
-#        row norm: q_k = p_k ⊘ (p_k ⋅ ones)
-#        col norm: p_{k+1} = q_k ⊘ (ones ⋅ q_k)
-#   2. Rank-2 matmul only (`SEM010:matmul_argument_rank_must_be_two`):
-#      `M ⋅ H` over `H: [256, 4, 512]` is refused; the (T, D) plane is flattened
-#      to `H: [4, 131072]` (index `[s, t * 512 + d]`) so `M ⋅ H` is a [4, 4] ⋅
-#      [4, 131072] rank-2 product.
-#   3. KIR rejects `m == 1` and `k == 1` products (`E_DEVICE_UNSUPPORTED`:
-#      "cannot launch through KIR: a rank-one outer update"):
-#      writing `h_pre: [1, 4]` and `h_post: [4, 1]` compiles in AIR but refuses
-#      on both CPU and Metal because `h_post ⋅ fu` (`[4, 1] ⋅ [1, 131072]`) and
-#      the VJP `h_pre⊺ ⋅ du` have `k == 1`. Lifting `h_pre` and `h_post` to
-#      [4, 4] diagonal matrices (`u = (ones ⋅ h_pre_diag) ⋅ h`, `branch =
-#      h_post_diag ⋅ u.silu()`) keeps every product `[4, 4] ⋅ [4, N]` and yields
-#      exact `dH`, exact `dM_raw`, and exact `dH_pre[s]` / `dH_post[s]` on the
-#      diagonals `[s, s]` of `dH_pre_diag` and `dH_post_diag`, at the cost of
-#      computing `silu` 4x (replicated across the 4 rows of `u`) plus computing
-#      unused off-diagonal and `dOnes` gradients.
-#
-# `bytes_per_unit` stays 6,291,648 (the compulsory traffic of the hand twin) so
-# both twins print identical stdout and report useful GB/s.
++++ latex explain
+\section*{4-Stream mHC Residual Mixing Backward (AD Form)}
 
+AD twin of \texttt{mhc-residual-backward-hand} ($S = 4$, $T = 256$, $D = 512$, $K = 8$ Sinkhorn--Knopp iterations, $6.29\,\mathrm{MB}$ compulsory traffic) written once under \texttt{@ radix backward "mhc\_backward"}.
+
+\paragraph{Rank-2 Matrix Formulation for AIR/KIR.}
+Flattens $(T, D)$ into $H \in \mathbb{R}^{4\times 131072}$, expresses Sinkhorn normalizations via a $[4, 4]$ all-ones matrix ($Q_k = P_k \oslash (P_k \mathbf{1})$, $P_{k+1} = Q_k \oslash (\mathbf{1} Q_k)$), and lifts $H_{\mathrm{pre}}, H_{\mathrm{post}}$ to $[4, 4]$ diagonal matrices so every product is $[4, 4] \cdot [4, N]$ (avoiding broadcast-division and rank-1 outer-product KIR refusals). Run with \texttt{faber run --device metal training/clean-room/mhc-residual-backward-ad/main.fab -- <n>}.
+
++++ faber
 const size T = 256
 
 const size S = 4

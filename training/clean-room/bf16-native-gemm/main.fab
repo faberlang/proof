@@ -7,21 +7,12 @@ work = "N layers of 7 native bf16 GEMMs over T tokens; 5.03 GFLOP per layer at T
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: native tensor<bf16> forward GEMM over one decoder layer's seven projections.
-#
-#   faber run --device metal training/clean-room/bf16-native-gemm/main.fab -- <n>
-#
-# Retires the u32 bit-pack workaround in gemm-layer-bf16-expr: X, W, and Y are
-# native `tensor<bf16, [...]>` tensors and each projection is one `y ⇇ x ⋅ w`
-# launch (7 launches per layer instead of 23). Same SmolLM2-360M shapes and
-# exact dyadic inputs/checksums as gemm-layer-bf16-expr/reference.py (every
-# product is an exact multiple of 1/32 representable in bf16).
-#
-# Runs and matches exact checksums on both `--device cpu` (clif-jit) and
-# `--device metal`. Performance note: KIR wide (W4) staging for bf16 operands
-# remains tracked in issues 2302 / 2303 / 2238 (currently uses scalar W1 staging).
++++ latex explain
+\section*{Native BF16 Forward Layer GEMM}
 
+Native \texttt{tensor<bf16>} forward GEMM over one SmolLM2-360M decoder layer's seven projections ($Y \leftarrow X W$, 7 launches per layer, retiring the \texttt{u32} bit-pack workaround of \texttt{gemm-layer-bf16-expr}). Shares exact dyadic inputs and integer checksums with \texttt{gemm-layer-bf16-expr/reference.py} (every output is an exact multiple of $1/32$ representable in \texttt{bf16}). Run with \texttt{faber run --device metal training/clean-room/bf16-native-gemm/main.fab -- <n>}.
+
++++ faber
 @ public
 kernel fill_w<size K, size N>(mut tensor<bf16, [K, N]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {

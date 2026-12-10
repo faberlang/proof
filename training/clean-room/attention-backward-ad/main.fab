@@ -7,47 +7,16 @@ work = "N causal GQA backward companions; 315.8 MFLOP (5 causal products) and 4.
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: one layer's causal GQA attention backward over T tokens, from AD.
-#
-#   faber run --device metal training/clean-room/attention-backward-ad/main.fab -- <n>
-#
-# Twin of attention-backward-hand: SmolLM2-360M geometry (15 query heads over
-# 5 KV heads, 3 query heads per KV group, head width 64, T = 256). Same inputs,
-# same host f64 recompute oracle, and identical stdout.
-#
-# Form: each KV group stacks its 3 query heads along the row axis as [768, 64]
-# (row h_in * 256 + t is query t of head 3g + h_in) while K and V are [256, 64]
-# and the shared causal mask M is [768, 256] (0.0 for c <= r % 256, -3.0e38
-# above the diagonal). Under `@ radix { lane = "air" }` with `@ radix backward
-# "attend_group_backward"`, the forward takes transposed K (`kt [64, 256]`):
-#
-#   let _ s ← q ⋅ kt
-#   let _ w ← s * 0.125 + m
-#   let _ p ← w.softmax()
-#   return p ⋅ v
-#
-# Calling `attend_group_backward(q, kt, v, m, nil(), dO)` returns
-# `(dQ, dKT, dV, dM)` where `dKT` and `dV` automatically accumulate across all
-# 3 query heads in the KV group; a lane kernel transposes K to `kt` before the
-# call and `dKT` back to `dK [256, 64]` after. Five KV groups per unit; every
-# unit reads the same inputs and writes separate output buffers.
-#
-# Compiler gap documented (workaround above):
-#   Idiomatic spelling: `let _ s ← q ⋅ k.transpose()` inside `attend_group` so
-#   `attend_group_backward` takes `k [256, 64]` and returns `dK [256, 64]`
-#   directly without external transpose kernels.
-#   Diagnostic (CPU and Metal): `error[PKG001:E_DEVICE_UNSUPPORTED] ... kernel
-#   `k14__15` cannot launch through KIR: lane kernel form not lowered to KIR: a
-#   kernel body that is not one operation (source function `attend_group_backward`)`.
-#   Also, whole-tensor `kt ⇇ k.transpose()` faults on CPU (`strided view`), so
-#   the external transposes use explicit lane kernels that run on both CPU and
-#   Metal.
-#
-# Floor: compute plus bandwidth (same useful counts as attention-backward-hand).
-#   flops_per_unit = 315,801,600 (5 causal products across 15 heads, T = 256).
-#   bytes_per_unit = 4,259,840 (compulsory Q, K, V, dO reads and dQ, dK, dV writes).
++++ latex explain
+\section*{Causal GQA Attention Backward (AD Form)}
 
+AD twin of \texttt{attention-backward-hand} for SmolLM2-360M ($G = 5$ KV groups $\times 3$ query heads stacked as $[768, 64]$, $K, V \in \mathbb{R}^{256\times 64}$, causal mask $M \in \mathbb{R}^{768\times 256}$). Differentiates
+\[
+P = \operatorname{softmax}\bigl(0.125\,(Q K^\top) + M\bigr), \qquad O = P V
+\]
+via \texttt{@ radix backward "attend\_group\_backward"} over externally transposed $K^\top$ (avoiding KIR lowering limits on inline transpose and CPU strided-view faults). Useful work is $315.80\,\mathrm{MFLOP}$ and $4.26\,\mathrm{MB}$ compulsory traffic per unit. Run with \texttt{faber run --device metal training/clean-room/attention-backward-ad/main.fab -- <n>}.
+
++++ faber
 const size T = 256
 
 const size R = 768

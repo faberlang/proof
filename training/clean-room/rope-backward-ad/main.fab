@@ -7,76 +7,17 @@ work = "N RoPE backwards of q [256, 960] and k [256, 320]; 2.6 MB of gradients r
 [case]
 args = ["2"]
 
++++ latex explain
+\section*{RoPE Backward on $Q$ and $K$ (AD Form)}
+
+AD twin of \texttt{rope-backward-hand} ($15$ Q / $5$ KV heads of $64$, $T = 256$, base $100{,}000$, $2.62\,\mathrm{MB}$ useful gradient traffic). Because AIR lacks slice/gather and Metal lacks a kernel plan for \texttt{TensorReshape}, expresses rotate-half via a block-diagonal $[C, C]$ permutation matrix $P$:
+\[
+\operatorname{rotate}(x, P, c, s) = x \odot c + (x P) \odot s,
+\]
+differentiated by \texttt{rope\_q\_backward} and \texttt{rope\_k\_backward} (12 launches per unit, also computing unused $\mathrm{d}P, \mathrm{d}c, \mathrm{d}s$). Shares the identical inputs and host \texttt{f64} oracle with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/rope-backward-ad/main.fab -- <n>}.
+
 +++ faber
 import from "norma:kernel" let kernel
-
-# Training rung: RoPE's backward on one layer's q and k gradients, from AD.
-#
-#   faber run --device metal training/clean-room/rope-backward-ad/main.fab -- <n>
-#
-# The twin of rope-backward-hand: same shapes, gradients, tolerance and output.
-# Per head (64 wide, half = 32) the rotation is y = x * C + rot(x) * S where
-# rot swaps the halves, rot(x)[p] = x[p + 32] and rot(x)[p + 32] = x[p], and
-# C = cos a, S = -sin a on the first half and +sin a on the second. The AIR lane
-# has no slice, gather or concatenate, so rot(x) is written as a product with
-# the 64 x 64 permutation matrix P (P[i, j] = 1 when i = (j + 32) mod 64) on the
-# [T * heads, 64] reshape of x, or (the form that runs on Metal, see STATUS) as
-# a product with the block-diagonal [C, C] matrix of that permutation:
-#
-#   rotate(x, p, c, s) = x ⊙ c + (x ⋅ p) ⊙ s
-#
-# under `@ radix { lane = "air" }` with `@ radix backward "rope_q_backward"`, and
-# a second kernel for k (a reshape needs concrete extents; a generic width was
-# refused as SEM014 cannot_infer_tensor_shape). The forward returns a tensor, so
-# the companion takes the upstream gradient as a tensor:
-#
-#   rope_q_backward(x, p, c, s, nil(), d) → (dx, dp, dc, ds)
-#
-# One unit is two companion calls (q and k), keeping dx. The companion's
-# gradient tuple covers every tensor parameter, so it also computes dp, dc and
-# ds, which the hand twin has no use for. The tables c and s are full width
-# ([T, 960] and [T, 320], built once on the device from the same host f64
-# [T, 32] tables the hand twin reads), because the AIR lane cannot index
-# p mod 32; a unit therefore also reads four tables (983 KB and 328 KB, two
-# each) and the primal x, none of which `bytes_per_unit` counts: it counts the
-# gradient tensors only, one read and one write, 2 x 4 x 256 x (960 + 320) =
-# 2,621,440, the same as the hand twin, so the GB/s of this case understates its
-# traffic. Floor: memory bandwidth (launch latency at this size). The backward of
-# x ⊙ c + (x ⋅ p) ⊙ s is d ⊙ c + (d ⊙ s) ⋅ p⊺, a 256 x 960 x 960 product for q
-# (0.47 GFLOP; the 64-wide reshape form would be 31 MFLOP).
-#
-# Inputs, tables and oracle as in rope-backward-hand: dq = ((5t + 3c) mod 11) /
-# 8 - 5/8, dk = ((7t + 5c) mod 13) / 16 - 3/8; after the timed units the host
-# recomputes every element of dq and dk in f64 and counts those outside abs <=
-# kernel.ATOL + kernel.RTOL * abs(ref) (entries below 0.9, tables rounded from f64 to f32, a
-# few f32 operations: a correct kernel misses nowhere, a wrong sign or half
-# moves entries by 1e-2 or more). Both tensors are flattened to lists before
-# the host reads them (0.2 us per device element read).
-#
-# STATUS (2026-11-09, release build with the void-residual/tuple host fix): runs
-# on Metal with no interpreter fallback and matches the oracle, in the full-width
-# permutation form below. Per unit: 12 launches (6 per companion call), where
-# the hand twin takes 2.
-#   - The form first written, a 64 x 64 permutation on the `[T * heads, 64]`
-#     reshape (`heads ← x.reshape([3840, 64])`, `swapped ← heads ⋅ p`,
-#     `swapped.reshape([256, 960])`), is correct on the since-retired sequential runner but is
-#     refused on Metal:
-#       error[uncoded] tool <unknown> ... message: device program constructor:
-#       kernel 18 decomposition failed: collection op TensorReshape has no
-#       kernel plan (no recipe and not an elementwise transform)
-#   - The accepted form drops the reshapes and multiplies by a block-diagonal
-#     [C, C] permutation matrix (960 x 960 for q, 320 x 320 for k): `x ⋅ p`
-#     directly. That is 0.47 GFLOP per q product instead of 31 MFLOP, and the
-#     companion repeats such a product for dx and again for dp (which the
-#     hand twin has no use for), so most of this unit's time is GEMM work that
-#     the reshape form would not need.
-#   - Two other diagnostics met on the way: a `const size T` inside a `let`
-#     annotation in an AIR kernel gives "unsupported AIR lowering: path outside
-#     local AIR value scope" (use the literal 256 there); a generic width with
-#     `x.reshape([R, 64])` gives SEM014 cannot_infer_tensor_shape (hence the
-#     separate q and k kernels, now kept for the same reason of concrete shapes).
-#   - The companion's tuple is read into locals right after each call; its
-#     tensors are not pinned.
 
 const size T = 256
 

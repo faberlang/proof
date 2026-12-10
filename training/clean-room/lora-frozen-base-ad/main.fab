@@ -7,63 +7,15 @@ work = "N frozen-base LoRA backwards of [256, 960] x [960, 2560] + rank-16 adapt
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: frozen-base LoRA backward, from the compiler's AD.
-#
-#   faber run --device metal training/clean-room/lora-frozen-base-ad/main.fab -- <n>
-#
-# Forcing models: Flint INT4 / Inkling-2-Mini fine-tuning and QLoRA.
-# Twin: lora-frozen-base-hand, same shapes, inputs, oracle, and stdout.
-#
-# Forward pass for one SmolLM2-360M FFN projection ([K, N] = [960, 2560]) over
-# T = 256 tokens with frozen base weight W_base and trainable rank-16 adapters
-# A [960, 16] and B [16, 2560] (56,320 trainable params = 2.29% of W_base's
-# 2,457,600 params; scale = alpha / r = 4 / 16 = 0.25):
-#
-#   Y = X ⋅ W_base + 0.25 * ((X ⋅ A) ⋅ B)
-#
-# Backward needs only (dX, dA, dB):
-#
-#   H  = X ⋅ A                              (recomputed inside the unit)
-#   dH = 0.25 * (dY ⋅ B⊺)
-#   dB = (0.25 * H)⊺ ⋅ dY
-#   dA = X⊺ ⋅ dH
-#   dX = dY ⋅ W_base⊺ + dH ⋅ A⊺
-#
-# COMPILER GAP OBSERVED (selected_params / detach / dead-replay elimination):
-#   `@ radix backward "lora_backward"` accepts only a companion name; passing
-#   extra selection arguments is refused (`SEM018:extra_backward_args`), and
-#   AIR has no `detach` / stop-gradient primitive. The companion therefore
-#   computes gradients for EVERY tensor parameter `(dX, dW_base, dA, dB)`:
-#
-#     lora_backward(x, w_base, a, b, nil(), dy) → (dX, dW_base, dA, dB)
-#
-#   Even though `grads[1]` (`dW_base`) is never read:
-#     1. Dead `dW_base = X⊺ ⋅ dY` computes 1,258,291,200 wasted FLOPs (+95.0%
-#        over the 1,324,081,152 useful FLOPs) and allocates + writes a 9.83 MB
-#        dead gradient tensor (43.6x larger than the 225 KB of dA + dB).
-#     2. Because reverse AD replays the full primal body without saved-forward
-#        ABI or dead-replay pruning, it also replays `X ⋅ W_base` (another
-#        1,258,291,200 wasted FLOPs) and `H ⋅ B` (20,971,520 wasted FLOPs),
-#        neither of which any backward derivative reads.
-#
-# FLOPs & bytes comparison per unit (T = 256, K = 960, N = 2560, R = 16):
-#   - Optimal frozen-base (`-hand`): 1.324 GFLOP (6 matmuls: 1 large + 5 small),
-#     14.87 MB compulsory traffic, 225 KB trainable param gradients (dA + dB).
-#   - Unselected AD (`-ad`):         3.861 GFLOP (9 matmuls: 3 large + 6 small,
-#     2.92x the FLOPs of `-hand`), +9.83 MB dead dW_base buffer (43.6x adapter
-#     gradient memory). Measure launch counts, peak allocation, and device time
-#     against `-hand` via `faber run --device metal --stats <file> -- <n>`.
-#     `flops_per_unit` and `bytes_per_unit` below report the useful work shared
-#     with `-hand` so both twins print identical stdout.
-#
-# Floor: compute. All inputs are small dyadic multiples of 1/4 or 1/8 and
-# scale = 0.25, so every entry of dX, dA, and dB is an exact multiple of 1/2048
-# in f32 under any summation order (max |f32 - f64| == 0). The program prints
-# exact weighted integer checksums over all elements of dX, dA, dB (times 2048)
-# AND verifies 100% of dA, 100% of dB, and 8 evenly-spaced rows of dX directly
-# against a host f64 oracle (0 outside tolerance).
++++ latex explain
+\section*{Frozen-Base LoRA Backward (AD Form)}
 
+AD twin of \texttt{lora-frozen-base-hand} for $Y = X W_{\mathrm{base}} + 0.25\,(X A) B$ ($T = 256$, $K = 960$, $N = 2560$, $r = 16$). Calls \texttt{lora\_backward(x, w\_base, a, b, nil(), dy)} returning $(\mathrm{d}X, \mathrm{d}W_{\mathrm{base}}, \mathrm{d}A, \mathrm{d}B)$.
+
+\paragraph{Unselected-AD Overhead \& Verification.}
+Because \texttt{@ radix backward} lacks selected-parameter differentiation and dead-replay pruning, \texttt{-ad} executes $3.861\,\mathrm{GFLOP}$ ($2.92\times$ \texttt{-hand}'s $1.324\,\mathrm{GFLOP}$) and allocates a $9.83\,\mathrm{MB}$ dead $\mathrm{d}W_{\mathrm{base}}$ buffer. Reports useful FLOPs/bytes for parity and matches \texttt{-hand}'s exact $1/2048$-quantized integer checksums. Run with \texttt{faber run --device metal training/clean-room/lora-frozen-base-ad/main.fab -- <n>}.
+
++++ faber
 @ radix { lane = "air" }
 @ radix backward "lora_backward"
 @ public

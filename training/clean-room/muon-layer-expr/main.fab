@@ -7,98 +7,19 @@ work = "N hybrid Muon+AdamW layer updates; 58.33 MFLOP of Newton-Schulz products
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: hybrid Muon (2D projections) + AdamW (1D norms) optimizer step, whole-tensor form.
-#
-#   faber run --device metal training/clean-room/muon-layer-expr/main.fab -- <n>
-#
-# Forcing model: DeepSeek-V4.1-Flash heterogeneous parameter-grouped optimizer.
-# One scaled decoder layer (proportions 1 : 1/2 : 2, power-of-two multiples of 32
-# so clif-jit finishes quickly while Metal still hits tiled GEMM paths and exercises
-# all three aspect-ratio regimes):
-#   Muon 2D parameter group (7 matrices, 36,864 f32 weights):
-#     q, o      : [64, 64]   (square, R = C)
-#     k, v      : [32, 64]   (wide,   R < C)
-#     gate, up  : [128, 64]  (tall,   R > C -> transposed before/after Newton-Schulz)
-#     down      : [64, 128]  (wide,   R < C)
-#   AdamW 1D parameter group (2 norm vectors, 128 f32 weights):
-#     attn_norm, mlp_norm : [64]
-#
-# Muon update (beta = 0.95, eps = 1e-7, lr = 0.02, wd = 0.01, decay = 0.9998):
-#   b'  = beta * b + g
-#   X_0 = b' / (||b'||_F + eps)
-#   if R > C: transpose X_0 to [C, R] so inner Gram matrix A is [min(R,C), min(R,C)]
-#   5 quintic Newton-Schulz iterations (a = 3.4445, b = -4.7750, c = 2.0315):
-#     A  = X ⋅ X⊺
-#     A2 = A ⋅ A
-#     B  = b_ns * A + c_ns * A2
-#     X  = a_ns * X + B ⋅ X
-#   if R > C: transpose X_5 back to [R, C]
-#   scale = sqrt(max(1.0, R / C))   (1.0 for square/wide, sqrt(2) for [128, 64])
-#   p' = p * (1 - lr * wd) - (lr * scale) * X_5
-#
-# AdamW 1D update (step t = 10, beta1 = 0.9, beta2 = 0.999, eps = 1e-8, lr = 0.001,
-# wd = 0.01, decay = 0.99999, bc1 = 1 - 0.9^10, bc2 = 1 - 0.999^10):
-#   m' = beta1 * m + (1 - beta1) * g
-#   v' = beta2 * v + (1 - beta2) * g^2
-#   p' = p * decay - lr * (m' / bc1) / (sqrt(v' / bc2) + eps)
-#
-# Work accounting per unit:
-#   Newton-Schulz matmul FLOPs: 10 * M^2 * (2 * N + M) per matrix (M = min(R,C), N = max(R,C)):
-#     q, o     [64, 64]  : 2 * 7,864,320  = 15,728,640
-#     k, v     [32, 64]  : 2 * 1,638,400  =  3,276,800
-#     gate, up [128, 64] : 2 * 13,107,200 = 26,214,400
-#     down     [64, 128] : 1 * 13,107,200 = 13,107,200
-#     Total FLOPs per unit = 58,327,040
-#   Compulsory parameter/state traffic:
-#     Muon 2D : 36,864 * (3 reads + 2 writes) * 4 B = 737,280 B
-#     AdamW 1D:    128 * (4 reads + 3 writes) * 4 B =   3,584 B
-#     Total compulsory bytes per unit = 740,864
-#   Floor: compute (Newton-Schulz matmuls) plus launch latency.
-#
-# Compiler gaps exposed by this rung:
-#   1. Self-product refusal in KIR (`a ⇇ x ⋅ x.transpose()` and `a2 ⇇ a ⋅ a`):
-#      Idiomatic spelling: `let _ xt ← x.transpose(); a ⇇ x ⋅ xt` and `a2 ⇇ a ⋅ a`
-#      Diagnostic: `error[PKG001:E_DEVICE_UNSUPPORTED]: kernel ... cannot launch through KIR:
-#        plan shape: a product whose operands share a buffer`
-#      Workaround: materialize `xt` into a separate transpose buffer and copy `a` into a
-#      separate buffer `ac` before calling `⋅`.
-#   2. Multi-output whole-tensor kernel refusal (known from adamw-layer-expr):
-#      1D AdamW must split `m'`, `v'`, `p'` across 3 whole-tensor kernels per norm vector
-#      (6 launches for 2 norms); muon-layer-lane fuses 1D AdamW into 1 class-parameterized
-#      lane kernel per norm vector.
-#   3. Scalar-scalar arithmetic inside whole-tensor statements (known from adamw-layer-expr):
-#      `p * (1.0 - lr * wd)` is refused on Metal (`unassigned kernel place`), so `decay` and
-#      `step_scale = lr * scale` are precomputed on the host.
-#   4. Whole-tensor Frobenius norm requires a host round-trip:
-#      `reduce via sum` writes into a [1] device tensor; computing `1 / (sqrt(ss[0]) + eps)`
-#      on the device inside a whole-tensor kernel is refused (`ScalarMath(Sqrt) has no kernel
-#      plan`), so -expr reads `ss` on the host. muon-layer-lane keeps norm + scaling on device.
-#   5. Size-generic `class` kernel parameters fail clif-jit ABI synthesis:
-#      `kernel step<size R, size C>(mut MuonParam<R, C> st, ...)` fails CODEGEN001:clif-policy
-#      (`ABI synthesis failed: indexed kernel resource must be device view`). Concrete class
-#      parameters work on both CPU and Metal (used for 1D norms in muon-layer-lane); 2D Muon
-#      groups use host-side generic `class MuonParam<size R, size C>` unpacked at kernel calls.
-#   6. Module-wide generic monomorphization cap of 64:
-#      With ~20 size-generic helper/kernel functions instantiated across 4 decoder-layer shapes,
-#      MIR lowering fails with `PKG001:invalid_mir_generic_monomorphization_limit_exceeded_64`.
-#      Workaround: fuse initialization into one `fill_2d` kernel and keep host oracle helpers
-#      non-generic over flattened lists.
-#
-# Out-of-place contract: inputs `p, g, b, m, v` are never mutated; every unit writes
-# `pn, bn, mn, vn` and scratch buffers fresh, so stdout is identical for n = 1 and n = 2.
-#
-# Oracle: host f64 recompute of all 7 Muon 2D matrices (including all 5 NS iterations)
-# and both 1D AdamW norm vectors.
-# Tolerance:
-#   - Muon p' and b': abs <= 1e-4 + 1e-4 * abs(ref). Five quintic Newton-Schulz iterations
-#     compound f32 matmul rounding (~15 sequential matrix products of width 64-128), reaching
-#     up to ~3e-5 in X_5 and ~1e-6 in p' (scaled by lr = 0.02); a missing iteration, wrong
-#     coefficient, or skipped transpose moves p' by >1e-3.
-#   - AdamW 1D p', m', v': abs <= 1e-6 + 1e-6 * abs(ref) (matching adamw-layer-expr).
-#   - Orthogonality improvement: verifies for all 7 matrices that ||X_5 X_5⊺ - I||_F < ||X_0 X_0⊺ - I||_F
-#     (using X⊺ X for tall matrices), proving Newton-Schulz genuinely orthogonalizes.
++++ latex explain
+\section*{Hybrid Muon + AdamW Optimizer Step (Whole-Tensor Form)}
 
+Whole-tensor twin of \texttt{muon-layer-lane} over a scaled decoder layer: seven 2D Muon projections ($36{,}864$ weights across square, wide, and tall aspect ratios) and two 1D AdamW norm vectors ($128$ weights; $58.33\,\mathrm{MFLOP}$ Newton--Schulz matmuls and $740.9\,\mathrm{KB}$ compulsory traffic per unit).
+
+\paragraph{Muon Quintic Newton--Schulz Update.}
+Given momentum $b' = \beta b + g$ and $X_0 = b' / (\|b'\|_F + \varepsilon)$ (transposed if $R > C$), five iterations with $(a, b, c) = (3.4445, -4.7750, 2.0315)$ compute
+\[
+A = X X^\top, \qquad B = b\,A + c\,A^2, \qquad X \leftarrow a\,X + B X,
+\]
+followed by $p' = (1 - \eta\lambda)p - \eta\sqrt{\max(1, R/C)}\,X_5$. Uses distinct scratch buffers for self-products, host round-trip for Frobenius norm, and host \texttt{f64} verification ($10^{-4} + 10^{-4}|y_{\mathrm{ref}}|$ for Muon, $10^{-6} + 10^{-6}|y_{\mathrm{ref}}|$ for AdamW, plus verified orthogonality improvement $\|X_5 X_5^\top - I\|_F < \|X_0 X_0^\top - I\|_F$). Run with \texttt{faber run --device metal training/clean-room/muon-layer-expr/main.fab -- <n>}.
+
++++ faber
 class MuonParam<size R, size C> {
     let tensor<f32, [R, C]> p
     let tensor<f32, [R, C]> g

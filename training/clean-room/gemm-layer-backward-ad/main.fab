@@ -7,47 +7,15 @@ work = "N layers of 7 backward companions over T tokens; 10.07 GFLOP per layer a
 [case]
 args = ["1"]
 
-+++ faber
-# Training rung: one decoder layer's projection gradients, from the compiler's AD.
-#
-#   faber run --device metal training/clean-room/gemm-layer-backward-ad/main.fab -- <n>
-#
-# The same step, inputs and oracle as gemm-layer-backward-hand. The forward is a
-# projection Y = X ⋅ W written once as an AIR-lane kernel with a backward
-# companion (`@ radix backward "projection_backward"`); the unit calls that
-# companion for each of the seven projections and times what it generates:
-#
-#   projection_backward(x, w, nil(), dy) → (dX, dW)
-#
-# The kernel returns the tensor Y, so the companion takes the upstream gradient dY
-# as a tensor and no scalar loss is needed: dX = dY ⋅ W⊺ and dW = X⊺ ⋅ dY exactly.
-# The companion's gradient tuple covers every tensor parameter, x and w.
-#
-# STATUS (2026-11-24, debug build of this tree):
-#   - `faber corpus training/gemm-layer-backward-ad --target clif-jit`
-#     passes on the CPU device. A backward companion's residual is a unit
-#     parameter (`nil()`), and the clif host erases a unit parameter from its
-#     ABI exactly as it erases a unit return: the call passes x, w and dy only,
-#     while the device bridge still carries the unit as its tagged cell.
-#   - `faber run --device metal` still refuses the case on the device side, no
-#     longer on argument passing:
-#       E_DEVICE_UNSUPPORTED: kernel `k17` cannot launch through KIR: refused:
-#       needs: float64; missing on metal: float64 (source function `fill_x`)
-#   - the stdout below is the case's self-check verdict (the program recomputes
-#     the result on the host in f64); it was checked on 2026-11-09 at T = 4 and 16
-#     against reference.py with the same T, and at T = 256 against the oracle
-#     below. The MIR interpreter is not run to check it.
-#
-# Floor: compute. T is 256, fixed in the source rather than an operand: the
-# checksums depend on T and the ramp checks every run against this one oracle.
-# Weights are multiples of 1/4 in [-1.25, 1.25], X multiples of 1/8 in
-# [-0.75, 0.75], dY multiples of 1/8 in [-0.375, 0.375], so every dX is an exact
-# multiple of 1/32 and every dW an exact multiple of 1/64 in f32 under any
-# summation order. Every unit starts from the same inputs and rewrites the same
-# gradient variables; a unit never feeds the next. Each gradient prints one
-# checksum: every element times 64 times its flat index weight (index % 89 + 1),
-# summed.
++++ latex explain
+\section*{Decoder Layer Projection Backward (AD Form)}
 
+AD twin of \texttt{gemm-layer-backward-hand} for one SmolLM2-360M layer ($T = 256$, seven projections totaling $9.83\,\mathrm{M}$ weights). Calls \texttt{projection\_backward(x, w, nil(), dy)} generated from $Y = X W$ to obtain $(\mathrm{d}X, \mathrm{d}W) = (\mathrm{d}Y W^\top,\, X^\top \mathrm{d}Y)$.
+
+\paragraph{Exact Verification.}
+Dyadic inputs make every $\mathrm{d}X$ an exact multiple of $1/32$ and every $\mathrm{d}W$ an exact multiple of $1/64$ in \texttt{f32}, verified via weighted integer checksums (scaled by $64$). Run with \texttt{faber run --device metal training/clean-room/gemm-layer-backward-ad/main.fab -- <n>}.
+
++++ faber
 @ radix { lane = "air" }
 @ radix backward "projection_backward"
 @ public

@@ -7,42 +7,13 @@ work = "N full 2-layer MLP forward + backward + AdamW steps at [16, 32] -> [16, 
 [case]
 args = ["1"]
 
++++ latex explain
+\section*{Device-Resident 2-Layer MLP Step with Class Parameter Bundles (Hand-Written)}
+
+Hand-written twin of \texttt{record-step-device-ad}: forward, backward, and out-of-place AdamW for $z_1 = X W_1$, $h = z_1 \odot z_1$, $y = h W_2$, $\mathcal{L} = \operatorname{mean}((y - y^*)^2)$ exercising flattened \texttt{class} kernel parameter bundles (\texttt{MlpWeights}, \texttt{MlpHidden}, \texttt{MlpOut}, \texttt{MlpGrads}, \texttt{MlpAdamOut}, sibling \texttt{AdamCfg}) on both CPU and Metal. Run with \texttt{faber run --device metal training/clean-room/record-step-device-hand/main.fab -- <n>}.
+
 +++ faber
 import from "norma:kernel"
-
-# Training rung: device-resident 2-layer MLP training step with flattened class
-# parameter bundles (hand-written backward + AdamW).
-#
-#   faber run --device metal training/clean-room/record-step-device-hand/main.fab -- <n>
-#
-# Promotes record-gradient-ad from a 2x2 CPU check to a real device-resident
-# training step:
-#   z1   = x ⋅ w1                  [16, 32] ⋅ [32, 64] -> [16, 64]
-#   h    = z1 ⊙ z1                 [16, 64] (smooth quadratic activation)
-#   y    = h ⋅ w2                  [16, 64] ⋅ [64, 32] -> [16, 32]
-#   loss = mean((y - target)^2)    scalar
-# followed by hand backward (dy, dw2, dz1, dw1) and out-of-place AdamW update
-# of (w1, m1, v1) and (w2, m2, v2).
-#
-# Exercises flattened `class` kernel parameters (issue 2682) on both CPU (clif-jit) and
-# Metal: read-only weight bundles (`MlpWeights`), writable activation/gradient/
-# optimizer output bundles (`MlpHidden`, `MlpOut`, `MlpGrads`, `MlpAdamOut`),
-# uniform config class (`AdamCfg`), and dead-field stripping across per-parameter
-# optimizer kernels.
-#
-# Findings observed against origin/main (issue 2682):
-#   1. Nesting `let AdamCfg cfg` inside `MlpAdamState` is declined at ABI
-#      synthesis (`device genus parameter: nested genus field`), so `AdamCfg` is
-#      passed as a sibling `class` parameter.
-#   2. Putting differently-shaped `mut` tensor fields in one `mut class` param
-#      when a kernel reads one and writes the other triggers a launch-domain
-#      mismatch (`written argument N has X elements but the lane domain is Y`),
-#      because read-only `mut` fields on a `mut class` param are still checked
-#      as written outputs; splitting by shape (`MlpHidden`, `MlpOut`, `MlpGrads`)
-#      keeps every launch domain exact.
-#
-# Every unit starts from the same parameters and writes separate output buffers
-# so stdout is identical for n = 1 and n = 2.
 
 @ public
 class AdamCfg {
