@@ -32,8 +32,8 @@ and automatically omit `--library-home` for `clean-room/` cases.
 | [qkv-glyph](clean-room/qkv-glyph/main.fab) | one layer's q, k and v from one input as three `⇇ ·` statements in one kernel, the plain spelling | one step, 6.1 MB read | memory bandwidth (one shared-input GEMV launch on Metal) |
 | [qkv-split](clean-room/qkv-split/main.fab) | the same step in Gradus's hand-fused split-K form (`qkv_part` without the norm) | one step, 2 launches | memory bandwidth |
 | [qkv-stacked](clean-room/qkv-stacked/main.fab) | the same step as one `⇇ ·` GEMV over the three matrices stacked: the one-launch cost a fused qkv-glyph should reach | one step, 1 launch | memory bandwidth |
-| [attention-decode](attention-decode/main.fab) | one layer's decode attention at a given context, Gradus's `scores_wide`, `softmax_wide`, `attn_wide` | one step, 3 launches | KV-cache bandwidth |
-| [attention-decode-split](attention-decode-split/main.fab) | the same attention spread across lanes: partial softmax statistics, one exp per score, split-K context | one step, 6 launches | KV-cache bandwidth |
+| [attention-decode](attention-decode/main.fab) | one layer's decode attention at a given context, importing `gradus:decode_step` (`attn_scores`, `row_softmax`, `attn_context`) | one step, 3 launches | KV-cache bandwidth |
+| [attention-decode-split](attention-decode-split/main.fab) | the same attention spread across lanes, importing `gradus:decode_step` and `gradus:decode_split` (`attn_scores`, `softmax_part`, `softmax_fin`, `softmax_probabilities`, `context_part`, `context_fin`) | one step, 6 launches | KV-cache bandwidth |
 | [softmax-decode](clean-room/softmax-decode/main.fab) | attention's softmax over 15 heads alone, in four forms picked by the third operand: decode-layer's former split kernels, `.softmax()` at a literal shape, `.softmax()` at the run-time context returning a fresh output, and the same copied into a reused buffer (`out ⇇ x.softmax()`) | one softmax, 1-3 launches | launch latency, then row width |
 | [prefill-layer](prefill-layer/main.fab) | one decoder layer over a T-token prompt in one pass: row `rms_norm`, `⇇ ·` matrix products, RoPE and K/V cache rows for every position, causally masked scores, row softmax, context; the third operand picks the product form (0: weights stored [out, in] multiplied through a transposed view, the decode/Gradus layout; 1: weights stored [in, out], a plain product) | one prompt of T tokens through one layer, 18 launches | compute (matrix products), then attention |
 | [exl3-trellis](exl3-trellis/main.fab) | EXL3 trellis-coded quantization (`3INST`/`MCG`/`MUL1` procedural codebooks, 16×16 tail-biting tiles, block-128 Kronecker FWHT, and on-the-fly 4-bpw `MUL1` `4096×4096` GEMV); the second operand picks the form (`0`: specialized Split-K + FWHT-128; `1`: specialized Split-K GEMV only; `2`: output-tile-sharded 1D-lane slab GEMV; `3`: generic runtime-`K` checked Split-K + FWHT-128) | one `4096×4096` 4-bpw projection, 8.42 MB read, 1–6 launches | compressed-weight bandwidth + bit-unpack ALU |
@@ -45,8 +45,11 @@ and automatically omit `--library-home` for `clean-room/` cases.
 
 The `-lane` and `-split` GEMV cases copy Gradus's GEMV kernel bodies as
 written, so the gap between a glyph rung and its twin is the cost of the GEMV
-form alone. `attention-decode` copies Gradus's attention kernels as written;
-`attention-decode-split` is a clean-room alternative to compare against.
+form alone. `attention-decode` imports Gradus's 3-launch `gradus:decode_step`
+attention pipeline directly, while `attention-decode-split` imports Gradus's
+6-launch split-K pipeline from `gradus:decode_step` and `gradus:decode_split`
+(replacing the earlier copied `scores_wide`/`softmax_wide`/`attn_wide` and
+clean-room split kernels).
 
 Shapes follow SmolLM2-360M (hidden width 960, 15 query heads and 5 KV heads of
 width 64, feed-forward width 2560, 32 layers, vocabulary 49,152), the model
@@ -481,8 +484,8 @@ end of every run; all 22 runs matched their oracles and were straight
 | `softmax-decode 64 3` | 2.0 µs | 2.1 µs | 490k/s | Built-in `out ⇇ x.softmax()`, 13.7× faster than form 0 |
 | `softmax-decode 512 3` | 3.0 µs | 3.1 µs | 331k/s | Default-tier `kir_math_exp` |
 | `softmax-decode 2048 3` | 7.2 µs | 7.3 µs | 138k/s | Default-tier `kir_math_exp` |
-| `attention-decode 512` | 304.8 µs | 305.8 µs | — | Unsplit serial KV loop |
-| `attention-decode-split 512` | 84.5 µs | 89.1 µs | — | 3.6× faster than unsplit |
+| `attention-decode 512` *(historical wide)* | 304.8 µs | 305.8 µs | — | Historical pre-import unsplit wide KV loop |
+| `attention-decode-split 512` *(historical split)* | 84.5 µs | 89.1 µs | — | Historical pre-import clean-room split (3.6× faster than unsplit) |
 | `decode-layer 64` | 129.8 µs | 135.8 µs | — | `--stats-file`: `scores` 30.9 µs, attention total ~51 µs (~40%) |
 | `decode-token 64 0` | 5.112 ms | 5.376 ms | 283.0 GB/s (52%) | 195.6 tokens/s |
 | `prefill-layer 64 0` | 0.651 ms | 0.671 ms | — | −20% vs. Nov 2026 (`0.81 ms`) |
@@ -537,8 +540,8 @@ Smoke summary (`clif-jit` CPU and Metal): `17 case(s): 17 passed, 0 refused, fai
 | `softmax-decode 64 3` | 1.7 µs | 1.7 µs | 600k/s | Built-in `out ⇇ x.softmax()`, 11.5× faster than form 0 |
 | `softmax-decode 512 3` | 2.6 µs | 2.6 µs | 386k/s | 1.15× faster than `1.26.0` (3.0 µs) |
 | `softmax-decode 2048 3` | 6.0 µs | 6.0 µs | 167k/s | 1.20× faster than `1.26.0` (7.2 µs) |
-| `attention-decode 512` | 178.8 µs | 181.1 µs | 5.59k/s | 1.70× faster than `1.26.0` (304.8 µs) |
-| `attention-decode-split 512` | 51.1 µs | 51.9 µs | 19.57k/s | 1.65× faster than `1.26.0` (84.5 µs); 3.5× faster than unsplit |
+| `attention-decode 512` *(historical wide)* | 178.8 µs | 181.1 µs | 5.59k/s | Historical pre-import wide kernels; 1.70× faster than `1.26.0` (304.8 µs) |
+| `attention-decode-split 512` *(historical split)* | 51.1 µs | 51.9 µs | 19.57k/s | Historical pre-import split kernels; 1.65× faster than `1.26.0` (84.5 µs); 3.5× faster than unsplit |
 | `decode-layer 64` | 98.1 µs | 106.4 µs | 10.19k/s | 1.32× faster than `1.26.0` (129.8 µs) |
 | `decode-token 64 0` | 4.337 ms | 4.631 ms | 333.7 GB/s (61%) | **230.6 tokens/s** (+17.9% over `1.26.0`'s 195.6 tokens/s) |
 | `prefill-layer 64 0` | 0.845 ms | 0.931 ms | 46.5 GB/s (9%) | Slower than `1.26.0` (0.651 ms) |
@@ -573,7 +576,7 @@ Measured from the exact same `.fab` source on NVIDIA GeForce RTX 5070 (`--device
 
 Key optimization takeaways (compared against the initial baseline of `62.0 / 52.1 / 314.3 µs` on Metal AC and `122.5 / 128.6 / 920.4 µs` on RTX 5070 CUDA):
 - **Coalesced zero-divergence Split-K + output-sharded slab:** Ordering partials as `[KParts=16, c_hi=2, tn*8+c_lo=2048]` (and `[TN=256, 256]` with `c_hi` outer, `kp` middle, `c_lo` inner in Form `2`) eliminates warp divergence between the two tile halves, gives contiguous tile reads and warp-wide `x_had` broadcasts, and speeds up Form `2` by **5.1×** on Metal (`314.3 → 62.1 µs`, `~46 µs` before sustained thermal ramp) and **12.1×** on CUDA (`920.4 → 75.8 µs`). On CUDA, Form `2`'s `[TN, TK*32]` layout beats Form `1` by `1.29×` because each lane scans 16 contiguous 128-byte `tk` tiles (`2 KB` linear stride) instead of striding `32 KB` across `[TK, TN, 32]`.
-- **SWAR 4-byte sum + exact `0x4B000000` FP32 bit-cast in `decode_mul1_f16`:** Summing the four unsigned bytes of `idx * 2212286765` via `((lo + hi) * 65537) >> 16` and decoding `f32_from_bits(0x4B000000 + bsum) * 0.00676727294921875 - 56771.453125` avoids both 64-bit `i64 -> f32` conversions and `u16` range clamps while staying 100% bit-identical across all 65,536 states (`FNV-1a` match across CPU, Metal, and CUDA). Combined with 5-word sliding-window loads and `w12 = (ab << 12) | (bb >> 20)` shift factoring in the `c_hi == 0` half, Form `1` reaches **`730.3 GB/s` FP16-equivalent** on M5 Max Metal and Form `2` reaches **`442.6 GB/s` FP16-equivalent** on RTX 5070 CUDA.
+- **SWAR 4-byte sum + exact `0x4B000000` FP32 bit-cast + FMA in `decode_mul1_f16`:** Summing the four unsigned bytes of `idx * 2212286765` via `((lo + hi) * 65537) >> 16` and decoding via a single fused multiply-add `fma(f32_from_bits(0x4B000000 + bsum), 0.00676727294921875, -56771.453125)` rounded to `f16` avoids both 64-bit `i64 -> f32` conversions and `u16` range clamps while staying 100% bit-identical across all 65,536 states (`FNV-1a` match across CPU, Metal, and CUDA). The fused operation is mandatory: evaluating the FP32 multiply and subtract with separate intermediate rounding already diverges in `f16` at codebook state `1`. Combined with 5-word sliding-window loads and `w12 = (ab << 12) | (bb >> 20)` shift factoring in the `c_hi == 0` half, Form `1` reaches **`730.3 GB/s` FP16-equivalent** on M5 Max Metal and Form `2` reaches **`442.6 GB/s` FP16-equivalent** on RTX 5070 CUDA.
 - **Metal codegen audit (`./scripta/audit-codegen inference/exl3-trellis/main.fab`):** `kir_k3` (`probe_codebooks`) uses native `ushort*` buffers (`184` MSL lines, `0` fault sites); Form `0`/`1` `kir_k16` (`836` MSL lines, `388` `long`, `0` fault sites) and Form `2` `kir_k18` (`834` MSL lines, `383` `long`, `0` fault sites) have zero runtime bounds traps, while checked Form `3` `kir_k44` (`1,077` lines, `49` fault sites, `4` floor-div helpers) tracks remaining compiler codegen headroom (constant-count 32-bit shifts, `assert`-bounded `Div`/`Rem` elision, `i64 -> f32` narrowing on 32-bit-bounded values, and `u32` `W4` load vectorization).
 
 ## EXL3 Multi-GPU Owned-Slab Scaling (`exl3-trellis-slab`, 2026-12-07, `faber 1.32.0`)
