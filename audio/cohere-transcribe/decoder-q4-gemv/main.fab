@@ -176,12 +176,11 @@ fn verify_decoder_gemv(tensor<u32, [16384, 128]> w, tensor<f16, [16384, 32]> sca
 # 3. Entry Point (corpus-ramp contract)
 # -------------------------------------------------------------------------
 
-@ cli { name = "decoder-q4-gemv" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = form }
-main args args {
-    let int n ← args.n
-    let int form ← args.form
+@ public
+fn run_decoder(int n, int form) → void {
+    if form ≺ 0 or form ≻ 3 {
+        panic "decoder-q4-gemv: unsupported form (expected 0..3)"
+    }
 
     # Setup 1: 256x128 on-device quantization parity check (u32 vs u8 packing + scales/biases hashes)
     mut tensor<f16, [256, 128]> src256 ← tf16[256, 128] {}
@@ -260,7 +259,7 @@ main args args {
             panic err
         }
     }
-    else {
+    elif form ≡ 3 {
         do device {
             for exclusive n {
                 ga.linear_matvec_4bit_u32_f16_part(w_head, s_head, b_head, x_vec, mut partials, 32 ∷ i32)
@@ -282,6 +281,13 @@ main args args {
     console.out ⇇ "scales_256x4_f16 §\n"(h_s256)
     console.out ⇇ "biases_256x4_f16 §\n"(h_b256)
     console.out ⇇ "mismatches §\n"(mismatches)
+}
+
+@ cli { name = "decoder-q4-gemv" }
+@ operand { type = int, binding = n }
+@ operand { type = int, binding = form }
+main args args {
+    run_decoder(args.n, args.form)
 }
 
 +++ text stdout
