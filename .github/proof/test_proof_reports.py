@@ -263,5 +263,47 @@ class ProofReportsTest(unittest.TestCase):
         self.assertNotIn("/home/runner/", cleaned)
 
 
+    def test_bench_report_recovery_falls_back_to_last_passing_timing(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            # Earlier receipt where both clif-jit and rust passed at 100 ms / 20 ms.
+            (d / "perf-numerics-aaaaaaaaaa-20261202T070000Z.json").write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "pass", "median_ms": 100.0, "samples_ms": [99.0, 100.0, 101.0]},
+                        "rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [19.8, 20.0, 20.2]},
+                    }
+                }
+            }), encoding="utf-8")
+            # Newer receipt where clif-jit failed while rust still passed.
+            (d / "perf-numerics-bbbbbbbbbb-20261203T070000Z.json").write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "fail", "reason": "compile error"},
+                        "rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [19.8, 20.0, 20.2]},
+                    }
+                }
+            }), encoding="utf-8")
+            # Recovery receipt where clif-jit passes again, but 25% slower than its last pass.
+            cur = d / "perf-numerics-cccccccccc-20261204T070000Z.json"
+            cur.write_text(json.dumps({
+                "results": {
+                    "float-nbody/main.fab": {
+                        "clif-jit": {"status": "pass", "median_ms": 125.0, "samples_ms": [124.0, 125.0, 126.0]},
+                        "rust": {"status": "pass", "median_ms": 20.0, "samples_ms": [19.8, 20.0, 20.2]},
+                    }
+                }
+            }), encoding="utf-8")
+            md, meta = bench_report.build_report(
+                cur, d, radix_sha="c" * 40, proof_sha="d" * 40,
+                faber_version="faber 1.31.0", wall_s=15, run_url="", cmd_rc=0,
+                group="numerics", timeout_min=10,
+            )
+            self.assertTrue(meta["has_regression"])
+            self.assertEqual(meta["slower"], 1)
+            self.assertIn("+25.0%", md)
+            self.assertIn("[SLOWER]", md)
+
+
 if __name__ == "__main__":
     unittest.main()

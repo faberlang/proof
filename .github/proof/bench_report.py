@@ -88,6 +88,44 @@ def find_previous_receipt(
     return None
 
 
+def find_previous_passing_rows(
+    results_dir: Path,
+    current_path: Path,
+    *,
+    group: str = "",
+    match_keys: set[str] | None = None,
+) -> dict[str, dict]:
+    if not match_keys:
+        return {}
+    cur_name = current_path.name
+    cur_stamp = cur_name.rsplit("-", 1)[-1]
+    grp = group.strip()
+    if grp:
+        pattern = str(results_dir / f"perf-{grp}-*.json")
+        candidates = [Path(p) for p in glob.glob(pattern)]
+    else:
+        candidates = [
+            Path(p) for p in glob.glob(str(results_dir / "perf-*.json"))
+            if _UNGROUPED_RECEIPT_RE.match(Path(p).name)
+        ]
+    files = sorted(candidates, key=lambda p: p.name.rsplit("-", 1)[-1])
+    earlier = [p for p in files if p.name != cur_name and p.name.rsplit("-", 1)[-1] < cur_stamp]
+    found: dict[str, dict] = {}
+    remaining = set(match_keys)
+    for p in reversed(earlier):
+        if not remaining:
+            break
+        rows = load_rows(p)
+        if not rows:
+            continue
+        for k in list(remaining):
+            row = rows.get(k)
+            if row and row.get("status") == "pass" and isinstance(row.get("median_ms"), (int, float)):
+                found[k] = row
+                remaining.remove(k)
+    return found
+
+
 def _is_load_busy(stderr_text: str) -> bool:
     low = stderr_text.lower()
     return ("max-load" in low or "load" in low) and ("exceed" in low or "refus" in low or "too high" in low or "busy" in low)
@@ -122,6 +160,7 @@ def build_report(
     grp = group.strip()
     prev_found = find_previous_receipt(results_dir, receipt_path, group=grp, match_keys=set(current)) if current else None
     prev_path, previous = prev_found if prev_found else (None, {})
+    passing_fallback = find_previous_passing_rows(results_dir, receipt_path, group=grp, match_keys=set(current)) if current else {}
 
     passed = sum(1 for r in current.values() if r.get("status") == "pass")
     failed_rows = [(k, r) for k, r in sorted(current.items()) if r.get("status") != "pass"]
@@ -137,15 +176,16 @@ def build_report(
         status = str(rc.get("status") or "unknown")
         mc = rc.get("median_ms")
         sc = spread_pct(rc.get("samples_ms") or [], mc)
-        mb = rb.get("median_ms") if rb else None
-        sb = spread_pct(rb.get("samples_ms") or [], mb) if rb else 0.0
+        rb_timing = rb if (rb and rb.get("status") == "pass") else passing_fallback.get(k)
+        mb = rb_timing.get("median_ms") if rb_timing else None
+        sb = spread_pct(rb_timing.get("samples_ms") or [], mb) if rb_timing else 0.0
 
         delta_s = "—"
         flag = ""
         if rb and rb.get("status") == "pass" and status != "pass":
             stopped.append(f"| `{k}` | pass | **{status}** |")
             flag = " [BROKEN]"
-        elif mb and mc and status == "pass" and rb and rb.get("status") == "pass":
+        elif mb and mc and status == "pass" and rb_timing and rb_timing.get("status") == "pass":
             pct = (mc - mb) / mb * 100.0
             noise = max(sc, sb)
             delta_s = f"{pct:+.1f}%"

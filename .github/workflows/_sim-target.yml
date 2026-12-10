@@ -200,14 +200,18 @@ jobs:
           run_url = os.environ["RUN_URL"]
           title = f"Proof simulation failure: {scenario} ({target}/{device})"
           list_proc = subprocess.run(
-              ["gh", "issue", "list", "-R", repo, "--state", "open", "--label", "regression",
-               "--limit", "100", "--json", "number,title,url"],
+              ["gh", "api", "--paginate", "--slurp",
+               f"repos/{repo}/issues?state=open&labels=regression&per_page=100"],
               capture_output=True, text=True, check=False,
           )
           if list_proc.returncode != 0:
               print(f"skip: failed to query open regressions (rc={list_proc.returncode}); avoiding duplicate")
               raise SystemExit(0)
-          open_regs = json.loads(list_proc.stdout or "[]")
+          pages = json.loads(list_proc.stdout or "[]")
+          open_regs = [
+              item for page in pages if isinstance(page, list)
+              for item in page if isinstance(item, dict) and "pull_request" not in item
+          ]
           if any(i.get("title") == title for i in open_regs):
               print(f"skip: open regression issue {title!r} already exists")
               raise SystemExit(0)
