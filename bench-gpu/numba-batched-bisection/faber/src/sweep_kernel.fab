@@ -1,30 +1,37 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Batched Mission Simulation Device Kernel}
+
+Each lane simulates one scenario—both nominal and motor-out missions—and judges
+the pass/fail rules using a data-dependent \texttt{while} loop in \texttt{f32}
+so identical kernel source runs across CPU, Metal, and CUDA.
+
+\paragraph{Input Tensors.}
+\begin{description}
+  \item[\texttt{prm} ($A \times 16$)] Per-aircraft raw and derived constants:
+    0 \texttt{n\_rotors}, 1 \texttt{lost\_on\_motor\_out}, 2 \texttt{fm},
+    3 \texttt{k\_prof}, 4 \texttt{v\_tip}, 5 \texttt{tmax\_ref}, 6 \texttt{cda},
+    7 \texttt{eta}, 8 \texttt{p\_avionics}, 9 \texttt{ns}, 10 \texttt{area},
+    11 \texttt{base\_kg}, 12 \texttt{r\_pack}, 13 \texttt{cap\_ah},
+    14 \texttt{v\_ref}, 15 \texttt{i\_limit}.
+  \item[\texttt{ph} ($10 \times 8$)] Phase table: 0 \texttt{carry},
+    1 \texttt{ground}, 2 \texttt{quantity} (cruise/return replaced by lane
+    distance), 3 \texttt{rate}, 4 ground speed, 5 climb rate, 6 headwind.
+  \item[\texttt{ocv\_soc}, \texttt{ocv\_volts} ($8$)] Per-cell open-circuit
+    voltage curve.
+  \item[\texttt{env} ($8$)] 0 \texttt{site\_alt}, 1 \texttt{temp\_c},
+    2 \texttt{start\_soc}, 3 \texttt{dt\_s}, 4 \texttt{fail\_t},
+    5 \texttt{tw\_takeoff}, 6 \texttt{reserve\_soc}, 7 \texttt{margin\_fail}.
+\end{description}
+
+\paragraph{Flight Error Codes.}
+$0 = \text{ok}$, $1 = \text{pack\_collapse}$, $2 = \text{pack\_empty}$,
+$3 = \text{vortex\_ring}$, $4 = \text{step\_limit}$. A failing flight halts
+immediately.
+
 +++ faber
-# Drone mission step 3: the device kernel. One lane flies one scenario, both
-# whole missions (the nominal flight, then the motor-out flight), and judges the
-# rules, with a data-dependent `while` per lane and the mission errors as int
-# codes. Port of reference/drone.py `fly` and `evaluate`, expression for
-# expression (the association order is the contract, see README.md), in f32
-# so the same kernel source runs across CPU, Metal and CUDA (Metal has no
-# native binary64).
-#
-# Tables, as tensors:
-#   prm  [A, 16]  one row per aircraft: 0 n_rotors, 1 lost_on_motor_out, 2 fm, 3 k_prof,
-#                 4 v_tip, 5 tmax_ref, 6 cda, 7 eta, 8 p_avionics, 9 ns, 10 area (derived),
-#                 11 base_kg (derived), 12 r_pack (derived), 13 cap_ah (derived),
-#                 14 v_ref (derived), 15 i_limit (derived)
-#   ph   [10, 8]  the phase table: 0 carry, 1 ground (0 or 1), 2 quantity (the cruise
-#                 and return rows are replaced by the lane's distance), 3 rate,
-#                 4 ground speed, 5 climb rate, 6 headwind
-#   ocv_soc, ocv_volts [8]  the per-cell open-circuit-voltage curve
-#   env  [8]      0 site_alt, 1 temp_c, 2 start_soc, 3 dt_s, 4 fail_t, 5 rule tw_takeoff,
-#                 6 rule reserve_soc, 7 rule margin_fail
-#
-# Error codes (per flight): 0 ok, 1 pack_collapse, 2 pack_empty, 3 vortex_ring,
-# 4 step_limit. A flight that errs stops; its statistics are not meaningful.
-#
 # The Glauert inner iteration is a private helper (analysed as inlined, like
 # the a2-flood helpers): a counted loop inside the lane body makes the kernel
 # analysis discard every carried integer fact after it — the loop join keeps

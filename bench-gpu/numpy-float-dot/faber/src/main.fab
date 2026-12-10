@@ -1,43 +1,33 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Float64 Dot Product (Primary Fused Host Loop)}
+
+Primary Faber benchmark (\texttt{numpy-float-dot}) computing the inner product
+$\sum_{i=0}^{n-1} a[i]\,b[i]$ over two \texttt{list<f64>} vectors in a single
+fused host loop (compared against BLAS \texttt{ddot} via \texttt{np.dot} and the
+sibling \texttt{../faber-tensor/} variant).
+
+\paragraph{Inputs and Bit-Exactness.}
+For zero-based index $i$, define $q_a(i) = ((1103515245\,i + 12345) \bmod 16) - 8$
+and $q_b(i)$ analogously in $[-8, 7]$, and set
+\[
+  a[i] = \frac{q_a(i)}{4}, \qquad b[i] = \frac{q_b(i)}{4}.
+\]
+Each product $q_a q_b / 16$ has at most four fractional bits and magnitude
+$\le 4$. Over $n \le 2^{23}$ elements the total magnitude is $\le 2^{25}$ at
+sixteenth resolution ($\le 29$ significant bits), so every partial sum is exact
+in \texttt{f64} under any summation order and requires no compensated summation.
+
+\paragraph{Timing Boundary and Oracle.}
+Input construction runs once per process untimed; each timed solve is the
+complete scalar reduction. The \texttt{+++ text stdout} section below records
+the exact output of \texttt{faber run . -- 8} (8 elements, no samples).
+
 +++ faber
 import from "norma:time"
 
-# Float-dot, primary Faber implementation (scenario: numpy-float-dot).
-#
-# What this is: one complete float64 dot product over two equal-length
-# vectors, as a single fused host loop over two list<f64> values (the same
-# host-route shape the numba-integer-dot receipts measured). A second package
-# (`../faber-tensor/`) expresses the same reduction as two whole-tensor
-# library operations (`a ⊙ b` then `.sum()`, PATTERNS.md P10); both are
-# measured and neither is quoted from the MIR runner, which is a correctness
-# oracle only (A2).
-#
-# What the scenario tests: how efficiently this Faber application delivers the
-# reduced scalar against the idiomatic NumPy baseline (`np.dot`, the BLAS
-# ddot path; see the scenario README for the contract, budgets and receipts).
-#
-# Inputs (shared, deterministic, no random generator), with zero-based i and
-# qa(i) = ((1103515245⋅i + 12345) mod 16) − 8 (an integer in [−8, 7]):
-#   a[i] = qa(i) / 4    and likewise    b[i] = qb(i) / 4
-# Every product qa⋅qb/16 has at most four fractional bits and magnitude ≼ 4,
-# and the complete sum over n ≼ 2^23 has magnitude ≼ 2^25 at sixteenth
-# resolution (≼ 29 significant bits): every partial sum in any order is exact
-# in float64, so the Faber loop, the tensor library ops and the BLAS ddot all
-# return the same bit-exact value, checked with plain equality — no tolerance.
-#
-# Timing boundary (identical on both competitors): input construction happens
-# once per process, untimed; one timed solve = the complete reduction to the
-# scalar. Printing happens after timing.
-#
-# Oracle: the `+++ text stdout` section above the program is the exact output
-# of the reference invocation
-#     faber run . -- 8
-# (8 elements, no samples). With a second argument (samples N) the program
-# prints one elapsed-nanoseconds line and the dot value per sample; timings
-# are measurements, not oracle material. Independent checking against the
-# NumPy baseline is the scenario checker's job, per the README.
 fn input_a(int n) → list<f64> {
     mut list<f64> values ← empty
 

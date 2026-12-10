@@ -1,19 +1,28 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{A2-Shape Microsim}
+
+Reproduces the five-launch-per-step structure of the A2 flood solver without its
+shallow-water physics, keeping the entire time loop resident on the device with
+no host reads between steps:
+\begin{description}
+  \item[\texttt{advance}] Single sequential lane computing $\Delta t$ from the
+    previous maximum in the two-element device clock (\texttt{[0]} $\Delta t$,
+    \texttt{[1]} $\max$).
+  \item[\texttt{stage1}] Neighbor-read heat-equation stencil (\texttt{state} $\to$ \texttt{stage}).
+  \item[\texttt{stage2}] Neighbor-read stencil (\texttt{stage} $\to$ \texttt{state}, in place).
+  \item[\texttt{wave\_speed}] Two-launch grid maximum reduction written back into the device clock.
+\end{description}
+Because $\Delta t$ decreases as the field maximum grows, each step depends on
+the device reduction from the preceding step.
+
 +++ faber
 import from "norma:fs"
 
 import from "norma:time"
 
-# A2-shape microsim: the launch structure of the A2 flood solver without its
-# physics. One step is five launches with no host read between steps:
-#   advance      one sequential lane: dt from the previous maximum (device clock)
-#   stage1       neighbour-read stencil, state -> stage
-#   stage2       neighbour-read stencil, stage -> state, in place
-#   wave_speed   grid max reduction (two launches) written into the clock
-# The state is a heat-equation field; dt falls as the maximum rises, so each
-# step depends on a device reduction of the step before. Clock: [0] dt, [1] max.
 
 @ public
 kernel fill<size H, size W>(tensor<f32, [H, W]> dom, mut tensor<f32, [H, W]> u) → void {
