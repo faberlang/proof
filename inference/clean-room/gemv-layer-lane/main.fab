@@ -7,19 +7,21 @@ work = "N layers of 7 GEMVs; each layer reads 39.3 MB of weights"
 [case]
 args = ["2"]
 
-+++ faber
-# Inference rung: one decoder layer's projections, in Gradus's GEMV form.
-#
-#   faber run --device metal inference/clean-room/gemv-layer-lane/main.fab -- <n>
-#
-# The same weights, inputs, launches and oracle as gemv-layer; only the GEMV
-# body differs. Gradus decode (`gradus:decode_step.gemv_lane`, used for all
-# seven projections and the output head) computes each output row in its own
-# lane with a serial `while` dot over the input. The dedicated `⇇ ⋅` recipe
-# lowers literal shapes only; a run-time shaped product lowers through the
-# general product recipe. The kernel below is that body, copied as written.
-# The gap between this rung and gemv-layer is the cost of the GEMV form alone.
++++ latex explain
+\section*{Decoder Layer GEMVs (Lane-Serial Form)}
 
+Same SmolLM2-360M weights ($39.3\text{ MB}$), fixed dyadic inputs, launch
+count ($7$), and exact row-weighted checksums as \texttt{gemv-layer},
+replacing the \texttt{⇇ ⋅} glyph with Gradus's per-row lane kernel
+(\texttt{gradus:decode\_step.gemv\_lane}: one lane per output row with a
+serial \texttt{while} dot product). The dedicated \texttt{⇇ ⋅} recipe lowers
+literal shapes only; runtime-shaped products lower through the general recipe.
+The timing gap against \texttt{gemv-layer} isolates the GEMV form cost alone.
+
+\paragraph{Invocation.}
+\texttt{faber run --device <metal|cpu> inference/clean-room/gemv-layer-lane/main.fab -- <n>}.
+
++++ faber
 @ public
 kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {

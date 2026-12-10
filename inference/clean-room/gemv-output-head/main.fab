@@ -7,27 +7,22 @@ work = "N GEMVs; each reads 188.7 MB of weights"
 [case]
 args = ["2"]
 
-+++ faber
-# Inference rung: the decode output head as one GEMV.
-#
-#   faber run --device metal inference/clean-room/gemv-output-head/main.fab -- <n>
-#
-# The shape is SmolLM2-360M's output head: 49,152 vocabulary rows over a hidden
-# width of 960, in f32. One GEMV reads every weight once, 188.7 MB, which is
-# far larger than any on-chip cache, so its floor is the device's memory
-# bandwidth: about 0.35 ms on a 546 GB/s part.
-#
-# The program does `n` GEMVs and prints what it read and computed per GEMV,
-# then a row-weighted checksum of the last output. The ramp harness (scripta/corpus-ramp)
-# runs it at doubling `n` and takes the cost of one GEMV from the slope, so
-# setup (compile, weight fill) drops out.
-#
-# Exact arithmetic: weights are multiples of 1/4 in [-1.25, 1.25] and inputs
-# multiples of 1/8 in [-0.75, 0.75], so every product is a multiple of 1/32 and
-# every row sum stays below 2^24 / 32. Each output is exact in f32 under any
-# summation order, and `y * 32` is an exact integer. The output is the same for
-# every `n`, so one oracle covers the whole ramp.
++++ latex explain
+\section*{Decode Output Head GEMV ($49152 \times 960$)}
 
+Clean-room rung for SmolLM2-360M's LM output head ($49{,}152$ vocabulary rows
+over hidden width $960$ in \texttt{f32}): one GEMV reads $188.7\text{ MB}$
+(larger than on-chip cache), measuring raw DRAM bandwidth ($\approx 0.35\text{ ms}$
+at $546\text{ GB/s}$).
+
+\paragraph{Exact Dyadic Oracle.}
+Invocation: \texttt{faber run --device <metal|cpu> inference/clean-room/gemv-output-head/main.fab -- <n>}.
+Weights lie in $\frac{1}{4}\mathbb{Z} \cap [-1.25, 1.25]$ and inputs in
+$\frac{1}{8}\mathbb{Z} \cap [-0.75, 0.75]$, so every product is a multiple of
+$1/32$, every row sum stays below $2^{24}/32$, and $32 y_r$ is an exact
+integer in \texttt{f32} under any summation order.
+
++++ faber
 @ public
 kernel fill_weights(mut tensor<f32, [49152, 960]> w) → void {
     for from w at [r, c] thread lane let old {

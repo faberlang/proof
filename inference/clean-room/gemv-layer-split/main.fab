@@ -7,19 +7,20 @@ work = "N layers of 7 GEMVs; each layer reads 39.3 MB of weights"
 [case]
 args = ["2"]
 
-+++ faber
-# Inference rung: one decoder layer's projections, in current Gradus's split-K form.
-#
-#   faber run --device metal inference/clean-room/gemv-layer-split/main.fab -- <n>
-#
-# The same weights, inputs and oracle as gemv-layer; only the GEMV differs.
-# Gradus's wide decode path (`gradus:decode_step.gemv_part` and
-# `gemv_fin_residual`, what Inferentia runs today) splits each row's dot over
-# P = 64 lanes, lane p summing inputs p, p + 64, ..., then a second launch adds
-# the 64 partials. The kernels below are those bodies as written, without the
-# residual add and the folded RMSNorm, so each projection is two launches and
-# a layer is fourteen.
++++ latex explain
+\section*{Decoder Layer GEMVs (Split-K Form)}
 
+Same SmolLM2-360M weights ($39.3\text{ MB}$), fixed dyadic inputs, and exact
+oracle as \texttt{gemv-layer}, using Gradus's wide split-K decode kernels
+(\texttt{gemv\_part} + partial combine, without folded RMSNorm or residual
+add). Each row's dot product is split across $P = 64$ lanes (lane $p$ summing
+indices $p, p+64, \dots$), followed by a combine launch, giving $14$ launches
+per layer.
+
+\paragraph{Invocation.}
+\texttt{faber run --device <metal|cpu> inference/clean-room/gemv-layer-split/main.fab -- <n>}.
+
++++ faber
 @ public
 kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {

@@ -7,43 +7,37 @@ work = "N launches of the selected variant"
 [case]
 args = ["4", "1"]
 
-+++ faber
-# Inference rung: what a small launch costs, one factor at a time.
-#
-#   faber run --device metal inference/clean-room/launch-cost/main.fab -- <n> <form>
-#
-# decode-token spends about 40% of a token in ~510 small launches that average
-# about 4.3 us each, against 0.9 us for launch-chain's empty one-lane launch.
-# Each variant below is a chain of `n` launches ping-ponging between two tensors
-# (so each depends on the one before it, as decode's do), and differs from
-# variant 0 in one way only:
-#
-#    0  1 lane, 2 buffers                       (launch-chain's launch)
-#    1  960 lanes, 2 buffers                    (a hidden-state map)
-#    2  2560 lanes, 2 buffers                   (an ffn-width map)
-#    3  49152 lanes, 2 buffers                  (a vocabulary-width map)
-#    4  960 lanes, 4 buffers (2 extra inputs)   (residual_add, rms_apply_part)
-#    5  960 lanes, 6 buffers (4 extra inputs)
-#    6  960 lanes, 2 buffers, 4 scalar params   (rope_half, scores, kv_write)
-#    7  960 lanes, a 32-step serial loop        (rms_apply_part's partial sum)
-#    8  960 lanes, a 64-step serial loop        (scores' head-width dot)
-#    9  960 lanes, exp and cos per lane         (rope_half, probabilities)
-#   10  [15, 64] lanes, 2 buffers               (a 2D domain, as softmax_part)
-#   11  960 lanes, 2 buffers, no dependency     (every launch reads a, writes b)
-#   12  960 lanes, two different kernels alternating
-#   13  960 lanes, six different kernels in rotation (identical bodies)
-#   14  960 lanes, one kernel through six tensors in a ring (t0 -> t1 -> ... -> t0)
-#   15  960 lanes, six different kernels through six tensors in a ring
-#   16  960 lanes, 2 buffers, the size known only at run time (`let size N`)
-#   17  as 7, the loop bound an i32 parameter      (scores' `0 ‥ dh`)
-#   18  as 7, the loop bound a size generic        (rms_apply_part's `0 ‥ Q`)
-#
-# Every kernel computes out = 0.5 * in + c (c = 0.25), the extra work written so
-# its result is exactly c: extra inputs hold c and are averaged, loops average
-# c over a power-of-two count, and exp(in - in) * cos(in - in) is exactly 1.
-# Tensors start at the fixed point 0.5, so the output is the same for every `n`
-# and every variant.
++++ latex explain
+\section*{Small-Launch Cost Factor Decomposition}
 
+Clean-room rung decomposing the per-launch cost gap between
+\texttt{launch-chain} ($\approx 0.9\ \mu\text{s}$) and \texttt{decode-token}'s
+$\approx 510$ small launches ($\approx 4.3\ \mu\text{s}$ average), varying
+one factor at a time across $19$ selectable forms ($0 \dots 18$).
+
+\paragraph{Fixed-Point Invariant.}
+Every kernel evaluates $y = 0.5 x + c$ with $c = 0.25$ (extra inputs hold $c$
+and are averaged, loops average $c$ over a power-of-two count, and
+$e^{x-x}\cos(x-x) = 1$). Tensors start at the fixed point $0.5$, so every
+form and every $n$ produces the same checksum.
+
+\paragraph{Selectable Forms.}
+Invocation: \texttt{faber run --device <metal|cpu> inference/clean-room/launch-cost/main.fab -- <n> <form>}.
+\begin{description}
+  \item[\texttt{0--3}] $2$ buffers; $1$, $960$, $2560$, or $49152$ lanes.
+  \item[\texttt{4--5}] $960$ lanes; $4$ buffers ($2$ extra inputs) or $6$ buffers ($4$ extra inputs).
+  \item[\texttt{6}] $960$ lanes, $2$ buffers, $4$ scalar parameters.
+  \item[\texttt{7--8}] $960$ lanes; $32$-step or $64$-step serial loop.
+  \item[\texttt{9}] $960$ lanes; $\exp$ and $\cos$ per lane.
+  \item[\texttt{10}] 2D $[15, 64]$ lane domain, $2$ buffers.
+  \item[\texttt{11}] $960$ lanes, $2$ buffers, no inter-launch dependency ($a \to b$ every step).
+  \item[\texttt{12--13}] $960$ lanes; $2$ or $6$ distinct kernels rotating.
+  \item[\texttt{14--15}] $960$ lanes; $1$ or $6$ kernels through a 6-tensor ring ($t_0 \to \dots \to t_0$).
+  \item[\texttt{16}] $960$ lanes, runtime-sized domain (\texttt{let size N}).
+  \item[\texttt{17--18}] As form \texttt{7}, with an \texttt{i32} parameter or \texttt{size} generic loop bound.
+\end{description}
+
++++ faber
 @ public
 kernel fill<size N>(mut tensor<f32, [N]> fx, f32 fxv) → void {
     for from fx at [j] thread lane let old {
