@@ -107,16 +107,54 @@ main {
     }
     print "rotation fallback used base state without area or RHS"
 
-    # Exercise the four-donor interpolation branch with the same invalid
-    # stage inputs, for both rotation modes.
-    base_h[[0, 0]] ← 8.0
-    base_h[[1, 0]] ← 8.0
-    base_h[[1, 1]] ← 8.0
-    base_qx[[0, 0]] ← 6.0
-    base_qx[[1, 0]] ← 6.0
-    base_qx[[1, 1]] ← 6.0
-    wtx[[1, 1]] ← 0.5
+    # Exercise the four-donor interpolation branch with zero donor areas,
+    # distinct donor states, asymmetric weights, and distinct non-zero start/end
+    # omega vectors so neither a first-donor copy nor a skipped rotation can pass.
+    nx[[0, 0]] ← 0.0
+    ny[[0, 0]] ← 0.0
+    nz[[0, 0]] ← 1.0
+    nx[[0, 1]] ← 0.0
+    ny[[0, 1]] ← 0.0
+    nz[[0, 1]] ← 1.0
+    nx[[1, 0]] ← 0.0
+    ny[[1, 0]] ← 0.0
+    nz[[1, 0]] ← 1.0
+    nx[[1, 1]] ← 0.0
+    ny[[1, 1]] ← 0.0
+    nz[[1, 1]] ← 1.0
+    area[[0, 0]] ← 0.0
+    area[[0, 1]] ← 0.0
+    area[[1, 0]] ← 0.0
+    area[[1, 1]] ← 0.0
+
+    base_h[[0, 0]] ← 2.0
+    base_qx[[0, 0]] ← 1.0
+    base_qy[[0, 0]] ← 0.0
+    base_qz[[0, 0]] ← 0.0
+    base_h[[0, 1]] ← 4.0
+    base_qx[[0, 1]] ← 0.0
+    base_qy[[0, 1]] ← 2.0
+    base_qz[[0, 1]] ← 0.0
+    base_h[[1, 0]] ← 6.0
+    base_qx[[1, 0]] ← 3.0
+    base_qy[[1, 0]] ← 1.0
+    base_qz[[1, 0]] ← 0.0
+    base_h[[1, 1]] ← 10.0
+    base_qx[[1, 1]] ← 2.0
+    base_qy[[1, 1]] ← 4.0
+    base_qz[[1, 1]] ← 0.0
+
+    wtx[[1, 1]] ← 0.25
     wty[[1, 1]] ← 0.5
+    clock[params.CLK_OM_START + 2] ← 0.5
+    clock[params.CLK_OM_END + 2] ← -0.3
+
+    # Weighted unrotated state: h = 4.75, qx = 1.75, qy = 1.125, qz = 0.0.
+    # With n = (0, 0, 1) and dt = 1.0, each donor rotates by th = om_z:
+    # qx' = qx * cos(th) + qy * sin(th), qy' = qy * cos(th) - qx * sin(th).
+    let f64 exp_h ← 4.75
+    let f64 w_qx ← 1.75
+    let f64 w_qy ← 1.125
     for range 2 ‥ 4 let mode {
         do device {
             kernels.combine(prm, clock, mode ↦ i32, kind, dr_r0, dr_r1, dr_c0, dr_c1, wtx, wty, area, nx, ny, nz, mass, rx, ry, rz, base_h, base_qx, base_qy, base_qz, cur_h, cur_qx, cur_qy, cur_qz, mut out_h, mut out_qx, mut out_qy, mut out_qz)
@@ -125,10 +163,13 @@ main {
             print "rotation interpolation kernel failed: §"(err)
             assert false
         }
-        assert out_h[[1, 1]] ≡ 8.0
-        assert out_qx[[1, 1]] ≡ 6.0
-        assert out_qy[[1, 1]] ≡ 0.0
-        assert out_qz[[1, 1]] ≡ 0.0
+        let f64 th ← when mode ≡ 2 then 0.5 else -0.3
+        let f64 exp_qx ← w_qx * th.cos() + w_qy * th.sin()
+        let f64 exp_qy ← w_qy * th.cos() - w_qx * th.sin()
+        assert (out_h[[1, 1]] - exp_h).abs() ≺ 0.000000000001
+        assert (out_qx[[1, 1]] - exp_qx).abs() ≺ 0.000000000001
+        assert (out_qy[[1, 1]] - exp_qy).abs() ≺ 0.000000000001
+        assert out_qz[[1, 1]].abs() ≺ 0.000000000001
     }
-    print "rotation interpolation used base donors without area or RHS"
+    print "rotation interpolation used weighted rotated base donors without area or RHS"
 }
