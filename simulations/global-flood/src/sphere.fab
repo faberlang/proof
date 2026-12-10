@@ -1,61 +1,25 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Global Flood: Equiangular Cubed-Sphere Geometry}
+
+On-device geometry, ghost interpolation, and seam mirror tables for an equiangular gnomonic cubed sphere $C_N$ (six faces of $N \times N$ cells).
+
+\paragraph{Projection.}
+Each face $f \in \{0, \dots, 5\}$ has outward centre axis $\mathbf{c}_f$ and tangent axes $(\mathbf{a}_f, \mathbf{b}_f)$ with $\mathbf{c}_f \times \mathbf{a}_f = \mathbf{b}_f$. For $(\alpha, \beta) \in [-\pi/4, \pi/4]^2$ and cell width $D = \pi / (2N)$,
+\[
+\hat{\mathbf{n}}(\alpha, \beta) = \frac{\mathbf{c}_f + \tan(\alpha)\,\mathbf{a}_f + \tan(\beta)\,\mathbf{b}_f}{\|\mathbf{c}_f + \tan(\alpha)\,\mathbf{a}_f + \tan(\beta)\,\mathbf{b}_f\|_2}.
+\]
+
+\paragraph{Panel, Face \& Seam Layout.}
+Every per-cell tensor has shape $[6P, P]$ with $P = N + 2G$, where face $f$ occupies rows $[fP, (f+1)P)$ and local coordinates $(l_r, l_c) \in [0, N)^2$ are interior. Edge ghosts (one coordinate outside $[0, N)$) interpolate from a $2 \times 2$ donor block (\texttt{dr\_r0..dr\_c1}, separable weights \texttt{wtx}, \texttt{wty}) with a wet-donor fallback; corner ghosts are inert. Cell faces store west ($x$-face, normal $+\mathbf{a}_f$) and south ($y$-face, normal $+\mathbf{b}_f$) planes. Across cube-edge seams, conservation enforces the bit-identical symmetric mean
+\[
+F = \tfrac{1}{2}\bigl(F_{\mathrm{own}} + s\,F_{\mathrm{mirror}}\bigr), \qquad s = \begin{cases} +1 & \text{same normal}, \\ -1 & \text{opposite normal}, \end{cases}
+\]
+indexed by non-negative mirror codes $\texttt{code} = (\text{axis} + 1) + 2 \cdot \text{opposite} \in \{1, 2, 3, 4\}$ ($0$ off seams).
+
 +++ faber
-# Global flood: the cubed-sphere grid, its geometry planes and its seam tables.
-#
-# GRID. Equiangular gnomonic cubed sphere, C`N`: six faces of N x N cells.
-# Face f has an outward centre axis c_f and tangent axes a_f (the column
-# direction, angle alpha) and b_f (the row direction, angle beta), with
-# c_f x a_f = b_f. A point at (alpha, beta), alpha, beta in [-pi/4, pi/4], is
-# normalize(c_f + tan(alpha) a_f + tan(beta) b_f). Coordinate lines are great
-# circles. Cell (lr, lc) spans alpha in [-pi/4 + lc D, -pi/4 + (lc + 1) D] and
-# beta likewise with lr, D = pi / (2N).
-#
-#   face  c     a     b
-#   0     +x    +y    +z
-#   1     +y    -x    +z
-#   2     -x    -y    +z
-#   3     -y    +x    +z
-#   4     +z    +y    -x
-#   5     -z    +y    +x
-#
-# PANEL LAYOUT (every per-cell tensor). One rank-2 tensor of 6P rows x P
-# columns, P = N + 2G, G = GHOST: face f is the block of rows
-# [fP, (f + 1)P); inside it local row lr = r - fP - G and local column
-# lc = c - G, interior when both are in [0, N). The G-wide ring around each
-# block holds ghost cells. A ghost with exactly one local coordinate outside
-# [0, N) is an EDGE ghost: a copy of the neighbouring face's cell under it
-# (table `src_row`/`src_col`). A ghost with both outside is a CORNER ghost:
-# inert, never read, because every stencil runs along one grid line at a time
-# (x stencils along rows, y stencils along columns).
-#
-# FACES OF CELLS (fluxes, edge geometry, sills). Two planes per quantity in
-# the same panel layout: the x-face plane at (r, c) is the WEST face of cell
-# (r, c), between columns c - 1 and c, normal pointing along +a (east);
-# valid for interior rows and lc in [0, N]. The y-face plane at (r, c) is the
-# SOUTH face of cell (r, c), between rows r - 1 and r, normal along +b
-# (north); valid for interior columns and lr in [0, N]. Everything else is 0.
-#
-# SEAMS. A face on a cube edge (x-face with lc = 0 or N, y-face with lr = 0
-# or N) is seen by both faces. Each side computes its own flux there from its
-# own ghosts, and the two copies differ (the ghost cells only approximate the
-# neighbour's cells: grid lines kink across a cube edge). Conservation needs
-# one value, so the update uses the symmetric mean of the two copies through
-# the mirror tables (`mx_*`, `my_*`): code 0 off seams, else
-# (axis + 1) + 2 * opposite, axis 0 for an x-face plane and 1 for a y-face
-# plane, opposite 1 when the two normals point opposite ways: 1 x same,
-# 2 y same, 3 x opposite, 4 y opposite. The mean is
-# F = 1/2 (F_own + s F_mirror) with s = -1 when opposite. Both sides then hold
-# bit-identical values. Codes are never negative: the native CPU lane engine
-# converts a negative i32 to f64 as unsigned (-1 becomes 4294967295), a
-# compiler defect; keep every integer table non-negative until it is fixed.
-#
-# Geometry is computed on the device, one lane per panel cell, so building a
-# high-resolution grid is a parallel kernel, not a host loop. Everything here
-# is scalar f64: a `vector` or class value constructed inside a kernel body
-# sends the kernel to the interpreted lane engine (ENGINE002 "kernel body
-# construct statement"), so 3-vectors are passed and returned per component.
 
 # Local literal copies of params.PRM_* / params.CLK_* slots so the kernel
 # bounds prover proves constant prm[slot] / clock[slot] accesses statically.
@@ -541,18 +505,7 @@ kernel ghost_sources<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, 
     }
 }
 
-# The ghost-fill interpolation tables (the ghost-fill ruling 2026-11-08).
-# Per edge ghost: the four donor cells -- the 2x2 block of donor-panel cells
-# whose CENTRES bracket the ghost's continuation centre (the containing cell
-# plus the half-cell side the point is on) -- as two row tables (dr_r0,
-# dr_r1 = dr_r0 + 1) and two column tables (dr_c0, dr_c1 = dr_c0 + 1), and
-# the separable bilinear weights (wtx, wty). Depth, the reconstruction bed
-# and momentum are filled with the same weights, so the surface stays
-# exactly flat at rest; wherever any donor is dry the fill falls back to a
-# plain copy from the block-corner donor (a dry donor's surface is its bed,
-# not sea level). Interior and corner lanes get their own coordinate in
-# r0/c0 (so a plain read of [[dr_r0, dr_c0]] is the lane's own cell) and
-# inert r1/c1.
+# 2x2 bilinear donor tables for edge ghosts; interior/corner lanes point to themselves in r0/c0.
 @ public
 kernel ghost_interp_tables<size R, size C>(tensor<f64, [32]> prm, mut tensor<i32, [R, C]> dr_r0, mut tensor<i32, [R, C]> dr_r1, mut tensor<i32, [R, C]> dr_c0, mut tensor<i32, [R, C]> dr_c1, mut tensor<f64, [R, C]> wtx, mut tensor<f64, [R, C]> wty) → void {
     for from dr_r0 at [i, j] thread lane let ? {

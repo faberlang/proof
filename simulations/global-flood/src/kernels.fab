@@ -1,83 +1,30 @@
 +++ toml
 locale = "en"
 
++++ latex explain
+\section*{Global Flood: Device Kernels}
+
+Binary64 (default math tier, no \texttt{relaxed}/\texttt{unsafe}) finite-volume shallow-water kernels on the closed cubed sphere (\texttt{sphere.fab}) with face-sill terrain (\texttt{terrain.fab}).
+
+\paragraph{State \& Fluxes.}
+Per-cell state consists of four scalar planes: depth $h\,(\mathrm{m})$ and 3D Cartesian momentum $\mathbf{q} = (q_x, q_y, q_z)\,(\mathrm{m}^2/\mathrm{s})$, projected tangent to the sphere ($\mathbf{q} \leftarrow \mathbf{q} - (\mathbf{q}\cdot\hat{\mathbf{n}})\hat{\mathbf{n}}$) after each update so cross-seam ghost transfers require no metric rotation. Face fluxes (\texttt{flux\_x}, \texttt{flux\_y}) use monotonized-central (MC) MUSCL slopes (first-order beside dry cells), Audusse et al.~(2004) hydrostatic reconstruction with face bed $z^* = \mathrm{sill}$ and $h^*_{\mathrm{side}} = \max(0, h_{\mathrm{side}} + z_{\mathrm{side}} - z^*)$, HLL fluxes, and wall/open pressure terms
+\[
+p_{\mathrm{side}} = \tfrac{1}{2} g \bigl(h_{\mathrm{side}}^2 - (h^*_{\mathrm{side}})^2\bigr)\,\omega L + \tfrac{1}{2} g h_{\mathrm{side}}^2\,(1 - \omega)L.
+\]
+Seam faces are combined via the bit-identical symmetric mean $F = \tfrac{1}{2}(F_{\mathrm{own}} + s F_{\mathrm{mirror}})$ so mass is conserved to rounding and an ocean at rest remains well-balanced across seams.
+
+\paragraph{Time Integration, Coriolis \& Centrifugal Potential.}
+\begin{itemize}
+  \item \textbf{Strang-Split Coriolis \& SSP-RK2 (\texttt{combine}):} Modes 2 and 3 apply exact half-step Coriolis rotations by $\tfrac{1}{2}(\boldsymbol{\Omega}\cdot\hat{\mathbf{n}})\Delta t$ about $\hat{\mathbf{n}}$ before and after the two SSP-RK2 stages (modes 0 and 1), with Euler force $-R(\boldsymbol{\alpha}\times\hat{\mathbf{n}})$, Manning friction, and bilinear 4-donor ghost interpolation (falling back to the first wet donor when any donor is dry).
+  \item \textbf{Centrifugal Potential (\texttt{potential}):} Shifts effective cell beds (and averaged face sills, clamped against dry beds) by the elastic body-tide potential change
+  \[
+  d = -\frac{\gamma R^2}{2g}\Bigl[\bigl(|\boldsymbol{\Omega}|^2 - (\boldsymbol{\Omega}\cdot\hat{\mathbf{n}})^2\bigr) - \bigl(|\boldsymbol{\Omega}_0|^2 - (\boldsymbol{\Omega}_0\cdot\hat{\mathbf{n}})^2\bigr)\Bigr],
+  \]
+  where $\gamma = 1 + k_2 - h_2 \approx 0.694$.
+  \item \textbf{CFL Clock:} $\Delta t = \min\bigl(\Delta t_{\max},\, \mathrm{CFL} / \max_i (c_i \cdot \mathrm{inv\_ds}_i)\bigr)$ reduced on-device via \texttt{cell\_rate} and \texttt{wave\_speed}.
+\end{itemize}
+
 +++ faber
-# Global flood: device kernels.
-#
-# The A2 crust-flip flood solver (simulations/a2-flood) moved onto a
-# whole-sphere cubed-sphere grid (sphere.fab) with terrain on cell faces
-# (terrain.fab). The numerics are A2's: finite volumes, hydrostatic
-# reconstruction (Audusse et al. 2004) with the face bed taken from the face
-# sill, HLL fluxes, MUSCL with monotonized-central slopes (amended from
-# A2's minmod 2026-11-08 with the reviewer's measurements: minmod's half-slope
-# away from extrema cost 5x height error on Williamson 2; MC is exact on
-# linear fields, TVD in the same regime) and first order beside dry cells,
-# two-stage
-# SSP Runge-Kutta, Manning friction, Coriolis and the Euler force of the
-# turning frame, and a centrifugal-potential bed update every
-# POTENTIAL_EVERY steps. A2 has no open edges here: the sphere is closed.
-#
-# CONTRACT (decided; the implementation follows it, it does not reopen it)
-#
-#  * Binary64 only. Every plane, parameter, clock slot and local is f64 (i32
-#    only for tables). Default math tier: no `relaxed`, no `unsafe` (the
-#    point of f64 is the exact result; A2's f64 diagnostic twin is
-#    bit-exact against A2's independent f64 reference).
-#  * Routes: `--device cpu` (multi-threaded, the correctness route),
-#    `--device interpreter` (the interpreter, small grids), `--device cuda`
-#    (scale; f64 needs a datacenter GPU). Metal and WGSL have no f64.
-#  * Native CPU lanes need scalar kernel bodies (GAPS.md has each gap and
-#    its probe): no `vector` or class value constructed in a kernel (GF2), no
-#    f64 scalar kernel parameter (GF6: parameters live in `prm`), `prm` and
-#    `clock` slots read into locals before the lane loop (GF5), lane
-#    coordinates used as `i ↦ f64` (GF8), integers stored with
-#    `↦ i32 via floor ⊥ 0` and never negative (GF1), reductions over one
-#    plane's own binder (GF4).
-#  * State: four planes h (m), qx, qy, qz (m^2/s): h times the velocity as a
-#    3-D Cartesian vector, kept tangent to the sphere (remove the radial part
-#    with the cell's unit centre n after every update). Cartesian momentum
-#    makes a ghost copy across a cube edge a plain copy: no rotation, no
-#    metric terms.
-#  * Every lane writes only its own coordinate and never reads another
-#    coordinate of a tensor it writes. So: ping-pong buffers (three state
-#    buffers, the launch graph unrolls two steps per iteration), and the
-#    update kernel fills ghosts itself: a lane whose `kind` is 1 computes the
-#    update of its source cell (src_row, src_col) and writes it at its own
-#    coordinate (8/N of the work duplicated); kind 2 (corner) copies its
-#    input unchanged.
-#  * Fluxes: computed once per face into face planes (sphere.fab, FACES OF
-#    CELLS), not twice per cell as in A2. x-faces from row stencils, y-faces
-#    from column stencils, both through `shift(...).edge<clamp>()` views read
-#    at the lane coordinate. Face planes per axis (stored already multiplied
-#    by face length and open fraction):
-#      fm             mass flux along the face normal (m^3/s)
-#      fqx, fqy, fqz  momentum flux, the HLL flux of the 3-D momentum
-#                     (m^4/s^2)
-#      pl, pr         the hydrostatic-reconstruction pressure terms of the
-#                     left and right cell, 1/2 g (h_side^2 - h*^2) times the
-#                     open length, plus 1/2 g h_side^2 times the closed
-#                     length (the wall part); applied along the face normal
-#    with face bed z* = sill (not max(z_L, z_R)), h*_side = max(0, h_side +
-#    z_side - z*), normal velocity u.n_face, tangential velocity the rest.
-#  * Seams: the update reads each boundary face through the mirror tables
-#    and uses the mean F = 1/2 (F_own + s F_mirror), s = -1 for an opposite
-#    pair (sphere.fab, SEAMS), identical bits on
-#    both sides, so mass is conserved to rounding (a checked invariant).
-#  * Well-balanced: an ocean at rest over any bed stays at rest to rounding,
-#    on real terrain, across seams. The pressure terms and the bed-slope
-#    source must cancel exactly for constant eta (A2's axis_rhs is the 1-D
-#    form; the cell source is the curved-cell sum of its own face terms).
-#  * CFL: dt = min(DT_MAX, CFL / max over cells of speed * inv_ds), the max
-#    a `reduce via max` written into the clock; no host read between steps.
-#
-# IMPLEMENTED HERE: init_state, cell_rate + wave_speed, advance (time and dt),
-# kinematics (the frame half of A2's advance), flux_x and flux_y (the face
-# fluxes), update (the SSP-RK2 stage), the diagnostics (product, plane_sum,
-# check_tables). DECLARED, NOT WRITTEN: potential, in solver.fab (`@
-# unstable`, bodiless; its signature is the contract). It lives in its own
-# module because a bodiless kernel in a module the run imports fails the
-# package's device analysis (PKG001 nucleum_fragment_effect, no span); move
-# it into this module as it is written.
 
 # Local literal copies of params.PRM_* / params.CLK_* slots so the kernel
 # bounds prover proves constant prm[slot] / clock[slot] accesses statically.
@@ -189,12 +136,7 @@ kernel speed_of(f64 g, f64 h_dry, f64 h, f64 qx, f64 qy, f64 qz) → f64 {
     return (qx * qx + qy * qy + qz * qz).sqrt() / h + (g * h).sqrt()
 }
 
-# The CFL signal, in two passes: each cell's speed / width into a scratch
-# plane, then its max into the clock. One pass would read h, q and inv_ds
-# inside the reduction, but a rank-2 reduction body may only use its own
-# binder: reading another tensor at [[i, j]] is SEM010 reducta_body_effect
-# (host_allocation), a compiler gap (rank-1 bodies may read b[i]). Ghosts
-# and corners have inv_ds 0, so only interior cells count.
+# Two-pass CFL reduction: rank-2 reduce bodies may only read their own binder (GF4).
 @ public
 kernel cell_rate<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> inv_ds, mut tensor<f64, [R, C]> rate) → void {
     let f64 g ← prm[PRM_GRAVITY]
@@ -228,17 +170,8 @@ kernel advance(tensor<f64, [32]> prm, mut tensor<f64, [32]> clock) → void {
     clock[CLK_DT] ← dt_max.minimum(cfl / rate)
 }
 
-# --- Frame kinematics -------------------------------------------------------------------
-#
-# GF11 (GAPS.md): on the native CPU engine a kernel without a lane loop may
-# neither call `.sin()` / `.cos()` (direct: the device decomposition fails,
-# `ScalarMath(Sin) has no kernel plan`) nor read a slot of a mut tensor after
-# storing to that tensor in the same body (silently wrong values; see the
-# kinematics probe). So every kernel here reads all its slots into locals
-# before the first store, and all trig is the series below, as `sphere.atan`
-# already works around the missing norma:math inverses (GF9). Lane-looped
-# kernels (everything per-cell) keep `.sin()` / `.cos()`: there both engines
-# agree bit for bit (probe/sincos.fab).
+# GF11: non-lane-looped CPU kernels cannot call .sin()/.cos() or read mut slots after storing;
+# read all slots into locals first and use the Taylor series below.
 
 const f64 KIN_PI = 3.141592653589793
 
@@ -395,12 +328,7 @@ kernel minmod(f64 a, f64 b) → f64 {
     return a.abs() ≺ b.abs() ✓ a ✗ b
 }
 
-# The monotonized-central (MC, van Leer) slope limiter: the central
-# difference (dl + dr) / 2 clipped to at most twice each one-sided
-# difference. Exact on linear fields like minmod and TVD in the same
-# regime, but it keeps the full second-order slope away from extrema,
-# where minmod returns the half-slope (measured 2026-11-08: the
-# Williamson-2 day-5 height error drops about 5x at C16 and C32).
+# MC slope limiter (cuts Williamson-2 day-5 height error ~5x vs minmod).
 kernel mc(f64 dl, f64 dr) → f64 {
     return minmod(minmod(2.0 * dl, 2.0 * dr), 0.5 * (dl + dr))
 }
@@ -446,15 +374,7 @@ kernel hll_w(f64 f_l, f64 f_r, f64 u_l, f64 u_r, f64 s_l, f64 s_r, f64 inv_ds) �
     return (f_l * s_r - f_r * s_l + (u_r - u_l) * (s_l * s_r)) * inv_ds
 }
 
-# X-face fluxes (west faces; CONTRACT, "Fluxes"): per lane the x-face at
-# (i, j), between cells (i, j-1) [left] and (i, j) [right], normal along +a.
-# The row stencil runs (i, j-2) .. (i, j+1): the neighbours through clamped
-# shift views bound before the lane loop, the centre cell read directly at
-# the lane coordinate. The lane writes the six face planes already multiplied by
-# the open length (omega * len) for the fluxes and by their parts for pl/pr;
-# invalid faces (face_geometry wrote length 0 there) write zeros. Seam faces
-# (lc = 0 or N) are computed from this face's own ghosts; the update combines
-# the two sides through the mirror tables.
+# West x-face fluxes between (i, j-1) and (i, j), pre-scaled by face length.
 @ public
 kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> bed, tensor<f64, [R, C]> sill_x, tensor<f64, [R, C]> open_x, tensor<f64, [R, C]> xn_x, tensor<f64, [R, C]> xn_y, tensor<f64, [R, C]> xn_z, tensor<f64, [R, C]> x_len, mut tensor<f64, [R, C]> fm, mut tensor<f64, [R, C]> fqx, mut tensor<f64, [R, C]> fqy, mut tensor<f64, [R, C]> fqz, mut tensor<f64, [R, C]> pl, mut tensor<f64, [R, C]> pr) → void {
     let f64 g ← prm[PRM_GRAVITY]
@@ -626,10 +546,7 @@ kernel flux_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> h, tens
     }
 }
 
-# Y-face fluxes (south faces): the same computation from column stencils (the
-# neighbours through clamped shift views bound before the lane loop, the
-# centre read directly), the y-face at (i, j) between cells (i-1, j) [left]
-# and (i, j) [right], normal along +b.
+# South y-face fluxes between (i-1, j) and (i, j), pre-scaled by face length.
 @ public
 kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> h, tensor<f64, [R, C]> qx, tensor<f64, [R, C]> qy, tensor<f64, [R, C]> qz, tensor<f64, [R, C]> bed, tensor<f64, [R, C]> sill_y, tensor<f64, [R, C]> open_y, tensor<f64, [R, C]> yn_x, tensor<f64, [R, C]> yn_y, tensor<f64, [R, C]> yn_z, tensor<f64, [R, C]> y_len, mut tensor<f64, [R, C]> fm, mut tensor<f64, [R, C]> fqx, mut tensor<f64, [R, C]> fqy, mut tensor<f64, [R, C]> fqz, mut tensor<f64, [R, C]> pl, mut tensor<f64, [R, C]> pr) → void {
     let f64 g ← prm[PRM_GRAVITY]
@@ -796,16 +713,7 @@ kernel flux_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> h, tens
 
 # --- Stage update -----------------------------------------------------------------------
 
-# The x-direction part of L(cur) per cell (one piece of the SSP-RK2 stage
-# `combine` completes; see the stage contract below). Per lane, for its
-# source cell: the west and east x-face fluxes (seam faces through the
-# mirror tables, symmetric mean), the cells' pressure corrections, and the
-# x part of the bed-slope source (the cell's own MUSCL face depths -- the
-# same slope, with the same operations, that flux_x reconstructed the sides
-# with, so the well-balanced cancellation is exact for constant eta).
-# Written at the lane's own coordinate; corner lanes write values nobody
-# reads (combine copies their input). The kernel split is the GF13
-# workaround: the native engine binds at most 31 tensor buffers per kernel.
+# x-direction RHS; split from rhs_y and combine to stay under the 31-buffer limit (GF13).
 @ public
 kernel rhs_x<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, tensor<f64, [R, C]> bed, tensor<i32, [R, C]> src_row, tensor<i32, [R, C]> src_col, tensor<i32, [R, C]> fe_col, tensor<i32, [R, C]> nW_col, tensor<i32, [R, C]> nE_col, tensor<i32, [R, C]> mx_row, tensor<i32, [R, C]> mx_col, tensor<i32, [R, C]> mx_code, tensor<f64, [R, C]> xn_x, tensor<f64, [R, C]> xn_y, tensor<f64, [R, C]> xn_z, tensor<f64, [R, C]> x_len, tensor<f64, [R, C]> x_fm, tensor<f64, [R, C]> x_fqx, tensor<f64, [R, C]> x_fqy, tensor<f64, [R, C]> x_fqz, tensor<f64, [R, C]> x_pl, tensor<f64, [R, C]> x_pr, tensor<f64, [R, C]> y_fm, tensor<f64, [R, C]> y_fqx, tensor<f64, [R, C]> y_fqy, tensor<f64, [R, C]> y_fqz, mut tensor<f64, [R, C]> mass, mut tensor<f64, [R, C]> rx, mut tensor<f64, [R, C]> ry, mut tensor<f64, [R, C]> rz) → void {
     let f64 g ← prm[PRM_GRAVITY]
@@ -1027,36 +935,8 @@ kernel rhs_y<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [R, C]> cur_h, t
     }
 }
 
-# The SSP-RK2 stage combination: stage 1 uses cur + dt L(cur); stage 2
-# averages base and that update. L is rhs_x + rhs_y plus the Euler force of the
-# turning frame, -R (alpha x n) on wet cells, alpha the frame angular
-# acceleration at the stage's half of the step. On second stage, A2's `finish`:
-# Manning friction. Coriolis is the Cartesian-vector form, a rotation of q
-# about the cell centre n -- A2's u tan(lat) / R metric term of the
-# component form is replaced by the Cartesian momentum plus the radial
-# projection -- applied since 2026-11-08 by Strang splitting: this kernel
-# in rotation mode (mode = 2 before the step's
-# rhs with Omega at the step start, mode = 3 after it with Omega at the
-# step end) rotates its base by the exact half turn 1/2 (Omega . n) dt,
-# and the stage calls (modes 0 and 1) apply no rotation at all. One rotation per
-# RK step was first order in velocity (the once-per-step rotation leaves
-# the stage rhs evaluated at un-rotated velocities; the per-stage
-# increment (R - I) q form is first order too -- 1/2 (I + R^2) carries a
-# 1/2 A^2 dt^2 local error). Then the radial part of q is removed and dry
-# cells clipped (A2's clip_dry). Ghost lanes (kind 1) follow the
-# ghost-fill ruling 2026-11-08: each INTERPOLATES the same update run for
-# its four donor cells (dr_r0..dr_c1 index tables, wtx/wty separable
-# weights; the donors' rhs at their own coordinates), so a ghost holds the
-# field sampled at its continuation position, not its source's centre --
-# the copy's O(dx) offset was the w2 velocity error's cause. h, the
-# reconstruction bed and q use the same weights (the surface stays flat at
-# rest); wherever any donor is dry the lane falls back to the plain copy
-# from src (a dry donor's surface is its bed). The dry check reads the
-# state this lane combines: cur in the stages, base in the rotation modes
-# (whose cur slot holds a stale plane). Corner ghosts (kind 2) copy their
-# input. The rhs arrives in ONE accumulated plane set (rhs_y adds into
-# rhs_x's, same order combine used to sum) because GF13's 31-tensor limit
-# has no room for both sets beside the four donor tables.
+# SSP-RK2 stage (modes 0/1) and Strang Coriolis half-turn (modes 2/3).
+# rhs_y accumulates into rhs_x so combine fits within GF13's 31-tensor limit.
 @ public
 kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i32 mode, tensor<i32, [R, C]> kind, tensor<i32, [R, C]> dr_r0, tensor<i32, [R, C]> dr_r1, tensor<i32, [R, C]> dr_c0, tensor<i32, [R, C]> dr_c1, tensor<f64, [R, C]> wtx, tensor<f64, [R, C]> wty, tensor<f64, [R, C]> area, tensor<f64, [R, C]> nx, tensor<f64, [R, C]> ny, tensor<f64, [R, C]> nz, tensor<f64, [R, C]> mass, tensor<f64, [R, C]> rx, tensor<f64, [R, C]> ry, tensor<f64, [R, C]> rz, tensor<f64, [R, C]> base_h, tensor<f64, [R, C]> base_qx, tensor<f64, [R, C]> base_qy, tensor<f64, [R, C]> base_qz, tensor<f64, [R, C]> cur_h, tensor<f64, [R, C]> cur_qx, tensor<f64, [R, C]> cur_qy, tensor<f64, [R, C]> cur_qz, mut tensor<f64, [R, C]> out_h, mut tensor<f64, [R, C]> out_qx, mut tensor<f64, [R, C]> out_qy, mut tensor<f64, [R, C]> out_qz) → void {
     # Keep one lane loop: device decomposition cannot place it inside a branch.
@@ -1090,14 +970,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 out_qz[[i, j]] ← pz
             }
             else {
-                # Only ghost lanes read the donors (interior and corner lanes'
-                # inert table values would run off the tensor), and only when
-                # every donor is wet. The fallback target is the FIRST WET donor
-                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
-                # every fill of a ghost -- h, q, the reconstruction bed -- takes
-                # the same branch against the same wetness or the ghost surface
-                # tilts, and a dry fallback renders wet ground across the seam
-                # dry and half-closes the face.
+                # Guard donor reads to edge ghosts; fall back to first wet donor (00, 01, 10, 11) if any is dry.
                 mut f64 interp ← 0.0
                 mut i32 fr ← dr0
                 mut i32 fc ← dc0
@@ -1130,10 +1003,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
                     let f64 wx ← wtx[[i, j]]
                     let f64 wy ← wty[[i, j]]
-                    # The interpolated fill: the same update run for each donor
-                    # (its own rhs, area, centre and Euler force; each donor's
-                    # rotation is about its own centre), combined with the
-                    # separable weights.
+                    # Separable bilinear interpolation over the four donor updates.
                     let f64 w00 ← (1.0 - wx) * (1.0 - wy)
                     let f64 w01 ← wx * (1.0 - wy)
                     let f64 w10 ← (1.0 - wx) * wy
@@ -1399,14 +1269,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 out_qz[[i, j]] ← pz
             }
             else {
-                # Only ghost lanes read the donors (interior and corner lanes'
-                # inert table values would run off the tensor), and only when
-                # every donor is wet. The fallback target is the FIRST WET donor
-                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
-                # every fill of a ghost -- h, q, the reconstruction bed -- takes
-                # the same branch against the same wetness or the ghost surface
-                # tilts, and a dry fallback renders wet ground across the seam
-                # dry and half-closes the face.
+                # Guard donor reads to edge ghosts; fall back to first wet donor (00, 01, 10, 11) if any is dry.
                 mut f64 interp ← 0.0
                 mut i32 fr ← dr0
                 mut i32 fc ← dc0
@@ -1439,10 +1302,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
                     let f64 wx ← wtx[[i, j]]
                     let f64 wy ← wty[[i, j]]
-                    # The interpolated fill: the same update run for each donor
-                    # (its own rhs, area, centre and Euler force; each donor's
-                    # rotation is about its own centre), combined with the
-                    # separable weights.
+                    # Separable bilinear interpolation over the four donor updates.
                     let f64 w00 ← (1.0 - wx) * (1.0 - wy)
                     let f64 w01 ← wx * (1.0 - wy)
                     let f64 w10 ← (1.0 - wx) * wy
@@ -1776,14 +1636,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 out_qz[[i, j]] ← pz
             }
             else {
-                # Only ghost lanes read the donors (interior and corner lanes'
-                # inert table values would run off the tensor), and only when
-                # every donor is wet. The fallback target is the FIRST WET donor
-                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
-                # every fill of a ghost -- h, q, the reconstruction bed -- takes
-                # the same branch against the same wetness or the ghost surface
-                # tilts, and a dry fallback renders wet ground across the seam
-                # dry and half-closes the face.
+                # Guard donor reads to edge ghosts; fall back to first wet donor (00, 01, 10, 11) if any is dry.
                 mut f64 interp ← 0.0
                 mut i32 fr ← dr0
                 mut i32 fc ← dc0
@@ -1816,10 +1669,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
                     let f64 wx ← wtx[[i, j]]
                     let f64 wy ← wty[[i, j]]
-                    # The interpolated fill: the same update run for each donor
-                    # (its own rhs, area, centre and Euler force; each donor's
-                    # rotation is about its own centre), combined with the
-                    # separable weights.
+                    # Separable bilinear interpolation over the four donor updates.
                     let f64 w00 ← (1.0 - wx) * (1.0 - wy)
                     let f64 w01 ← wx * (1.0 - wy)
                     let f64 w10 ← (1.0 - wx) * wy
@@ -2096,14 +1946,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 out_qz[[i, j]] ← pz
             }
             else {
-                # Only ghost lanes read the donors (interior and corner lanes'
-                # inert table values would run off the tensor), and only when
-                # every donor is wet. The fallback target is the FIRST WET donor
-                # in the fixed order 00, 01, 10, 11 (all dry -> the corner):
-                # every fill of a ghost -- h, q, the reconstruction bed -- takes
-                # the same branch against the same wetness or the ghost surface
-                # tilts, and a dry fallback renders wet ground across the seam
-                # dry and half-closes the face.
+                # Guard donor reads to edge ghosts; fall back to first wet donor (00, 01, 10, 11) if any is dry.
                 mut f64 interp ← 0.0
                 mut i32 fr ← dr0
                 mut i32 fc ← dc0
@@ -2136,10 +1979,7 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
                 if interp ≡ 1.0 and dr0 ≽ 0 and dr0 ≺ R and dr1 ≽ 0 and dr1 ≺ R and dc0 ≽ 0 and dc0 ≺ C and dc1 ≽ 0 and dc1 ≺ C {
                     let f64 wx ← wtx[[i, j]]
                     let f64 wy ← wty[[i, j]]
-                    # The interpolated fill: the same update run for each donor
-                    # (its own rhs, area, centre and Euler force; each donor's
-                    # rotation is about its own centre), combined with the
-                    # separable weights.
+                    # Separable bilinear interpolation over the four donor updates.
                     let f64 w00 ← (1.0 - wx) * (1.0 - wy)
                     let f64 w01 ← wx * (1.0 - wy)
                     let f64 w10 ← (1.0 - wx) * wy
@@ -2392,26 +2232,8 @@ kernel combine<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, i
     }
 }
 
-# The centrifugal potential (A2 `potential`, f64, work unit 7): the
-# effective bed moves by the elastic body-tide change of the centrifugal
-# potential from the STARTING rotation -- the moving equatorial bulge the
-# water must feel under the crust:
-#   d = gamma * -1/2 R^2 [(|om|^2 - (om.n)^2) - (|om_init|^2 - (om_init.n)^2)] / g
-# with om the frame Omega at the step start, om_init = PRM_SPIN * omega0
-# the constant starting rotation, and gamma = 1 + k2 - h2 the IERS 2010
-# degree-2 body-tide factor (the ocean feels the full change, the ground
-# rises by h2, the deformed rock adds k2 of gravity; 1.0 is the rigid
-# bound). Cells shift by d at their own centre; each sill shifts by the
-# AVERAGE of its two cells' d, every cell read through the source tables
-# (shifted views for the west/south neighbour), so ghost lanes follow
-# their sources bit-exactly and both copies of a seam face compute the
-# same two values in the same order. One exception, from the ghost-fill
-# ruling 2026-11-08: an edge ghost's EFFECTIVE bed is interpolated from
-# its four donors (same weights as h and q, plain-copy fallback wherever
-# any donor is dry -- cur_h holds the state at the potential's point in
-# the step), so the flux reconstruction reads a surface that stays flat
-# at rest across a seam. The sills and the clamp keep the src-shifted
-# reads: seam sill copies stay bit-identical.
+# Update effective bed and sills for the body-tide centrifugal potential.
+# Sills keep src-shifted reads so both copies of a seam sill stay bit-identical.
 @ public
 kernel potential<size R, size C>(tensor<f64, [32]> prm, tensor<f64, [32]> clock, tensor<i32, [R, C]> src_row, tensor<i32, [R, C]> src_col, tensor<i32, [R, C]> kind, tensor<i32, [R, C]> dr_r0, tensor<i32, [R, C]> dr_r1, tensor<i32, [R, C]> dr_c0, tensor<i32, [R, C]> dr_c1, tensor<f64, [R, C]> wtx, tensor<f64, [R, C]> wty, tensor<f64, [R, C]> cur_h, tensor<f64, [R, C]> bed_static, tensor<f64, [R, C]> sill_static_x, tensor<f64, [R, C]> sill_static_y, tensor<f64, [R, C]> nx, tensor<f64, [R, C]> ny, tensor<f64, [R, C]> nz, mut tensor<f64, [R, C]> bed, mut tensor<f64, [R, C]> sill_x, mut tensor<f64, [R, C]> sill_y) → void {
     let f64 om_x ← clock[CLK_OM_START_0]
