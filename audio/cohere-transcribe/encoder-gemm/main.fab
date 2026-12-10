@@ -7,18 +7,42 @@ work = "N encoder FFN passes over M audio frames (21.2 MB weights, 3 * 2 * M * 7
 [case]
 args = ["2", "138", "0"]
 
-+++ faber
-# Audio parity rung: Cohere Transcribe 2.0 Nano Conformer encoder Macaron
-# half-step SwiGLU FFN block (`M` frames, `D = 768`, `F = 2304`, matching the
-# ~6 s clip shape `M=138, N=2304, K=768` and `N=768, K=2304` in cohere-metal).
-#
-#   faber run --device metal --library-home .. audio/cohere-transcribe/encoder-gemm/main.fab -- <n> <M> <form>
-#   faber run --device cpu   --library-home .. audio/cohere-transcribe/encoder-gemm/main.fab -- <n> <M> <form>
-#
-# `form`:
-#   0  row-major `[out, in]` weights via `gradus:decode_step.matmul_nt_gemm`
-#   1  transposed `[in, out]` weights via `gradus:decode_split.matmul_nn_gemm`
++++ latex explain
+\section*{Cohere Transcribe 2.0 Nano Encoder Macaron SwiGLU FFN}
 
+Audio parity rung modeling the Cohere Transcribe 2.0 Nano Conformer encoder
+half-step Macaron SwiGLU feed-forward block over $M$ audio frames with hidden
+width $D = 768$ and intermediate width $F = 2304$ (default $M = 138$,
+matching the $\approx 6\text{ s}$ clip shapes in \texttt{cohere-metal}).
+
+\paragraph{Computation.}
+Given input frames $H \in \mathbb{R}^{M \times 768}$, RMSNorm weights
+$\gamma \in \mathbb{R}^{768}$, and projection matrices
+$W_g, W_u \in \mathbb{R}^{2304 \times 768}$ and
+$W_d \in \mathbb{R}^{768 \times 2304}$ ($21{,}233{,}664\text{ B}$ of
+\texttt{f32} weights, $6$ device launches per unit,
+$6 M \cdot 768 \cdot 2304$ FLOPs):
+\begin{align*}
+  \hat{H}_{t,j} &= \frac{H_{t,j}\,\gamma_j}{\sqrt{\frac{1}{768}\sum_{c=0}^{767} H_{t,c}^2 + \varepsilon}}, \qquad \varepsilon = 10^{-5}, \\
+  G &= \hat{H} W_g^\top, \qquad U = \hat{H} W_u^\top, \\
+  A &= \operatorname{SiLU}(G) \odot U, \qquad \operatorname{SiLU}(z) = \frac{z}{1 + e^{-z}}, \\
+  H^{\mathrm{out}} &= H + \tfrac{1}{2}\,A W_d^\top.
+\end{align*}
+
+\paragraph{Selectable Forms.}
+Invocation: \texttt{faber run --device <metal|cpu> --library-home .. audio/cohere-transcribe/encoder-gemm/main.fab -- <n> <M> <form>}.
+\begin{description}
+  \item[\texttt{0}] Row-major $[\mathrm{out}, \mathrm{in}]$ weights via \texttt{gradus:decode\_step.matmul\_nt\_gemm}.
+  \item[\texttt{1}] Transposed $[\mathrm{in}, \mathrm{out}]$ weights via \texttt{gradus:decode\_split.matmul\_nn\_gemm}.
+\end{description}
+
+\paragraph{Verification.}
+An independent closed-form \texttt{f64} host reference evaluates frames
+$t \in \{0, \lfloor M/2 \rfloor, M - 1\}$ through the full $2304$-wide
+intermediate and verifies $32$ strided output channels $d = 23i$
+($0 \le i < 32$) within $|y_{t,d} - \hat{y}_{t,d}| \le 5\times 10^{-4}(1 + |\hat{y}_{t,d}|)$.
+
++++ faber
 import from "norma:console"
 import from "gradus:decode_step" let ds
 import from "gradus:decode_split" let dsplit
@@ -60,11 +84,7 @@ kernel scaled_residual_add_batch<size M, size D>(tensor<f32, [M, D]> a, tensor<f
     }
 }
 
-# -------------------------------------------------------------------------
-# Independent Host f64 Verification (full 2304-wide intermediate + 32 strided
-# output channels per checked frame so verification stays fast under clif-jit)
-# -------------------------------------------------------------------------
-
+# 32 strided output channels per frame keep host f64 verification fast under clif-jit.
 fn verify_frame<size M>(int t, tensor<f32, [M, 768]> hout) → int {
     mut list<f64> h ← empty
 
