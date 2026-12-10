@@ -9,6 +9,7 @@ Adds:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import re
@@ -132,11 +133,9 @@ def _worker(
     runtime_meta = _collect_runtime_metadata(torch, world_size, distributed_mode)
     K = 16384
     recs = []
-    for label, total_rows, layers, shapes, warmup, iters, mul1 in cases:
-        if total_rows % (world_size * 16) != 0:
-            raise ValueError(
-                f"case {label!r}: total_rows={total_rows} must be divisible by world_size*16 ({world_size * 16})"
-            )
+
+    def _run_case(label: str, total_rows: int, layers: int, shapes: list, warmup: int, iters: int, mul1: bool) -> list[dict]:
+        case_recs: list[dict] = []
         N = total_rows // world_size
         cb_name = "MUL1" if mul1 else "3INST"
         A = torch.randn((1, K), dtype=torch.float16, device=dev)
@@ -147,21 +146,14 @@ def _worker(
         bank0 = torch.randint(-32768, 32768, (K // 16, N // 16, 16 * 4), dtype=torch.int16, device=dev)
         banks = [bank0]
         for _ in range(1, layers):
-            b = torch.empty_like(bank0)
-            b.copy_(bank0)
-            banks.append(b)
+            bank_copy = torch.empty_like(bank0)
+            bank_copy.copy_(bank0)
+            banks.append(bank_copy)
         torch.cuda.synchronize(dev)
         if world_size > 1:
             dist.barrier()
 
         rb_gb = (layers * (total_rows * K * 0.5 + total_rows * 4.0) + K * 4.0) / 1e9
-        vram_gb = torch.cuda.max_memory_allocated(dev) / 1e9
-        if world_size > 1:
-            vt = torch.tensor([vram_gb], dtype=torch.float64, device=dev)
-            dist.all_reduce(vt, op=dist.ReduceOp.SUM)
-            vram_gb_total = float(vt[0].item())
-        else:
-            vram_gb_total = vram_gb
 
         for shape in shapes:
             try:
@@ -200,6 +192,14 @@ def _worker(
                     gpu_s.append(max_gpu)
                     wall_s.append(wall_ms)
 
+                vram_gb = torch.cuda.max_memory_allocated(dev) / 1e9
+                if world_size > 1:
+                    vt = torch.tensor([vram_gb], dtype=torch.float64, device=dev)
+                    dist.all_reduce(vt, op=dist.ReduceOp.SUM)
+                    vram_gb_total = float(vt[0].item())
+                else:
+                    vram_gb_total = vram_gb
+
                 if rank == 0:
                     med_gpu = statistics.median(gpu_s)
                     med_wall = statistics.median(wall_s)
@@ -209,7 +209,7 @@ def _worker(
                         f"gpu={med_gpu:7.3f} ms [{min(gpu_s):.3f}..{max(gpu_s):.3f}] ({gbs:7.1f} GB/s real) | wall={med_wall:7.3f} ms | vram={vram_gb:6.2f} GB/GPU",
                         flush=True,
                     )
-                    recs.append({
+                    case_recs.append({
                         "label": label, "partitions": world_size, "rows": total_rows, "layers": layers,
                         "shape": shape, "codebook": cb_name, "reps": reps, "iters": iters, "status": "ok",
                         "gpu_ms_median": round(med_gpu, 4), "gpu_ms_samples": [round(x, 4) for x in gpu_s],
@@ -222,18 +222,34 @@ def _worker(
                 msg = str(ex).splitlines()[0]
                 if rank == 0:
                     print(f"  {label:14s} P={world_size} (ExL3 {cb_name} s={shape}): ERR {msg}", flush=True)
-                    recs.append({
+                    case_recs.append({
                         "label": label, "partitions": world_size, "rows": total_rows, "layers": layers,
                         "shape": shape, "status": "ERR", "error": msg, **runtime_meta,
                     })
                 break
+
+        return case_recs
+
+    for label, total_rows, layers, shapes, warmup, iters, mul1 in cases:
+        if total_rows % (world_size * 16) != 0:
+            raise ValueError(
+                f"case {label!r}: total_rows={total_rows} must be divisible by world_size*16 ({world_size * 16})"
+            )
+        try:
+            gc.collect()
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(dev)
+        except Exception:
+            break
+
+        recs.extend(_run_case(label, total_rows, layers, shapes, warmup, iters, mul1))
 
         if rank == 0 and json_out:
             _write_json_records(json_out, recs, runtime_meta)
             recs.clear()
 
         try:
-            del banks, bank0, A, A_had, suh, svh, C
+            gc.collect()
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats(dev)
         except Exception:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 import tempfile
@@ -54,6 +55,9 @@ def load_tolerance() -> tuple[float, float]:
     return float(row["atol"]), float(row["rtol"])
 
 
+MIN_L23_FLIP_RATIO = 10.0
+
+
 def vector_metrics(got: np.ndarray, ref: np.ndarray, atol: float, rtol: float) -> dict:
     diff = np.abs(got.astype(np.float64) - ref)
     bound = atol + rtol * np.abs(ref)
@@ -61,6 +65,7 @@ def vector_metrics(got: np.ndarray, ref: np.ndarray, atol: float, rtol: float) -
     i_abs = int(np.argmax(diff))
     i_rat = int(np.argmax(ratio))
     return {
+        "all_finite": bool(np.all(np.isfinite(got))),
         "max_abs": float(diff[i_abs]),
         "max_abs_index": i_abs,
         "max_abs_bound": float(bound[i_abs]),
@@ -70,6 +75,18 @@ def vector_metrics(got: np.ndarray, ref: np.ndarray, atol: float, rtol: float) -
         "max_bound_ratio_ref": float(ref[i_rat]),
         "max_bound_ratio_bound": float(bound[i_rat]),
     }
+
+
+def is_valid_perturbed_rejection(chk: dict, metrics: dict) -> bool:
+    if chk.get("exit_code") != 1:
+        return False
+    msg = str(chk.get("message") or "").lower()
+    if "tolerance exceeded" not in msg:
+        return False
+    if not metrics.get("all_finite", False):
+        return False
+    ratio = metrics.get("max_bound_ratio")
+    return isinstance(ratio, (int, float)) and math.isfinite(ratio) and ratio >= MIN_L23_FLIP_RATIO
 
 
 def run_adapter_check(out_path: Path, inp_path: Path) -> dict:
@@ -201,7 +218,7 @@ def main() -> int:
                     }
                     if not perturb and chk["exit_code"] != 0:
                         failed = True
-                    if perturb and chk["exit_code"] == 0:
+                    if perturb and not is_valid_perturbed_rejection(chk, metrics):
                         failed = True
 
             report["sizes"][size_name] = size_entry

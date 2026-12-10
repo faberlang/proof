@@ -8,6 +8,7 @@ with tensor_core_perm, and prints the exact stdout oracle expected by main.fab.
 
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 import struct
 
@@ -46,7 +47,11 @@ def decode_mul1_u16(idx: int) -> int:
     h = u16_to_f16(0x6400 + bsum)
     k_inv = u16_to_f16(0x1EEE)
     k_bias = u16_to_f16(0xC931)
-    return f16_to_u16(math.fma(h, k_inv, k_bias))
+    if hasattr(math, "fma"):
+        fused = math.fma(h, k_inv, k_bias)
+    else:
+        fused = float(Fraction(h) * Fraction(k_inv) + Fraction(k_bias))
+    return f16_to_u16(fused)
 
 
 def fnv1a_64(vals: list[int]) -> int:
