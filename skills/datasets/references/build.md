@@ -1,6 +1,6 @@
 # Stage 2: Build (`datasets` Skill)
 
-**Mode:** Write (on a clean `proof` worktree branch `peer/dataset-<slug>`).  
+**Mode:** Write (on a clean `proof` lane branch `peer/dataset-<slug>`).  
 **Recommended tier:** `t2` / `t1`.  
 **Goal:** Produce a complete, deterministic, lint-clean `datasets/<slug>/` PR ready for an independent cold-read `review`.
 
@@ -15,7 +15,7 @@
 
 ## 2. Files to Create in `datasets/<slug>/`
 
-Create a clean per-task worktree under `worktrees/` branched off `origin/main` (never edit directly on `main`). Inside `datasets/<slug>/`, produce:
+Acquire a clean `proof` lane (`./lane acquire --repo proof peer/dataset-<slug>`, branched off `origin/main`; never edit directly on `main`). Inside `datasets/<slug>/`, produce:
 
 1. **`manifest.toml`** — machine-readable provenance manifest consumed by `export.py` and `scripts/dataset-lint.py`:
    ```toml
