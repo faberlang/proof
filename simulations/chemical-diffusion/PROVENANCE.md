@@ -9,7 +9,7 @@ The output fields are initialized on the host. Each time step dispatches one
 public lane kernel: `diffuse` for diffusion-only, `react` for reaction-only,
 and `react_diffuse` for coupled cases. The fused kernel evaluates reaction at
 the center and four periodic neighbors before applying diffusion. Its neighbor
-views use `shift(...).edge<wrap>()`; no neighbor field is materialized by the
+views use `shift(...).edge<via wrap>()`; no neighbor field is materialized by the
 host. The two state pairs alternate between steps, and no kernel reads a buffer
 it writes. Generic kernel dimensions match the selected grid.
 

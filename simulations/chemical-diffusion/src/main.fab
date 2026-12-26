@@ -22,16 +22,17 @@ which reduces to $\Delta t \cdot 0.16 \le 0.25$ at $h = 1$.
 Accepts positional arguments \texttt{CASE STEPS DT SHAPE}, where \texttt{CASE} $\in \{\texttt{coupled}, \texttt{diffusion}, \texttt{equilibrium}, \texttt{reaction}\}$ and \texttt{SHAPE} selects the grid and refinement level.
 
 +++ faber
+import from "norma:console"
 import from "./kernels"
 
-fn distance_on_torus(int a, int b, int extent) → int {
-    mut int d ← a - b
+fn distance_on_torus(signed a, signed b, signed extent) → signed {
+    mut signed d ← a - b
 
     if d ≺ 0 {
         d ← 0 - d
     }
 
-    let int wrapped ← extent - d
+    let signed wrapped ← extent - d
 
     if wrapped ≺ d {
         d ← wrapped
@@ -44,6 +45,12 @@ fn acceptable(f32 value) → bool {
     return value ≽ -0.0000001 and value ≺ ∞ and value ≻ -∞
 }
 
+fn seeded(signed row, signed col, signed rows, signed cols, i32 center_seed_cells, i32 corner_seed_cells) → bool {
+    let bool center_seed ← distance_on_torus(row, rows / 2, rows) ≼ center_seed_cells and distance_on_torus(col, cols / 2, cols) ≼ center_seed_cells
+    let bool edge_seed ← distance_on_torus(row, 0, rows) ≼ corner_seed_cells and distance_on_torus(col, 0, cols) ≼ corner_seed_cells
+    return center_seed or edge_seed
+}
+
 fn initialize<size R, size C>(i32 case_id, i32 center_seed_cells, i32 corner_seed_cells, mut tensor<f32, [R, C]> u, mut tensor<f32, [R, C]> v) → void {
     for exclusive R let row {
         for exclusive C let col {
@@ -53,16 +60,9 @@ fn initialize<size R, size C>(i32 case_id, i32 center_seed_cells, i32 corner_see
             if case_id ≡ 3 {
                 u0 ← 0.5
             }
-            elif case_id ≢ 2 {
-                let int center_row ← R / 2
-                let int center_col ← C / 2
-                let bool center_seed ← distance_on_torus(row, center_row, R) ≼ center_seed_cells and distance_on_torus(col, center_col, C) ≼ center_seed_cells
-                let bool edge_seed ← distance_on_torus(row, 0, R) ≼ corner_seed_cells and distance_on_torus(col, 0, C) ≼ corner_seed_cells
-
-                if center_seed or edge_seed {
-                    u0 ← 0.5
-                    v0 ← 0.25
-                }
+            elif case_id ≢ 2 and seeded(row, col, R, C, center_seed_cells, corner_seed_cells) {
+                u0 ← 0.5
+                v0 ← 0.25
             }
 
             u[[row, col]] ← u0
@@ -88,7 +88,7 @@ fn advance_one<size R, size C>(i32 case_id, f32 dt, tensor<f32, [R, C]> old_u, t
     }
 }
 
-fn advance<size R, size C>(int steps, i32 case_id, f32 dt, mut tensor<f32, [R, C]> current_u, mut tensor<f32, [R, C]> current_v, mut tensor<f32, [R, C]> next_u, mut tensor<f32, [R, C]> next_v) → void {
+fn advance<size R, size C>(signed steps, i32 case_id, f32 dt, mut tensor<f32, [R, C]> current_u, mut tensor<f32, [R, C]> current_v, mut tensor<f32, [R, C]> next_u, mut tensor<f32, [R, C]> next_v) → void {
     for exclusive steps let step {
         if step % 2 ≡ 0 {
             advance_one(case_id, dt, current_u, current_v, mut next_u, mut next_v)
@@ -110,14 +110,14 @@ fn verify_state<size R, size C>(tensor<f32, [R, C]> u, tensor<f32, [R, C]> v) �
 }
 
 fn emit_csv<size R, size C>(string selected_case, tensor<f32, [R, C]> u, tensor<f32, [R, C]> v) → void {
-    print "case,row,col,u,v"
+    console.out ⇇ "case,row,col,u,v\n"
 
     for from u at [row, col] let u_value {
-        print "§,§,§,§,§"(selected_case, row, col, u_value, v[[row, col]])
+        console.out ⇇ "§,§,§,§,§\n"(selected_case, row, col, u_value, v[[row, col]])
     }
 }
 
-fn simulate_small(string selected_case, i32 case_id, int steps, float host_dt) → void {
+fn simulate_small(string selected_case, i32 case_id, signed steps, float host_dt) → void {
     mut tensor<f32, [17, 19]> current_u ← tf32[17, 19] {}
     mut tensor<f32, [17, 19]> current_v ← tf32[17, 19] {}
     mut tensor<f32, [17, 19]> next_u ← tf32[17, 19] {}
@@ -136,7 +136,7 @@ fn simulate_small(string selected_case, i32 case_id, int steps, float host_dt) �
     }
 }
 
-fn simulate_medium(string selected_case, i32 case_id, int steps, float host_dt) → void {
+fn simulate_medium(string selected_case, i32 case_id, signed steps, float host_dt) → void {
     mut tensor<f32, [33, 35]> current_u ← tf32[33, 35] {}
     mut tensor<f32, [33, 35]> current_v ← tf32[33, 35] {}
     mut tensor<f32, [33, 35]> next_u ← tf32[33, 35] {}
@@ -156,7 +156,7 @@ fn simulate_medium(string selected_case, i32 case_id, int steps, float host_dt) 
 }
 
 # Refined rungs keep medium's physical domain; cell thresholds double per halving.
-fn simulate_refine1(string selected_case, i32 case_id, int steps, float host_dt) → void {
+fn simulate_refine1(string selected_case, i32 case_id, signed steps, float host_dt) → void {
     mut tensor<f32, [66, 70]> current_u ← tf32[66, 70] {}
     mut tensor<f32, [66, 70]> current_v ← tf32[66, 70] {}
     mut tensor<f32, [66, 70]> next_u ← tf32[66, 70] {}
@@ -175,7 +175,7 @@ fn simulate_refine1(string selected_case, i32 case_id, int steps, float host_dt)
     }
 }
 
-fn simulate_refine2(string selected_case, i32 case_id, int steps, float host_dt) → void {
+fn simulate_refine2(string selected_case, i32 case_id, signed steps, float host_dt) → void {
     mut tensor<f32, [132, 140]> current_u ← tf32[132, 140] {}
     mut tensor<f32, [132, 140]> current_v ← tf32[132, 140] {}
     mut tensor<f32, [132, 140]> next_u ← tf32[132, 140] {}
@@ -200,7 +200,7 @@ main args args {
     }
 
     mut string selected_case ← "coupled"
-    mut int steps ← 40
+    mut signed steps ← 40
     mut float dt ← 0.1
     mut string selected_shape ← "medium"
 
@@ -209,7 +209,7 @@ main args args {
     }
 
     if args.length() ≻ 1 {
-        steps ← args[1] ↦ int ⊥ (-1)
+        steps ← args[1] ↦ signed ⊥ (-1)
     }
 
     if args.length() ≻ 2 {
