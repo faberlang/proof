@@ -3,7 +3,7 @@
 This package runs the phase-1 Gray–Scott regular workload on a periodic grid.
 The checked lane kernels dispatch a single reaction or diffusion stage for
 single-physics cases, or fuse reaction followed by five-point diffusion for
-coupled cases. Periodic stencil views use `shift(...).edge<wrap>()` inside
+coupled cases. Periodic stencil views use `shift(...).edge<via wrap>()` inside
 `do device`, with one output writer per cell.
 
 Run from the repository root:
