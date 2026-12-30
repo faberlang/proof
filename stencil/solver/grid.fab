@@ -12,22 +12,22 @@ Host-side generator for the $1227 \times 1132$ ($2000\,\mathrm{m}$ cell, $78 \ti
 import from "./params"
 
 @ public
-const int WIDTH = 1227
+const signed WIDTH = 1227
 
 @ public
-const int HEIGHT = 1132
+const signed HEIGHT = 1132
 
 @ public
-const int CELL = 2000
+const signed CELL = 2000
 
 @ public
-const int GEO_STEP = 16
+const signed GEO_STEP = 16
 
 @ public
-const int GEO_WIDTH = 78
+const signed GEO_WIDTH = 78
 
 @ public
-const int GEO_HEIGHT = 72
+const signed GEO_HEIGHT = 72
 
 # Simulated seconds on the clock when a rung starts: hour 18 of the crust flip,
 # so the frame rotates and the flip forces are not zero.
@@ -36,7 +36,7 @@ const float START_SECONDS = 64800.0
 
 @ public
 fn meta() → params.Meta {
-    return params.Meta { width = WIDTH, height = HEIGHT, cell = CELL, geo = params.GeoMeta { step = GEO_STEP, width = GEO_WIDTH, height = GEO_HEIGHT } }
+    return params.Meta { width ← WIDTH, height ← HEIGHT, cell ← CELL, geo ← params.GeoMeta { step ← GEO_STEP, width ← GEO_WIDTH, height ← GEO_HEIGHT } }
 }
 
 # Cell kinds, one byte each, row-major: 1 (ocean) where the bed is below sea
@@ -47,8 +47,8 @@ fn kind_bytes() → list<b8> {
 
     for exclusive HEIGHT let i {
         for exclusive WIDTH let j {
-            let int units ← (j - 500) * 2 + (i * 13 + j * 7) % 32 - 32
-            let int kind ← units ≺ 0 ✓ 1 ✗ 0
+            let signed units ← (j - 500) * 2 + (i * 13 + j * 7) % 32 - 32
+            let signed kind ← when units ≺ 0 then 1 else 0
             bytes.append((kind ↦ u8 ⊥ 0) ↦ b8)
         }
     }
@@ -76,7 +76,7 @@ fn geo_raw() → list<f32> {
 # The A2 solver's vectorLattice (load.fab): 3 vec4 per node, (n, tan lat),
 # (ex, ex . east), (ey, ey . east), trig in f64 rounded to f32 once.
 @ public
-fn load_geo(list<f32> data, int nodes_count) → list<vector<f32, size 4>> {
+fn load_geo(list<f32> data, signed nodes_count) → list<vector<f32, size 4>> {
     mut list<vector<f32, size 4>> nodes ← []
 
     for exclusive nodes_count let k {
@@ -111,15 +111,15 @@ fn four_digits(float value) → string {
     if value ≡ 0.0 then return "0"
 
     let float lg ← ln value ÷ ln 10.0
-    mut int e ← lg ↦ int via floor ⊥ 0
-    mut int mantissa ← value ÷ (10.0.power((e - 3) ↦ float) ⊥ 1.0) ↦ int via half_even ⊥ 0
+    mut signed e ← lg ↦ signed via floor ⊥ 0
+    mut signed mantissa ← value ÷ (10.0.power((e - 3) ↦ float) ⊥ 1.0) ↦ signed via half_even ⊥ 0
 
     if mantissa ≽ 10000 {
-        e ← e + 1
-        mantissa ← value ÷ (10.0.power((e - 3) ↦ float) ⊥ 1.0) ↦ int via half_even ⊥ 0
+        e ↑
+        mantissa ← value ÷ (10.0.power((e - 3) ↦ float) ⊥ 1.0) ↦ signed via half_even ⊥ 0
     }
 
-    return (mantissa ↦ string) + "e" + (e ↦ string)
+    return "§e§"(mantissa, e)
 }
 
 # The rung summary: the mean absolute value of each component over the grid.
@@ -138,5 +138,5 @@ fn summary(list<vector<f32, size 4>> cells) → list<string> {
     }
 
     let float n ← cells.length() ↦ float
-    return ["mean_abs " + four_digits(a ÷ n) + " " + four_digits(b ÷ n) + " " + four_digits(c ÷ n) + " " + four_digits(d ÷ n)]
+    return ["mean_abs § § § §"(four_digits(a ÷ n), four_digits(b ÷ n), four_digits(c ÷ n), four_digits(d ÷ n))]
 }

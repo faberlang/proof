@@ -7,7 +7,7 @@ locale = "en"
 Unmodified A2 shallow-water device kernels (\texttt{simulations/a2-flood/src/kernels.fab}) plus per-rung entry points at the bottom of the module so each rung can benchmark one isolated solver stage against its WebGPU reference twin.
 
 \paragraph{Numerical Scheme \& Device Form.}
-Finite-volume shallow-water solver on a uniform grid storing $\mathbf{q} = (h, hu, hv, z)$ per cell: minmod MUSCL reconstruction (first-order beside dry cells), Audusse et al.~(2004) hydrostatic reconstruction, HLL fluxes, characteristic open-edge Riemann-invariant ghosts ($u \pm 2c$), two-stage SSP Runge--Kutta, crust-flip Euler/Coriolis/Manning forces, and an on-device CFL clock. All per-cell kernels use \texttt{shift(...).edge<clamp>()} stencil views and \texttt{@ kernel relaxed}.
+Finite-volume shallow-water solver on a uniform grid storing $\mathbf{q} = (h, hu, hv, z)$ per cell: minmod MUSCL reconstruction (first-order beside dry cells), Audusse et al.~(2004) hydrostatic reconstruction, HLL fluxes, characteristic open-edge Riemann-invariant ghosts ($u \pm 2c$), two-stage SSP Runge--Kutta, crust-flip Euler/Coriolis/Manning forces, and an on-device CFL clock. All per-cell kernels use \texttt{shift(...).edge<via clamp>()} stencil views and \texttt{@ kernel relaxed}.
 
 +++ faber
 
@@ -195,11 +195,11 @@ kernel geo_at<size GH, size GW>(params.Params p, tensor<vector<f32, size 4>, [GH
             let vector<f32, size 4> v0 ← mix4(mix4(geo[[y0, x0, 0]], geo[[y0, x1, 0]], fx), mix4(geo[[y1, x0, 0]], geo[[y1, x1, 0]], fx), fy)
             let vector<f32, size 4> v1 ← mix4(mix4(geo[[y0, x0, 1]], geo[[y0, x1, 1]], fx), mix4(geo[[y1, x0, 1]], geo[[y1, x1, 1]], fx), fy)
             let vector<f32, size 4> v2 ← mix4(mix4(geo[[y0, x0, 2]], geo[[y0, x1, 2]], fx), mix4(geo[[y1, x0, 2]], geo[[y1, x1, 2]], fx), fy)
-            return Geo { n = normalize3(xyz(v0)), ex = normalize3(xyz(v1)), ey = normalize3(xyz(v2)), tan_lat = v0[3], east_x = v1[3], east_y = v2[3] }
+            return Geo { n ← normalize3(xyz(v0)), ex ← normalize3(xyz(v1)), ey ← normalize3(xyz(v2)), tan_lat ← v0[3], east_x ← v1[3], east_y ← v2[3] }
         }
     }
 
-    return Geo { n = vec3(0.0, 0.0, 1.0), ex = vec3(1.0, 0.0, 0.0), ey = vec3(0.0, 1.0, 0.0), tan_lat = 0.0, east_x = 0.0, east_y = 0.0 }
+    return Geo { n ← vec3(0.0, 0.0, 1.0), ex ← vec3(1.0, 0.0, 0.0), ey ← vec3(0.0, 1.0, 0.0), tan_lat ← 0.0, east_x ← 0.0, east_y ← 0.0 }
 }
 
 # -R (alpha x n) in grid components: the Euler force for alpha = dOmega_f/dt,
@@ -258,7 +258,7 @@ kernel open_ghost<size GH, size GW>(params.Params p, tensor<vector<f32, size 4>,
         let f32 c ← (0.25 * (r_out - r_in)).maximum(0.0)
         h ← c * c / p.g
         # tangential velocity from upstream
-        let vector<f32, size 2> upstream ← un ≽ 0.0 ✓ vi ✗ vf
+        let vector<f32, size 2> upstream ← when un ≽ 0.0 then vi else vf
         v ← upstream - nrm * upstream.dot(nrm) + nrm * un
     }
 
@@ -280,18 +280,18 @@ class Line {
 
 # Clamped shifts already read the edge cell; guards substitute open-edge ghosts.
 kernel line_x<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f32, size 4>, [H, W]> src, tensor<f32, [H, W]> elev, tensor<u8, [H, W]> kinds, tensor<vector<f32, size 4>, [GH, GW, 3]> geo, tensor<f32, [24]> clock, vector<f32, size 4> c, i32 i, i32 j) → Line {
-    let tensor<vector<f32, size 4>, [H, W]> s_w2 ← src.shift([0, -2]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s_w1 ← src.shift([0, -1]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s_e1 ← src.shift([0, 1]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s_e2 ← src.shift([0, 2]).edge<clamp>()
-    let tensor<f32, [H, W]> z_w2 ← elev.shift([0, -2]).edge<clamp>()
-    let tensor<f32, [H, W]> z_w1 ← elev.shift([0, -1]).edge<clamp>()
-    let tensor<f32, [H, W]> z_e1 ← elev.shift([0, 1]).edge<clamp>()
-    let tensor<f32, [H, W]> z_e2 ← elev.shift([0, 2]).edge<clamp>()
-    let tensor<u8, [H, W]> k_w2 ← kinds.shift([0, -2]).edge<clamp>()
-    let tensor<u8, [H, W]> k_w1 ← kinds.shift([0, -1]).edge<clamp>()
-    let tensor<u8, [H, W]> k_e1 ← kinds.shift([0, 1]).edge<clamp>()
-    let tensor<u8, [H, W]> k_e2 ← kinds.shift([0, 2]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_w2 ← src.shift([0, -2]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_w1 ← src.shift([0, -1]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_e1 ← src.shift([0, 1]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_e2 ← src.shift([0, 2]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_w2 ← elev.shift([0, -2]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_w1 ← elev.shift([0, -1]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_e1 ← elev.shift([0, 1]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_e2 ← elev.shift([0, 2]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_w2 ← kinds.shift([0, -2]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_w1 ← kinds.shift([0, -1]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_e1 ← kinds.shift([0, 1]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_e2 ← kinds.shift([0, 2]).edge<via clamp>()
 
     if i ≽ 0 and i ≺ H and j ≽ 0 and j ≺ W {
         mut vector<f32, size 4> m2 ← s_w2[[i, j]]
@@ -300,9 +300,9 @@ kernel line_x<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f
         mut vector<f32, size 4> p2 ← s_e2[[i, j]]
 
         if j ≺ 2 {
-            let vector<f32, size 4> inner ← j ≡ 0 ✓ s_e1[[i, j]] ✗ c
-            let f32 el_i ← j ≡ 0 ✓ z_e1[[i, j]] ✗ elev[[i, j]]
-            let u8 kd_i ← j ≡ 0 ✓ k_e1[[i, j]] ✗ kinds[[i, j]]
+            let vector<f32, size 4> inner ← when j ≡ 0 then s_e1[[i, j]] else c
+            let f32 el_i ← when j ≡ 0 then z_e1[[i, j]] else elev[[i, j]]
+            let u8 kd_i ← when j ≡ 0 then k_e1[[i, j]] else kinds[[i, j]]
             m2 ← open_ghost(p, geo, clock, m2, inner, z_w2[[i, j]], k_w2[[i, j]], el_i, kd_i, 0, i, vec2(-1.0, 0.0), (2 - j) ↦ f32)
         }
 
@@ -315,33 +315,33 @@ kernel line_x<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f
         }
 
         if j ≽ W - 2 {
-            let vector<f32, size 4> inner ← j ≡ W - 1 ✓ s_w1[[i, j]] ✗ c
-            let f32 el_i ← j ≡ W - 1 ✓ z_w1[[i, j]] ✗ elev[[i, j]]
-            let u8 kd_i ← j ≡ W - 1 ✓ k_w1[[i, j]] ✗ kinds[[i, j]]
+            let vector<f32, size 4> inner ← when j ≡ W - 1 then s_w1[[i, j]] else c
+            let f32 el_i ← when j ≡ W - 1 then z_w1[[i, j]] else elev[[i, j]]
+            let u8 kd_i ← when j ≡ W - 1 then k_w1[[i, j]] else kinds[[i, j]]
             p2 ← open_ghost(p, geo, clock, p2, inner, z_e2[[i, j]], k_e2[[i, j]], el_i, kd_i, W - 1, i, vec2(1.0, 0.0), (j + 3 - W) ↦ f32)
         }
 
-        return Line { m2 = m2, m1 = m1, p1 = p1, p2 = p2 }
+        return Line { m2 ← m2, m1 ← m1, p1 ← p1, p2 ← p2 }
     }
 
-    return Line { m2 = c, m1 = c, p1 = c, p2 = c }
+    return Line { m2 ← c, m1 ← c, p1 ← c, p2 ← c }
 }
 
 # The y axis of cell (i, j): line_x with rows for columns. Rows run north to
 # south, so the low side is north and the high side is south.
 kernel line_y<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f32, size 4>, [H, W]> src, tensor<f32, [H, W]> elev, tensor<u8, [H, W]> kinds, tensor<vector<f32, size 4>, [GH, GW, 3]> geo, tensor<f32, [24]> clock, vector<f32, size 4> c, i32 i, i32 j) → Line {
-    let tensor<vector<f32, size 4>, [H, W]> s_n2 ← src.shift([-2, 0]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s_n1 ← src.shift([-1, 0]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s_s1 ← src.shift([1, 0]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s_s2 ← src.shift([2, 0]).edge<clamp>()
-    let tensor<f32, [H, W]> z_n2 ← elev.shift([-2, 0]).edge<clamp>()
-    let tensor<f32, [H, W]> z_n1 ← elev.shift([-1, 0]).edge<clamp>()
-    let tensor<f32, [H, W]> z_s1 ← elev.shift([1, 0]).edge<clamp>()
-    let tensor<f32, [H, W]> z_s2 ← elev.shift([2, 0]).edge<clamp>()
-    let tensor<u8, [H, W]> k_n2 ← kinds.shift([-2, 0]).edge<clamp>()
-    let tensor<u8, [H, W]> k_n1 ← kinds.shift([-1, 0]).edge<clamp>()
-    let tensor<u8, [H, W]> k_s1 ← kinds.shift([1, 0]).edge<clamp>()
-    let tensor<u8, [H, W]> k_s2 ← kinds.shift([2, 0]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_n2 ← src.shift([-2, 0]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_n1 ← src.shift([-1, 0]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_s1 ← src.shift([1, 0]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s_s2 ← src.shift([2, 0]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_n2 ← elev.shift([-2, 0]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_n1 ← elev.shift([-1, 0]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_s1 ← elev.shift([1, 0]).edge<via clamp>()
+    let tensor<f32, [H, W]> z_s2 ← elev.shift([2, 0]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_n2 ← kinds.shift([-2, 0]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_n1 ← kinds.shift([-1, 0]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_s1 ← kinds.shift([1, 0]).edge<via clamp>()
+    let tensor<u8, [H, W]> k_s2 ← kinds.shift([2, 0]).edge<via clamp>()
 
     if i ≽ 0 and i ≺ H and j ≽ 0 and j ≺ W {
         mut vector<f32, size 4> m2 ← s_n2[[i, j]]
@@ -350,9 +350,9 @@ kernel line_y<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f
         mut vector<f32, size 4> p2 ← s_s2[[i, j]]
 
         if i ≺ 2 {
-            let vector<f32, size 4> inner ← i ≡ 0 ✓ s_s1[[i, j]] ✗ c
-            let f32 el_i ← i ≡ 0 ✓ z_s1[[i, j]] ✗ elev[[i, j]]
-            let u8 kd_i ← i ≡ 0 ✓ k_s1[[i, j]] ✗ kinds[[i, j]]
+            let vector<f32, size 4> inner ← when i ≡ 0 then s_s1[[i, j]] else c
+            let f32 el_i ← when i ≡ 0 then z_s1[[i, j]] else elev[[i, j]]
+            let u8 kd_i ← when i ≡ 0 then k_s1[[i, j]] else kinds[[i, j]]
             m2 ← open_ghost(p, geo, clock, m2, inner, z_n2[[i, j]], k_n2[[i, j]], el_i, kd_i, j, 0, vec2(0.0, -1.0), (2 - i) ↦ f32)
         }
 
@@ -365,16 +365,16 @@ kernel line_y<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f
         }
 
         if i ≽ H - 2 {
-            let vector<f32, size 4> inner ← i ≡ H - 1 ✓ s_n1[[i, j]] ✗ c
-            let f32 el_i ← i ≡ H - 1 ✓ z_n1[[i, j]] ✗ elev[[i, j]]
-            let u8 kd_i ← i ≡ H - 1 ✓ k_n1[[i, j]] ✗ kinds[[i, j]]
+            let vector<f32, size 4> inner ← when i ≡ H - 1 then s_n1[[i, j]] else c
+            let f32 el_i ← when i ≡ H - 1 then z_n1[[i, j]] else elev[[i, j]]
+            let u8 kd_i ← when i ≡ H - 1 then k_n1[[i, j]] else kinds[[i, j]]
             p2 ← open_ghost(p, geo, clock, p2, inner, z_s2[[i, j]], k_s2[[i, j]], el_i, kd_i, j, H - 1, vec2(0.0, 1.0), (i + 3 - H) ↦ f32)
         }
 
-        return Line { m2 = m2, m1 = m1, p1 = p1, p2 = p2 }
+        return Line { m2 ← m2, m1 ← m1, p1 ← p1, p2 ← p2 }
     }
 
-    return Line { m2 = c, m1 = c, p1 = c, p2 = c }
+    return Line { m2 ← c, m1 ← c, p1 ← c, p2 ← c }
 }
 
 # --- Reconstruction and fluxes ----------------------------------------------
@@ -382,7 +382,7 @@ kernel line_y<size H, size W, size GH, size GW>(params.Params p, tensor<vector<f
 kernel minmod(f32 a, f32 b) → f32 {
     if a * b ≼ 0.0 then return 0.0
 
-    return a.abs() ≺ b.abs() ✓ a ✗ b
+    return when a.abs() ≺ b.abs() then a else b
 }
 
 class Rec {
@@ -416,7 +416,7 @@ kernel recon(params.Params p, vector<f32, size 4> l, vector<f32, size 4> c, vect
     let f32 eta ← c[0] + c[3]
     let f32 h_e ← c[0] + 0.5 * sh
     let f32 h_w ← c[0] - 0.5 * sh
-    return Rec { h_e = h_e, h_w = h_w, z_e = eta + 0.5 * se - h_e, z_w = eta - 0.5 * se - h_w, u_e = vc[0] + 0.5 * su, u_w = vc[0] - 0.5 * su, v_e = vc[1] + 0.5 * sv, v_w = vc[1] - 0.5 * sv }
+    return Rec { h_e ← h_e, h_w ← h_w, z_e ← eta + 0.5 * se - h_e, z_w ← eta - 0.5 * se - h_w, u_e ← vc[0] + 0.5 * su, u_w ← vc[0] - 0.5 * su, v_e ← vc[1] + 0.5 * sv, v_w ← vc[1] - 0.5 * sv }
 }
 
 # HLL flux normal to a face: (mass, normal momentum, tangential momentum).
@@ -677,8 +677,8 @@ kernel fill_state<size H, size W>(tensor<f32, [H, W]> bed, mut tensor<vector<f32
 # Rung 4: MUSCL reconstruction along x, the face values summed per field.
 @ public
 kernel rung_recon<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [H, W]> src, mut tensor<vector<f32, size 4>, [H, W]> dst) relaxed → void {
-    let tensor<vector<f32, size 4>, [H, W]> w1 ← src.shift([0, -1]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> w1 ← src.shift([0, -1]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<via clamp>()
 
     for from src at [i, j] thread lane let c {
         let Rec r ← recon(p, w1[[i, j]], c, e1[[i, j]])
@@ -689,7 +689,7 @@ kernel rung_recon<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [
 # Rung 5: the HLL flux across the cell's east face, from the two cell states.
 @ public
 kernel rung_hll<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [H, W]> src, mut tensor<vector<f32, size 4>, [H, W]> dst) relaxed → void {
-    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<via clamp>()
 
     for from src at [i, j] thread lane let c {
         let vector<f32, size 4> r ← e1[[i, j]]
@@ -703,10 +703,10 @@ kernel rung_hll<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [H,
 # Rung 6: one axis of the right-hand side (three reconstructions, two fluxes).
 @ public
 kernel rung_axis<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [H, W]> src, mut tensor<vector<f32, size 4>, [H, W]> dst) relaxed → void {
-    let tensor<vector<f32, size 4>, [H, W]> w2 ← src.shift([0, -2]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> w1 ← src.shift([0, -1]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> e2 ← src.shift([0, 2]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> w2 ← src.shift([0, -2]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> w1 ← src.shift([0, -1]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e2 ← src.shift([0, 2]).edge<via clamp>()
 
     for from src at [i, j] thread lane let c {
         let vector<f32, size 3> r ← axis_rhs(p, w2[[i, j]], w1[[i, j]], c, e1[[i, j]], e2[[i, j]])
@@ -718,14 +718,14 @@ kernel rung_axis<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [H
 # (no open-edge ghosts, no flip force).
 @ public
 kernel rung_rhs_core<size H, size W>(params.Params p, tensor<vector<f32, size 4>, [H, W]> src, mut tensor<vector<f32, size 4>, [H, W]> dst) relaxed → void {
-    let tensor<vector<f32, size 4>, [H, W]> w2 ← src.shift([0, -2]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> w1 ← src.shift([0, -1]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> e2 ← src.shift([0, 2]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> n2 ← src.shift([-2, 0]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> n1 ← src.shift([-1, 0]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s1 ← src.shift([1, 0]).edge<clamp>()
-    let tensor<vector<f32, size 4>, [H, W]> s2 ← src.shift([2, 0]).edge<clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> w2 ← src.shift([0, -2]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> w1 ← src.shift([0, -1]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e1 ← src.shift([0, 1]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> e2 ← src.shift([0, 2]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> n2 ← src.shift([-2, 0]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> n1 ← src.shift([-1, 0]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s1 ← src.shift([1, 0]).edge<via clamp>()
+    let tensor<vector<f32, size 4>, [H, W]> s2 ← src.shift([2, 0]).edge<via clamp>()
 
     for from src at [i, j] thread lane let c {
         let vector<f32, size 3> ax ← axis_rhs(p, w2[[i, j]], w1[[i, j]], c, e1[[i, j]], e2[[i, j]])
