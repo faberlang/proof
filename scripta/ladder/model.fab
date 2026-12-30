@@ -1,0 +1,1462 @@
++++ toml
+locale = "en"
+
++++ faber
+# Time-bound work model for useful bytes, typed operations, and dependent phases.
+# Combines overlapping demands on shared resources BEFORE taking the phase max,
+# and adds durations ONLY for phases that inherently must run in sequence.
+# Wasted work (redundant copies, retries, duplicated compute) never adds to
+# useful work or theoretical minimum time; missing peaks yield Unrated; and
+# uncertainty spanning a grade cutoff surfaces the range and withholds a grade.
+
+import from "./grade" let g
+import from "./hardware" let hw
+
+const f64 BYTES_PER_GB = 1.0e9
+const f64 BYTES_PER_TB = 1.0e12
+const f64 BYTES_PER_GIB = 1073741824.0
+const f64 BYTES_PER_TIB = 1099511627776.0
+const f64 OPS_PER_GIGA = 1.0e9
+const f64 OPS_PER_TERA = 1.0e12
+
+@ public
+enum ResourceKind {
+    Memory = 0,
+    Compute = 1
+}
+
+@ public
+enum QuantityUnit {
+    Bytes = 0,
+    GB = 1,
+    TB = 2,
+    GiB = 3,
+    TiB = 4,
+    Flops = 5,
+    GFlops = 6,
+    TFlops = 7,
+    Ops = 8,
+    GOps = 9,
+    TOps = 10
+}
+
+@ public
+enum WorkClassification {
+    Useful = 0,
+    Wasted = 1
+}
+
+@ public
+enum EvidenceQuality {
+    MeasuredExact = 0,
+    DerivedExact = 1,
+    AnalyticBound = 2,
+    Estimated = 3,
+    Placeholder = 4
+}
+
+@ public
+union ModelError {
+    @ shared
+    string message
+
+    InvalidDemand,
+    InvalidPhase,
+    InvalidModel,
+    IncompatibleUnit,
+    InvalidTime,
+    HardwareLookupFailure
+}
+
+@ public
+class ResourceSpec {
+    let ResourceKind kind
+    let string boundary
+    let string precision
+    let string accumulation
+    let string unit_kind
+    let bool sparse
+    let hw.RateUnit expected_rate_unit
+}
+
+@ public
+class WorkDemand {
+    let string name
+    let ResourceSpec resource
+    let WorkClassification classification
+    let f64 quantity_low
+    let f64 quantity_nominal
+    let f64 quantity_high
+    let QuantityUnit unit
+    let EvidenceQuality evidence
+    let string assumption
+    let string uncertainty_note
+}
+
+@ public
+class WorkPhase {
+    let string name
+    let list<WorkDemand> demands
+    let bool required_serial
+    let string dependency_reason
+    let EvidenceQuality evidence
+    let list<string> assumptions
+}
+
+@ public
+class WorkModel {
+    let string name
+    let string workload_id
+    let list<WorkPhase> phases
+    let EvidenceQuality evidence
+    let list<string> assumptions
+    let string uncertainty_note
+}
+
+@ public
+class ResourceBound {
+    let string resource_key
+    let string display_name
+    let ResourceKind kind
+    let hw.UnitFamily unit_family
+    let string base_unit
+    let f64 useful_low
+    let f64 useful_nominal
+    let f64 useful_high
+    let f64 wasted_total
+    let unsigned useful_demand_count
+    let unsigned wasted_demand_count
+    let f64 ∪ none peak_rate_base
+    let f64 ∪ none peak_rate_raw
+    let hw.RateUnit peak_unit
+    let string citation_reference
+    let f64 ∪ none t_min_low
+    let f64 ∪ none t_min_nominal
+    let f64 ∪ none t_min_high
+    let bool missing_peak
+    let bool empirical_control_present
+    let string empirical_control_name
+    let EvidenceQuality evidence
+    let list<string> assumptions
+    let list<string> uncertainty_notes
+}
+
+@ public
+class PhaseBound {
+    let string name
+    let bool required_serial
+    let string dependency_reason
+    let list<ResourceBound> resources
+    let f64 ∪ none t_min_low
+    let f64 ∪ none t_min_nominal
+    let f64 ∪ none t_min_high
+    let string limiting_resource
+    let string limiting_resource_low
+    let string limiting_resource_high
+    let f64 useful_bytes_nominal
+    let f64 useful_ops_nominal
+    let f64 wasted_bytes
+    let f64 wasted_ops
+    let list<string> missing_resources
+    let bool complete
+    let EvidenceQuality evidence
+    let list<string> assumptions
+    let list<string> uncertainty_notes
+}
+
+@ public
+class TimeBound {
+    let string model_name
+    let string workload_id
+    let list<PhaseBound> phases
+    let f64 ∪ none t_min_low
+    let f64 ∪ none t_min_nominal
+    let f64 ∪ none t_min_high
+    let string limiting_phase
+    let string limiting_resource
+    let string limiting_resource_low
+    let string limiting_resource_high
+    let f64 useful_bytes_nominal
+    let f64 useful_ops_nominal
+    let f64 wasted_bytes
+    let f64 wasted_ops
+    let list<string> missing_resources
+    let bool complete
+    let EvidenceQuality evidence
+    let list<string> assumptions
+    let list<string> uncertainty_notes
+}
+
+@ public
+class EfficiencyRange {
+    let f64 elapsed_seconds
+    let f64 low
+    let f64 nominal
+    let f64 high
+    let g.GradeResult grade_low
+    let g.GradeResult grade_nominal
+    let g.GradeResult grade_high
+    let bool spans_threshold
+}
+
+@ public
+class CrossCheckResult {
+    let string resource_name
+    let f64 useful_quantity_base
+    let f64 peak_rate_base
+    let f64 elapsed_seconds
+    let f64 useful_rate_base
+    let f64 rate_ratio
+    let f64 time_ratio
+    let f64 abs_diff
+    let f64 rel_diff
+    let bool consistent
+}
+
+@ public
+class ModelEvaluation {
+    let TimeBound bound
+    let g.GradeMode mode
+    let bool correctness_passed
+    let f64 ∪ none elapsed_seconds
+    let EfficiencyRange ∪ none efficiency
+    let g.GradeBand band
+    let bool qualifies
+    let bool grade_withheld
+    let string withholding_reason
+    let string label
+    let string color
+    let string badge
+    let CrossCheckResult ∪ none cross_check
+    let list<string> assumptions
+    let list<string> uncertainty_notes
+}
+
+class ResourceAccumulator {
+    let string key
+    let ResourceSpec spec
+    let hw.UnitFamily unit_family
+    mut f64 useful_low
+    mut f64 useful_nominal
+    mut f64 useful_high
+    mut f64 wasted_total
+    mut unsigned useful_count
+    mut unsigned wasted_count
+    mut EvidenceQuality evidence
+    mut list<string> assumptions
+    mut list<string> uncertainty_notes
+}
+
+class PeakResolution {
+    let f64 ∪ none peak_base
+    let f64 ∪ none peak_raw
+    let hw.RateUnit peak_unit
+    let string citation_ref
+    let bool empirical_present
+    let string empirical_name
+}
+
+fn err_demand(string msg) → ModelError {
+    return variant InvalidDemand { message ← msg }
+}
+
+fn err_phase(string msg) → ModelError {
+    return variant InvalidPhase { message ← msg }
+}
+
+fn err_model(string msg) → ModelError {
+    return variant InvalidModel { message ← msg }
+}
+
+fn err_unit(string msg) → ModelError {
+    return variant IncompatibleUnit { message ← msg }
+}
+
+fn err_time(string msg) → ModelError {
+    return variant InvalidTime { message ← msg }
+}
+
+fn err_hardware(string msg) → ModelError {
+    return variant HardwareLookupFailure { message ← msg }
+}
+
+@ public
+fn quantity_unit_name(QuantityUnit unit) → string {
+    match all unit {
+        case QuantityUnit.Bytes then return "B"
+        case QuantityUnit.GB then return "GB"
+        case QuantityUnit.TB then return "TB"
+        case QuantityUnit.GiB then return "GiB"
+        case QuantityUnit.TiB then return "TiB"
+        case QuantityUnit.Flops then return "FLOP"
+        case QuantityUnit.GFlops then return "GFLOP"
+        case QuantityUnit.TFlops then return "TFLOP"
+        case QuantityUnit.Ops then return "OP"
+        case QuantityUnit.GOps then return "GOP"
+        case QuantityUnit.TOps then return "TOP"
+    }
+}
+
+@ public
+fn quantity_unit_family(QuantityUnit unit) → hw.UnitFamily {
+    match all unit {
+        case QuantityUnit.Bytes then return hw.UnitFamily.MemoryDecimal
+        case QuantityUnit.GB then return hw.UnitFamily.MemoryDecimal
+        case QuantityUnit.TB then return hw.UnitFamily.MemoryDecimal
+        case QuantityUnit.GiB then return hw.UnitFamily.MemoryBinary
+        case QuantityUnit.TiB then return hw.UnitFamily.MemoryBinary
+        case QuantityUnit.Flops then return hw.UnitFamily.ComputeFloat
+        case QuantityUnit.GFlops then return hw.UnitFamily.ComputeFloat
+        case QuantityUnit.TFlops then return hw.UnitFamily.ComputeFloat
+        case QuantityUnit.Ops then return hw.UnitFamily.ComputeInt
+        case QuantityUnit.GOps then return hw.UnitFamily.ComputeInt
+        case QuantityUnit.TOps then return hw.UnitFamily.ComputeInt
+    }
+}
+
+@ public
+fn quantity_base_unit_name(hw.UnitFamily family) → string {
+    match all family {
+        case hw.UnitFamily.MemoryDecimal then return "B"
+        case hw.UnitFamily.MemoryBinary then return "B"
+        case hw.UnitFamily.ComputeFloat then return "FLOP"
+        case hw.UnitFamily.ComputeInt then return "OP"
+    }
+}
+
+fn quantity_scale(QuantityUnit unit) → f64 {
+    match all unit {
+        case QuantityUnit.Bytes then return 1.0
+        case QuantityUnit.GB then return BYTES_PER_GB
+        case QuantityUnit.TB then return BYTES_PER_TB
+        case QuantityUnit.GiB then return BYTES_PER_GIB
+        case QuantityUnit.TiB then return BYTES_PER_TIB
+        case QuantityUnit.Flops then return 1.0
+        case QuantityUnit.GFlops then return OPS_PER_GIGA
+        case QuantityUnit.TFlops then return OPS_PER_TERA
+        case QuantityUnit.Ops then return 1.0
+        case QuantityUnit.GOps then return OPS_PER_GIGA
+        case QuantityUnit.TOps then return OPS_PER_TERA
+    }
+}
+
+fn rate_scale(hw.RateUnit unit) → f64 {
+    match all unit {
+        case hw.RateUnit.BytesPerSec then return 1.0
+        case hw.RateUnit.GBPerSec then return BYTES_PER_GB
+        case hw.RateUnit.TBPerSec then return BYTES_PER_TB
+        case hw.RateUnit.GiBPerSec then return BYTES_PER_GIB
+        case hw.RateUnit.TiBPerSec then return BYTES_PER_TIB
+        case hw.RateUnit.FlopPerSec then return 1.0
+        case hw.RateUnit.GFlopPerSec then return OPS_PER_GIGA
+        case hw.RateUnit.TFlopPerSec then return OPS_PER_TERA
+        case hw.RateUnit.OpPerSec then return 1.0
+        case hw.RateUnit.GOpPerSec then return OPS_PER_GIGA
+        case hw.RateUnit.TOpPerSec then return OPS_PER_TERA
+    }
+}
+
+fn default_rate_unit(QuantityUnit unit) → hw.RateUnit {
+    match all unit {
+        case QuantityUnit.Bytes then return hw.RateUnit.BytesPerSec
+        case QuantityUnit.GB then return hw.RateUnit.GBPerSec
+        case QuantityUnit.TB then return hw.RateUnit.TBPerSec
+        case QuantityUnit.GiB then return hw.RateUnit.GiBPerSec
+        case QuantityUnit.TiB then return hw.RateUnit.TiBPerSec
+        case QuantityUnit.Flops then return hw.RateUnit.FlopPerSec
+        case QuantityUnit.GFlops then return hw.RateUnit.GFlopPerSec
+        case QuantityUnit.TFlops then return hw.RateUnit.TFlopPerSec
+        case QuantityUnit.Ops then return hw.RateUnit.OpPerSec
+        case QuantityUnit.GOps then return hw.RateUnit.GOpPerSec
+        case QuantityUnit.TOps then return hw.RateUnit.TOpPerSec
+    }
+}
+
+@ public
+fn quantity_to_base(f64 value, QuantityUnit unit) → f64 ⇥ ModelError {
+    require value.finite() and value ≽ 0.0 throw err_demand("quantity must be non-negative and finite")
+    let f64 out ← value * quantity_scale(unit)
+    require out.finite() and out ≽ 0.0 throw err_demand("scaled quantity is not finite")
+    return out
+}
+
+@ public
+fn rate_to_base(f64 value, hw.RateUnit unit) → f64 ⇥ ModelError {
+    require value.finite() and value ≻ 0.0 throw err_demand("rate must be positive and finite")
+    let f64 out ← value * rate_scale(unit)
+    require out.finite() and out ≻ 0.0 throw err_demand("scaled rate is not positive and finite")
+    return out
+}
+
+@ public
+fn evidence_label(EvidenceQuality quality) → string {
+    match all quality {
+        case EvidenceQuality.MeasuredExact then return "measured_exact"
+        case EvidenceQuality.DerivedExact then return "derived_exact"
+        case EvidenceQuality.AnalyticBound then return "analytic_bound"
+        case EvidenceQuality.Estimated then return "estimated"
+        case EvidenceQuality.Placeholder then return "placeholder"
+    }
+}
+
+fn evidence_rank(EvidenceQuality quality) → signed {
+    match all quality {
+        case EvidenceQuality.MeasuredExact then return 0
+        case EvidenceQuality.DerivedExact then return 1
+        case EvidenceQuality.AnalyticBound then return 2
+        case EvidenceQuality.Estimated then return 3
+        case EvidenceQuality.Placeholder then return 4
+    }
+}
+
+@ public
+fn weakest_evidence(EvidenceQuality a, EvidenceQuality b) → EvidenceQuality {
+    if evidence_rank(b) ≻ evidence_rank(a) then return b
+
+    return a
+}
+
+fn append_unique(mut list<string> target, string raw) → void {
+    let string trimmed ← raw.trim()
+    if trimmed.length() ≡ 0 then return
+
+    if trimmed ∉ target {
+        target.append(trimmed)
+    }
+}
+
+fn extend_unique(mut list<string> target, list<string> items) → void {
+    for from items let item {
+        append_unique(mut target, item)
+    }
+}
+
+@ public
+fn memory_resource(string boundary, hw.RateUnit expected_rate_unit) → ResourceSpec {
+    return ResourceSpec { kind ← ResourceKind.Memory, boundary ← boundary.trim().lowercase(), precision ← "", accumulation ← "", unit_kind ← "", sparse ← false, expected_rate_unit ← expected_rate_unit }
+}
+
+@ public
+fn compute_resource(string precision, string accumulation, string unit_kind, bool sparse, hw.RateUnit expected_rate_unit) → ResourceSpec {
+    return ResourceSpec { kind ← ResourceKind.Compute, boundary ← "", precision ← precision.trim().lowercase(), accumulation ← accumulation.trim().lowercase(), unit_kind ← unit_kind.trim().lowercase(), sparse ← sparse, expected_rate_unit ← expected_rate_unit }
+}
+
+@ public
+fn resource_key(ResourceSpec spec) → string {
+    match all spec.kind {
+        case ResourceKind.Memory then return "mem:§"(spec.boundary.trim().lowercase())
+        case ResourceKind.Compute {
+            let string sparse_tag ← when spec.sparse then "sparse" else "dense"
+            return "cmp:§:§:§:§"(spec.precision.trim().lowercase(), spec.accumulation.trim().lowercase(), spec.unit_kind.trim().lowercase(), sparse_tag)
+        }
+    }
+}
+
+@ public
+fn resource_display_name(ResourceSpec spec) → string {
+    match all spec.kind {
+        case ResourceKind.Memory then return spec.boundary.trim().lowercase()
+        case ResourceKind.Compute {
+            let string sparse_tag ← when spec.sparse then "sparse" else "dense"
+            return "§/§/§/§"(spec.precision.trim().lowercase(), spec.accumulation.trim().lowercase(), spec.unit_kind.trim().lowercase(), sparse_tag)
+        }
+    }
+}
+
+@ public
+fn memory_demand(string name, string boundary, f64 quantity, QuantityUnit unit, EvidenceQuality ∪ none evidence coalesce null, string assumption coalesce "") → WorkDemand {
+    let EvidenceQuality resolved ← evidence ⁇ EvidenceQuality.DerivedExact
+    return WorkDemand { name ← name, resource ← memory_resource(boundary, default_rate_unit(unit)), classification ← WorkClassification.Useful, quantity_low ← quantity, quantity_nominal ← quantity, quantity_high ← quantity, unit ← unit, evidence ← resolved, assumption ← assumption, uncertainty_note ← "" }
+}
+
+@ public
+fn memory_demand_range(string name, string boundary, f64 low, f64 nominal, f64 high, QuantityUnit unit, EvidenceQuality ∪ none evidence coalesce null, string assumption coalesce "", string uncertainty_note coalesce "") → WorkDemand {
+    let EvidenceQuality resolved ← evidence ⁇ EvidenceQuality.AnalyticBound
+    return WorkDemand { name ← name, resource ← memory_resource(boundary, default_rate_unit(unit)), classification ← WorkClassification.Useful, quantity_low ← low, quantity_nominal ← nominal, quantity_high ← high, unit ← unit, evidence ← resolved, assumption ← assumption, uncertainty_note ← uncertainty_note }
+}
+
+@ public
+fn wasted_memory_demand(string name, string boundary, f64 quantity, QuantityUnit unit, string assumption coalesce "") → WorkDemand {
+    return WorkDemand { name ← name, resource ← memory_resource(boundary, default_rate_unit(unit)), classification ← WorkClassification.Wasted, quantity_low ← quantity, quantity_nominal ← quantity, quantity_high ← quantity, unit ← unit, evidence ← EvidenceQuality.DerivedExact, assumption ← assumption, uncertainty_note ← "" }
+}
+
+@ public
+fn compute_demand(string name, string precision, string accumulation, string unit_kind, bool sparse, f64 quantity, QuantityUnit unit, EvidenceQuality ∪ none evidence coalesce null, string assumption coalesce "") → WorkDemand {
+    let EvidenceQuality resolved ← evidence ⁇ EvidenceQuality.DerivedExact
+    return WorkDemand { name ← name, resource ← compute_resource(precision, accumulation, unit_kind, sparse, default_rate_unit(unit)), classification ← WorkClassification.Useful, quantity_low ← quantity, quantity_nominal ← quantity, quantity_high ← quantity, unit ← unit, evidence ← resolved, assumption ← assumption, uncertainty_note ← "" }
+}
+
+@ public
+fn compute_demand_range(string name, string precision, string accumulation, string unit_kind, bool sparse, f64 low, f64 nominal, f64 high, QuantityUnit unit, EvidenceQuality ∪ none evidence coalesce null, string assumption coalesce "", string uncertainty_note coalesce "") → WorkDemand {
+    let EvidenceQuality resolved ← evidence ⁇ EvidenceQuality.AnalyticBound
+    return WorkDemand { name ← name, resource ← compute_resource(precision, accumulation, unit_kind, sparse, default_rate_unit(unit)), classification ← WorkClassification.Useful, quantity_low ← low, quantity_nominal ← nominal, quantity_high ← high, unit ← unit, evidence ← resolved, assumption ← assumption, uncertainty_note ← uncertainty_note }
+}
+
+@ public
+fn wasted_compute_demand(string name, string precision, string accumulation, string unit_kind, bool sparse, f64 quantity, QuantityUnit unit, string assumption coalesce "") → WorkDemand {
+    return WorkDemand { name ← name, resource ← compute_resource(precision, accumulation, unit_kind, sparse, default_rate_unit(unit)), classification ← WorkClassification.Wasted, quantity_low ← quantity, quantity_nominal ← quantity, quantity_high ← quantity, unit ← unit, evidence ← EvidenceQuality.DerivedExact, assumption ← assumption, uncertainty_note ← "" }
+}
+
+fn validate_resource_spec(ResourceSpec spec, string label) → void ⇥ ModelError {
+    match all spec.kind {
+        case ResourceKind.Memory {
+            require spec.boundary.trim().length() ≻ 0 throw err_demand("demand «§» memory boundary must not be empty"(label))
+            require hw.is_memory_unit(spec.expected_rate_unit) throw err_unit("demand «§» memory resource requires a memory rate unit"(label))
+        }
+        case ResourceKind.Compute {
+            require spec.precision.trim().length() ≻ 0 throw err_demand("demand «§» compute precision must not be empty"(label))
+            require spec.accumulation.trim().length() ≻ 0 throw err_demand("demand «§» compute accumulation must not be empty"(label))
+            require spec.unit_kind.trim().length() ≻ 0 throw err_demand("demand «§» compute unit_kind must not be empty"(label))
+            require hw.is_compute_unit(spec.expected_rate_unit) throw err_unit("demand «§» compute resource requires a compute rate unit"(label))
+        }
+    }
+}
+
+@ public
+fn validate_demand(WorkDemand demand) → void ⇥ ModelError {
+    let string label ← demand.name.trim()
+    require label.length() ≻ 0 throw err_demand("demand name must not be empty")
+    validate_resource_spec(demand.resource, label)
+
+    let hw.UnitFamily qty_fam ← quantity_unit_family(demand.unit)
+    let hw.UnitFamily rate_fam ← hw.rate_unit_family(demand.resource.expected_rate_unit)
+    require qty_fam ≡ rate_fam throw err_unit("demand «§» unit § incompatible with resource rate unit §"(label, quantity_unit_name(demand.unit), hw.rate_unit_name(demand.resource.expected_rate_unit)))
+
+    require demand.quantity_low.finite() and demand.quantity_low ≽ 0.0 throw err_demand("demand «§» quantity_low must be non-negative and finite"(label))
+    require demand.quantity_nominal.finite() and demand.quantity_nominal ≽ 0.0 throw err_demand("demand «§» quantity_nominal must be non-negative and finite"(label))
+    require demand.quantity_high.finite() and demand.quantity_high ≽ 0.0 throw err_demand("demand «§» quantity_high must be non-negative and finite"(label))
+    require demand.quantity_low ≼ demand.quantity_nominal throw err_demand("demand «§» requires quantity_low <= quantity_nominal"(label))
+    require demand.quantity_nominal ≼ demand.quantity_high throw err_demand("demand «§» requires quantity_nominal <= quantity_high"(label))
+}
+
+@ public
+fn validate_phase(WorkPhase phase, bool is_first) → void ⇥ ModelError {
+    let string label ← phase.name.trim()
+    require label.length() ≻ 0 throw err_phase("phase name must not be empty")
+    require phase.demands.length() ≻ 0 throw err_phase("phase «§» must contain at least one demand"(label))
+    if ¬ is_first {
+        require phase.required_serial throw err_phase("phase «§» follows another phase without required_serial = true; combine overlapping work into one phase instead of adding durations"(label))
+    }
+
+    for from phase.demands let demand {
+        validate_demand(demand)
+    }
+}
+
+@ public
+fn validate_model(WorkModel model) → void ⇥ ModelError {
+    require model.name.trim().length() ≻ 0 throw err_model("model name must not be empty")
+    require model.workload_id.trim().length() ≻ 0 throw err_model("model workload_id must not be empty")
+    require model.phases.length() ≻ 0 throw err_model("model must contain at least one phase")
+
+    for from model.phases at [i] let phase {
+        validate_phase(phase, i ≡ 0)
+    }
+}
+
+fn find_accumulator(list<ResourceAccumulator> accs, string key) → signed ∪ none {
+    for from accs at [i] let acc {
+        if acc.key ≡ key then return i
+    }
+
+    return null
+}
+
+fn add_demand_to_acc(mut ResourceAccumulator acc, WorkDemand demand) → void ⇥ ModelError {
+    let hw.UnitFamily fam ← quantity_unit_family(demand.unit)
+    require acc.unit_family ≡ fam throw err_unit("shared resource «§» mixes incompatible unit families"(acc.key))
+
+    let f64 low_base ← quantity_to_base(demand.quantity_low, demand.unit)
+    let f64 nom_base ← quantity_to_base(demand.quantity_nominal, demand.unit)
+    let f64 high_base ← quantity_to_base(demand.quantity_high, demand.unit)
+    append_unique(mut acc.assumptions, demand.assumption)
+    append_unique(mut acc.uncertainty_notes, demand.uncertainty_note)
+
+    if demand.classification ≡ WorkClassification.Useful {
+        acc.useful_low ← acc.useful_low + low_base
+        acc.useful_nominal ← acc.useful_nominal + nom_base
+        acc.useful_high ← acc.useful_high + high_base
+        acc.useful_count ↑
+        acc.evidence ← weakest_evidence(acc.evidence, demand.evidence)
+        return
+    }
+
+    acc.wasted_total ← acc.wasted_total + nom_base
+    acc.wasted_count ↑
+}
+
+fn new_accumulator(string key, WorkDemand demand) → ResourceAccumulator ⇥ ModelError {
+    let f64 low_base ← quantity_to_base(demand.quantity_low, demand.unit)
+    let f64 nom_base ← quantity_to_base(demand.quantity_nominal, demand.unit)
+    let f64 high_base ← quantity_to_base(demand.quantity_high, demand.unit)
+    mut list<string> assumptions ← []
+    mut list<string> notes ← []
+    append_unique(mut assumptions, demand.assumption)
+    append_unique(mut notes, demand.uncertainty_note)
+
+    if demand.classification ≡ WorkClassification.Useful {
+        return ResourceAccumulator { key ← key, spec ← demand.resource, unit_family ← quantity_unit_family(demand.unit), useful_low ← low_base, useful_nominal ← nom_base, useful_high ← high_base, wasted_total ← 0.0, useful_count ← 1, wasted_count ← 0, evidence ← demand.evidence, assumptions ← assumptions, uncertainty_notes ← notes }
+    }
+
+    return ResourceAccumulator { key ← key, spec ← demand.resource, unit_family ← quantity_unit_family(demand.unit), useful_low ← 0.0, useful_nominal ← 0.0, useful_high ← 0.0, wasted_total ← nom_base, useful_count ← 0, wasted_count ← 1, evidence ← demand.evidence, assumptions ← assumptions, uncertainty_notes ← notes }
+}
+
+fn collect_accumulators(WorkPhase phase) → list<ResourceAccumulator> ⇥ ModelError {
+    mut list<ResourceAccumulator> accs ← []
+
+    for from phase.demands let demand {
+        let string key ← resource_key(demand.resource)
+        let signed ∪ none idx ← find_accumulator(accs, key)
+        if idx ⊨ none {
+            accs.append(new_accumulator(key, demand))
+        }
+        else {
+            add_demand_to_acc(mut accs[idx], demand)
+        }
+    }
+
+    return sort via asc from accs let a {
+        return a.key
+    }
+}
+
+fn resolve_memory_peak(ResourceSpec spec, hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key) → PeakResolution ⇥ ModelError {
+    mut hw.MemoryPeak ∪ none peak ← null
+    do {
+        peak ← hw.lookup_memory_peak(profile, spec.boundary, spec.expected_rate_unit, expected_key)
+    }
+    catch err {
+        throw err_hardware(err.message)
+    }
+
+    if peak ⊭ none {
+        let f64 base_rate ← rate_to_base(peak.rate, peak.unit)
+        return PeakResolution { peak_base ← base_rate, peak_raw ← peak.rate, peak_unit ← peak.unit, citation_ref ← peak.citation.reference, empirical_present ← false, empirical_name ← "" }
+    }
+
+    let hw.EmpiricalControl ∪ none ctrl ← hw.lookup_sustained_copy_control(profile, spec.boundary)
+    let bool has_ctrl ← ctrl ⊭ none
+    let string ctrl_name ← when ctrl ⊭ none then ctrl.name else ""
+    return PeakResolution { peak_base ← null, peak_raw ← null, peak_unit ← spec.expected_rate_unit, citation_ref ← "", empirical_present ← has_ctrl, empirical_name ← ctrl_name }
+}
+
+fn resolve_compute_peak(ResourceSpec spec, hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key) → PeakResolution ⇥ ModelError {
+    mut hw.ComputePeak ∪ none peak ← null
+    do {
+        peak ← hw.lookup_compute_peak(profile, spec.precision, spec.accumulation, spec.unit_kind, spec.sparse, spec.expected_rate_unit, expected_key)
+    }
+    catch err {
+        throw err_hardware(err.message)
+    }
+
+    if peak ⊭ none {
+        let f64 base_rate ← rate_to_base(peak.rate, peak.unit)
+        return PeakResolution { peak_base ← base_rate, peak_raw ← peak.rate, peak_unit ← peak.unit, citation_ref ← peak.citation.reference, empirical_present ← false, empirical_name ← "" }
+    }
+
+    return PeakResolution { peak_base ← null, peak_raw ← null, peak_unit ← spec.expected_rate_unit, citation_ref ← "", empirical_present ← false, empirical_name ← "" }
+}
+
+fn resolve_peak(ResourceSpec spec, hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key) → PeakResolution ⇥ ModelError {
+    match all spec.kind {
+        case ResourceKind.Memory then return resolve_memory_peak(spec, profile, expected_key)
+        case ResourceKind.Compute then return resolve_compute_peak(spec, profile, expected_key)
+    }
+}
+
+fn build_resource_bound(ResourceAccumulator acc, hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key) → ResourceBound ⇥ ModelError {
+    let string display ← resource_display_name(acc.spec)
+    let string base_unit ← quantity_base_unit_name(acc.unit_family)
+
+    if acc.useful_count ≡ 0 {
+        return ResourceBound { resource_key ← acc.key, display_name ← display, kind ← acc.spec.kind, unit_family ← acc.unit_family, base_unit ← base_unit, useful_low ← 0.0, useful_nominal ← 0.0, useful_high ← 0.0, wasted_total ← acc.wasted_total, useful_demand_count ← 0, wasted_demand_count ← acc.wasted_count, peak_rate_base ← null, peak_rate_raw ← null, peak_unit ← acc.spec.expected_rate_unit, citation_reference ← "", t_min_low ← 0.0, t_min_nominal ← 0.0, t_min_high ← 0.0, missing_peak ← false, empirical_control_present ← false, empirical_control_name ← "", evidence ← EvidenceQuality.DerivedExact, assumptions ← acc.assumptions, uncertainty_notes ← acc.uncertainty_notes }
+    }
+
+    let PeakResolution res ← resolve_peak(acc.spec, profile, expected_key)
+    let f64 ∪ none peak_base ← res.peak_base
+    if peak_base ⊨ none {
+        return ResourceBound { resource_key ← acc.key, display_name ← display, kind ← acc.spec.kind, unit_family ← acc.unit_family, base_unit ← base_unit, useful_low ← acc.useful_low, useful_nominal ← acc.useful_nominal, useful_high ← acc.useful_high, wasted_total ← acc.wasted_total, useful_demand_count ← acc.useful_count, wasted_demand_count ← acc.wasted_count, peak_rate_base ← null, peak_rate_raw ← null, peak_unit ← res.peak_unit, citation_reference ← "", t_min_low ← null, t_min_nominal ← null, t_min_high ← null, missing_peak ← true, empirical_control_present ← res.empirical_present, empirical_control_name ← res.empirical_name, evidence ← acc.evidence, assumptions ← acc.assumptions, uncertainty_notes ← acc.uncertainty_notes }
+    }
+
+    let f64 t_low ← acc.useful_low ÷ peak_base
+    let f64 t_nom ← acc.useful_nominal ÷ peak_base
+    let f64 t_high ← acc.useful_high ÷ peak_base
+    require t_low.finite() and t_nom.finite() and t_high.finite() throw err_time("time bound overflow for resource «§»"(acc.key))
+
+    return ResourceBound { resource_key ← acc.key, display_name ← display, kind ← acc.spec.kind, unit_family ← acc.unit_family, base_unit ← base_unit, useful_low ← acc.useful_low, useful_nominal ← acc.useful_nominal, useful_high ← acc.useful_high, wasted_total ← acc.wasted_total, useful_demand_count ← acc.useful_count, wasted_demand_count ← acc.wasted_count, peak_rate_base ← peak_base, peak_rate_raw ← res.peak_raw, peak_unit ← res.peak_unit, citation_reference ← res.citation_ref, t_min_low ← t_low, t_min_nominal ← t_nom, t_min_high ← t_high, missing_peak ← false, empirical_control_present ← false, empirical_control_name ← "", evidence ← acc.evidence, assumptions ← acc.assumptions, uncertainty_notes ← acc.uncertainty_notes }
+}
+
+class PhaseSummaryState {
+    mut f64 max_low
+    mut f64 max_nom
+    mut f64 max_high
+    mut string lim_low
+    mut string lim_nom
+    mut string lim_high
+    mut f64 useful_bytes
+    mut f64 useful_ops
+    mut f64 wasted_bytes
+    mut f64 wasted_ops
+    mut list<string> missing
+    mut EvidenceQuality evidence
+    mut list<string> assumptions
+    mut list<string> notes
+}
+
+fn update_phase_limits(mut PhaseSummaryState st, ResourceBound rb) → void {
+    if rb.useful_demand_count ≡ 0 then return
+
+    let f64 ∪ none tl ← rb.t_min_low
+    let f64 ∪ none tn ← rb.t_min_nominal
+    let f64 ∪ none th ← rb.t_min_high
+    if tl ⊭ none and tl ≻ st.max_low {
+        st.max_low ← tl
+        st.lim_low ← rb.resource_key
+    }
+    if tn ⊭ none and tn ≻ st.max_nom {
+        st.max_nom ← tn
+        st.lim_nom ← rb.resource_key
+    }
+    if th ⊭ none and th ≻ st.max_high {
+        st.max_high ← th
+        st.lim_high ← rb.resource_key
+    }
+}
+
+fn accumulate_resource_bound(mut PhaseSummaryState st, ResourceBound rb) → void {
+    if rb.kind ≡ ResourceKind.Memory {
+        st.useful_bytes ← st.useful_bytes + rb.useful_nominal
+        st.wasted_bytes ← st.wasted_bytes + rb.wasted_total
+    }
+    else {
+        st.useful_ops ← st.useful_ops + rb.useful_nominal
+        st.wasted_ops ← st.wasted_ops + rb.wasted_total
+    }
+
+    if rb.useful_demand_count ≻ 0 {
+        st.evidence ← weakest_evidence(st.evidence, rb.evidence)
+    }
+
+    extend_unique(mut st.assumptions, rb.assumptions)
+    extend_unique(mut st.notes, rb.uncertainty_notes)
+    if rb.missing_peak {
+        let string tag ← when rb.empirical_control_present then "§ (empirical control «§» excluded)"(rb.resource_key, rb.empirical_control_name) else rb.resource_key
+        append_unique(mut st.missing, tag)
+    }
+
+    update_phase_limits(mut st, rb)
+}
+
+fn phase_summary_from_bounds(WorkPhase phase, list<ResourceBound> bounds) → PhaseBound {
+    mut PhaseSummaryState st ← PhaseSummaryState { max_low ← 0.0, max_nom ← 0.0, max_high ← 0.0, lim_low ← "none", lim_nom ← "none", lim_high ← "none", useful_bytes ← 0.0, useful_ops ← 0.0, wasted_bytes ← 0.0, wasted_ops ← 0.0, missing ← [], evidence ← phase.evidence, assumptions ← [], notes ← [] }
+    extend_unique(mut st.assumptions, phase.assumptions)
+
+    for from bounds let rb {
+        accumulate_resource_bound(mut st, rb)
+    }
+
+    let bool complete ← st.missing.length() ≡ 0
+    let f64 ∪ none out_low ← when complete then st.max_low else null
+    let f64 ∪ none out_nom ← when complete then st.max_nom else null
+    let f64 ∪ none out_high ← when complete then st.max_high else null
+    return PhaseBound { name ← phase.name, required_serial ← phase.required_serial, dependency_reason ← phase.dependency_reason, resources ← bounds, t_min_low ← out_low, t_min_nominal ← out_nom, t_min_high ← out_high, limiting_resource ← st.lim_nom, limiting_resource_low ← st.lim_low, limiting_resource_high ← st.lim_high, useful_bytes_nominal ← st.useful_bytes, useful_ops_nominal ← st.useful_ops, wasted_bytes ← st.wasted_bytes, wasted_ops ← st.wasted_ops, missing_resources ← st.missing, complete ← complete, evidence ← st.evidence, assumptions ← st.assumptions, uncertainty_notes ← st.notes }
+}
+
+@ public
+fn compute_phase_bound(WorkPhase phase, hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key coalesce null) → PhaseBound ⇥ ModelError {
+    validate_phase(phase, true)
+    let list<ResourceAccumulator> accs ← collect_accumulators(phase)
+    mut list<ResourceBound> bounds ← []
+
+    for from accs let acc {
+        bounds.append(build_resource_bound(acc, profile, expected_key))
+    }
+
+    return phase_summary_from_bounds(phase, bounds)
+}
+
+class TimeBoundState {
+    mut list<PhaseBound> phase_bounds
+    mut f64 total_low
+    mut f64 total_nom
+    mut f64 total_high
+    mut f64 best_phase_low
+    mut f64 best_phase_nom
+    mut f64 best_phase_high
+    mut string lim_phase
+    mut string lim_res_low
+    mut string lim_res_nom
+    mut string lim_res_high
+    mut f64 useful_bytes
+    mut f64 useful_ops
+    mut f64 wasted_bytes
+    mut f64 wasted_ops
+    mut list<string> missing
+    mut EvidenceQuality evidence
+    mut list<string> assumptions
+    mut list<string> notes
+}
+
+fn accumulate_phase_bound(mut TimeBoundState st, PhaseBound pb) → void {
+    st.phase_bounds.append(pb)
+    st.useful_bytes ← st.useful_bytes + pb.useful_bytes_nominal
+    st.useful_ops ← st.useful_ops + pb.useful_ops_nominal
+    st.wasted_bytes ← st.wasted_bytes + pb.wasted_bytes
+    st.wasted_ops ← st.wasted_ops + pb.wasted_ops
+    st.evidence ← weakest_evidence(st.evidence, pb.evidence)
+    extend_unique(mut st.assumptions, pb.assumptions)
+    extend_unique(mut st.notes, pb.uncertainty_notes)
+    extend_unique(mut st.missing, pb.missing_resources)
+
+    let f64 ∪ none pl ← pb.t_min_low
+    let f64 ∪ none pn ← pb.t_min_nominal
+    let f64 ∪ none ph ← pb.t_min_high
+    if pl ⊨ none or pn ⊨ none or ph ⊨ none then return
+
+    st.total_low ← st.total_low + pl
+    st.total_nom ← st.total_nom + pn
+    st.total_high ← st.total_high + ph
+    if pl ≻ st.best_phase_low {
+        st.best_phase_low ← pl
+        st.lim_res_low ← pb.limiting_resource_low
+    }
+    if pn ≻ st.best_phase_nom {
+        st.best_phase_nom ← pn
+        st.lim_phase ← pb.name
+        st.lim_res_nom ← pb.limiting_resource
+    }
+    if ph ≻ st.best_phase_high {
+        st.best_phase_high ← ph
+        st.lim_res_high ← pb.limiting_resource_high
+    }
+}
+
+@ public
+fn compute_time_bound(WorkModel model, hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key coalesce null) → TimeBound ⇥ ModelError {
+    validate_model(model)
+    mut TimeBoundState st ← TimeBoundState { phase_bounds ← [], total_low ← 0.0, total_nom ← 0.0, total_high ← 0.0, best_phase_low ← -1.0, best_phase_nom ← -1.0, best_phase_high ← -1.0, lim_phase ← "none", lim_res_low ← "none", lim_res_nom ← "none", lim_res_high ← "none", useful_bytes ← 0.0, useful_ops ← 0.0, wasted_bytes ← 0.0, wasted_ops ← 0.0, missing ← [], evidence ← model.evidence, assumptions ← [], notes ← [] }
+    extend_unique(mut st.assumptions, model.assumptions)
+    append_unique(mut st.notes, model.uncertainty_note)
+
+    for from model.phases let phase {
+        let PhaseBound pb ← compute_phase_bound(phase, profile, expected_key)
+        accumulate_phase_bound(mut st, pb)
+    }
+
+    let bool complete ← st.missing.length() ≡ 0
+    if complete {
+        require st.total_low.finite() and st.total_nom.finite() and st.total_high.finite() throw err_time("total time bound overflow")
+    }
+
+    let f64 ∪ none out_low ← when complete then st.total_low else null
+    let f64 ∪ none out_nom ← when complete then st.total_nom else null
+    let f64 ∪ none out_high ← when complete then st.total_high else null
+    return TimeBound { model_name ← model.name, workload_id ← model.workload_id, phases ← st.phase_bounds, t_min_low ← out_low, t_min_nominal ← out_nom, t_min_high ← out_high, limiting_phase ← st.lim_phase, limiting_resource ← st.lim_res_nom, limiting_resource_low ← st.lim_res_low, limiting_resource_high ← st.lim_res_high, useful_bytes_nominal ← st.useful_bytes, useful_ops_nominal ← st.useful_ops, wasted_bytes ← st.wasted_bytes, wasted_ops ← st.wasted_ops, missing_resources ← st.missing, complete ← complete, evidence ← st.evidence, assumptions ← st.assumptions, uncertainty_notes ← st.notes }
+}
+
+@ public
+fn cross_check_ratios(string resource_name, f64 useful_quantity, QuantityUnit qty_unit, f64 peak_rate, hw.RateUnit peak_unit, f64 elapsed_seconds, f64 rel_tol coalesce 1.0e-12) → CrossCheckResult ⇥ ModelError {
+    let hw.UnitFamily q_fam ← quantity_unit_family(qty_unit)
+    let hw.UnitFamily r_fam ← hw.rate_unit_family(peak_unit)
+    require q_fam ≡ r_fam throw err_unit("cross-check unit mismatch: § vs §"(quantity_unit_name(qty_unit), hw.rate_unit_name(peak_unit)))
+    require elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 throw err_time("elapsed_seconds must be positive and finite")
+    require rel_tol.finite() and rel_tol ≽ 0.0 throw err_demand("rel_tol must be non-negative and finite")
+
+    let f64 q_base ← quantity_to_base(useful_quantity, qty_unit)
+    let f64 p_base ← rate_to_base(peak_rate, peak_unit)
+    let f64 useful_rate ← q_base ÷ elapsed_seconds
+    let f64 rate_ratio ← useful_rate ÷ p_base
+    let f64 t_min ← q_base ÷ p_base
+    let f64 time_ratio ← t_min ÷ elapsed_seconds
+    require rate_ratio.finite() and time_ratio.finite() throw err_time("cross-check ratio overflow")
+
+    let f64 abs_diff ← abs (rate_ratio - time_ratio)
+    let f64 denom ← abs rate_ratio ⊔ abs time_ratio
+    let f64 rel_diff ← when denom ≡ 0.0 then 0.0 else abs_diff ÷ denom
+    return CrossCheckResult { resource_name ← resource_name, useful_quantity_base ← q_base, peak_rate_base ← p_base, elapsed_seconds ← elapsed_seconds, useful_rate_base ← useful_rate, rate_ratio ← rate_ratio, time_ratio ← time_ratio, abs_diff ← abs_diff, rel_diff ← rel_diff, consistent ← rel_diff ≼ rel_tol }
+}
+
+@ public
+fn cross_check_resource(ResourceBound resource, f64 elapsed_seconds, f64 rel_tol coalesce 1.0e-12) → CrossCheckResult ⇥ ModelError {
+    let f64 ∪ none peak_base ← resource.peak_rate_base
+    require peak_base ⊭ none throw err_demand("cannot cross-check resource «§» without a theoretical peak"(resource.resource_key))
+    require elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 throw err_time("elapsed_seconds must be positive and finite")
+    require rel_tol.finite() and rel_tol ≽ 0.0 throw err_demand("rel_tol must be non-negative and finite")
+
+    let f64 q_base ← resource.useful_nominal
+    let f64 useful_rate ← q_base ÷ elapsed_seconds
+    let f64 rate_ratio ← useful_rate ÷ peak_base
+    let f64 t_min ← q_base ÷ peak_base
+    let f64 time_ratio ← t_min ÷ elapsed_seconds
+    require rate_ratio.finite() and time_ratio.finite() throw err_time("cross-check ratio overflow")
+
+    let f64 abs_diff ← abs (rate_ratio - time_ratio)
+    let f64 denom ← abs rate_ratio ⊔ abs time_ratio
+    let f64 rel_diff ← when denom ≡ 0.0 then 0.0 else abs_diff ÷ denom
+    return CrossCheckResult { resource_name ← resource.resource_key, useful_quantity_base ← q_base, peak_rate_base ← peak_base, elapsed_seconds ← elapsed_seconds, useful_rate_base ← useful_rate, rate_ratio ← rate_ratio, time_ratio ← time_ratio, abs_diff ← abs_diff, rel_diff ← rel_diff, consistent ← rel_diff ≼ rel_tol }
+}
+
+fn find_single_phase_limiting_resource(TimeBound bound) → ResourceBound ∪ none {
+    if bound.phases.length() ≢ 1 then return null
+
+    let PhaseBound phase ← bound.phases[0]
+    for from phase.resources let rb {
+        if rb.resource_key ≡ phase.limiting_resource and ¬ rb.missing_peak {
+            return rb
+        }
+    }
+
+    return null
+}
+
+fn make_withheld_eval(TimeBound bound, g.GradeMode mode, f64 ∪ none elapsed, EfficiencyRange ∪ none eff, g.GradeBand band, string reason, CrossCheckResult ∪ none check) → ModelEvaluation {
+    return ModelEvaluation { bound ← bound, mode ← mode, correctness_passed ← true, elapsed_seconds ← elapsed, efficiency ← eff, band ← band, qualifies ← false, grade_withheld ← true, withholding_reason ← reason, label ← g.band_label(band), color ← g.band_color(band), badge ← g.band_badge(band), cross_check ← check, assumptions ← bound.assumptions, uncertainty_notes ← bound.uncertainty_notes }
+}
+
+fn build_spanning_reason(EfficiencyRange eff, TimeBound bound) → string {
+    let string lo_pct ← g.format_percent(eff.low)
+    let string hi_pct ← g.format_percent(eff.high)
+    let string lo_band ← g.band_label(eff.grade_low.band)
+    let string hi_band ← g.band_label(eff.grade_high.band)
+    if bound.uncertainty_notes.length() ≻ 0 then return "uncertainty range §..§ spans grade cutoff (§ to §); narrow: §"(lo_pct, hi_pct, lo_band, hi_band, bound.uncertainty_notes.join("; "))
+
+    return "uncertainty range §..§ spans grade cutoff (§ to §); unqualified grade withheld"(lo_pct, hi_pct, lo_band, hi_band)
+}
+
+@ public
+fn evaluate_model(WorkModel model, hw.HardwareProfile profile, f64 ∪ none elapsed_seconds, g.GradeMode mode, bool correct coalesce true, hw.ProfileKey ∪ none expected_key coalesce null) → ModelEvaluation ⇥ ModelError {
+    let TimeBound bound ← compute_time_bound(model, profile, expected_key)
+    let ResourceBound ∪ none lim_rb ← find_single_phase_limiting_resource(bound)
+    mut CrossCheckResult ∪ none check ← null
+    if lim_rb ⊭ none and elapsed_seconds ⊭ none and elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 {
+        check ← cross_check_resource(lim_rb, elapsed_seconds)
+    }
+
+    if ¬ correct {
+        let g.GradeResult disq ← g.grade_ratio(0.0, mode, false)
+        return ModelEvaluation { bound ← bound, mode ← mode, correctness_passed ← false, elapsed_seconds ← elapsed_seconds, efficiency ← null, band ← disq.band, qualifies ← false, grade_withheld ← true, withholding_reason ← "failed correctness", label ← disq.label, color ← disq.color, badge ← disq.badge, cross_check ← check, assumptions ← bound.assumptions, uncertainty_notes ← bound.uncertainty_notes }
+    }
+
+    if ¬ bound.complete {
+        let string missing_list ← bound.missing_resources.join(", ")
+        return make_withheld_eval(bound, mode, elapsed_seconds, null, g.GradeBand.Unrated, "missing theoretical peak(s): §"(missing_list), check)
+    }
+
+    if elapsed_seconds ⊨ none {
+        return make_withheld_eval(bound, mode, null, null, g.GradeBand.Unrated, "missing elapsed time", check)
+    }
+
+    let f64 ∪ none tl ← bound.t_min_low
+    let f64 ∪ none tn ← bound.t_min_nominal
+    let f64 ∪ none th ← bound.t_min_high
+    if tl ⊨ none or tn ⊨ none or th ⊨ none {
+        return make_withheld_eval(bound, mode, elapsed_seconds, null, g.GradeBand.Unrated, "incomplete time bound", check)
+    }
+
+    if ¬ elapsed_seconds.finite() or elapsed_seconds ≼ 0.0 {
+        let g.GradeResult inv ← g.grade_time(tn, elapsed_seconds, mode, true, "s", "s")
+        return make_withheld_eval(bound, mode, elapsed_seconds, null, inv.band, inv.reason, check)
+    }
+
+    if tn ≼ 0.0 {
+        let g.GradeResult inv ← g.grade_time(tn, elapsed_seconds, mode, true, "s", "s")
+        return make_withheld_eval(bound, mode, elapsed_seconds, null, inv.band, inv.reason, check)
+    }
+
+    let g.GradeResult g_low ← g.grade_time(tl, elapsed_seconds, mode, true, "s", "s")
+    let g.GradeResult g_nom ← g.grade_time(tn, elapsed_seconds, mode, true, "s", "s")
+    let g.GradeResult g_high ← g.grade_time(th, elapsed_seconds, mode, true, "s", "s")
+    let f64 r_low ← tl ÷ elapsed_seconds
+    let f64 r_nom ← tn ÷ elapsed_seconds
+    let f64 r_high ← th ÷ elapsed_seconds
+    let bool spans ← g_low.band ≢ g_high.band
+    let EfficiencyRange eff ← EfficiencyRange { elapsed_seconds ← elapsed_seconds, low ← r_low, nominal ← r_nom, high ← r_high, grade_low ← g_low, grade_nominal ← g_nom, grade_high ← g_high, spans_threshold ← spans }
+
+    if spans {
+        return make_withheld_eval(bound, mode, elapsed_seconds, eff, g.GradeBand.Unrated, build_spanning_reason(eff, bound), check)
+    }
+
+    return ModelEvaluation { bound ← bound, mode ← mode, correctness_passed ← true, elapsed_seconds ← elapsed_seconds, efficiency ← eff, band ← g_nom.band, qualifies ← g_nom.qualifies, grade_withheld ← false, withholding_reason ← g_nom.reason, label ← g_nom.label, color ← g_nom.color, badge ← g_nom.badge, cross_check ← check, assumptions ← bound.assumptions, uncertainty_notes ← bound.uncertainty_notes }
+}
+
+@ public
+fn format_evaluation(ModelEvaluation eval) → string {
+    let string mode_text ← g.mode_label(eval.mode)
+    let string ev_text ← evidence_label(eval.bound.evidence)
+    let EfficiencyRange ∪ none eff ← eval.efficiency
+    mut string headline ← "§ [§] [evidence=§] limit=§"(eval.badge, mode_text, ev_text, eval.bound.limiting_resource)
+
+    if eff ⊭ none {
+        if eff.spans_threshold {
+            headline ← "§ range=§..§ [§] [evidence=§] limit=§ (withheld)"(eval.badge, g.format_percent(eff.low), g.format_percent(eff.high), mode_text, ev_text, eval.bound.limiting_resource)
+        }
+        else {
+            headline ← "§ (§) [§] [evidence=§] limit=§"(eval.badge, g.format_percent(eff.nominal), mode_text, ev_text, eval.bound.limiting_resource)
+        }
+    }
+
+    if eval.withholding_reason.length() ≻ 0 {
+        return "§: §"(headline, eval.withholding_reason)
+    }
+
+    return headline
+}
+
++++ faber test
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+fn make_single_phase_model(string name, list<m.WorkDemand> demands, m.EvidenceQuality evidence) → m.WorkModel {
+    let m.WorkPhase phase ← m.WorkPhase {
+        name ← "main",
+        demands ← demands,
+        required_serial ← true,
+        dependency_reason ← "",
+        evidence ← evidence,
+        assumptions ← []
+    }
+    return m.WorkModel {
+        name ← name,
+        workload_id ← "test-workload",
+        phases ← [phase],
+        evidence ← evidence,
+        assumptions ← [],
+        uncertainty_note ← ""
+    }
+}
+
+describe "single-phase bounds" {
+    test "bandwidth-bound single phase matches BENCHMARKS.md 4 GB / 500 GB/s = 8 ms" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let m.WorkModel model ← make_single_phase_model(
+                "weight-stream",
+                [
+                    m.memory_demand("weights", "dram", 4.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact, "weights streamed once from dram"),
+                    m.compute_demand("fma", "fp32", "fp32", "simd", false, 8.0, m.QuantityUnit.GFlops, m.EvidenceQuality.DerivedExact, "2 FLOP per weight")
+                ],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.ModelEvaluation prod ← m.evaluate_model(model, synth, 0.01, g.GradeMode.Production)
+            let m.ModelEvaluation res ← m.evaluate_model(model, synth, 0.01, g.GradeMode.Research)
+
+            assert prod.bound.complete
+            assert prod.bound.limiting_resource ≡ "mem:dram"
+            assert (prod.bound.t_min_nominal ⁇ -1.0) ≈ 0.008
+            assert prod.bound.useful_bytes_nominal ≈ 4.0e9
+            assert prod.bound.useful_ops_nominal ≈ 8.0e9
+            assert prod.band ≡ g.GradeBand.Orange
+            assert prod.qualifies ≡ false
+            assert prod.grade_withheld ≡ false
+            assert res.band ≡ g.GradeBand.Yellow
+            assert res.qualifies ≡ true
+
+            let m.EfficiencyRange ∪ none eff ← prod.efficiency
+            assert eff ⊭ none
+            if eff ⊭ none {
+                assert eff.nominal ≈ 0.8
+                assert ¬ eff.spans_threshold
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "compute-bound single phase selects compute peak when compute time exceeds memory time" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            # 100 TFLOP / 20 TFLOP/s = 5.0 s vs 100 GB / 500 GB/s = 0.2 s
+            let m.WorkModel model ← make_single_phase_model(
+                "compute-heavy",
+                [
+                    m.memory_demand("inputs", "dram", 100.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact),
+                    m.compute_demand("gemm", "fp32", "fp32", "simd", false, 100.0, m.QuantityUnit.TFlops, m.EvidenceQuality.DerivedExact)
+                ],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.ModelEvaluation eval ← m.evaluate_model(model, synth, 5.2, g.GradeMode.Production)
+            assert eval.bound.complete
+            assert eval.bound.limiting_resource ≡ "cmp:fp32:fp32:simd:dense"
+            assert (eval.bound.t_min_nominal ⁇ -1.0) ≈ 5.0
+            assert eval.band ≡ g.GradeBand.Green
+            assert eval.qualifies
+            assert ¬ eval.grade_withheld
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "shared-resource contention and serialized phases" {
+    test "two overlapping demands on the same memory boundary sum before max" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            # 2.5 GB reads + 1.5 GB writes = 4.0 GB on dram -> 4.0 / 500 = 8 ms
+            # Compute: 0.12 TFLOP / 20 TFLOP/s = 6 ms
+            # WRONG (max before sum) would give max(5 ms, 3 ms, 6 ms) = 6 ms.
+            # RIGHT (sum shared dram first, then max) gives max(8 ms, 6 ms) = 8 ms.
+            let m.WorkModel model ← make_single_phase_model(
+                "shared-dram",
+                [
+                    m.memory_demand("read_a", "dram", 2.5, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact),
+                    m.memory_demand("write_b", "dram", 1.5, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact),
+                    m.compute_demand("kernel_ops", "fp32", "fp32", "simd", false, 0.12, m.QuantityUnit.TFlops, m.EvidenceQuality.DerivedExact)
+                ],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.TimeBound bound ← m.compute_time_bound(model, synth)
+            assert bound.complete
+            assert bound.limiting_resource ≡ "mem:dram"
+            assert (bound.t_min_nominal ⁇ -1.0) ≈ 0.008
+            assert bound.useful_bytes_nominal ≈ 4.0e9
+            let m.PhaseBound p ← bound.phases[0]
+            assert p.resources.length() ≡ 2
+            assert p.resources[1].useful_demand_count ≡ 2
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "compulsory serialized multi-phase workload adds per-phase max bounds" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            # Phase 1 (load): max(4 GB / 500 GB/s = 8 ms, 0.01 TFLOP / 20 TFLOP/s = 0.5 ms) = 8 ms
+            # Phase 2 (compute): max(0.5 GB / 500 GB/s = 1 ms, 0.24 TFLOP / 20 TFLOP/s = 12 ms) = 12 ms
+            # Total sequential t_min = 8 ms + 12 ms = 20 ms
+            let m.WorkPhase p1 ← m.WorkPhase {
+                name ← "load",
+                demands ← [
+                    m.memory_demand("weights", "dram", 4.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact),
+                    m.compute_demand("unpack", "fp32", "fp32", "simd", false, 0.01, m.QuantityUnit.TFlops, m.EvidenceQuality.DerivedExact)
+                ],
+                required_serial ← true,
+                dependency_reason ← "initial phase",
+                evidence ← m.EvidenceQuality.DerivedExact,
+                assumptions ← ["cold weights"]
+            }
+            let m.WorkPhase p2 ← m.WorkPhase {
+                name ← "execute",
+                demands ← [
+                    m.memory_demand("activations", "dram", 0.5, m.QuantityUnit.GB, m.EvidenceQuality.Estimated),
+                    m.compute_demand("matmul", "fp32", "fp32", "simd", false, 0.24, m.QuantityUnit.TFlops, m.EvidenceQuality.DerivedExact)
+                ],
+                required_serial ← true,
+                dependency_reason ← "compute depends on loaded weights",
+                evidence ← m.EvidenceQuality.DerivedExact,
+                assumptions ← ["single batch"]
+            }
+            let m.WorkModel model ← m.WorkModel {
+                name ← "two-phase",
+                workload_id ← "seq-test",
+                phases ← [p1, p2],
+                evidence ← m.EvidenceQuality.DerivedExact,
+                assumptions ← [],
+                uncertainty_note ← ""
+            }
+            let m.ModelEvaluation eval ← m.evaluate_model(model, synth, 0.024, g.GradeMode.Research)
+            assert eval.bound.complete
+            assert eval.bound.phases.length() ≡ 2
+            assert (eval.bound.phases[0].t_min_nominal ⁇ -1.0) ≈ 0.008
+            assert (eval.bound.phases[1].t_min_nominal ⁇ -1.0) ≈ 0.012
+            assert (eval.bound.t_min_nominal ⁇ -1.0) ≈ 0.020
+            assert eval.bound.limiting_phase ≡ "execute"
+            assert eval.bound.limiting_resource ≡ "cmp:fp32:fp32:simd:dense"
+            assert eval.bound.evidence ≡ m.EvidenceQuality.Estimated
+            assert eval.band ≡ g.GradeBand.Yellow
+            assert eval.qualifies
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "subsequent phase without required_serial is rejected" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let m.WorkPhase p1 ← m.WorkPhase {
+            name ← "a",
+            demands ← [m.memory_demand("x", "dram", 1.0, m.QuantityUnit.GB)],
+            required_serial ← true,
+            dependency_reason ← "",
+            evidence ← m.EvidenceQuality.DerivedExact,
+            assumptions ← []
+        }
+        let m.WorkPhase p2 ← m.WorkPhase {
+            name ← "b",
+            demands ← [m.memory_demand("y", "dram", 1.0, m.QuantityUnit.GB)],
+            required_serial ← false,
+            dependency_reason ← "code serialized unnecessarily",
+            evidence ← m.EvidenceQuality.DerivedExact,
+            assumptions ← []
+        }
+        let m.WorkModel bad ← m.WorkModel {
+            name ← "bad-seq",
+            workload_id ← "bad",
+            phases ← [p1, p2],
+            evidence ← m.EvidenceQuality.DerivedExact,
+            assumptions ← [],
+            uncertainty_note ← ""
+        }
+        mut bool rejected ← false
+        do {
+            let m.TimeBound ? ← m.compute_time_bound(bad, synth)
+        }
+        catch err {
+            match err {
+                case InvalidPhase let ? then rejected ← true
+                default then rejected ← false
+            }
+        }
+
+        assert rejected
+    }
+}
+
+describe "cross-check and wasted work invariants" {
+    test "throughput ratio equals time ratio for single-phase workload" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let m.WorkModel model ← make_single_phase_model(
+                "ratio-check",
+                [m.memory_demand("weights", "dram", 4.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact)],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.ModelEvaluation eval ← m.evaluate_model(model, synth, 0.01, g.GradeMode.Production)
+            let m.CrossCheckResult ∪ none check ← eval.cross_check
+            assert check ⊭ none
+            if check ⊭ none {
+                assert check.consistent
+                assert check.rate_ratio ≈ 0.8
+                assert check.time_ratio ≈ 0.8
+                assert check.useful_rate_base ≈ 4.0e11
+                assert check.abs_diff ≺ 1.0e-15
+            }
+
+            let m.CrossCheckResult direct ← m.cross_check_ratios("dram", 4.0, m.QuantityUnit.GB, 500.0, hw.RateUnit.GBPerSec, 0.01)
+            assert direct.consistent
+            assert direct.rate_ratio ≈ direct.time_ratio
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "redundant copies never increase useful bytes or shrink t_min and lower efficiency" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let m.WorkModel clean ← make_single_phase_model(
+                "clean",
+                [m.memory_demand("weights", "dram", 4.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact)],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.WorkModel with_copies ← make_single_phase_model(
+                "with-redundant-copy",
+                [
+                    m.memory_demand("weights", "dram", 4.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact),
+                    m.wasted_memory_demand("redundant_copy", "dram", 1.0, m.QuantityUnit.GB, "avoidable staging copy"),
+                    m.wasted_compute_demand("retry_ops", "fp32", "fp32", "simd", false, 50.0, m.QuantityUnit.GFlops, "retried pass")
+                ],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.ModelEvaluation eval_clean ← m.evaluate_model(clean, synth, 0.010, g.GradeMode.Production)
+            let m.ModelEvaluation eval_copy ← m.evaluate_model(with_copies, synth, 0.012, g.GradeMode.Production)
+
+            assert eval_copy.bound.useful_bytes_nominal ≡ eval_clean.bound.useful_bytes_nominal
+            assert eval_copy.bound.useful_ops_nominal ≡ eval_clean.bound.useful_ops_nominal
+            assert (eval_copy.bound.t_min_nominal ⁇ -1.0) ≡ (eval_clean.bound.t_min_nominal ⁇ -2.0)
+            assert eval_copy.bound.wasted_bytes ≈ 1.0e9
+            assert eval_copy.bound.wasted_ops ≈ 50.0e9
+
+            let m.EfficiencyRange ∪ none eff_clean ← eval_clean.efficiency
+            let m.EfficiencyRange ∪ none eff_copy ← eval_copy.efficiency
+            assert eff_clean ⊭ none and eff_copy ⊭ none
+            if eff_clean ⊭ none and eff_copy ⊭ none {
+                assert eff_copy.nominal ≺ eff_clean.nominal
+            }
+
+            assert eval_clean.band ≡ g.GradeBand.Orange
+            assert eval_copy.band ≡ g.GradeBand.Red
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "missing peaks and threshold-spanning uncertainty" {
+    test "missing theoretical peak yields Unrated and never substitutes empirical copy rate" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            # synthetic_accel_fixture has NO theoretical l2 peak, only a 950 GB/s sustained copy control!
+            let m.WorkModel model ← make_single_phase_model(
+                "needs-l2",
+                [
+                    m.memory_demand("dram_in", "dram", 4.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact),
+                    m.memory_demand("l2_traffic", "l2", 8.0, m.QuantityUnit.GB, m.EvidenceQuality.DerivedExact)
+                ],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.ModelEvaluation eval ← m.evaluate_model(model, synth, 0.01, g.GradeMode.Production)
+            assert ¬ eval.bound.complete
+            assert eval.bound.t_min_nominal ⊨ none
+            assert eval.band ≡ g.GradeBand.Unrated
+            assert ¬ eval.qualifies
+            assert eval.grade_withheld
+            assert eval.withholding_reason.contains("mem:l2")
+            assert eval.withholding_reason.contains("l2_copy_control")
+            assert m.format_evaluation(eval).contains("Unrated")
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "uncertainty spanning a grading cutoff reports range and withholds unqualified grade" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            # 4.3 GB..4.7 GB / 500 GB/s = 8.6 ms..9.4 ms
+            # In 10 ms elapsed: efficiency range is 86% (Orange) .. 94% (Yellow) -> spans 90% cutoff!
+            let m.WorkModel model ← make_single_phase_model(
+                "uncertain-bytes",
+                [
+                    m.memory_demand_range(
+                        "effective_weights",
+                        "dram",
+                        4.3,
+                        4.55,
+                        4.7,
+                        m.QuantityUnit.GB,
+                        m.EvidenceQuality.AnalyticBound,
+                        "cache hit rate bounded empirically",
+                        "measure L2 hit counter"
+                    )
+                ],
+                m.EvidenceQuality.AnalyticBound
+            )
+            let m.ModelEvaluation eval ← m.evaluate_model(model, synth, 0.010, g.GradeMode.Production)
+            assert eval.bound.complete
+            assert eval.band ≡ g.GradeBand.Unrated
+            assert ¬ eval.qualifies
+            assert eval.grade_withheld
+            assert eval.withholding_reason.contains("measure L2 hit counter")
+
+            let m.EfficiencyRange ∪ none eff ← eval.efficiency
+            assert eff ⊭ none
+            if eff ⊭ none {
+                assert eff.spans_threshold
+                assert eff.low ≈ 0.86
+                assert eff.nominal ≈ 0.91
+                assert eff.high ≈ 0.94
+                assert eff.grade_low.band ≡ g.GradeBand.Orange
+                assert eff.grade_nominal.band ≡ g.GradeBand.Yellow
+                assert eff.grade_high.band ≡ g.GradeBand.Yellow
+            }
+
+            let string text ← m.format_evaluation(eval)
+            assert eff ⊭ none
+            if eff ⊭ none {
+                let string expected_range ← "§..§"(g.format_percent(eff.low), g.format_percent(eff.high))
+                assert text.contains(expected_range)
+            }
+            assert text.contains("withheld")
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "uncertainty staying within one band still qualifies normally" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            # 4.55 GB..4.7 GB / 500 GB/s = 9.1 ms..9.4 ms -> 91%..94% (both Yellow in production)
+            let m.WorkModel model ← make_single_phase_model(
+                "tight-range",
+                [
+                    m.memory_demand_range("weights", "dram", 4.55, 4.60, 4.70, m.QuantityUnit.GB, m.EvidenceQuality.AnalyticBound)
+                ],
+                m.EvidenceQuality.AnalyticBound
+            )
+            let m.ModelEvaluation eval ← m.evaluate_model(model, synth, 0.010, g.GradeMode.Production)
+            assert eval.bound.complete
+            assert eval.band ≡ g.GradeBand.Yellow
+            assert eval.qualifies
+            assert ¬ eval.grade_withheld
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "failed correctness returns Disqualified even with complete model" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let m.WorkModel model ← make_single_phase_model(
+                "failed-check",
+                [m.memory_demand("weights", "dram", 4.8, m.QuantityUnit.GB)],
+                m.EvidenceQuality.DerivedExact
+            )
+            let m.ModelEvaluation eval ← m.evaluate_model(model, synth, 0.010, g.GradeMode.Production, false)
+            assert eval.band ≡ g.GradeBand.Disqualified
+            assert ¬ eval.qualifies
+            assert ¬ eval.correctness_passed
+            assert eval.grade_withheld
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "mixed decimal and binary units on the same boundary are rejected" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let m.WorkModel bad ← make_single_phase_model(
+            "mixed-units",
+            [
+                m.memory_demand("dec", "dram", 2.0, m.QuantityUnit.GB),
+                m.memory_demand("bin", "dram", 2.0, m.QuantityUnit.GiB)
+            ],
+            m.EvidenceQuality.DerivedExact
+        )
+        mut bool rejected ← false
+        do {
+            let m.TimeBound ? ← m.compute_time_bound(bad, synth)
+        }
+        catch err {
+            match err {
+                case IncompatibleUnit let ? then rejected ← true
+                default then rejected ← false
+            }
+        }
+
+        assert rejected
+    }
+
+    test "cross_check_ratios rejects mixed memory vs compute and decimal vs binary units" {
+        mut bool mem_vs_cmp ← false
+        do {
+            let m.CrossCheckResult ? ← m.cross_check_ratios("x", 4.0, m.QuantityUnit.GB, 500.0, hw.RateUnit.TFlopPerSec, 0.01)
+        }
+        catch err {
+            match err {
+                case IncompatibleUnit let ? then mem_vs_cmp ← true
+                default then mem_vs_cmp ← false
+            }
+        }
+
+        mut bool dec_vs_bin ← false
+        do {
+            let m.CrossCheckResult ? ← m.cross_check_ratios("x", 4.0, m.QuantityUnit.GB, 500.0, hw.RateUnit.GiBPerSec, 0.01)
+        }
+        catch err {
+            match err {
+                case IncompatibleUnit let ? then dec_vs_bin ← true
+                default then dec_vs_bin ← false
+            }
+        }
+
+        assert mem_vs_cmp
+        assert dec_vs_bin
+    }
+}
