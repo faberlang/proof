@@ -48,15 +48,15 @@ kernel fill_v(mut tensor<f32, [5, 256, 64]> v) → void {
     }
 }
 
-fn q_value(int h, int t, int d) → f64 {
+fn q_value(signed h, signed t, signed d) → f64 {
     return (((h * 5 + t * 7 + d * 3) % 13 - 6) ↦ f64) * 0.25
 }
 
-fn k_value(int g, int t, int d) → f64 {
+fn k_value(signed g, signed t, signed d) → f64 {
     return (((g * 3 + t * 5 + d * 7) % 11 - 5) ↦ f64) * 0.25
 }
 
-fn v_value(int g, int t, int d) → f64 {
+fn v_value(signed g, signed t, signed d) → f64 {
     return (((g * 7 + t * 3 + d * 5) % 17 - 8) ↦ f64) * 0.0625
 }
 
@@ -65,7 +65,7 @@ fn outside_tolerance(f64 got, f64 want, f64 tolerance) → bool {
     return ¬ ((got - want).abs() ≼ tolerance)
 }
 
-fn check_group(int g, list<f32> flat) → int {
+fn check_group(signed g, list<f32> flat) → signed {
     mut list<f64> kk ← []
     mut list<f64> vv ← []
 
@@ -76,10 +76,10 @@ fn check_group(int g, list<f32> flat) → int {
         }
     }
 
-    mut int bad ← 0
+    mut signed bad ← 0
 
     for exclusive 3 let j {
-        let int h ← g * 3 + j
+        let signed h ← g * 3 + j
 
         for exclusive 256 let t {
             mut list<f64> weight ← []
@@ -115,7 +115,7 @@ fn check_group(int g, list<f32> flat) → int {
                 }
 
                 want ← want / total
-                let f64 got ← flat[(h * 256 + t) * 64 + d] ↦ f64
+                let f64 got ↤ flat[(h * 256 + t) * 64 + d]
 
                 if outside_tolerance(got, want, 0.000001 + 0.0001 * want.abs()) {
                     bad ← bad + 1
@@ -128,9 +128,9 @@ fn check_group(int g, list<f32> flat) → int {
 }
 
 @ cli { name = "attention-forward-lane" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [5, 3, 256, 64]> q ← empty
     mut tensor<f32, [5, 256, 64]> k ← empty
     mut tensor<f32, [5, 256, 64]> v ← empty
@@ -161,7 +161,7 @@ main args args {
     }
 
     let list<f32> flat ← o.flatten()
-    let int bad ← check_group(0, flat) + check_group(1, flat) + check_group(2, flat) + check_group(3, flat) + check_group(4, flat)
+    let signed bad ← check_group(0, flat) + check_group(1, flat) + check_group(2, flat) + check_group(3, flat) + check_group(4, flat)
     console.out ⇇ "unit attention-forward\n"
     console.out ⇇ "bytes_per_unit 2621440\n"
     console.out ⇇ "flops_per_unit 126320640\n"

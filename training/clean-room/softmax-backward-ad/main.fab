@@ -13,19 +13,17 @@ args = ["2"]
 AD twin of \texttt{softmax-backward-hand} ($15$ heads folded to $[3840, 256]$ because rank-3 \texttt{sum\_axis} is unsupported; $11.80\,\mathrm{MB}$ traffic). Differentiates \texttt{x.softmax()} via \texttt{@ radix backward "softmax\_backward"}, recomputing $y$ from masked scores and forming $\mathrm{d}x = y \odot (\mathrm{d}y - \operatorname{rowsum}(\mathrm{d}y \odot y))$. Shares the identical host \texttt{f64} oracle with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/softmax-backward-ad/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 const size T = 256
 
 const size R = 3840
 
-@ radix { lane = "air" }
-@ radix backward "softmax_backward"
+@ faber { lane = "air" }
+@ faber backward "softmax_backward"
 @ public
 kernel attn_softmax(tensor<f32, [3840, 256]> x) → tensor<f32, [3840, 256]> {
     return x.softmax()
-}
-
-fn nil() → void {
-    pass
 }
 
 @ public
@@ -52,22 +50,24 @@ kernel fill_dy(mut tensor<f32, [3840, 256]> g) → void {
     }
 }
 
-fn score(int h, int t, int c) → f64 {
+fn score(signed h, signed t, signed c) → f64 {
     return ((h * 7 + t * 3 + c * 5) % 13 ↦ f64) * 0.25 - 1.5
 }
 
-fn upstream(int h, int t, int c) → f64 {
+fn upstream(signed h, signed t, signed c) → f64 {
     return ((h * 5 + t * 11 + c * 3) % 7 ↦ f64) * 0.125 - 0.375
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor) → int {
+fn outside(f64 got, f64 want, f64 floor) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
-    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ got_exponent ← (got_bits ⇒ 52) ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
-    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_exponent ← (want_bits ⇒ 52) ∧ 2047 ∷ u64
 
-    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 {
+        return 1
+    }
 
     if (got - want).abs() ≻ floor + 0.0001 * want.abs() then return 1
 
@@ -75,9 +75,9 @@ fn outside(f64 got, f64 want, f64 floor) → int {
 }
 
 @ cli { name = "softmax-backward-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [3840, 256]> x ← empty
     mut tensor<f32, [3840, 256]> dy ← empty
     mut tensor<f32, [3840, 256]> dx ← empty
@@ -85,16 +85,16 @@ main args args {
     fill_dy(mut dy)
 
     for exclusive n let step {
-        let _ r ← softmax_backward(x, nil(), dy)
+        let _ r ← softmax_backward(x, null, dy)
         dx ← r[0]
     }
 
     let list<f32> grad ← dx.flatten()
-    mut int bad ← 0
+    mut signed bad ← 0
 
     for exclusive 3840 let r {
-        let int h ← r / 256
-        let int t ← r % 256
+        let signed h ← r / 256
+        let signed t ← r % 256
         mut f64 m ← score(h, t, 0)
 
         for exclusive t + 1 let c {
@@ -126,9 +126,9 @@ main args args {
         }
     }
 
-    print "unit softmax-backward"
-    print "bytes_per_unit 11796480"
-    print "dx_outside_tolerance §"(bad)
+    console.out ⇇ "unit softmax-backward\n"
+    console.out ⇇ "bytes_per_unit 11796480\n"
+    console.out ⇇ "dx_outside_tolerance §\n"(bad)
 }
 
 +++ faber test
