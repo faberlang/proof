@@ -1,0 +1,1346 @@
++++ toml
+locale = "en"
+
++++ faber
+# Immutable, validated per-attempt benchmark receipt and local store.
+# Binds logical key, plan digest, and manifest identity to raw duration,
+# work counters, correctness verdict, exit status, reason, and artifact
+# digests. Publishes atomically under an exclusive per-attempt lock without
+# overwriting earlier attempts, and rejects unsafe, corrupt, or mismatched data.
+
+import from "faber:fs"
+import from "faber:fs/lock" let flock
+import from "faber:fs/path"
+import from "faber:json"
+import from "faber:random"
+import from "faber:value"
+import from "./manifest" let m
+
+@ public
+const string RECEIPT_SCHEMA = "proof.ladder.receipt.v1"
+
+@ public
+enum AttemptKind {
+    Measured = 0,
+    Warmup = 1
+}
+
+@ public
+enum AttemptStatus {
+    Passed = 0,
+    Failed = 1,
+    Refused = 2,
+    Interrupted = 3,
+    TimedOut = 4
+}
+
+@ public
+enum CorrectnessVerdict {
+    Passed = 0,
+    Failed = 1,
+    Skipped = 2,
+    NotRun = 3
+}
+
+@ public
+enum TimeUnit {
+    Ns = 0,
+    Us = 1,
+    Ms = 2,
+    S = 3
+}
+
+@ public
+union ReceiptError {
+    @ shared
+    string message
+
+    InvalidReceipt,
+    InvalidDigest,
+    DigestMismatch,
+    UnsafeField,
+    InvalidPath,
+    AttemptExists,
+    AttemptConflict,
+    NotFound,
+    IoFailure,
+    ManifestFailure
+}
+
+@ public
+class ReceiptIdentity {
+    let string logical_key
+    let string plan_digest
+    let string env_id
+    let string manifest_digest
+    let string resume_key
+    let string comparison_key
+}
+
+@ public
+class Duration {
+    let f64 value
+    let TimeUnit unit
+}
+
+@ public
+class WorkCounter {
+    let string name
+    let f64 value
+    let string unit
+}
+
+@ public
+class AttemptReceipt {
+    let string schema
+    let ReceiptIdentity identity
+    let string attempt_id
+    let AttemptKind kind
+    let AttemptStatus status
+    let CorrectnessVerdict correctness
+    let Duration duration
+    let list<WorkCounter> work_counters
+    let signed ∪ none exit_status
+    let string reason
+    let list<m.DigestEntry> artifact_digests
+    let string record_sha256
+}
+
+@ public
+class ReceiptStore {
+    let string root
+}
+
+fn err_receipt(string msg) → ReceiptError {
+    return variant InvalidReceipt { message ← msg }
+}
+
+fn err_mismatch(string msg) → ReceiptError {
+    return variant DigestMismatch { message ← msg }
+}
+
+fn err_unsafe(string msg) → ReceiptError {
+    return variant UnsafeField { message ← msg }
+}
+
+fn err_path(string msg) → ReceiptError {
+    return variant InvalidPath { message ← msg }
+}
+
+fn err_exists(string msg) → ReceiptError {
+    return variant AttemptExists { message ← msg }
+}
+
+fn err_conflict(string msg) → ReceiptError {
+    return variant AttemptConflict { message ← msg }
+}
+
+fn err_not_found(string msg) → ReceiptError {
+    return variant NotFound { message ← msg }
+}
+
+fn err_io(string msg) → ReceiptError {
+    return variant IoFailure { message ← msg }
+}
+
+@ public
+@ conversion
+fn from_manifest_error(m.ManifestError err) → ReceiptError {
+    return variant ManifestFailure { message ← "§"(err) }
+}
+
+@ public
+fn attempt_kind_name(AttemptKind kind) → string {
+    match all kind {
+        case AttemptKind.Measured then return "measured"
+        case AttemptKind.Warmup then return "warmup"
+    }
+}
+
+fn parse_attempt_kind(string raw) → AttemptKind ⇥ ReceiptError {
+    switch raw {
+        case "measured" then return AttemptKind.Measured
+        case "warmup" then return AttemptKind.Warmup
+        default then throw err_receipt("unknown attempt kind: §"(raw))
+    }
+}
+
+@ public
+fn attempt_status_name(AttemptStatus status) → string {
+    match all status {
+        case AttemptStatus.Passed then return "passed"
+        case AttemptStatus.Failed then return "failed"
+        case AttemptStatus.Refused then return "refused"
+        case AttemptStatus.Interrupted then return "interrupted"
+        case AttemptStatus.TimedOut then return "timed_out"
+    }
+}
+
+fn parse_attempt_status(string raw) → AttemptStatus ⇥ ReceiptError {
+    switch raw {
+        case "passed" then return AttemptStatus.Passed
+        case "failed" then return AttemptStatus.Failed
+        case "refused" then return AttemptStatus.Refused
+        case "interrupted" then return AttemptStatus.Interrupted
+        case "timed_out" then return AttemptStatus.TimedOut
+        default then throw err_receipt("unknown attempt status: §"(raw))
+    }
+}
+
+@ public
+fn correctness_name(CorrectnessVerdict verdict) → string {
+    match all verdict {
+        case CorrectnessVerdict.Passed then return "passed"
+        case CorrectnessVerdict.Failed then return "failed"
+        case CorrectnessVerdict.Skipped then return "skipped"
+        case CorrectnessVerdict.NotRun then return "not_run"
+    }
+}
+
+fn parse_correctness(string raw) → CorrectnessVerdict ⇥ ReceiptError {
+    switch raw {
+        case "passed" then return CorrectnessVerdict.Passed
+        case "failed" then return CorrectnessVerdict.Failed
+        case "skipped" then return CorrectnessVerdict.Skipped
+        case "not_run" then return CorrectnessVerdict.NotRun
+        default then throw err_receipt("unknown correctness verdict: §"(raw))
+    }
+}
+
+@ public
+fn time_unit_name(TimeUnit unit) → string {
+    match all unit {
+        case TimeUnit.Ns then return "ns"
+        case TimeUnit.Us then return "us"
+        case TimeUnit.Ms then return "ms"
+        case TimeUnit.S then return "s"
+    }
+}
+
+fn parse_time_unit(string raw) → TimeUnit ⇥ ReceiptError {
+    switch raw {
+        case "ns" then return TimeUnit.Ns
+        case "us" then return TimeUnit.Us
+        case "ms" then return TimeUnit.Ms
+        case "s" then return TimeUnit.S
+        default then throw err_receipt("unknown time unit: §"(raw))
+    }
+}
+
+@ public
+fn duration_to_seconds(Duration d) → f64 {
+    match all d.unit {
+        case TimeUnit.Ns then return d.value ÷ 1.0e9
+        case TimeUnit.Us then return d.value ÷ 1.0e6
+        case TimeUnit.Ms then return d.value ÷ 1.0e3
+        case TimeUnit.S then return d.value
+    }
+}
+
+@ public
+fn is_qualifying_pass(AttemptReceipt r) → bool {
+    if r.kind ≢ AttemptKind.Measured then return false
+    if r.status ≢ AttemptStatus.Passed then return false
+    if r.correctness ≢ CorrectnessVerdict.Passed then return false
+    if ¬ r.duration.value.finite() then return false
+
+    return r.duration.value ≻ 0.0
+}
+
+fn is_safe_id_char(string[1] ch) → bool {
+    if ch.digit() then return true
+    if ch.letter() then return true
+
+    return ch ∈ ["-", "_", "."]
+}
+
+fn is_safe_attempt_id(string attempt_id) → bool {
+    let string trimmed ← attempt_id.trim()
+    if trimmed.length() ≡ 0 then return false
+    if trimmed ≢ attempt_id then return false
+    if trimmed.starts_with(".") or trimmed.ends_with(".") {
+        return false
+    }
+    if trimmed.contains("..") then return false
+
+    for from trimmed let ch {
+        if ¬ is_safe_id_char(ch) then return false
+    }
+
+    return true
+}
+
+fn strip_token_punct(string token) → string {
+    mut string s ← token
+
+    for ∞ while s.length() ≻ 0 and s.ends_with(",") {
+        s ← s.slice(0, s.length() - 1) ⊥ s
+    }
+
+    for ∞ while s.length() ≻ 0 and s.ends_with(";") {
+        s ← s.slice(0, s.length() - 1) ⊥ s
+    }
+
+    for ∞ while s.length() ≻ 0 and s.ends_with(")") {
+        s ← s.slice(0, s.length() - 1) ⊥ s
+    }
+
+    for ∞ while s.length() ≻ 0 and s.starts_with("(") {
+        s ← s.slice(1, s.length()) ⊥ s
+    }
+
+    return s
+}
+
+fn has_host_suffix(string token) → bool {
+    let string low ← token.lowercase()
+    if low.ends_with(".local") then return true
+    if low.ends_with(".internal") then return true
+    if low.ends_with(".lan") then return true
+    if low.ends_with(".home.arpa") then return true
+    if low.ends_with(".localdomain") then return true
+
+    return false
+}
+
+fn is_sensitive_key(string key) → bool {
+    return key.lowercase() ∈ ["host", "hostname", "fqdn", "node", "user", "username", "home", "secret", "token", "password", "api_key"]
+}
+
+fn looks_like_user_host(string token) → bool {
+    let signed ∪ none at_idx ← token.find("@")
+    if at_idx ⊨ none then return false
+    if at_idx ≡ 0 then return false
+
+    let string rhs ← token.slice(at_idx + 1, token.length()) ⊥ ""
+    if rhs.length() ≡ 0 then return false
+
+    return rhs.contains(".") or rhs.contains("-")
+}
+
+fn looks_like_hostname_token(string raw_token) → bool {
+    let string token ← strip_token_punct(raw_token)
+    if has_host_suffix(token) then return true
+    if looks_like_user_host(token) then return true
+
+    let signed ∪ none eq_idx ← token.find("=")
+    if eq_idx ⊨ none then return false
+
+    let string lhs ← token.slice(0, eq_idx) ⊥ ""
+    let string rhs ← token.slice(eq_idx + 1, token.length()) ⊥ ""
+    if rhs.length() ≡ 0 then return false
+    if rhs ∈ ["<redacted>", "<host>", "<path>"] then return false
+    if is_sensitive_key(lhs) then return true
+
+    return has_host_suffix(rhs) or looks_like_user_host(rhs)
+}
+
+fn scrub_host_token(string token) → string {
+    let signed ∪ none eq_idx ← token.find("=")
+    if eq_idx ⊭ none {
+        let string lhs ← token.slice(0, eq_idx) ⊥ ""
+        let string rhs ← token.slice(eq_idx + 1, token.length()) ⊥ ""
+        if is_sensitive_key(lhs) or has_host_suffix(strip_token_punct(rhs)) or looks_like_user_host(strip_token_punct(rhs)) {
+            return "§=<redacted>"(lhs)
+        }
+    }
+
+    let string stripped ← strip_token_punct(token)
+    if has_host_suffix(stripped) or looks_like_user_host(stripped) {
+        return "<host>"
+    }
+
+    return token
+}
+
+@ public
+fn scrub_public_text(string raw, list<string> redactions coalesce []) → string {
+    let string path_scrubbed ← m.scrub_text(raw, redactions)
+    let list<string> parts ← path_scrubbed.split(" ")
+    mut list<string> out ← []
+
+    for from parts let part {
+        out.append(scrub_host_token(part))
+    }
+
+    return out.join(" ")
+}
+
+fn contains_abs_path_in_text(string text) → bool {
+    if m.looks_like_absolute_path(text) then return true
+
+    let list<string> parts ← text.split(" ")
+
+    for from parts let raw_part {
+        let string part ← strip_token_punct(raw_part)
+        if m.looks_like_absolute_path(part) then return true
+
+        let signed ∪ none eq_idx ← part.find("=")
+        if eq_idx ⊭ none {
+            let string rhs ← part.slice(eq_idx + 1, part.length()) ⊥ ""
+            if m.looks_like_absolute_path(rhs) then return true
+        }
+    }
+
+    return false
+}
+
+fn contains_hostname_in_text(string text) → bool {
+    let list<string> parts ← text.split(" ")
+
+    for from parts let part {
+        if looks_like_hostname_token(part) then return true
+    }
+
+    return false
+}
+
+fn check_public_field(string label, string value, list<string> forbidden) → void ⇥ ReceiptError {
+    reject contains_abs_path_in_text(value) throw err_unsafe("§ contains absolute path"(label))
+    reject contains_hostname_in_text(value) throw err_unsafe("§ contains hostname or sensitive token"(label))
+
+    for from forbidden let token {
+        let string cleaned ← token.trim()
+        if cleaned.length() ≻ 0 and value.contains(cleaned) {
+            throw err_unsafe("§ contains forbidden token"(label))
+        }
+    }
+}
+
+@ public
+fn validate_public_safe_receipt(AttemptReceipt r, list<string> forbidden_tokens coalesce []) → void ⇥ ReceiptError {
+    check_public_field("identity.logical_key", r.identity.logical_key, forbidden_tokens)
+    check_public_field("identity.env_id", r.identity.env_id, forbidden_tokens)
+    check_public_field("attempt_id", r.attempt_id, forbidden_tokens)
+    check_public_field("reason", r.reason, forbidden_tokens)
+
+    for from r.work_counters let c {
+        check_public_field("work_counter.name", c.name, forbidden_tokens)
+        check_public_field("work_counter.unit", c.unit, forbidden_tokens)
+    }
+
+    for from r.artifact_digests let entry {
+        check_public_field("artifact_digests.rel_path", entry.rel_path, forbidden_tokens)
+    }
+}
+
+@ public
+fn scrub_receipt(AttemptReceipt draft, list<string> redactions coalesce []) → AttemptReceipt ⇥ ReceiptError {
+    let ReceiptIdentity scrubbed_id ← ReceiptIdentity { logical_key ← scrub_public_text(draft.identity.logical_key, redactions), plan_digest ← draft.identity.plan_digest, env_id ← scrub_public_text(draft.identity.env_id, redactions), manifest_digest ← draft.identity.manifest_digest, resume_key ← draft.identity.resume_key, comparison_key ← draft.identity.comparison_key }
+    let AttemptReceipt cleaned ← AttemptReceipt { schema ← draft.schema, identity ← scrubbed_id, attempt_id ← draft.attempt_id, kind ← draft.kind, status ← draft.status, correctness ← draft.correctness, duration ← draft.duration, work_counters ← draft.work_counters, exit_status ← draft.exit_status, reason ← scrub_public_text(draft.reason, redactions), artifact_digests ← draft.artifact_digests, record_sha256 ← "" }
+    return seal_receipt(cleaned)
+}
+
+@ public
+fn bind_receipt_identity(string logical_key, string plan_digest, m.RunManifest manifest, string env_id coalesce "") → ReceiptIdentity ⇥ ReceiptError {
+    let m.RunManifest canon ← m.canonical_manifest(manifest)
+    let string resolved_env ← when env_id.trim().length() ≻ 0 then env_id.trim() else "§/§-§/§"(canon.env.device_variant, canon.env.os_name, canon.env.arch, canon.env.allocation)
+    return ReceiptIdentity { logical_key ← logical_key.trim(), plan_digest ← m.normalize_sha256(plan_digest), env_id ← resolved_env, manifest_digest ← m.manifest_digest(canon), resume_key ← m.resume_key(canon), comparison_key ← m.comparison_key(canon) }
+}
+
+fn canonicalize_counters(list<WorkCounter> counters) → list<WorkCounter> ⇥ ReceiptError {
+    mut list<WorkCounter> norm ← []
+
+    for from counters let c {
+        let string name ← c.name.trim()
+        let string unit ← c.unit.trim()
+        require name.length() ≻ 0 throw err_receipt("work counter name must not be empty")
+        require c.value.finite() and c.value ≽ 0.0 throw err_receipt("work counter must be finite and non-negative: §"(name))
+        norm.append(WorkCounter { name ← name, value ← c.value, unit ← unit })
+    }
+
+    let list<WorkCounter> ordered ← sort via asc from norm let c {
+        return "§\u{0}§"(c.name, c.unit)
+    }
+    mut string prev_key ← ""
+
+    for from ordered at [i] let c {
+        let string key ← "§\u{0}§"(c.name, c.unit)
+        if i ≻ 0 and key ≡ prev_key {
+            throw err_receipt("duplicate work counter: §"(c.name))
+        }
+
+        prev_key ← key
+    }
+
+    return ordered
+}
+
+fn canonicalize_artifacts(list<m.DigestEntry> entries) → list<m.DigestEntry> ⇥ ReceiptError {
+    mut list<m.DigestEntry> norm ← []
+
+    for from entries let e {
+        let string rel ← m.normalize_rel_path("", e.rel_path)
+        let string sum ← m.normalize_sha256(e.sha256)
+        norm.append(m.DigestEntry { rel_path ← rel, sha256 ← sum })
+    }
+
+    let list<m.DigestEntry> ordered ← sort via asc from norm let e {
+        return e.rel_path
+    }
+    mut string prev_rel ← ""
+
+    for from ordered at [i] let e {
+        if i ≻ 0 and e.rel_path ≡ prev_rel {
+            throw err_receipt("duplicate artifact digest path: §"(e.rel_path))
+        }
+
+        prev_rel ← e.rel_path
+    }
+
+    return ordered
+}
+
+fn validate_status_invariants(AttemptStatus status, CorrectnessVerdict correctness, signed ∪ none exit_status, string reason) → void ⇥ ReceiptError {
+    if status ≡ AttemptStatus.Passed {
+        require correctness ≡ CorrectnessVerdict.Passed throw err_receipt("passed status requires passed correctness")
+        if exit_status ⊭ none {
+            require exit_status ≡ 0 throw err_receipt("passed status requires exit_status 0")
+        }
+
+        return
+    }
+
+    require reason.trim().length() ≻ 0 throw err_receipt("non-passed attempt requires a reason")
+}
+
+fn canonicalize_identity(ReceiptIdentity id) → ReceiptIdentity ⇥ ReceiptError {
+    let string logical_key ← id.logical_key.trim()
+    let string env_id ← id.env_id.trim()
+    require logical_key.length() ≻ 0 throw err_receipt("logical_key must not be empty")
+    require env_id.length() ≻ 0 throw err_receipt("env_id must not be empty")
+    return ReceiptIdentity { logical_key ← logical_key, plan_digest ← m.normalize_sha256(id.plan_digest), env_id ← env_id, manifest_digest ← m.normalize_sha256(id.manifest_digest), resume_key ← m.normalize_sha256(id.resume_key), comparison_key ← m.normalize_sha256(id.comparison_key) }
+}
+
+fn canonicalize_body(AttemptReceipt draft) → AttemptReceipt ⇥ ReceiptError {
+    require draft.schema ≡ RECEIPT_SCHEMA throw err_receipt("unsupported receipt schema: §"(draft.schema))
+    require is_safe_attempt_id(draft.attempt_id) throw err_path("invalid attempt_id: §"(draft.attempt_id))
+    require draft.duration.value.finite() and draft.duration.value ≽ 0.0 throw err_receipt("duration must be finite and non-negative")
+    let ReceiptIdentity id ← canonicalize_identity(draft.identity)
+    let list<WorkCounter> counters ← canonicalize_counters(draft.work_counters)
+    let list<m.DigestEntry> artifacts ← canonicalize_artifacts(draft.artifact_digests)
+    let string reason ← draft.reason.trim()
+    validate_status_invariants(draft.status, draft.correctness, draft.exit_status, reason)
+    let AttemptReceipt out ← AttemptReceipt { schema ← draft.schema, identity ← id, attempt_id ← draft.attempt_id, kind ← draft.kind, status ← draft.status, correctness ← draft.correctness, duration ← draft.duration, work_counters ← counters, exit_status ← draft.exit_status, reason ← reason, artifact_digests ← artifacts, record_sha256 ← "" }
+    validate_public_safe_receipt(out)
+    return out
+}
+
+fn identity_to_value(ReceiptIdentity id) → value {
+    mut map<string, value> obj ← empty
+    obj["logical_key"] ↤ id.logical_key
+    obj["plan_digest"] ↤ id.plan_digest
+    obj["env_id"] ↤ id.env_id
+    obj["manifest_digest"] ↤ id.manifest_digest
+    obj["resume_key"] ↤ id.resume_key
+    obj["comparison_key"] ↤ id.comparison_key
+    return obj ↦ value
+}
+
+fn duration_to_value(Duration d) → value {
+    mut map<string, value> obj ← empty
+    obj["value"] ↤ d.value
+    obj["unit"] ↤ time_unit_name(d.unit)
+    return obj ↦ value
+}
+
+fn counters_to_value(list<WorkCounter> counters) → value {
+    mut list<value> out ← []
+
+    for from counters let c {
+        mut map<string, value> obj ← empty
+        obj["name"] ↤ c.name
+        obj["value"] ↤ c.value
+        obj["unit"] ↤ c.unit
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn artifacts_to_value(list<m.DigestEntry> entries) → value {
+    mut list<value> out ← []
+
+    for from entries let e {
+        mut map<string, value> obj ← empty
+        obj["rel_path"] ↤ e.rel_path
+        obj["sha256"] ↤ e.sha256
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn payload_map(AttemptReceipt canon) → map<string, value> {
+    mut map<string, value> root ← empty
+    root["schema"] ↤ canon.schema
+    root["identity"] ← identity_to_value(canon.identity)
+    root["attempt_id"] ↤ canon.attempt_id
+    root["kind"] ↤ attempt_kind_name(canon.kind)
+    root["status"] ↤ attempt_status_name(canon.status)
+    root["correctness"] ↤ correctness_name(canon.correctness)
+    root["duration"] ← duration_to_value(canon.duration)
+    root["work_counters"] ← counters_to_value(canon.work_counters)
+    let signed ∪ none exit_code ← canon.exit_status
+    if exit_code ⊭ none {
+        let signed code ← exit_code
+        root["exit_status"] ↤ code
+    }
+    else {
+        root["exit_status"] ↤ null
+    }
+
+    root["reason"] ↤ canon.reason
+    root["artifact_digests"] ← artifacts_to_value(canon.artifact_digests)
+    return root
+}
+
+fn map_to_json(map<string, value> root) → json ⇥ ReceiptError {
+    do {
+        return (root ↦ value) ↦ json
+    }
+    catch err {
+        throw err_receipt("failed to convert receipt to json: §"(err))
+    }
+}
+
+fn compute_payload_digest(AttemptReceipt canon) → string ⇥ ReceiptError {
+    let json doc ← map_to_json(payload_map(canon))
+    return m.sha256_text(json.stringify(doc))
+}
+
+@ public
+fn attempt_digest(AttemptReceipt r) → string ⇥ ReceiptError {
+    let AttemptReceipt canon ← canonicalize_body(r)
+    return compute_payload_digest(canon)
+}
+
+@ public
+fn seal_receipt(AttemptReceipt draft) → AttemptReceipt ⇥ ReceiptError {
+    let AttemptReceipt canon ← canonicalize_body(draft)
+    let string sum ← compute_payload_digest(canon)
+    return AttemptReceipt { record_sha256 ← sum } from canon
+}
+
+@ public
+fn receipt_to_json(AttemptReceipt r) → json ⇥ ReceiptError {
+    let AttemptReceipt sealed ← seal_receipt(r)
+    mut map<string, value> root ← payload_map(sealed)
+    root["record_sha256"] ↤ sealed.record_sha256
+    return map_to_json(root)
+}
+
+@ public
+fn receipt_to_string(AttemptReceipt r) → string ⇥ ReceiptError {
+    return json.stringify(receipt_to_json(r))
+}
+
+fn req_str(value obj, string key) → string ⇥ ReceiptError {
+    let value v ← value.get(obj, key)
+    require value.is_string(v) throw err_receipt("missing or non-string field: §"(key))
+    return v ↦ string ⊥ ""
+}
+
+fn req_f64(value obj, string key) → f64 ⇥ ReceiptError {
+    let value v ← value.get(obj, key)
+    if value.is_float(v) {
+        let float f ↤ v ⊥ 0.0
+        return f ↦ f64
+    }
+    if value.is_int(v) {
+        let signed n ↤ v ⊥ 0
+        return n ↦ f64
+    }
+
+    throw err_receipt("missing or non-numeric field: §"(key))
+}
+
+fn opt_signed(value obj, string key) → signed ∪ none ⇥ ReceiptError {
+    let value v ← value.get(obj, key)
+    if value.is_null(v) then return null
+
+    require value.is_int(v) throw err_receipt("non-integer field: §"(key))
+    return v ↦ signed ⊥ 0
+}
+
+fn read_identity(value root) → ReceiptIdentity ⇥ ReceiptError {
+    let value obj ← value.get(root, "identity")
+    require value.is_map(obj) throw err_receipt("missing identity object")
+    return ReceiptIdentity { logical_key ← req_str(obj, "logical_key"), plan_digest ← req_str(obj, "plan_digest"), env_id ← req_str(obj, "env_id"), manifest_digest ← req_str(obj, "manifest_digest"), resume_key ← req_str(obj, "resume_key"), comparison_key ← req_str(obj, "comparison_key") }
+}
+
+fn read_duration(value root) → Duration ⇥ ReceiptError {
+    let value obj ← value.get(root, "duration")
+    require value.is_map(obj) throw err_receipt("missing duration object")
+    return Duration { value ← req_f64(obj, "value"), unit ← parse_time_unit(req_str(obj, "unit")) }
+}
+
+fn read_counters(value root) → list<WorkCounter> ⇥ ReceiptError {
+    let value arr_v ← value.get(root, "work_counters")
+    require value.is_list(arr_v) throw err_receipt("missing or non-list field: work_counters")
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<WorkCounter> out ← []
+
+    for from items let item {
+        require value.is_map(item) throw err_receipt("work counter must be an object")
+        out.append(WorkCounter { name ← req_str(item, "name"), value ← req_f64(item, "value"), unit ← req_str(item, "unit") })
+    }
+
+    return out
+}
+
+fn read_artifacts(value root) → list<m.DigestEntry> ⇥ ReceiptError {
+    let value arr_v ← value.get(root, "artifact_digests")
+    require value.is_list(arr_v) throw err_receipt("missing or non-list field: artifact_digests")
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<m.DigestEntry> out ← []
+
+    for from items let item {
+        require value.is_map(item) throw err_receipt("artifact digest entry must be an object")
+        out.append(m.DigestEntry { rel_path ← req_str(item, "rel_path"), sha256 ← req_str(item, "sha256") })
+    }
+
+    return out
+}
+
+@ public
+fn receipt_from_json(json doc) → AttemptReceipt ⇥ ReceiptError {
+    let value root ↤ doc
+    require value.is_map(root) throw err_receipt("receipt must be a JSON object")
+    let string claimed_raw ← req_str(root, "record_sha256")
+    let string claimed ← m.normalize_sha256(claimed_raw)
+    let AttemptReceipt draft ← AttemptReceipt { schema ← req_str(root, "schema"), identity ← read_identity(root), attempt_id ← req_str(root, "attempt_id"), kind ← parse_attempt_kind(req_str(root, "kind")), status ← parse_attempt_status(req_str(root, "status")), correctness ← parse_correctness(req_str(root, "correctness")), duration ← read_duration(root), work_counters ← read_counters(root), exit_status ← opt_signed(root, "exit_status"), reason ← req_str(root, "reason"), artifact_digests ← read_artifacts(root), record_sha256 ← "" }
+    let AttemptReceipt sealed ← seal_receipt(draft)
+    if sealed.record_sha256 ≢ claimed then throw err_mismatch("receipt record_sha256 mismatch")
+
+    return sealed
+}
+
+@ public
+fn receipt_from_string(string raw) → AttemptReceipt ⇥ ReceiptError {
+    require raw.trim().length() ≻ 0 throw err_receipt("empty receipt content")
+    do {
+        let json doc ← json.parse(raw)
+        return receipt_from_json(doc)
+    }
+    catch err {
+        match err {
+            case ReceiptError then throw err
+            case string then throw err_receipt("invalid receipt json: §"(err))
+        }
+    }
+}
+
+@ public
+fn verify_artifacts(string artifact_root, list<m.DigestEntry> entries) → void ⇥ ReceiptError {
+    for from entries let entry {
+        let string rel ← m.normalize_rel_path("", entry.rel_path)
+        let string full ← path.join([artifact_root, rel])
+        if ¬ fs.exists(full) then throw err_mismatch("missing artifact file: §"(rel))
+
+        let string actual ← m.sha256_file(full)
+        m.verify_digest(actual, entry.sha256, "artifact §"(rel))
+    }
+}
+
+fn store_attempts_root(ReceiptStore store) → string {
+    return path.join([store.root, "attempts"])
+}
+
+fn store_staging_root(ReceiptStore store) → string {
+    return path.join([store.root, "staging"])
+}
+
+fn store_locks_root(ReceiptStore store) → string {
+    return path.join([store.root, "locks"])
+}
+
+fn ensure_dir(string dir_path) → void ⇥ ReceiptError {
+    do {
+        fs.create_dir(dir_path)
+    }
+    catch err {
+        throw err_io("failed to create directory")
+    }
+}
+
+fn key_bucket_hash(string logical_key) → string ⇥ ReceiptError {
+    require logical_key.trim().length() ≻ 0 throw err_receipt("logical_key must not be empty")
+    return m.sha256_text(logical_key.trim())
+}
+
+fn bucket_dir(ReceiptStore store, string logical_key) → string ⇥ ReceiptError {
+    let string hash ← key_bucket_hash(logical_key)
+    return path.join([store_attempts_root(store), hash])
+}
+
+fn lock_path_for(ReceiptStore store, string logical_key, string attempt_id) → string ⇥ ReceiptError {
+    let string hash ← key_bucket_hash(logical_key)
+    return path.join([store_locks_root(store), "§--§.lock"(hash, attempt_id)])
+}
+
+@ public
+fn open_store(string root) → ReceiptStore ⇥ ReceiptError {
+    require root.trim().length() ≻ 0 throw err_path("store root must not be empty")
+    let ReceiptStore store ← ReceiptStore { root ← root }
+    ensure_dir(store.root)
+    ensure_dir(store_attempts_root(store))
+    ensure_dir(store_staging_root(store))
+    ensure_dir(store_locks_root(store))
+    return store
+}
+
+@ public
+fn receipt_path(ReceiptStore store, string logical_key, string attempt_id) → string ⇥ ReceiptError {
+    require is_safe_attempt_id(attempt_id) throw err_path("invalid attempt_id: §"(attempt_id))
+    let string dir ← bucket_dir(store, logical_key)
+    return path.join([dir, "§.json"(attempt_id)])
+}
+
+fn write_staging_and_verify(ReceiptStore store, string attempt_id, string wire) → string ⇥ ReceiptError {
+    let string nonce ← random.uuid()
+    let string staging_path ← path.join([store_staging_root(store), "§.§.tmp"(attempt_id, nonce)])
+    do {
+        fs.write_file_durably(staging_path, wire)
+    }
+    catch err {
+        fs.delete(staging_path) ⊥ pass
+        throw err_io("failed to write staging receipt")
+    }
+
+    do {
+        let string read_back ← fs.read_file<string>(staging_path)
+        if read_back ≢ wire {
+            fs.delete(staging_path) ⊥ pass
+            throw err_mismatch("staging receipt read-back mismatch")
+        }
+
+        let AttemptReceipt ? ← receipt_from_string(read_back)
+    }
+    catch err {
+        fs.delete(staging_path) ⊥ pass
+        match err {
+            case ReceiptError then throw err
+            default then throw err_io("failed to validate staging receipt")
+        }
+    }
+
+    return staging_path
+}
+
+fn commit_staged_under_lock(ReceiptStore store, string logical_key, string attempt_id, string staging_path, string final_path, signed lock_timeout_ms) → void ⇥ ReceiptError {
+    let string lock_path ← lock_path_for(store, logical_key, attempt_id)
+    mut signed guard ← -1
+    do {
+        guard ← flock.acquire(lock_path, false, lock_timeout_ms)
+    }
+    catch err {
+        fs.delete(staging_path) ⊥ pass
+        throw err_conflict("attempt lock busy: §"(attempt_id))
+    }
+
+    do {
+        if fs.exists(final_path) then throw err_exists("attempt already published: §"(attempt_id))
+
+        ensure_dir(bucket_dir(store, logical_key))
+        fs.rename(staging_path, final_path)
+    }
+    catch err {
+        flock.release(guard) ⊥ pass
+        fs.delete(staging_path) ⊥ pass
+        match err {
+            case ReceiptError then throw err
+            default then throw err_io("failed to publish receipt")
+        }
+    }
+
+    flock.release(guard) ⊥ pass
+}
+
+@ public
+fn publish_receipt(ReceiptStore store, AttemptReceipt draft, string artifact_root coalesce "", signed lock_timeout_ms coalesce 0) → AttemptReceipt ⇥ ReceiptError {
+    let AttemptReceipt sealed ← seal_receipt(draft)
+    if artifact_root.trim().length() ≻ 0 {
+        verify_artifacts(artifact_root, sealed.artifact_digests)
+    }
+
+    let string wire ← receipt_to_string(sealed)
+    let string final_path ← receipt_path(store, sealed.identity.logical_key, sealed.attempt_id)
+    let string staging_path ← write_staging_and_verify(store, sealed.attempt_id, wire)
+    commit_staged_under_lock(store, sealed.identity.logical_key, sealed.attempt_id, staging_path, final_path, lock_timeout_ms)
+    return sealed
+}
+
+fn read_text(string file_path, string err_msg) → string ⇥ ReceiptError {
+    do {
+        return fs.read_file<string>(file_path)
+    }
+    catch err {
+        throw err_io(err_msg)
+    }
+}
+
+fn list_dir_entries(string dir_path, string err_msg) → list<string> ⇥ ReceiptError {
+    do {
+        return fs.list_dir(dir_path)
+    }
+    catch err {
+        throw err_io(err_msg)
+    }
+}
+
+@ public
+fn read_receipt_file(string file_path, string artifact_root coalesce "") → AttemptReceipt ⇥ ReceiptError {
+    if ¬ fs.exists(file_path) then throw err_not_found("receipt file not found")
+
+    let string raw ← read_text(file_path, "failed to read receipt file")
+    let AttemptReceipt r ← receipt_from_string(raw)
+    if artifact_root.trim().length() ≻ 0 {
+        verify_artifacts(artifact_root, r.artifact_digests)
+    }
+
+    return r
+}
+
+@ public
+fn read_receipt(ReceiptStore store, string logical_key, string attempt_id, string artifact_root coalesce "") → AttemptReceipt ⇥ ReceiptError {
+    let string file_path ← receipt_path(store, logical_key, attempt_id)
+    return read_receipt_file(file_path, artifact_root)
+}
+
+@ public
+fn list_attempt_ids(ReceiptStore store, string logical_key) → list<string> ⇥ ReceiptError {
+    let string dir ← bucket_dir(store, logical_key)
+    if ¬ fs.exists(dir) then return []
+
+    let list<string> names ← list_dir_entries(dir, "failed to list attempts directory")
+    mut list<string> ids ← []
+
+    for from names let name {
+        if ¬ name.ends_with(".json") then continue
+
+        let string stem ← name.slice(0, name.length() - 5) ⊥ ""
+        if is_safe_attempt_id(stem) {
+            ids.append(stem)
+        }
+    }
+
+    return ids.sorted()
+}
+
+@ public
+fn list_attempts(ReceiptStore store, string logical_key, string artifact_root coalesce "") → list<AttemptReceipt> ⇥ ReceiptError {
+    let list<string> ids ← list_attempt_ids(store, logical_key)
+    mut list<AttemptReceipt> out ← []
+
+    for from ids let id {
+        out.append(read_receipt(store, logical_key, id, artifact_root))
+    }
+
+    return out
+}
+
+@ public
+fn list_qualifying_passes(ReceiptStore store, string logical_key, string artifact_root coalesce "") → list<AttemptReceipt> ⇥ ReceiptError {
+    let list<AttemptReceipt> all ← list_attempts(store, logical_key, artifact_root)
+    mut list<AttemptReceipt> passes ← []
+
+    for from all let rec {
+        if is_qualifying_pass(rec) {
+            passes.append(rec)
+        }
+    }
+
+    return passes
+}
+
+@ public
+fn list_staging_orphans(ReceiptStore store) → list<string> ⇥ ReceiptError {
+    let string dir ← store_staging_root(store)
+    if ¬ fs.exists(dir) then return []
+
+    let list<string> names ← list_dir_entries(dir, "failed to list staging directory")
+    return names.sorted()
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/lock" let flock
+import from "faber:fs/path"
+import from "./manifest" let m
+import from "./receipt" let r
+
+fn sample_manifest() → m.RunManifest {
+    let string bin_sha ← m.sha256_text("synthetic-compiler-1.44.0") ⊥ ""
+    let string oracle_sha ← m.sha256_text("synthetic-oracle-v1") ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← bin_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            m.ProviderIdentity { name ← "clif", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "bench/sample.fab", sha256 ← "1111111111111111111111111111111111111111111111111111111111111111" }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "bench/oracle.json", sha256 ← oracle_sha }
+        ],
+        effective_flags ← ["--device=cpu", "--threads=4"],
+        repo ← m.RepoState { revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← "cpu-arm64",
+            os_name ← "macos",
+            os_version ← "15.4",
+            arch ← "aarch64",
+            allocation ← "dedicated",
+            thread_budget ← 4,
+            limits ← limits
+        }
+    }
+}
+
+fn sample_receipt(string attempt_id, r.AttemptKind kind, r.AttemptStatus status, r.CorrectnessVerdict correctness, f64 ms, signed ∪ none exit_code, string reason, list<m.DigestEntry> artifacts) → r.AttemptReceipt ⇥ r.ReceiptError {
+    let string plan_sha ← m.sha256_text("plan-v1") ⊥ ""
+    let r.ReceiptIdentity id ← r.bind_receipt_identity("suite/gemv:n=1024/f32", plan_sha, sample_manifest())
+    return r.AttemptReceipt {
+        schema ← r.RECEIPT_SCHEMA,
+        identity ← id,
+        attempt_id ← attempt_id,
+        kind ← kind,
+        status ← status,
+        correctness ← correctness,
+        duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms },
+        work_counters ← [
+            r.WorkCounter { name ← "ops", value ← 2097152.0, unit ← "flop" },
+            r.WorkCounter { name ← "bytes", value ← 4194304.0, unit ← "B" }
+        ],
+        exit_status ← exit_code,
+        reason ← reason,
+        artifact_digests ← artifacts,
+        record_sha256 ← ""
+    }
+}
+
+describe "attempt receipts" {
+    test "round-trips qualifying pass receipt deterministically" {
+        let string base ← fs.create_temp_dir("", "proof-receipt-ok-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(base)
+            let string art_path ← path.join([base, "stdout.txt"])
+            fs.write_file(art_path, "ok\n") ⊥ pass
+            let string art_sha ← m.sha256_file(art_path) ⊥ ""
+            let r.AttemptReceipt draft ← sample_receipt("attempt-001", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 12.5, 0, "", [m.DigestEntry { rel_path ← "stdout.txt", sha256 ← art_sha }])
+            let r.AttemptReceipt published ← r.publish_receipt(store, draft, base)
+            assert r.is_qualifying_pass(published)
+            assert r.duration_to_seconds(published.duration) ≈ 0.0125
+            assert published.work_counters[0].name ≡ "bytes"
+            assert published.work_counters[1].name ≡ "ops"
+            let r.AttemptReceipt loaded ← r.read_receipt(store, published.identity.logical_key, "attempt-001", base)
+            assert r.receipt_to_string(loaded) ≡ r.receipt_to_string(published)
+            assert loaded.record_sha256 ≡ published.record_sha256
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "distinguishes warmup, failed, refused, timeout, and interrupted fixtures" {
+        let string base ← fs.create_temp_dir("", "proof-receipt-neg-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(base)
+            let r.AttemptReceipt w ← r.publish_receipt(store, sample_receipt("att-warmup", r.AttemptKind.Warmup, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 4.0, 0, "", []))
+            let r.AttemptReceipt f ← r.publish_receipt(store, sample_receipt("att-failed", r.AttemptKind.Measured, r.AttemptStatus.Failed, r.CorrectnessVerdict.Failed, 5.0, 1, "oracle mismatch", []))
+            let r.AttemptReceipt refu ← r.publish_receipt(store, sample_receipt("att-refused", r.AttemptKind.Measured, r.AttemptStatus.Refused, r.CorrectnessVerdict.NotRun, 0.0, null, "backend unavailable", []))
+            let r.AttemptReceipt to ← r.publish_receipt(store, sample_receipt("att-timeout", r.AttemptKind.Measured, r.AttemptStatus.TimedOut, r.CorrectnessVerdict.NotRun, 30000.0, null, "deadline exceeded", []))
+            let r.AttemptReceipt intr ← r.publish_receipt(store, sample_receipt("att-interrupt", r.AttemptKind.Measured, r.AttemptStatus.Interrupted, r.CorrectnessVerdict.NotRun, 120.0, 130, "signal received", []))
+            assert ¬ r.is_qualifying_pass(w)
+            assert ¬ r.is_qualifying_pass(f)
+            assert ¬ r.is_qualifying_pass(refu)
+            assert ¬ r.is_qualifying_pass(to)
+            assert ¬ r.is_qualifying_pass(intr)
+            let list<r.AttemptReceipt> all ← r.list_attempts(store, w.identity.logical_key)
+            assert all.length() ≡ 5
+            let list<r.AttemptReceipt> passes ← r.list_qualifying_passes(store, w.identity.logical_key)
+            assert passes.length() ≡ 0
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "rejects invalid status and correctness invariants" {
+        mut bool bad_passed_rejected ← false
+        do {
+            let r.AttemptReceipt ? ← r.seal_receipt(sample_receipt("bad-1", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Failed, 1.0, 0, "", []))
+        }
+        catch err {
+            bad_passed_rejected ← true
+        }
+
+        assert bad_passed_rejected
+        mut bool bad_exit_rejected ← false
+        do {
+            let r.AttemptReceipt ? ← r.seal_receipt(sample_receipt("bad-2", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 1.0, 2, "", []))
+        }
+        catch err {
+            bad_exit_rejected ← true
+        }
+
+        assert bad_exit_rejected
+        mut bool missing_reason_rejected ← false
+        do {
+            let r.AttemptReceipt ? ← r.seal_receipt(sample_receipt("bad-3", r.AttemptKind.Measured, r.AttemptStatus.Refused, r.CorrectnessVerdict.NotRun, 0.0, null, "", []))
+        }
+        catch err {
+            missing_reason_rejected ← true
+        }
+
+        assert missing_reason_rejected
+        mut bool unsafe_id_rejected ← false
+        do {
+            let r.AttemptReceipt ? ← r.seal_receipt(sample_receipt("../escape", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 1.0, 0, "", []))
+        }
+        catch err {
+            unsafe_id_rejected ← true
+        }
+
+        assert unsafe_id_rejected
+    }
+
+    test "ignores orphaned staging and partial files from crash before publish" {
+        let string base ← fs.create_temp_dir("", "proof-receipt-crash-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(base)
+            let r.AttemptReceipt sealed ← r.seal_receipt(sample_receipt("attempt-orphan", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 2.0, 0, "", []))
+            let string orphan_stage ← path.join([base, "staging", "attempt-orphan.deadbeef.tmp"])
+            let string orphan_wire ← r.receipt_to_string(sealed)
+            fs.write_file(orphan_stage, orphan_wire) ⊥ pass
+            let string final_path ← r.receipt_path(store, sealed.identity.logical_key, "attempt-orphan")
+            let string bucket ← path.parent(final_path)
+            fs.create_dir(bucket) ⊥ pass
+            fs.write_file(path.join([bucket, "attempt-partial.tmp"]), "{truncated") ⊥ pass
+            let list<string> orphans ← r.list_staging_orphans(store)
+            assert orphans.length() ≡ 1
+            let list<string> ids ← r.list_attempt_ids(store, sealed.identity.logical_key)
+            assert ids.length() ≡ 0
+            let list<r.AttemptReceipt> passes ← r.list_qualifying_passes(store, sealed.identity.logical_key)
+            assert passes.length() ≡ 0
+            mut bool not_found ← false
+            do {
+                let r.AttemptReceipt ? ← r.read_receipt(store, sealed.identity.logical_key, "attempt-orphan")
+            }
+            catch err {
+                not_found ← true
+            }
+
+            assert not_found
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "rejects truncated and tampered finalized receipt files" {
+        let string base ← fs.create_temp_dir("", "proof-receipt-corrupt-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(base)
+            let r.AttemptReceipt published ← r.publish_receipt(store, sample_receipt("attempt-good", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.0, 0, "", []))
+            let string good_path ← r.receipt_path(store, published.identity.logical_key, "attempt-good")
+            let string wire ← fs.read_file<string>(good_path) ⊥ ""
+            let string trunc_path ← r.receipt_path(store, published.identity.logical_key, "attempt-trunc")
+            fs.write_file(trunc_path, wire.slice(0, wire.length() / 2) ⊥ "{") ⊥ pass
+            mut bool trunc_rejected ← false
+            do {
+                let r.AttemptReceipt ? ← r.read_receipt(store, published.identity.logical_key, "attempt-trunc")
+            }
+            catch err {
+                trunc_rejected ← true
+            }
+
+            assert trunc_rejected
+            let string tamper_path ← r.receipt_path(store, published.identity.logical_key, "attempt-tamper")
+            fs.write_file(tamper_path, wire.replace("8.0", "1.0")) ⊥ pass
+            mut bool tamper_rejected ← false
+            do {
+                let r.AttemptReceipt ? ← r.read_receipt(store, published.identity.logical_key, "attempt-tamper")
+            }
+            catch err {
+                tamper_rejected ← true
+            }
+
+            assert tamper_rejected
+            mut bool list_rejected ← false
+            do {
+                let list<r.AttemptReceipt> ? ← r.list_qualifying_passes(store, published.identity.logical_key)
+            }
+            catch err {
+                list_rejected ← true
+            }
+
+            assert list_rejected
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "rejects mismatched artifact digests on publish and read" {
+        let string base ← fs.create_temp_dir("", "proof-receipt-art-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(base)
+            let string art_path ← path.join([base, "out.bin"])
+            fs.write_file(art_path, "original-bytes") ⊥ pass
+            let string good_sha ← m.sha256_file(art_path) ⊥ ""
+            let string bad_sha ← m.sha256_text("different-bytes") ⊥ ""
+            mut bool pub_rejected ← false
+            do {
+                let r.AttemptReceipt ? ← r.publish_receipt(store, sample_receipt("attempt-bad-art", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 3.0, 0, "", [m.DigestEntry { rel_path ← "out.bin", sha256 ← bad_sha }]), base)
+            }
+            catch err {
+                pub_rejected ← true
+            }
+
+            assert pub_rejected
+            let r.AttemptReceipt pub ← r.publish_receipt(store, sample_receipt("attempt-ok-art", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 3.0, 0, "", [m.DigestEntry { rel_path ← "out.bin", sha256 ← good_sha }]), base)
+            fs.write_file(art_path, "mutated-bytes") ⊥ pass
+            mut bool read_rejected ← false
+            do {
+                let r.AttemptReceipt ? ← r.read_receipt(store, pub.identity.logical_key, "attempt-ok-art", base)
+            }
+            catch err {
+                read_rejected ← true
+            }
+
+            assert read_rejected
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "prevents two writers from claiming or overwriting the same attempt id" {
+        let string base ← fs.create_temp_dir("", "proof-receipt-race-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(base)
+            let r.AttemptReceipt first ← r.publish_receipt(store, sample_receipt("attempt-007", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 12.5, 0, "", []))
+            mut bool second_rejected ← false
+            do {
+                let r.AttemptReceipt ? ← r.publish_receipt(store, sample_receipt("attempt-007", r.AttemptKind.Measured, r.AttemptStatus.Failed, r.CorrectnessVerdict.Failed, 99.0, 1, "overwrite attempt", []))
+            }
+            catch err {
+                second_rejected ← true
+            }
+
+            assert second_rejected
+            let r.AttemptReceipt stored ← r.read_receipt(store, first.identity.logical_key, "attempt-007")
+            assert stored.duration.value ≡ 12.5
+            assert stored.status ≡ r.AttemptStatus.Passed
+            assert stored.record_sha256 ≡ first.record_sha256
+            let string key_hash ← m.sha256_text(first.identity.logical_key) ⊥ ""
+            let string held_lock ← path.join([base, "locks", "§--attempt-lock.lock"(key_hash)])
+            let signed guard ← flock.acquire(held_lock, false, 0)
+            mut bool lock_rejected ← false
+            do {
+                let r.AttemptReceipt ? ← r.publish_receipt(store, sample_receipt("attempt-lock", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 1.0, 0, "", []), "", 0)
+            }
+            catch err {
+                lock_rejected ← true
+            }
+
+            flock.release(guard) ⊥ pass
+            assert lock_rejected
+            assert (r.list_staging_orphans(store)).length() ≡ 0
+            assert ¬ fs.exists(r.receipt_path(store, first.identity.logical_key, "attempt-lock"))
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "preserves prior attempts on retry" {
+        let string base ← fs.create_temp_dir("", "proof-receipt-retry-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(base)
+            let r.AttemptReceipt a1 ← r.publish_receipt(store, sample_receipt("attempt-1", r.AttemptKind.Measured, r.AttemptStatus.TimedOut, r.CorrectnessVerdict.NotRun, 5000.0, null, "timed out", []))
+            let r.AttemptReceipt a2 ← r.publish_receipt(store, sample_receipt("attempt-2", r.AttemptKind.Measured, r.AttemptStatus.Interrupted, r.CorrectnessVerdict.NotRun, 250.0, 130, "interrupted", []))
+            let r.AttemptReceipt a3 ← r.publish_receipt(store, sample_receipt("attempt-3", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 11.25, 0, "", []))
+            let list<r.AttemptReceipt> all ← r.list_attempts(store, a1.identity.logical_key)
+            assert all.length() ≡ 3
+            let list<r.AttemptReceipt> passes ← r.list_qualifying_passes(store, a1.identity.logical_key)
+            assert passes.length() ≡ 1
+            assert passes[0].attempt_id ≡ a3.attempt_id
+            assert (r.read_receipt(store, a1.identity.logical_key, "attempt-2")).status ≡ r.AttemptStatus.Interrupted
+            assert a2.attempt_id ≡ "attempt-2"
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "scrubs and rejects absolute paths and hostnames in exported fields" {
+        let string raw ← "failed at /opt/synthetic/build host=node-01.local worker-02.internal tester@box.lan secret=abc123"
+        let string scrubbed ← r.scrub_public_text(raw, ["abc123"])
+        assert ¬ scrubbed.contains("/opt/synthetic/build")
+        assert ¬ scrubbed.contains("node-01.local")
+        assert ¬ scrubbed.contains("worker-02.internal")
+        assert ¬ scrubbed.contains("tester@box.lan")
+        assert ¬ scrubbed.contains("abc123")
+        do {
+            let r.AttemptReceipt dirty ← sample_receipt("attempt-scrub", r.AttemptKind.Measured, r.AttemptStatus.Failed, r.CorrectnessVerdict.Failed, 1.0, 1, raw, [])
+            mut bool unsafe_rejected ← false
+            do {
+                let r.AttemptReceipt ? ← r.seal_receipt(dirty)
+            }
+            catch err {
+                unsafe_rejected ← true
+            }
+
+            assert unsafe_rejected
+            let r.AttemptReceipt clean ← r.scrub_receipt(dirty, ["abc123"])
+            r.validate_public_safe_receipt(clean, ["abc123", "node-01.local"])
+            assert ¬ clean.reason.contains("/opt/synthetic/build")
+            assert ¬ clean.reason.contains("node-01.local")
+        }
+        catch err {
+            assert false
+        }
+    }
+}
