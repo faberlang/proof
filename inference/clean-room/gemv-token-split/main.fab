@@ -20,6 +20,8 @@ giving $450$ launches per token.
 \texttt{faber run --device <metal|cpu> inference/clean-room/gemv-token-split/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 @ public
 kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
@@ -103,50 +105,50 @@ kernel gemv_fin<size N, size P>(tensor<f32, [N, P]> frp, mut tensor<f32, [N]> fr
     }
 }
 
-fn weigh_49152(tensor<f32, [49152]> y) → int {
-    mut int total ← 0
+fn weigh_49152(tensor<f32, [49152]> y) → signed {
+    mut signed total ← 0
 
     for exclusive 49152 let i {
-        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
-fn weigh_960(tensor<f32, [960]> y) → int {
-    mut int total ← 0
+fn weigh_960(tensor<f32, [960]> y) → signed {
+    mut signed total ← 0
 
     for exclusive 960 let i {
-        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
-fn weigh_320(tensor<f32, [320]> y) → int {
-    mut int total ← 0
+fn weigh_320(tensor<f32, [320]> y) → signed {
+    mut signed total ← 0
 
     for exclusive 320 let i {
-        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
-fn weigh_2560(tensor<f32, [2560]> y) → int {
-    mut int total ← 0
+fn weigh_2560(tensor<f32, [2560]> y) → signed {
+    mut signed total ← 0
 
     for exclusive 2560 let i {
-        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
 @ cli { name = "gemv-token-split" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut list<tensor<f32, [960, 960]>> wq ← empty
     mut list<tensor<f32, [320, 960]>> wk ← empty
     mut list<tensor<f32, [320, 960]>> wv ← empty
@@ -247,13 +249,13 @@ main args args {
         panic err
     }
 
-    mut int sq ← 0
-    mut int sk ← 0
-    mut int sv ← 0
-    mut int so ← 0
-    mut int sg ← 0
-    mut int su ← 0
-    mut int sd ← 0
+    mut signed sq ← 0
+    mut signed sk ← 0
+    mut signed sv ← 0
+    mut signed so ← 0
+    mut signed sg ← 0
+    mut signed su ← 0
+    mut signed sd ← 0
 
     for exclusive 32 let l {
         sq ← sq + weigh_960(oq[l])
@@ -265,17 +267,17 @@ main args args {
         sd ← sd + weigh_960(od[l])
     }
 
-    print "unit token"
-    print "bytes_per_unit 1449406208"
-    print "flops_per_unit 723517440"
-    print "q §"(sq)
-    print "k §"(sk)
-    print "v §"(sv)
-    print "o §"(so)
-    print "gate §"(sg)
-    print "up §"(su)
-    print "down §"(sd)
-    print "head §"(weigh_49152(logits))
+    console.out ⇇ "unit token\n"
+    console.out ⇇ "bytes_per_unit 1449406208\n"
+    console.out ⇇ "flops_per_unit 723517440\n"
+    console.out ⇇ "q §\n"(sq)
+    console.out ⇇ "k §\n"(sk)
+    console.out ⇇ "v §\n"(sv)
+    console.out ⇇ "o §\n"(so)
+    console.out ⇇ "gate §\n"(sg)
+    console.out ⇇ "up §\n"(su)
+    console.out ⇇ "down §\n"(sd)
+    console.out ⇇ "head §\n"(weigh_49152(logits))
 }
 
 +++ text stdout
