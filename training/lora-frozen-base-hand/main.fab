@@ -65,28 +65,28 @@ kernel fill_dy(mut tensor<f32, [256, 2560]> dy) → void {
     }
 }
 
-fn x_f64(int t, int k) → f64 {
+fn x_f64(signed t, signed k) → f64 {
     return (((t * 3 + k * 5 + 1) % 13 ↦ f64) - 6.0) * 0.125
 }
 
-fn w_f64(int k, int n) → f64 {
+fn w_f64(signed k, signed n) → f64 {
     return (((k * 7 + n * 3 + 2) % 11 ↦ f64) - 5.0) * 0.25
 }
 
-fn a_f64(int k, int r) → f64 {
+fn a_f64(signed k, signed r) → f64 {
     return (((k * 5 + r * 7 + 3) % 9 ↦ f64) - 4.0) * 0.125
 }
 
-fn b_f64(int r, int n) → f64 {
+fn b_f64(signed r, signed n) → f64 {
     return (((r * 11 + n * 5 + 1) % 9 ↦ f64) - 4.0) * 0.125
 }
 
-fn dy_f64(int t, int n) → f64 {
+fn dy_f64(signed t, signed n) → f64 {
     return (((t * 5 + n * 3 + 4) % 7 ↦ f64) - 3.0) * 0.125
 }
 
 @ public
-fn outside(f64 got, f64 want) → int {
+fn outside(f64 got, f64 want) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -99,13 +99,13 @@ fn outside(f64 got, f64 want) → int {
     return 0
 }
 
-fn weigh2048<size R, size C>(tensor<f32, [R, C]> m) → int {
+fn weigh2048<size R, size C>(tensor<f32, [R, C]> m) → signed {
     let list<f32> values ← m ↦ list<f32>
-    mut int total ← 0
-    mut int at ← 0
+    mut signed total ← 0
+    mut signed at ← 0
 
     for from values let v {
-        total ← total + (v * 2048.0 ↦ int via floor ⊥ 0) * (at % 89 + 1)
+        total ← total + (v * 2048.0 ↦ signed via floor ⊥ 0) * (at % 89 + 1)
         at ← at + 1
     }
 
@@ -113,9 +113,9 @@ fn weigh2048<size R, size C>(tensor<f32, [R, C]> m) → int {
 }
 
 @ cli { name = "lora-frozen-base-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 960]> x ← empty
     mut tensor<f32, [960, 2560]> w_base ← empty
     mut tensor<f32, [960, 16]> a ← empty
@@ -180,7 +180,7 @@ main args args {
     let list<f32> dx_vals ← dx.flatten()
     let list<f32> da_vals ← da.flatten()
     let list<f32> db_vals ← db.flatten()
-    mut int bad_da ← 0
+    mut signed bad_da ← 0
 
     for exclusive 960 let k {
         for exclusive 16 let r {
@@ -194,7 +194,7 @@ main args args {
         }
     }
 
-    mut int bad_db ← 0
+    mut signed bad_db ← 0
 
     for exclusive 16 let r {
         for exclusive 2560 let col {
@@ -208,10 +208,10 @@ main args args {
         }
     }
 
-    mut int bad_dx ← 0
+    mut signed bad_dx ← 0
 
     for exclusive 8 let s {
-        let int t ← s * 32
+        let signed t ← s * 32
 
         for exclusive 960 let k {
             mut f64 want ← 0.0

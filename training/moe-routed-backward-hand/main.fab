@@ -20,6 +20,7 @@ Routed kernels match the selected expert via a static \texttt{for exclusive 16} 
 
 +++ faber
 import from "gradus:moe_bwd" let moe
+import from "norma:console"
 
 const size T = 128
 
@@ -120,11 +121,11 @@ kernel fill_dy(mut tensor<f32, [128, 256]> dy) → void {
     }
 }
 
-fn xval(int t, int d) → f64 {
+fn xval(signed t, signed d) → f64 {
     let f64 base ← (((t * 7 + d * 3 + 1) % 11 - 5) ↦ f64) * 0.02
-    let int g ← d / 16
-    let int p0 ← t % 14
-    let int p1 ← (t * 3 + 5) % 14
+    let signed g ← d / 16
+    let signed p0 ← t % 14
+    let signed p1 ← (t * 3 + 5) % 14
 
     if g ≡ p0 then return base + 0.22
 
@@ -133,7 +134,7 @@ fn xval(int t, int d) → f64 {
     return base
 }
 
-fn wrval(int d, int e) → f64 {
+fn wrval(signed d, signed e) → f64 {
     let f64 base ← (((d * 5 + e * 11 + 3) % 13 - 6) ↦ f64) * 0.015
 
     if d / 16 ≡ e then return base + 0.4
@@ -141,30 +142,30 @@ fn wrval(int d, int e) → f64 {
     return base
 }
 
-fn biasval(int e) → f64 {
+fn biasval(signed e) → f64 {
     if e ≽ 14 then return -0.35
 
     return (((e * 5 + 2) % 7 - 3) ↦ f64) * 0.045
 }
 
-fn wgval(int e, int d, int f) → f64 {
+fn wgval(signed e, signed d, signed f) → f64 {
     return (((e * 17 + d * 7 + f * 3 + 1) % 11 - 5) ↦ f64) * 0.02
 }
 
-fn wuval(int e, int d, int f) → f64 {
+fn wuval(signed e, signed d, signed f) → f64 {
     return (((e * 13 + d * 5 + f * 11 + 2) % 9 - 4) ↦ f64) * 0.02
 }
 
-fn wdval(int e, int f, int d) → f64 {
+fn wdval(signed e, signed f, signed d) → f64 {
     return (((e * 19 + f * 3 + d * 7 + 3) % 13 - 6) ↦ f64) * 0.015
 }
 
-fn dyval(int t, int d) → f64 {
+fn dyval(signed t, signed d) → f64 {
     return (((t * 5 + d * 11 + 2) % 9 - 4) ↦ f64) * 0.05
 }
 
 @ public
-fn bias_step(f64 b, int count, int target) → f64 {
+fn bias_step(f64 b, signed count, signed target) → f64 {
     if count ≺ target then return b + 0.001
 
     if count ≻ target then return b - 0.001
@@ -173,7 +174,7 @@ fn bias_step(f64 b, int count, int target) → f64 {
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -187,9 +188,9 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
 }
 
 @ cli { name = "moe-routed-backward-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [128, 256]> x ← empty
     mut tensor<f32, [256, 16]> wr ← empty
     mut tensor<f32, [16]> bias ← empty
@@ -251,7 +252,7 @@ main args args {
     let list<f32> dwu_flat ← dw_up.flatten()
     let list<f32> dwd_flat ← dw_down.flatten()
     let list<f32> bnext_flat ← bias_next.flatten()
-    mut list<int> ref_counts ← []
+    mut list<signed> ref_counts ← []
 
     for exclusive 16 let e {
         ref_counts.append(0)
@@ -288,8 +289,8 @@ main args args {
             dy_row.append(dyval(t, d))
         }
 
-        mut int b0 ← -1
-        mut int b1 ← -1
+        mut signed b0 ← -1
+        mut signed b1 ← -1
         mut f64 v0 ← -1000000.0
         mut f64 v1 ← -1000000.0
         mut f64 s0 ← 0.0
@@ -325,12 +326,12 @@ main args args {
         let f64 z ← s0 + s1
         let f64 rw0 ← s0 / z
         let f64 rw1 ← s1 / z
-        let list<int> sel_e ← [b0, b1]
+        let list<signed> sel_e ← [b0, b1]
         let list<f64> sel_w ← [rw0, rw1]
         mut list<f64> slot_dw ← [0.0, 0.0]
 
         for exclusive 2 let k {
-            let int e ← sel_e[k]
+            let signed e ← sel_e[k]
             let f64 wk ← sel_w[k]
             mut list<f64> g_vec ← []
             mut list<f64> u_vec ← []
@@ -363,7 +364,7 @@ main args args {
                 let f64 duv ← dh_w * gv * sig
                 dg_vec.append(dgv)
                 du_vec.append(duv)
-                let int wd_row ← (e * 256 + f) * 256
+                let signed wd_row ← (e * 256 + f) * 256
 
                 for exclusive 256 let d {
                     ref_dwd[wd_row + d] ← ref_dwd[wd_row + d] + hv * (wk * dy_row[d])
@@ -381,7 +382,7 @@ main args args {
 
                 dwk ← dwk + dy_row[d] * od
                 mut f64 dx_acc ← 0.0
-                let int w_row ← (e * 256 + d) * 256
+                let signed w_row ← (e * 256 + d) * 256
 
                 for exclusive 256 let f {
                     dx_acc ← dx_acc + dg_vec[f] * wgval(e, d, f) + du_vec[f] * wuval(e, d, f)
@@ -406,10 +407,10 @@ main args args {
         }
     }
 
-    mut int active_experts ← 0
-    mut int unselected_experts ← 0
-    mut int bad_bias ← 0
-    mut int stray_unselected ← 0
+    mut signed active_experts ← 0
+    mut signed unselected_experts ← 0
+    mut signed bad_bias ← 0
+    mut signed stray_unselected ← 0
 
     for exclusive 16 let e {
         if ref_counts[e] ≻ 0 {
@@ -417,7 +418,7 @@ main args args {
         }
         else {
             unselected_experts ← unselected_experts + 1
-            let int base ← e * 65536
+            let signed base ← e * 65536
 
             for exclusive 65536 let off {
                 if (dwg_flat[base + off] ↦ f64).abs() ≻ 0.0 or (dwu_flat[base + off] ↦ f64).abs() ≻ 0.0 or (dwd_flat[base + off] ↦ f64).abs() ≻ 0.0 {
@@ -430,21 +431,21 @@ main args args {
         bad_bias ← bad_bias + outside(bnext_flat[e] ↦ f64, want_b, 0.000001, 0.00001)
     }
 
-    mut int bad_dx ← 0
+    mut signed bad_dx ← 0
 
     for exclusive 32768 let idx {
         bad_dx ← bad_dx + outside(dx_flat[idx] ↦ f64, ref_dx[idx], 0.00001, 0.0002)
     }
 
-    mut int bad_dwr ← 0
+    mut signed bad_dwr ← 0
 
     for exclusive 4096 let idx {
         bad_dwr ← bad_dwr + outside(dwr_flat[idx] ↦ f64, ref_dwr[idx], 0.00001, 0.0002)
     }
 
-    mut int bad_dwg ← 0
-    mut int bad_dwu ← 0
-    mut int bad_dwd ← 0
+    mut signed bad_dwg ← 0
+    mut signed bad_dwu ← 0
+    mut signed bad_dwd ← 0
 
     for exclusive 1048576 let idx {
         bad_dwg ← bad_dwg + outside(dwg_flat[idx] ↦ f64, ref_dwg[idx], 0.00001, 0.0002)
@@ -452,18 +453,18 @@ main args args {
         bad_dwd ← bad_dwd + outside(dwd_flat[idx] ↦ f64, ref_dwd[idx], 0.00001, 0.0002)
     }
 
-    print "unit moe-routed-backward"
-    print "bytes_per_unit 25591936"
-    print "flops_per_unit 305135616"
-    print "active_experts §"(active_experts)
-    print "unselected_experts §"(unselected_experts)
-    print "unselected_expert_grad_nonzero §"(stray_unselected)
-    print "bias_next_outside_tolerance §"(bad_bias)
-    print "dx_outside_tolerance §"(bad_dx)
-    print "dw_router_outside_tolerance §"(bad_dwr)
-    print "dw_gate_outside_tolerance §"(bad_dwg)
-    print "dw_up_outside_tolerance §"(bad_dwu)
-    print "dw_down_outside_tolerance §"(bad_dwd)
+    console.out ⇇ "unit moe-routed-backward\n"
+    console.out ⇇ "bytes_per_unit 25591936\n"
+    console.out ⇇ "flops_per_unit 305135616\n"
+    console.out ⇇ "active_experts §\n"(active_experts)
+    console.out ⇇ "unselected_experts §\n"(unselected_experts)
+    console.out ⇇ "unselected_expert_grad_nonzero §\n"(stray_unselected)
+    console.out ⇇ "bias_next_outside_tolerance §\n"(bad_bias)
+    console.out ⇇ "dx_outside_tolerance §\n"(bad_dx)
+    console.out ⇇ "dw_router_outside_tolerance §\n"(bad_dwr)
+    console.out ⇇ "dw_gate_outside_tolerance §\n"(bad_dwg)
+    console.out ⇇ "dw_up_outside_tolerance §\n"(bad_dwu)
+    console.out ⇇ "dw_down_outside_tolerance §\n"(bad_dwd)
 }
 
 +++ faber test

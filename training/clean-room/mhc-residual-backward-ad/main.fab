@@ -16,14 +16,16 @@ AD twin of \texttt{mhc-residual-backward-hand} ($S = 4$, $T = 256$, $D = 512$, $
 Flattens $(T, D)$ into $H \in \mathbb{R}^{4\times 131072}$, expresses Sinkhorn normalizations via a $[4, 4]$ all-ones matrix ($Q_k = P_k \oslash (P_k \mathbf{1})$, $P_{k+1} = Q_k \oslash (\mathbf{1} Q_k)$), and lifts $H_{\mathrm{pre}}, H_{\mathrm{post}}$ to $[4, 4]$ diagonal matrices so every product is $[4, 4] \cdot [4, N]$ (avoiding broadcast-division and rank-1 outer-product KIR refusals). Run with \texttt{faber run --device metal training/clean-room/mhc-residual-backward-ad/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 const size T = 256
 
 const size S = 4
 
 const size D = 512
 
-@ radix { lane = "air" }
-@ radix backward "mhc_backward"
+@ faber { lane = "air" }
+@ faber backward "mhc_backward"
 @ public
 kernel mhc_forward(tensor<f32, [4, 131072]> h, tensor<f32, [4, 4]> m_raw, tensor<f32, [4, 4]> h_pre_diag, tensor<f32, [4, 4]> h_post_diag, tensor<f32, [4, 4]> ones) → tensor<f32, [4, 131072]> {
     let _ p0 ← m_raw.exp()
@@ -46,10 +48,6 @@ kernel mhc_forward(tensor<f32, [4, 131072]> h, tensor<f32, [4, 4]> m_raw, tensor
     let _ u ← ones ⋅ h_pre_diag ⋅ h
     let _ fu ← u.silu()
     return m ⋅ h + h_post_diag ⋅ fu
-}
-
-fn nil() → void {
-    pass
 }
 
 @ public
@@ -102,23 +100,23 @@ kernel fill_ones(mut tensor<f32, [4, 4]> o) → void {
     }
 }
 
-fn hval(int t, int s, int d) → f64 {
+fn hval(signed t, signed s, signed d) → f64 {
     return ((t * 7 + s * 13 + d * 3) % 11 ↦ f64) * 0.2 - 1.0
 }
 
-fn dyval(int t, int s, int d) → f64 {
+fn dyval(signed t, signed s, signed d) → f64 {
     return ((t * 5 + s * 11 + d * 7 + 1) % 9 ↦ f64) * 0.125 - 0.5
 }
 
-fn mraw_val(int r, int c) → f64 {
+fn mraw_val(signed r, signed c) → f64 {
     return ((r * 5 + c * 3 + 2) % 9 ↦ f64) * 0.25 - 1.0
 }
 
-fn hpre_val(int s) → f64 {
+fn hpre_val(signed s) → f64 {
     return 0.2 + (s ↦ f64) * 0.05
 }
 
-fn hpost_val(int s) → f64 {
+fn hpost_val(signed s) → f64 {
     return 0.4 + (s ↦ f64) * 0.1
 }
 
@@ -287,7 +285,7 @@ fn sinkhorn_f64_backward(list<f64> m_raw, list<f64> dm_in) → list<f64> {
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -301,9 +299,9 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
 }
 
 @ cli { name = "mhc-residual-backward-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [4, 131072]> h ← empty
     mut tensor<f32, [4, 131072]> dy ← empty
     mut tensor<f32, [4, 4]> m_raw ← empty
@@ -322,7 +320,7 @@ main args args {
     mut tensor<f32, [4, 4]> dh_post_diag ← empty
 
     for exclusive n let step {
-        let _ grads ← mhc_backward(h, m_raw, h_pre_diag, h_post_diag, ones, nil(), dy)
+        let _ grads ← mhc_backward(h, m_raw, h_pre_diag, h_post_diag, ones, null, dy)
         dh ← grads[0]
         dm_raw ← grads[1]
         dh_pre_diag ← grads[2]
@@ -350,7 +348,7 @@ main args args {
 
     mut list<f64> dh_pre_ref ← [0.0, 0.0, 0.0, 0.0]
     mut list<f64> dh_post_ref ← [0.0, 0.0, 0.0, 0.0]
-    mut int bad_dh ← 0
+    mut signed bad_dh ← 0
 
     for exclusive 256 let t {
         for exclusive 512 let d {
@@ -383,33 +381,33 @@ main args args {
                 }
 
                 let f64 want_dh ← mix_grad + hpre_val(j) * du
-                let int off ← j * 131072 + t * 512 + d
+                let signed off ← j * 131072 + t * 512 + d
                 bad_dh ← bad_dh + outside(dh_flat[off] ↦ f64, want_dh, 0.00001, 0.0001)
             }
         }
     }
 
     let list<f64> dm_raw_ref ← sinkhorn_f64_backward(m_raw_ref, dm_ref)
-    mut int bad_dm_raw ← 0
+    mut signed bad_dm_raw ← 0
 
     for exclusive 16 let idx {
         bad_dm_raw ← bad_dm_raw + outside(dm_raw_flat[idx] ↦ f64, dm_raw_ref[idx], 0.001, 0.0002)
     }
 
-    mut int bad_dh_pre ← 0
-    mut int bad_dh_post ← 0
+    mut signed bad_dh_pre ← 0
+    mut signed bad_dh_post ← 0
 
     for exclusive 4 let s {
         bad_dh_pre ← bad_dh_pre + outside(dh_pre_flat[s * 4 + s] ↦ f64, dh_pre_ref[s], 0.001, 0.0002)
         bad_dh_post ← bad_dh_post + outside(dh_post_flat[s * 4 + s] ↦ f64, dh_post_ref[s], 0.001, 0.0002)
     }
 
-    print "unit mhc-residual-backward"
-    print "bytes_per_unit 6291648"
-    print "dh_outside_tolerance §"(bad_dh)
-    print "dm_raw_outside_tolerance §"(bad_dm_raw)
-    print "dh_pre_outside_tolerance §"(bad_dh_pre)
-    print "dh_post_outside_tolerance §"(bad_dh_post)
+    console.out ⇇ "unit mhc-residual-backward\n"
+    console.out ⇇ "bytes_per_unit 6291648\n"
+    console.out ⇇ "dh_outside_tolerance §\n"(bad_dh)
+    console.out ⇇ "dm_raw_outside_tolerance §\n"(bad_dm_raw)
+    console.out ⇇ "dh_pre_outside_tolerance §\n"(bad_dh_pre)
+    console.out ⇇ "dh_post_outside_tolerance §\n"(bad_dh_post)
 }
 
 +++ faber test

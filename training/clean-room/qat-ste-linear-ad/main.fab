@@ -13,15 +13,13 @@ args = ["1"]
 Hybrid AD twin of \texttt{qat-ste-linear-hand} for block-16 symmetric 4-bit QAT ($W_{\mathrm{master}} \in \mathbb{R}^{960\times 2560}$, $T = 256$, clip factor $0.875$, $2.519\,\mathrm{GFLOP}$, $24.25\,\mathrm{MB}$ compulsory bytes). Because AIR currently lacks \texttt{abs}, \texttt{max} reverse-AD, \texttt{round}/\texttt{clamp}, \texttt{detach}, and custom-VJP hooks, lane kernels compute $(W_q, \text{mask})$ and apply the STE clip mask while \texttt{@ radix backward "qat\_linear\_backward"} differentiates $Y = X W_q$. Shares exact dyadic checksums and host \texttt{f64} oracle with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/qat-ste-linear-ad/main.fab -- <n>}.
 
 +++ faber
-@ radix { lane = "air" }
-@ radix backward "qat_linear_backward"
+import from "norma:console"
+
+@ faber { lane = "air" }
+@ faber backward "qat_linear_backward"
 @ public
 kernel qat_linear(tensor<f32, [256, 960]> x, tensor<f32, [960, 2560]> w_q) → tensor<f32, [256, 2560]> {
     return x ⋅ w_q
-}
-
-fn nil() → void {
-    pass
 }
 
 @ public
@@ -92,15 +90,15 @@ kernel apply_ste_mask(tensor<f32, [960, 2560]> dw_q, tensor<f32, [960, 2560]> ma
     }
 }
 
-fn x_f64(int t, int k) → f64 {
+fn x_f64(signed t, signed k) → f64 {
     return (((t * 3 + k * 5 + 1) % 13 ↦ f64) - 6.0) * 0.125
 }
 
-fn wm_f64(int k, int n) → f64 {
+fn wm_f64(signed k, signed n) → f64 {
     return (((k * 7 + n * 5 + 3) % 23 ↦ f64) - 11.0) * 0.125 + 0.03125
 }
 
-fn dy_f64(int t, int n) → f64 {
+fn dy_f64(signed t, signed n) → f64 {
     return (((t * 5 + n * 3 + 4) % 7 ↦ f64) - 3.0) * 0.125
 }
 
@@ -113,7 +111,7 @@ fn quant_level_f64(f64 v, f64 s) → f64 {
 }
 
 @ public
-fn outside(f64 got, f64 want) → int {
+fn outside(f64 got, f64 want) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -126,13 +124,13 @@ fn outside(f64 got, f64 want) → int {
     return 0
 }
 
-fn weigh<size R, size C>(tensor<f32, [R, C]> m, f32 mult) → int {
+fn weigh<size R, size C>(tensor<f32, [R, C]> m, f32 mult) → signed {
     let list<f32> values ← m ↦ list<f32>
-    mut int total ← 0
-    mut int at ← 0
+    mut signed total ← 0
+    mut signed at ← 0
 
     for from values let v {
-        total ← total + (v * mult ↦ int via floor ⊥ 0) * (at % 89 + 1)
+        total ← total + (v * mult ↦ signed via floor ⊥ 0) * (at % 89 + 1)
         at ← at + 1
     }
 
@@ -140,9 +138,9 @@ fn weigh<size R, size C>(tensor<f32, [R, C]> m, f32 mult) → int {
 }
 
 @ cli { name = "qat-ste-linear-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 960]> x ← empty
     mut tensor<f32, [960, 2560]> w_master ← empty
     mut tensor<f32, [256, 2560]> dy ← empty
@@ -159,7 +157,7 @@ main args args {
     for exclusive n let step {
         group_scales(w_master, mut scales)
         quant_apply(w_master, scales, mut w_q, mut mask)
-        let _ grads ← qat_linear_backward(x, w_q, nil(), dy)
+        let _ grads ← qat_linear_backward(x, w_q, null, dy)
         dx ← grads[0]
         dw_q ← grads[1]
         apply_ste_mask(dw_q, mask, mut dw_master)
@@ -170,7 +168,7 @@ main args args {
     let list<f32> mask_vals ← mask.flatten()
     let list<f32> dx_vals ← dx.flatten()
     let list<f32> dw_vals ← dw_master.flatten()
-    mut int clipped ← 0
+    mut signed clipped ← 0
 
     for from mask_vals let mv {
         if mv ≺ 0.5 {
@@ -210,14 +208,14 @@ main args args {
         }
     }
 
-    mut int bad_dx ← 0
+    mut signed bad_dx ← 0
 
     for exclusive 8 let sample {
-        let int t ← sample * 32
+        let signed t ← sample * 32
 
         for exclusive 960 let k {
             mut f64 want ← 0.0
-            let int w_row ← k * 2560
+            let signed w_row ← k * 2560
 
             for exclusive 2560 let col {
                 want ← want + dy_f64(t, col) * wq_ref[w_row + col]
@@ -227,11 +225,11 @@ main args args {
         }
     }
 
-    mut int bad_dw ← 0
+    mut signed bad_dw ← 0
 
     for exclusive 8 let sample {
-        let int k ← sample * 120
-        let int w_row ← k * 2560
+        let signed k ← sample * 120
+        let signed w_row ← k * 2560
 
         for exclusive 2560 let col {
             mut f64 want ← 0.0
@@ -246,14 +244,14 @@ main args args {
         }
     }
 
-    print "unit qat-ste-linear"
-    print "flops_per_unit 2519040000"
-    print "bytes_per_unit 24248320"
-    print "clipped_weights §"(clipped)
-    print "dx_checksum §"(weigh(dx, 2048.0))
-    print "dw_master_checksum §"(weigh(dw_master, 64.0))
-    print "dx_sample_outside_tolerance §"(bad_dx)
-    print "dw_sample_outside_tolerance §"(bad_dw)
+    console.out ⇇ "unit qat-ste-linear\n"
+    console.out ⇇ "flops_per_unit 2519040000\n"
+    console.out ⇇ "bytes_per_unit 24248320\n"
+    console.out ⇇ "clipped_weights §\n"(clipped)
+    console.out ⇇ "dx_checksum §\n"(weigh(dx, 2048.0))
+    console.out ⇇ "dw_master_checksum §\n"(weigh(dw_master, 64.0))
+    console.out ⇇ "dx_sample_outside_tolerance §\n"(bad_dx)
+    console.out ⇇ "dw_sample_outside_tolerance §\n"(bad_dw)
 }
 
 +++ faber test

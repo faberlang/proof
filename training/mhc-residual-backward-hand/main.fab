@@ -31,6 +31,7 @@ Host \texttt{f64} oracle (cross-checked against central finite differences in \t
 
 +++ faber
 import from "gradus:mhc_bwd" let mhc
+import from "norma:console"
 
 const size T = 256
 
@@ -74,23 +75,23 @@ kernel fill_vec(mut tensor<f32, [4]> v, f32 base, f32 step) → void {
     }
 }
 
-fn hval(int t, int s, int d) → f64 {
+fn hval(signed t, signed s, signed d) → f64 {
     return ((t * 7 + s * 13 + d * 3) % 11 ↦ f64) * 0.2 - 1.0
 }
 
-fn dyval(int t, int s, int d) → f64 {
+fn dyval(signed t, signed s, signed d) → f64 {
     return ((t * 5 + s * 11 + d * 7 + 1) % 9 ↦ f64) * 0.125 - 0.5
 }
 
-fn mraw_val(int r, int c) → f64 {
+fn mraw_val(signed r, signed c) → f64 {
     return ((r * 5 + c * 3 + 2) % 9 ↦ f64) * 0.25 - 1.0
 }
 
-fn hpre_val(int s) → f64 {
+fn hpre_val(signed s) → f64 {
     return 0.2 + (s ↦ f64) * 0.05
 }
 
-fn hpost_val(int s) → f64 {
+fn hpost_val(signed s) → f64 {
     return 0.4 + (s ↦ f64) * 0.1
 }
 
@@ -259,7 +260,7 @@ fn sinkhorn_f64_backward(list<f64> m_raw, list<f64> dm_in) → list<f64> {
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -273,9 +274,9 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
 }
 
 @ cli { name = "mhc-residual-backward-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 4, 512]> h ← empty
     mut tensor<f32, [256, 4, 512]> dy ← empty
     mut tensor<f32, [4, 4]> m_raw ← empty
@@ -382,7 +383,7 @@ main args args {
 
     mut list<f64> dh_pre_ref ← [0.0, 0.0, 0.0, 0.0]
     mut list<f64> dh_post_ref ← [0.0, 0.0, 0.0, 0.0]
-    mut int bad_dh ← 0
+    mut signed bad_dh ← 0
 
     for exclusive 256 let t {
         for exclusive 512 let d {
@@ -415,33 +416,33 @@ main args args {
                 }
 
                 let f64 want_dh ← mix_grad + hpre_val(j) * du
-                let int off ← (t * 4 + j) * 512 + d
+                let signed off ← (t * 4 + j) * 512 + d
                 bad_dh ← bad_dh + outside(dh_flat[off] ↦ f64, want_dh, 0.00001, 0.0001)
             }
         }
     }
 
     let list<f64> dm_raw_ref ← sinkhorn_f64_backward(m_raw_ref, dm_ref)
-    mut int bad_dm_raw ← 0
+    mut signed bad_dm_raw ← 0
 
     for exclusive 16 let idx {
         bad_dm_raw ← bad_dm_raw + outside(dm_raw_flat[idx] ↦ f64, dm_raw_ref[idx], 0.001, 0.0002)
     }
 
-    mut int bad_dh_pre ← 0
-    mut int bad_dh_post ← 0
+    mut signed bad_dh_pre ← 0
+    mut signed bad_dh_post ← 0
 
     for exclusive 4 let s {
         bad_dh_pre ← bad_dh_pre + outside(dh_pre_flat[s] ↦ f64, dh_pre_ref[s], 0.001, 0.0002)
         bad_dh_post ← bad_dh_post + outside(dh_post_flat[s] ↦ f64, dh_post_ref[s], 0.001, 0.0002)
     }
 
-    print "unit mhc-residual-backward"
-    print "bytes_per_unit 6291648"
-    print "dh_outside_tolerance §"(bad_dh)
-    print "dm_raw_outside_tolerance §"(bad_dm_raw)
-    print "dh_pre_outside_tolerance §"(bad_dh_pre)
-    print "dh_post_outside_tolerance §"(bad_dh_post)
+    console.out ⇇ "unit mhc-residual-backward\n"
+    console.out ⇇ "bytes_per_unit 6291648\n"
+    console.out ⇇ "dh_outside_tolerance §\n"(bad_dh)
+    console.out ⇇ "dm_raw_outside_tolerance §\n"(bad_dm_raw)
+    console.out ⇇ "dh_pre_outside_tolerance §\n"(bad_dh_pre)
+    console.out ⇇ "dh_post_outside_tolerance §\n"(bad_dh_post)
 }
 
 +++ faber test

@@ -16,18 +16,16 @@ AD twin of \texttt{lora-frozen-base-hand} for $Y = X W_{\mathrm{base}} + 0.25\,(
 Because \texttt{@ radix backward} lacks selected-parameter differentiation and dead-replay pruning, \texttt{-ad} executes $3.861\,\mathrm{GFLOP}$ ($2.92\times$ \texttt{-hand}'s $1.324\,\mathrm{GFLOP}$) and allocates a $9.83\,\mathrm{MB}$ dead $\mathrm{d}W_{\mathrm{base}}$ buffer. Reports useful FLOPs/bytes for parity and matches \texttt{-hand}'s exact $1/2048$-quantized integer checksums. Run with \texttt{faber run --device metal training/clean-room/lora-frozen-base-ad/main.fab -- <n>}.
 
 +++ faber
-@ radix { lane = "air" }
-@ radix backward "lora_backward"
+import from "norma:console"
+
+@ faber { lane = "air" }
+@ faber backward "lora_backward"
 @ public
 kernel lora_forward(tensor<f32, [256, 960]> x, tensor<f32, [960, 2560]> w_base, tensor<f32, [960, 16]> a, tensor<f32, [16, 2560]> b) → tensor<f32, [256, 2560]> {
     let tensor<f32, [256, 16]> h ← x ⋅ a
     let tensor<f32, [256, 2560]> lora ← h ⋅ b
     let tensor<f32, [256, 2560]> base ← x ⋅ w_base
     return base + lora * 0.25
-}
-
-fn nil() → void {
-    pass
 }
 
 @ public
@@ -65,28 +63,28 @@ kernel fill_dy(mut tensor<f32, [256, 2560]> dy) → void {
     }
 }
 
-fn x_f64(int t, int k) → f64 {
+fn x_f64(signed t, signed k) → f64 {
     return (((t * 3 + k * 5 + 1) % 13 ↦ f64) - 6.0) * 0.125
 }
 
-fn w_f64(int k, int n) → f64 {
+fn w_f64(signed k, signed n) → f64 {
     return (((k * 7 + n * 3 + 2) % 11 ↦ f64) - 5.0) * 0.25
 }
 
-fn a_f64(int k, int r) → f64 {
+fn a_f64(signed k, signed r) → f64 {
     return (((k * 5 + r * 7 + 3) % 9 ↦ f64) - 4.0) * 0.125
 }
 
-fn b_f64(int r, int n) → f64 {
+fn b_f64(signed r, signed n) → f64 {
     return (((r * 11 + n * 5 + 1) % 9 ↦ f64) - 4.0) * 0.125
 }
 
-fn dy_f64(int t, int n) → f64 {
+fn dy_f64(signed t, signed n) → f64 {
     return (((t * 5 + n * 3 + 4) % 7 ↦ f64) - 3.0) * 0.125
 }
 
 @ public
-fn outside(f64 got, f64 want) → int {
+fn outside(f64 got, f64 want) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -99,13 +97,13 @@ fn outside(f64 got, f64 want) → int {
     return 0
 }
 
-fn weigh2048<size R, size C>(tensor<f32, [R, C]> m) → int {
+fn weigh2048<size R, size C>(tensor<f32, [R, C]> m) → signed {
     let list<f32> values ← m ↦ list<f32>
-    mut int total ← 0
-    mut int at ← 0
+    mut signed total ← 0
+    mut signed at ← 0
 
     for from values let v {
-        total ← total + (v * 2048.0 ↦ int via floor ⊥ 0) * (at % 89 + 1)
+        total ← total + (v * 2048.0 ↦ signed via floor ⊥ 0) * (at % 89 + 1)
         at ← at + 1
     }
 
@@ -113,9 +111,9 @@ fn weigh2048<size R, size C>(tensor<f32, [R, C]> m) → int {
 }
 
 @ cli { name = "lora-frozen-base-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 960]> x ← empty
     mut tensor<f32, [960, 2560]> w_base ← empty
     mut tensor<f32, [960, 16]> a ← empty
@@ -131,7 +129,7 @@ main args args {
     mut tensor<f32, [16, 2560]> db ← empty
 
     for exclusive n let step {
-        let _ grads ← lora_backward(x, w_base, a, b, nil(), dy)
+        let _ grads ← lora_backward(x, w_base, a, b, null, dy)
         dx ← grads[0]
         # grads[1] is the dead [960, 2560] dW_base computed by unselected AD.
         da ← grads[2]
@@ -165,7 +163,7 @@ main args args {
     let list<f32> dx_vals ← dx.flatten()
     let list<f32> da_vals ← da.flatten()
     let list<f32> db_vals ← db.flatten()
-    mut int bad_da ← 0
+    mut signed bad_da ← 0
 
     for exclusive 960 let k {
         for exclusive 16 let r {
@@ -179,7 +177,7 @@ main args args {
         }
     }
 
-    mut int bad_db ← 0
+    mut signed bad_db ← 0
 
     for exclusive 16 let r {
         for exclusive 2560 let col {
@@ -193,10 +191,10 @@ main args args {
         }
     }
 
-    mut int bad_dx ← 0
+    mut signed bad_dx ← 0
 
     for exclusive 8 let s {
-        let int t ← s * 32
+        let signed t ← s * 32
 
         for exclusive 960 let k {
             mut f64 want ← 0.0
@@ -213,15 +211,15 @@ main args args {
         }
     }
 
-    print "unit lora-frozen-base"
-    print "flops_per_unit 1324081152"
-    print "bytes_per_unit 14870528"
-    print "dx_checksum §"(weigh2048(dx))
-    print "da_checksum §"(weigh2048(da))
-    print "db_checksum §"(weigh2048(db))
-    print "dx_sample_outside_tolerance §"(bad_dx)
-    print "da_outside_tolerance §"(bad_da)
-    print "db_outside_tolerance §"(bad_db)
+    console.out ⇇ "unit lora-frozen-base\n"
+    console.out ⇇ "flops_per_unit 1324081152\n"
+    console.out ⇇ "bytes_per_unit 14870528\n"
+    console.out ⇇ "dx_checksum §\n"(weigh2048(dx))
+    console.out ⇇ "da_checksum §\n"(weigh2048(da))
+    console.out ⇇ "db_checksum §\n"(weigh2048(db))
+    console.out ⇇ "dx_sample_outside_tolerance §\n"(bad_dx)
+    console.out ⇇ "da_outside_tolerance §\n"(bad_da)
+    console.out ⇇ "db_outside_tolerance §\n"(bad_db)
 }
 
 +++ faber test
