@@ -26,7 +26,9 @@ Output sections are delimited by \texttt{== scenarios} (CSV),
 \texttt{== summary}, and \texttt{== time} (seconds).
 
 +++ faber
-import from "norma:time"
+import from "faber:console"
+
+import from "faber:time"
 
 import from "./data"
 
@@ -48,7 +50,7 @@ fn num32(f32 x) → string {
 
 # One aircraft row of the kernel's parameter tensor: the raw fields, then the
 # derived constants in the order of drone.derived, rounded to f32 once.
-fn aircraft_row(data.Aircraft ac, int r, mut tensor<f32, [2, 16]> prm) → void {
+fn aircraft_row(data.Aircraft ac, signed r, mut tensor<f32, [2, 16]> prm) → void {
     let float area ← PI * ac.rotor_radius_m * ac.rotor_radius_m
     let float cap ← ac.np * ac.cell_ah
     prm[[r, 0]] ← ac.n_rotors ↦ f32
@@ -69,7 +71,7 @@ fn aircraft_row(data.Aircraft ac, int r, mut tensor<f32, [2, 16]> prm) → void 
     prm[[r, 15]] ← ac.c_cont * cap ↦ f32
 }
 
-fn phase_row(int r, float carry, float ground, float qty, float rate, float vg, float vc, float wind, mut tensor<f32, [10, 8]> ph) → void {
+fn phase_row(signed r, float carry, float ground, float qty, float rate, float vg, float vc, float wind, mut tensor<f32, [10, 8]> ph) → void {
     ph[[r, 0]] ← carry ↦ f32
     ph[[r, 1]] ← ground ↦ f32
     ph[[r, 2]] ← qty ↦ f32
@@ -97,7 +99,7 @@ fn phase_table(data.Mission m, mut tensor<f32, [10, 8]> ph) → void {
     phase_row(4, 1.0, 0.0, la, lr, 0.0, -lr, 0.0, mut ph)
     phase_row(5, 1.0, 1.0, m.drop_s, 1.0, 0.0, 0.0, 0.0, mut ph)
     phase_row(6, 0.0, 0.0, h, cr, 0.0, cr, 0.0, mut ph)
-    phase_row(7, 0.0, 0.0, 0.0, sr, sr, 0.0, 0.0 - w, mut ph)
+    phase_row(7, 0.0, 0.0, 0.0, sr, sr, 0.0, -w, mut ph)
     phase_row(8, 0.0, 0.0, h - la, dr, 0.0, -dr, 0.0, mut ph)
     phase_row(9, 0.0, 0.0, la, lr, 0.0, -lr, 0.0, mut ph)
 }
@@ -129,7 +131,7 @@ fn fmt(float ∪ none x) → string {
     return num(x coalesce 0.0)
 }
 
-fn aircraft_name(int a) → string {
+fn aircraft_name(signed a) → string {
     if a ≡ 0 then return "quad"
 
     return "octo"
@@ -137,8 +139,8 @@ fn aircraft_name(int a) → string {
 
 # One probe batch of the bisection: pass flags (1 or 0) of the given scenarios.
 # Only the pass flags are read back here.
-fn probe(list<int> ac, list<float> pay, list<float> dist, tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> ocv_soc, tensor<f32, [8]> ocv_volts, tensor<f32, [8]> env) → list<int> {
-    let int n ← ac.length()
+fn probe(list<signed> ac, list<float> pay, list<float> dist, tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> ocv_soc, tensor<f32, [8]> ocv_volts, tensor<f32, [8]> env) → list<signed> {
+    let signed n ← ac.length()
     let size N ← n
     mut tensor<f32, [size N]> t_pay ← tf32[size N] {}
     mut tensor<f32, [size N]> t_dist ← tf32[size N] {}
@@ -158,17 +160,17 @@ fn probe(list<int> ac, list<float> pay, list<float> dist, tensor<f32, [2, 16]> p
     mut tensor<f32, [size N]> o_so ← tf32[size N] {}
     mut tensor<f32, [size N]> o_mf ← tf32[size N] {}
     kernel.fly_scenarios(t_pay, t_dist, t_ac, prm, ph, ocv_soc, ocv_volts, env, mut o_ok, mut o_en, mut o_ef, mut o_tk, mut o_cu, mut o_so, mut o_mf)
-    mut list<int> flags ← []
+    mut list<signed> flags ← []
 
     for exclusive n let i {
-        flags.append(o_ok[[i]] ↦ int)
+        flags.append(o_ok[[i]] ↦ signed)
     }
 
     return flags
 }
 
 fn bisect(tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> ocv_soc, tensor<f32, [8]> ocv_volts, tensor<f32, [8]> env) → list<float ∪ none> {
-    mut list<int> t_ac ← []
+    mut list<signed> t_ac ← []
     mut list<bool> t_pay ← []
     mut list<float> fixed ← []
     mut list<float> lo ← []
@@ -195,9 +197,9 @@ fn bisect(tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> oc
         }
     }
 
-    let int n ← t_ac.length()
+    let signed n ← t_ac.length()
     # Round 0: the lower bound and the upper bound of every search.
-    mut list<int> a0 ← []
+    mut list<signed> a0 ← []
     mut list<float> p0 ← []
     mut list<float> d0 ← []
 
@@ -210,12 +212,12 @@ fn bisect(tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> oc
         }
     }
 
-    let list<int> f0 ← probe(a0, p0, d0, prm, ph, ocv_soc, ocv_volts, env)
+    let list<signed> f0 ← probe(a0, p0, d0, prm, ph, ocv_soc, ocv_volts, env)
     mut bool searching ← true
 
-    while searching {
+    for ∞ while searching {
         mut list<float> mids ← []
-        mut list<int> pa ← []
+        mut list<signed> pa ← []
         mut list<float> pp ← []
         mut list<float> pd ← []
         mut bool any ← false
@@ -233,7 +235,7 @@ fn bisect(tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> oc
         }
 
         if any {
-            let list<int> fl ← probe(pa, pp, pd, prm, ph, ocv_soc, ocv_volts, env)
+            let list<signed> fl ← probe(pa, pp, pd, prm, ph, ocv_soc, ocv_volts, env)
 
             for exclusive n let t {
                 if hi[t] - lo[t] ≻ res[t] {
@@ -266,22 +268,22 @@ fn bisect(tensor<f32, [2, 16]> prm, tensor<f32, [10, 8]> ph, tensor<f32, [8]> oc
 }
 
 fn print_summary(list<float ∪ none> answers) → void {
-    print "search,aircraft,payload_kg,distance_m,result"
+    console.out ⇇ "search,aircraft,payload_kg,distance_m,result\n"
 
     for exclusive 2 let a {
         for exclusive 3 let k {
-            print "max_payload," + aircraft_name(a) + ",," + num(SUMMARY_DISTANCES_M[k]) + "," + fmt(answers[a * 6 + k])
+            console.out ⇇ "max_payload,§,,§,§\n"(aircraft_name(a), num(SUMMARY_DISTANCES_M[k]), fmt(answers[a * 6 + k]))
         }
 
         for exclusive 3 let k {
-            print "max_range," + aircraft_name(a) + "," + num(SUMMARY_PAYLOADS_KG[k]) + ",," + fmt(answers[a * 6 + 3 + k])
+            console.out ⇇ "max_range,§,§,,§\n"(aircraft_name(a), num(SUMMARY_PAYLOADS_KG[k]), fmt(answers[a * 6 + 3 + k]))
         }
     }
 }
 
 main args argv {
-    let int mode ← argv[0] ↦ int
-    let int req_reps ← argv[1] ↦ int
+    let signed mode ↤ argv[0]
+    let signed req_reps ↤ argv[1]
     mut tensor<f32, [2, 16]> prm ← tf32[2, 16] {}
     mut tensor<f32, [10, 8]> ph ← tf32[10, 8] {}
     mut tensor<f32, [8]> ocv_soc ← tf32[8] {}
@@ -292,23 +294,23 @@ main args argv {
     if mode ≡ 1 {
         # The whole bisection, repeated `reps` times for timing (step 4); the answers
         # printed are those of the last repeat.
-        let int breps ← req_reps ≺ 1 ✓ 1 ✗ req_reps
+        let signed breps ← req_reps ≺ 1 ✓ 1 ✗ req_reps
         mut list<float ∪ none> answers ← []
         mut list<string> btimes ← []
 
         for exclusive breps let r {
-            let int t0 ← time.monotonic()
+            let signed t0 ← time.monotonic()
             answers ← bisect(prm, ph, ocv_soc, ocv_volts, env)
-            let int t1 ← time.monotonic()
-            btimes.append("bisect," + "§"(r) + "," + num(((t1 - t0) ↦ float) / 1.0e9))
+            let signed t1 ← time.monotonic()
+            btimes.append("bisect,§,§"(r, num(((t1 - t0) ↦ float) / 1.0e9)))
         }
 
-        print "== summary"
+        console.out ⇇ "== summary\n"
         print_summary(answers)
-        print "== time"
+        console.out ⇇ "== time\n"
 
         for from btimes let line {
-            print line
+            console.out ⇇ "§\n"(line)
         }
     }
     else {
@@ -318,8 +320,8 @@ main args argv {
         mut tensor<f32, [size N]> pay ← tf32[size N] {}
         mut tensor<f32, [size N]> dist ← tf32[size N] {}
         mut tensor<i32, [size N]> acx ← ti32[size N] {}
-        mut list<int> task ← []
-        mut int n ← 0
+        mut list<signed> task ← []
+        mut signed n ← 0
 
         for exclusive 2 let a {
             for exclusive 3 let di {
@@ -351,18 +353,18 @@ main args argv {
         mut tensor<f32, [size N]> o_so ← tf32[size N] {}
         mut tensor<f32, [size N]> o_mf ← tf32[size N] {}
         mut list<string> times ← []
-        let int reps ← req_reps ≺ 1 ✓ 1 ✗ req_reps
+        let signed reps ← req_reps ≺ 1 ✓ 1 ✗ req_reps
 
         for exclusive reps let r {
-            let int t0 ← time.monotonic()
+            let signed t0 ← time.monotonic()
             kernel.fly_scenarios(pay, dist, acx, prm, ph, ocv_soc, ocv_volts, env, mut o_ok, mut o_en, mut o_ef, mut o_tk, mut o_cu, mut o_so, mut o_mf)
-            let int landed ← o_ok[[N - 1]] ↦ int
-            let int t1 ← time.monotonic()
-            times.append("sweep," + "§"(r) + "," + num(((t1 - t0) ↦ float) / 1.0e9))
+            let signed landed ← o_ok[[N - 1]] ↦ signed
+            let signed t1 ← time.monotonic()
+            times.append("sweep,§,§"(r, num(((t1 - t0) ↦ float) / 1.0e9)))
         }
 
-        print "== scenarios"
-        print "scenario,aircraft,payload_kg,distance_m,ok,err_nom,err_fail,takeoff_margin,max_current,final_soc,min_margin_fail"
+        console.out ⇇ "== scenarios\n"
+        console.out ⇇ "scenario,aircraft,payload_kg,distance_m,ok,err_nom,err_fail,takeoff_margin,max_current,final_soc,min_margin_fail\n"
         mut list<float ∪ none> best ← []
 
         for exclusive 12 let t {
@@ -370,10 +372,10 @@ main args argv {
         }
 
         for exclusive N let i {
-            print "§,§,§,§,§,§,§,"(i, aircraft_name(acx[[i]] ↦ int), num32(pay[[i]]), num32(dist[[i]]), o_ok[[i]], o_en[[i]], o_ef[[i]]) + num32(o_tk[[i]]) + "," + num32(o_cu[[i]]) + "," + num32(o_so[[i]]) + "," + num32(o_mf[[i]])
+            console.out ⇇ "§,§,§,§,§,§,§,§,§,§,§\n"(i, aircraft_name(acx[[i]] ↦ signed), num32(pay[[i]]), num32(dist[[i]]), o_ok[[i]], o_en[[i]], o_ef[[i]], num32(o_tk[[i]]), num32(o_cu[[i]]), num32(o_so[[i]]), num32(o_mf[[i]]))
 
             if o_ok[[i]] ≡ 1 {
-                let int t ← task[i]
+                let signed t ← task[i]
                 let float x ← t % 6 ≺ 3 ✓ (pay[[i]] ↦ float) ✗ (dist[[i]] ↦ float)
                 let float cur ← best[t] coalesce (-1.0)
 
@@ -383,12 +385,12 @@ main args argv {
             }
         }
 
-        print "== summary"
+        console.out ⇇ "== summary\n"
         print_summary(best)
-        print "== time"
+        console.out ⇇ "== time\n"
 
         for from times let line {
-            print line
+            console.out ⇇ "§\n"(line)
         }
     }
 }
