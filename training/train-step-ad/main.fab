@@ -33,43 +33,43 @@ const size KV = 16
 
 const size F = 128
 
-@ radix { lane = "air" }
-@ radix backward "embed_backward"
+@ faber { lane = "air" }
+@ faber backward "embed_backward"
 @ public
 kernel embed(tensor<f32, [16, 128]> onehot, tensor<f32, [128, 48]> table) → tensor<f32, [16, 48]> {
     return onehot ⋅ table
 }
 
-@ radix { lane = "air" }
-@ radix backward "rmsnorm_backward"
+@ faber { lane = "air" }
+@ faber backward "rmsnorm_backward"
 @ public
 kernel rmsnorm(tensor<f32, [16, 48]> x, tensor<f32, [48]> gamma) → tensor<f32, [16, 48]> {
     return x.rms_norm(axis 1, 1e-5, gamma)
 }
 
-@ radix { lane = "air" }
-@ radix backward "projection_backward"
+@ faber { lane = "air" }
+@ faber backward "projection_backward"
 @ public
 kernel projection<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [K, N]> w) → tensor<f32, [M, N]> {
     return x ⋅ w
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_q_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_q_backward"
 @ public
 kernel rope_q(tensor<f32, [16, 48]> x, tensor<f32, [48, 48]> p, tensor<f32, [16, 48]> c, tensor<f32, [16, 48]> s) → tensor<f32, [16, 48]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_k_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_k_backward"
 @ public
 kernel rope_k(tensor<f32, [16, 16]> x, tensor<f32, [16, 16]> p, tensor<f32, [16, 16]> c, tensor<f32, [16, 16]> s) → tensor<f32, [16, 16]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "attend_group_backward"
+@ faber { lane = "air" }
+@ faber backward "attend_group_backward"
 @ public
 kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f32, [16, 16]> v, tensor<f32, [48, 16]> m) → tensor<f32, [48, 16]> {
     let _ s ← q ⋅ kt
@@ -78,18 +78,15 @@ kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f3
     return p ⋅ v
 }
 
-@ radix { lane = "air" }
-@ radix backward "swiglu_backward"
+@ faber { lane = "air" }
+@ faber backward "swiglu_backward"
 @ public
 kernel swiglu(tensor<f32, [16, 128]> g, tensor<f32, [16, 128]> u) → tensor<f32, [16, 128]> {
     return g.silu() ⊙ u
 }
 
-fn nil() → void {
-    pass
-}
 
-fn theta(int t, int p) → f64 {
+fn theta(signed t, signed p) → f64 {
     return (t ↦ f64) * (-((p ↦ f64) / 8.0) * 11.512925464970229).exp()
 }
 
@@ -117,11 +114,11 @@ fn sin_table() → tensor<f32, [16, 8]> {
     return vals ↦ tensor<f32, [16, 8]> ⊥ empty
 }
 
-fn input_tok(int t) → int {
+fn input_tok(signed t) → signed {
     return (t * 5 + t / 4 * 3 + 7) % 11 * 11 + 3
 }
 
-fn target_tok(int t) → int {
+fn target_tok(signed t) → signed {
     return (t * 17 + 29) % 128
 }
 
@@ -273,11 +270,11 @@ kernel unpack_o(tensor<f32, [48, 16]> og, mut tensor<f32, [16, 48]> o) → void 
     }
 }
 
-fn dir_1d(int j, int seed) → f64 {
+fn dir_1d(signed j, signed seed) → f64 {
     return (((j * 3 + seed * 7 + 1) % 7 ↦ f64) - 3.0) * 0.25
 }
 
-fn dir_2d(int r, int c, int seed) → f64 {
+fn dir_2d(signed r, signed c, signed seed) → f64 {
     return (((r * 5 + c * 7 + seed * 3 + 1) % 9 ↦ f64) - 4.0) * 0.25
 }
 
@@ -302,7 +299,7 @@ fn host_rmsnorm(list<f64> x, list<f64> g) → list<f64> {
     return out
 }
 
-fn host_mm(list<f64> a, list<f64> b, int M, int K, int N) → list<f64> {
+fn host_mm(list<f64> a, list<f64> b, signed M, signed K, signed N) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive M let r {
@@ -320,13 +317,13 @@ fn host_mm(list<f64> a, list<f64> b, int M, int K, int N) → list<f64> {
     return out
 }
 
-fn host_rope(list<f64> x, int C) → list<f64> {
+fn host_rope(list<f64> x, signed C) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive 16 let t {
         for exclusive C let c {
-            let int j ← c % 16
-            let int p ← j % 8
+            let signed j ← c % 16
+            let signed p ← j % 8
             let f64 a ← theta(t, p)
 
             if j ≺ 8 {
@@ -349,7 +346,7 @@ fn host_gqa(list<f64> qr, list<f64> kr, list<f64> v) → list<f64> {
     }
 
     for exclusive 3 let h {
-        let int qbase ← h * 16
+        let signed qbase ← h * 16
 
         for exclusive 16 let i {
             mut list<f64> sc ← []
@@ -393,7 +390,7 @@ fn host_gqa(list<f64> qr, list<f64> kr, list<f64> v) → list<f64> {
     return out
 }
 
-fn host_build_gamma(int seed, f64 eps) → list<f64> {
+fn host_build_gamma(signed seed, f64 eps) → list<f64> {
     mut list<f64> g ← []
 
     for exclusive 48 let j {
@@ -404,7 +401,7 @@ fn host_build_gamma(int seed, f64 eps) → list<f64> {
     return g
 }
 
-fn host_build_mat(int R, int C, int seed, f64 eps) → list<f64> {
+fn host_build_mat(signed R, signed C, signed seed, f64 eps) → list<f64> {
     mut list<f64> w ← []
 
     for exclusive R let r {
@@ -417,7 +414,7 @@ fn host_build_mat(int R, int C, int seed, f64 eps) → list<f64> {
     return w
 }
 
-fn host_decoder_layer(list<f64> x, int base_seed, f64 eps) → list<f64> {
+fn host_decoder_layer(list<f64> x, signed base_seed, f64 eps) → list<f64> {
     let list<f64> g1 ← host_build_gamma(base_seed + 1, eps)
     let list<f64> wq ← host_build_mat(48, 48, base_seed + 1, eps)
     let list<f64> wk ← host_build_mat(48, 16, base_seed + 2, eps)
@@ -465,7 +462,7 @@ fn host_step_loss(f64 eps_emb, f64 eps_rest) → f64 {
     mut list<f64> x0 ← []
 
     for exclusive 16 let t {
-        let int tok ← input_tok(t)
+        let signed tok ← input_tok(t)
 
         for exclusive 48 let c {
             x0.append(emb[tok * 48 + c])
@@ -502,14 +499,14 @@ fn host_step_loss(f64 eps_emb, f64 eps_rest) → f64 {
             total ← total + (row[v] - top).exp()
         }
 
-        let int tgt ← target_tok(t)
+        let signed tgt ← target_tok(t)
         loss ← loss + (top + total.ln() - row[tgt])
     }
 
     return loss / 14.0
 }
 
-fn dot_1d(list<f32> grad, int seed) → f64 {
+fn dot_1d(list<f32> grad, signed seed) → f64 {
     mut f64 acc ← 0.0
 
     for exclusive 48 let j {
@@ -519,7 +516,7 @@ fn dot_1d(list<f32> grad, int seed) → f64 {
     return acc
 }
 
-fn dot_2d(list<f32> grad, int R, int C, int seed) → f64 {
+fn dot_2d(list<f32> grad, signed R, signed C, signed seed) → f64 {
     mut f64 acc ← 0.0
 
     for exclusive R let r {
@@ -543,7 +540,7 @@ fn sq_list(list<f32> xs) → f64 {
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -556,8 +553,8 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
     return 0
 }
 
-fn check_adamw_1d(list<f32> g, list<f32> pn, f64 scale, int seed) → int {
-    mut int bad ← 0
+fn check_adamw_1d(list<f32> g, list<f32> pn, f64 scale, signed seed) → signed {
+    mut signed bad ← 0
 
     for exclusive 48 let j {
         let f64 p ← 1.0 + (((j * 5 + seed * 3 + 1) % 7 ↦ f64) - 3.0) * 0.0625
@@ -573,12 +570,12 @@ fn check_adamw_1d(list<f32> g, list<f32> pn, f64 scale, int seed) → int {
     return bad
 }
 
-fn check_adamw_2d(list<f32> g, list<f32> pn, f64 scale, int R, int C, int seed) → int {
-    mut int bad ← 0
+fn check_adamw_2d(list<f32> g, list<f32> pn, f64 scale, signed R, signed C, signed seed) → signed {
+    mut signed bad ← 0
 
     for exclusive R let r {
         for exclusive C let c {
-            let int idx ← r * C + c
+            let signed idx ← r * C + c
             let f64 p ← (((r * 7 + c * 3 + seed * 5 + 1) % 11 ↦ f64) - 5.0) * 0.0625
             let f64 m ← (((r * 3 + c * 7 + seed) % 5 ↦ f64) - 2.0) * 0.015625
             let f64 v ← (((r * 11 + c + seed * 2) % 7 + 1) ↦ f64) * 0.0078125
@@ -594,9 +591,9 @@ fn check_adamw_2d(list<f32> g, list<f32> pn, f64 scale, int R, int C, int seed) 
 }
 
 @ cli { name = "train-step-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let f32 lr ← 0.001
     let f32 decay ← 0.99999
     let f32 b1 ← 0.9
@@ -927,97 +924,97 @@ main args args {
         let _ logits ← projection(hn, emb_t)
         loss.ce_masked_row_stats(logits, tgt, msk, mut row_max, mut row_logsum, mut row_loss, mut row_invalid)
         loss.ce_masked_backward(logits, tgt, msk, row_max, row_logsum, inv_active, mut dlogits)
-        let _ r_head ← projection_backward(hn, emb_t, nil(), dlogits)
+        let _ r_head ← projection_backward(hn, emb_t, null, dlogits)
         let [dhn, de_t] ← r_head
         lb.transpose_2d(de_t, mut de_unembed)
-        let _ r_rnf ← rmsnorm_backward(h2, gf, nil(), dhn)
+        let _ r_rnf ← rmsnorm_backward(h2, gf, null, dhn)
         let [dh2, g_gf] ← r_rnf
         dgf ← g_gf
-        let _ r1_down ← projection_backward(l1_act, l1_wd, nil(), dh2)
+        let _ r1_down ← projection_backward(l1_act, l1_wd, null, dh2)
         let [d1_act, g1_wd] ← r1_down
         dl1_wd ← g1_wd
-        let _ r1_swi ← swiglu_backward(l1_gate, l1_up, nil(), d1_act)
+        let _ r1_swi ← swiglu_backward(l1_gate, l1_up, null, d1_act)
         let [d1_gate, d1_up] ← r1_swi
-        let _ r1_wg ← projection_backward(l1_xn2, l1_wg, nil(), d1_gate)
+        let _ r1_wg ← projection_backward(l1_xn2, l1_wg, null, d1_gate)
         let [d1_xn2_g, g1_wg] ← r1_wg
         dl1_wg ← g1_wg
-        let _ r1_wu ← projection_backward(l1_xn2, l1_wu, nil(), d1_up)
+        let _ r1_wu ← projection_backward(l1_xn2, l1_wu, null, d1_up)
         let [d1_xn2_u, g1_wu] ← r1_wu
         dl1_wu ← g1_wu
         lora.add_2d(d1_xn2_g, d1_xn2_u, mut dxn2)
-        let _ r1_rn2 ← rmsnorm_backward(l1_h1, l1_g2, nil(), dxn2)
+        let _ r1_rn2 ← rmsnorm_backward(l1_h1, l1_g2, null, dxn2)
         let [d1_h1_mlp, g1_g2] ← r1_rn2
         dl1_g2 ← g1_g2
         lora.add_2d(dh2, d1_h1_mlp, mut dh1_l)
-        let _ r1_wo ← projection_backward(l1_o, l1_wo, nil(), dh1_l)
+        let _ r1_wo ← projection_backward(l1_o, l1_wo, null, dh1_l)
         let [d1_o, g1_wo] ← r1_wo
         dl1_wo ← g1_wo
         pack_q(d1_o, mut dog)
-        let _ r1_ag ← attend_group_backward(l1_qg, l1_kt, l1_v, mask, nil(), dog)
+        let _ r1_ag ← attend_group_backward(l1_qg, l1_kt, l1_v, mask, null, dog)
         let [d1_qg, d1_kt, d1_v, ?] ← r1_ag
         unpack_o(d1_qg, mut dqr)
         lb.transpose_2d(d1_kt, mut dkr)
-        let _ r1_rq ← rope_q_backward(l1_q, perm_q, cq, sq, nil(), dqr)
+        let _ r1_rq ← rope_q_backward(l1_q, perm_q, cq, sq, null, dqr)
         let [d1_q, ?, ?, ?] ← r1_rq
-        let _ r1_rk ← rope_k_backward(l1_k, perm_k, ck, sk, nil(), dkr)
+        let _ r1_rk ← rope_k_backward(l1_k, perm_k, ck, sk, null, dkr)
         let [d1_k, ?, ?, ?] ← r1_rk
-        let _ r1_wq ← projection_backward(l1_xn1, l1_wq, nil(), d1_q)
+        let _ r1_wq ← projection_backward(l1_xn1, l1_wq, null, d1_q)
         let [d1_xn1_q, g1_wq] ← r1_wq
         dl1_wq ← g1_wq
-        let _ r1_wk ← projection_backward(l1_xn1, l1_wk, nil(), d1_k)
+        let _ r1_wk ← projection_backward(l1_xn1, l1_wk, null, d1_k)
         let [d1_xn1_k, g1_wk] ← r1_wk
         dl1_wk ← g1_wk
-        let _ r1_wv ← projection_backward(l1_xn1, l1_wv, nil(), d1_v)
+        let _ r1_wv ← projection_backward(l1_xn1, l1_wv, null, d1_v)
         let [d1_xn1_v, g1_wv] ← r1_wv
         dl1_wv ← g1_wv
         lora.add3_2d(d1_xn1_q, d1_xn1_k, d1_xn1_v, mut dxn1)
-        let _ r1_rn1 ← rmsnorm_backward(h1, l1_g1, nil(), dxn1)
+        let _ r1_rn1 ← rmsnorm_backward(h1, l1_g1, null, dxn1)
         let [d1_x_norm, g1_g1] ← r1_rn1
         dl1_g1 ← g1_g1
         lora.add_2d(dh1_l, d1_x_norm, mut dh1)
-        let _ r0_down ← projection_backward(l0_act, l0_wd, nil(), dh1)
+        let _ r0_down ← projection_backward(l0_act, l0_wd, null, dh1)
         let [d0_act, g0_wd] ← r0_down
         dl0_wd ← g0_wd
-        let _ r0_swi ← swiglu_backward(l0_gate, l0_up, nil(), d0_act)
+        let _ r0_swi ← swiglu_backward(l0_gate, l0_up, null, d0_act)
         let [d0_gate, d0_up] ← r0_swi
-        let _ r0_wg ← projection_backward(l0_xn2, l0_wg, nil(), d0_gate)
+        let _ r0_wg ← projection_backward(l0_xn2, l0_wg, null, d0_gate)
         let [d0_xn2_g, g0_wg] ← r0_wg
         dl0_wg ← g0_wg
-        let _ r0_wu ← projection_backward(l0_xn2, l0_wu, nil(), d0_up)
+        let _ r0_wu ← projection_backward(l0_xn2, l0_wu, null, d0_up)
         let [d0_xn2_u, g0_wu] ← r0_wu
         dl0_wu ← g0_wu
         lora.add_2d(d0_xn2_g, d0_xn2_u, mut dxn2)
-        let _ r0_rn2 ← rmsnorm_backward(l0_h1, l0_g2, nil(), dxn2)
+        let _ r0_rn2 ← rmsnorm_backward(l0_h1, l0_g2, null, dxn2)
         let [d0_h1_mlp, g0_g2] ← r0_rn2
         dl0_g2 ← g0_g2
         lora.add_2d(dh1, d0_h1_mlp, mut dh1_l)
-        let _ r0_wo ← projection_backward(l0_o, l0_wo, nil(), dh1_l)
+        let _ r0_wo ← projection_backward(l0_o, l0_wo, null, dh1_l)
         let [d0_o, g0_wo] ← r0_wo
         dl0_wo ← g0_wo
         pack_q(d0_o, mut dog)
-        let _ r0_ag ← attend_group_backward(l0_qg, l0_kt, l0_v, mask, nil(), dog)
+        let _ r0_ag ← attend_group_backward(l0_qg, l0_kt, l0_v, mask, null, dog)
         let [d0_qg, d0_kt, d0_v, ?] ← r0_ag
         unpack_o(d0_qg, mut dqr)
         lb.transpose_2d(d0_kt, mut dkr)
-        let _ r0_rq ← rope_q_backward(l0_q, perm_q, cq, sq, nil(), dqr)
+        let _ r0_rq ← rope_q_backward(l0_q, perm_q, cq, sq, null, dqr)
         let [d0_q, ?, ?, ?] ← r0_rq
-        let _ r0_rk ← rope_k_backward(l0_k, perm_k, ck, sk, nil(), dkr)
+        let _ r0_rk ← rope_k_backward(l0_k, perm_k, ck, sk, null, dkr)
         let [d0_k, ?, ?, ?] ← r0_rk
-        let _ r0_wq ← projection_backward(l0_xn1, l0_wq, nil(), d0_q)
+        let _ r0_wq ← projection_backward(l0_xn1, l0_wq, null, d0_q)
         let [d0_xn1_q, g0_wq] ← r0_wq
         dl0_wq ← g0_wq
-        let _ r0_wk ← projection_backward(l0_xn1, l0_wk, nil(), d0_k)
+        let _ r0_wk ← projection_backward(l0_xn1, l0_wk, null, d0_k)
         let [d0_xn1_k, g0_wk] ← r0_wk
         dl0_wk ← g0_wk
-        let _ r0_wv ← projection_backward(l0_xn1, l0_wv, nil(), d0_v)
+        let _ r0_wv ← projection_backward(l0_xn1, l0_wv, null, d0_v)
         let [d0_xn1_v, g0_wv] ← r0_wv
         dl0_wv ← g0_wv
         lora.add3_2d(d0_xn1_q, d0_xn1_k, d0_xn1_v, mut dxn1)
-        let _ r0_rn1 ← rmsnorm_backward(x0, l0_g1, nil(), dxn1)
+        let _ r0_rn1 ← rmsnorm_backward(x0, l0_g1, null, dxn1)
         let [d0_x_norm, g0_g1] ← r0_rn1
         dl0_g1 ← g0_g1
         lora.add_2d(dh1_l, d0_x_norm, mut dx0)
-        let _ r_emb ← embed_backward(onehot, emb, nil(), dx0)
+        let _ r_emb ← embed_backward(onehot, emb, null, dx0)
         let [?, g_emb] ← r_emb
         de_embed ← g_emb
         lora.add_2d(de_unembed, de_embed, mut de_total)
@@ -1130,26 +1127,26 @@ main args args {
     let list<f32> nsh ← ns.flatten()
     let f64 dev_norm ← nsh[0] ↦ f64
     let f64 dev_scale ← nsh[1] ↦ f64
-    mut int clipped ← 0
+    mut signed clipped ← 0
 
     if dev_norm ≻ 0.5 {
         clipped ← 1
     }
 
-    mut int tied_both_active ← 0
+    mut signed tied_both_active ← 0
 
     if emb_only_dir.abs() ≻ 0.001 and unemb_only_dir.abs() ≻ 0.001 {
         tied_both_active ← 1
     }
 
-    let int bad_adamw_l0 ← check_adamw_1d(f_l0_g1, pn_l0_g1.flatten(), want_scale, 11) + check_adamw_2d(f_l0_wq, pn_l0_wq.flatten(), want_scale, 48, 48, 11) + check_adamw_2d(f_l0_wk, pn_l0_wk.flatten(), want_scale, 48, 16, 12) + check_adamw_2d(f_l0_wv, pn_l0_wv.flatten(), want_scale, 48, 16, 13) + check_adamw_2d(f_l0_wo, pn_l0_wo.flatten(), want_scale, 48, 48, 14) + check_adamw_1d(f_l0_g2, pn_l0_g2.flatten(), want_scale, 12) + check_adamw_2d(f_l0_wg, pn_l0_wg.flatten(), want_scale, 48, 128, 15) + check_adamw_2d(f_l0_wu, pn_l0_wu.flatten(), want_scale, 48, 128, 16) + check_adamw_2d(f_l0_wd, pn_l0_wd.flatten(), want_scale, 128, 48, 17)
-    let int bad_adamw_l1 ← check_adamw_1d(f_l1_g1, pn_l1_g1.flatten(), want_scale, 21) + check_adamw_2d(f_l1_wq, pn_l1_wq.flatten(), want_scale, 48, 48, 21) + check_adamw_2d(f_l1_wk, pn_l1_wk.flatten(), want_scale, 48, 16, 22) + check_adamw_2d(f_l1_wv, pn_l1_wv.flatten(), want_scale, 48, 16, 23) + check_adamw_2d(f_l1_wo, pn_l1_wo.flatten(), want_scale, 48, 48, 24) + check_adamw_1d(f_l1_g2, pn_l1_g2.flatten(), want_scale, 22) + check_adamw_2d(f_l1_wg, pn_l1_wg.flatten(), want_scale, 48, 128, 25) + check_adamw_2d(f_l1_wu, pn_l1_wu.flatten(), want_scale, 48, 128, 26) + check_adamw_2d(f_l1_wd, pn_l1_wd.flatten(), want_scale, 128, 48, 27)
-    let int bad_adamw ← check_adamw_2d(f_de, pn_emb.flatten(), want_scale, 128, 48, 1) + bad_adamw_l0 + bad_adamw_l1 + check_adamw_1d(f_gf, pn_gf.flatten(), want_scale, 30)
+    let signed bad_adamw_l0 ← check_adamw_1d(f_l0_g1, pn_l0_g1.flatten(), want_scale, 11) + check_adamw_2d(f_l0_wq, pn_l0_wq.flatten(), want_scale, 48, 48, 11) + check_adamw_2d(f_l0_wk, pn_l0_wk.flatten(), want_scale, 48, 16, 12) + check_adamw_2d(f_l0_wv, pn_l0_wv.flatten(), want_scale, 48, 16, 13) + check_adamw_2d(f_l0_wo, pn_l0_wo.flatten(), want_scale, 48, 48, 14) + check_adamw_1d(f_l0_g2, pn_l0_g2.flatten(), want_scale, 12) + check_adamw_2d(f_l0_wg, pn_l0_wg.flatten(), want_scale, 48, 128, 15) + check_adamw_2d(f_l0_wu, pn_l0_wu.flatten(), want_scale, 48, 128, 16) + check_adamw_2d(f_l0_wd, pn_l0_wd.flatten(), want_scale, 128, 48, 17)
+    let signed bad_adamw_l1 ← check_adamw_1d(f_l1_g1, pn_l1_g1.flatten(), want_scale, 21) + check_adamw_2d(f_l1_wq, pn_l1_wq.flatten(), want_scale, 48, 48, 21) + check_adamw_2d(f_l1_wk, pn_l1_wk.flatten(), want_scale, 48, 16, 22) + check_adamw_2d(f_l1_wv, pn_l1_wv.flatten(), want_scale, 48, 16, 23) + check_adamw_2d(f_l1_wo, pn_l1_wo.flatten(), want_scale, 48, 48, 24) + check_adamw_1d(f_l1_g2, pn_l1_g2.flatten(), want_scale, 22) + check_adamw_2d(f_l1_wg, pn_l1_wg.flatten(), want_scale, 48, 128, 25) + check_adamw_2d(f_l1_wu, pn_l1_wu.flatten(), want_scale, 48, 128, 26) + check_adamw_2d(f_l1_wd, pn_l1_wd.flatten(), want_scale, 128, 48, 27)
+    let signed bad_adamw ← check_adamw_2d(f_de, pn_emb.flatten(), want_scale, 128, 48, 1) + bad_adamw_l0 + bad_adamw_l1 + check_adamw_1d(f_gf, pn_gf.flatten(), want_scale, 30)
     print "unit train-step"
     print "flops_per_unit 5491200"
-    print "loss_e4 §"(dev_loss * 10000.0 ↦ int via half_even ⊥ 0)
-    print "dir_grad_e4 §"(dev_all * 10000.0 ↦ int via half_even ⊥ 0)
-    print "tied_grad_e4 §"(tied_dir * 10000.0 ↦ int via half_even ⊥ 0)
+    print "loss_e4 §"(dev_loss * 10000.0 ↦ signed via half_even ⊥ 0)
+    print "dir_grad_e4 §"(dev_all * 10000.0 ↦ signed via half_even ⊥ 0)
+    print "tied_grad_e4 §"(tied_dir * 10000.0 ↦ signed via half_even ⊥ 0)
     print "clipped §"(clipped)
     print "tied_both_active §"(tied_both_active)
     print "loss_outside_tolerance §"(outside(dev_loss, ref_loss, 0.0001, 0.0001))

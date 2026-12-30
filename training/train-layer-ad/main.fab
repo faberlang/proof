@@ -28,36 +28,36 @@ const size KV = 32
 
 const size F = 256
 
-@ radix { lane = "air" }
-@ radix backward "rmsnorm_backward"
+@ faber { lane = "air" }
+@ faber backward "rmsnorm_backward"
 @ public
 kernel rmsnorm(tensor<f32, [16, 96]> x, tensor<f32, [96]> gamma) → tensor<f32, [16, 96]> {
     return x.rms_norm(axis 1, 1e-5, gamma)
 }
 
-@ radix { lane = "air" }
-@ radix backward "projection_backward"
+@ faber { lane = "air" }
+@ faber backward "projection_backward"
 @ public
 kernel projection<size M, size K, size N>(tensor<f32, [M, K]> x, tensor<f32, [K, N]> w) → tensor<f32, [M, N]> {
     return x ⋅ w
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_q_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_q_backward"
 @ public
 kernel rope_q(tensor<f32, [16, 96]> x, tensor<f32, [96, 96]> p, tensor<f32, [16, 96]> c, tensor<f32, [16, 96]> s) → tensor<f32, [16, 96]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_k_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_k_backward"
 @ public
 kernel rope_k(tensor<f32, [16, 32]> x, tensor<f32, [32, 32]> p, tensor<f32, [16, 32]> c, tensor<f32, [16, 32]> s) → tensor<f32, [16, 32]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "attend_group_backward"
+@ faber { lane = "air" }
+@ faber backward "attend_group_backward"
 @ public
 kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f32, [16, 16]> v, tensor<f32, [48, 16]> m) → tensor<f32, [48, 16]> {
     let _ s ← q ⋅ kt
@@ -66,18 +66,15 @@ kernel attend_group(tensor<f32, [48, 16]> q, tensor<f32, [16, 16]> kt, tensor<f3
     return p ⋅ v
 }
 
-@ radix { lane = "air" }
-@ radix backward "swiglu_backward"
+@ faber { lane = "air" }
+@ faber backward "swiglu_backward"
 @ public
 kernel swiglu(tensor<f32, [16, 256]> g, tensor<f32, [16, 256]> u) → tensor<f32, [16, 256]> {
     return g.silu() ⊙ u
 }
 
-fn nil() → void {
-    pass
-}
 
-fn theta(int t, int p) → f64 {
+fn theta(signed t, signed p) → f64 {
     return (t ↦ f64) * (-((p ↦ f64) / 8.0) * 11.512925464970229).exp()
 }
 
@@ -327,11 +324,11 @@ kernel unpack_dv_groups(tensor<f32, [16, 16]> dv0, tensor<f32, [16, 16]> dv1, mu
     }
 }
 
-fn dir_1d(int j, int seed) → f64 {
+fn dir_1d(signed j, signed seed) → f64 {
     return (((j * 3 + seed * 7 + 1) % 7 ↦ f64) - 3.0) * 0.25
 }
 
-fn dir_2d(int r, int c, int seed) → f64 {
+fn dir_2d(signed r, signed c, signed seed) → f64 {
     return (((r * 5 + c * 7 + seed * 3 + 1) % 9 ↦ f64) - 4.0) * 0.25
 }
 
@@ -356,7 +353,7 @@ fn host_rmsnorm(list<f64> x, list<f64> g) → list<f64> {
     return out
 }
 
-fn host_mm(list<f64> a, list<f64> b, int M, int K, int N) → list<f64> {
+fn host_mm(list<f64> a, list<f64> b, signed M, signed K, signed N) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive M let r {
@@ -374,13 +371,13 @@ fn host_mm(list<f64> a, list<f64> b, int M, int K, int N) → list<f64> {
     return out
 }
 
-fn host_rope(list<f64> x, int C) → list<f64> {
+fn host_rope(list<f64> x, signed C) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive 16 let t {
         for exclusive C let c {
-            let int j ← c % 16
-            let int p ← j % 8
+            let signed j ← c % 16
+            let signed p ← j % 8
             let f64 a ← theta(t, p)
 
             if j ≺ 8 {
@@ -404,8 +401,8 @@ fn host_gqa(list<f64> qr, list<f64> kr, list<f64> v) → list<f64> {
 
     for exclusive 2 let g {
         for exclusive 3 let h {
-            let int qbase ← (g * 3 + h) * 16
-            let int kbase ← g * 16
+            let signed qbase ← (g * 3 + h) * 16
+            let signed kbase ← g * 16
 
             for exclusive 16 let i {
                 mut list<f64> sc ← []
@@ -450,7 +447,7 @@ fn host_gqa(list<f64> qr, list<f64> kr, list<f64> v) → list<f64> {
     return out
 }
 
-fn host_build_gamma(int seed, f64 eps) → list<f64> {
+fn host_build_gamma(signed seed, f64 eps) → list<f64> {
     mut list<f64> g ← []
 
     for exclusive 96 let j {
@@ -461,7 +458,7 @@ fn host_build_gamma(int seed, f64 eps) → list<f64> {
     return g
 }
 
-fn host_build_mat(int R, int C, int seed, f64 eps) → list<f64> {
+fn host_build_mat(signed R, signed C, signed seed, f64 eps) → list<f64> {
     mut list<f64> w ← []
 
     for exclusive R let r {
@@ -528,7 +525,7 @@ fn host_layer_loss(f64 eps) → f64 {
     return 0.5 * sq / 1536.0
 }
 
-fn dot_1d(list<f32> grad, int seed) → f64 {
+fn dot_1d(list<f32> grad, signed seed) → f64 {
     mut f64 acc ← 0.0
 
     for exclusive 96 let j {
@@ -538,7 +535,7 @@ fn dot_1d(list<f32> grad, int seed) → f64 {
     return acc
 }
 
-fn dot_2d(list<f32> grad, int R, int C, int seed) → f64 {
+fn dot_2d(list<f32> grad, signed R, signed C, signed seed) → f64 {
     mut f64 acc ← 0.0
 
     for exclusive R let r {
@@ -551,7 +548,7 @@ fn dot_2d(list<f32> grad, int R, int C, int seed) → f64 {
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -564,8 +561,8 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
     return 0
 }
 
-fn check_adamw_1d(list<f32> g, list<f32> pn, int seed) → int {
-    mut int bad ← 0
+fn check_adamw_1d(list<f32> g, list<f32> pn, signed seed) → signed {
+    mut signed bad ← 0
 
     for exclusive 96 let j {
         let f64 p ← 1.0 + (((j * 5 + seed * 3 + 1) % 7 ↦ f64) - 3.0) * 0.0625
@@ -581,12 +578,12 @@ fn check_adamw_1d(list<f32> g, list<f32> pn, int seed) → int {
     return bad
 }
 
-fn check_adamw_2d(list<f32> g, list<f32> pn, int R, int C, int seed) → int {
-    mut int bad ← 0
+fn check_adamw_2d(list<f32> g, list<f32> pn, signed R, signed C, signed seed) → signed {
+    mut signed bad ← 0
 
     for exclusive R let r {
         for exclusive C let c {
-            let int idx ← r * C + c
+            let signed idx ← r * C + c
             let f64 p ← (((r * 7 + c * 3 + seed * 5 + 1) % 11 ↦ f64) - 5.0) * 0.03125
             let f64 m ← (((r * 3 + c * 7 + seed) % 5 ↦ f64) - 2.0) * 0.015625
             let f64 v ← (((r * 11 + c + seed * 2) % 7 + 1) ↦ f64) * 0.0078125
@@ -602,9 +599,9 @@ fn check_adamw_2d(list<f32> g, list<f32> pn, int R, int C, int seed) → int {
 }
 
 @ cli { name = "train-layer-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let f32 lr ← 0.001
     let f32 decay ← 0.99999
     let f32 b1 ← 0.9
@@ -771,49 +768,49 @@ main args args {
         lora.add_2d(h1, down, mut y)
         loss.half_mse_grad_2d(y, tgt, mut dy)
         loss.half_mse_row_sq_2d(y, tgt, mut row_sq)
-        let _ r_down ← projection_backward(act, wd, nil(), dy)
+        let _ r_down ← projection_backward(act, wd, null, dy)
         let [dact, g_wd] ← r_down
         dwd ← g_wd
-        let _ r_swi ← swiglu_backward(gate, up, nil(), dact)
+        let _ r_swi ← swiglu_backward(gate, up, null, dact)
         let [dgate, dup] ← r_swi
-        let _ r_wg ← projection_backward(xn2, wg, nil(), dgate)
+        let _ r_wg ← projection_backward(xn2, wg, null, dgate)
         let [dxn2_g, g_wg] ← r_wg
         dwg ← g_wg
-        let _ r_wu ← projection_backward(xn2, wu, nil(), dup)
+        let _ r_wu ← projection_backward(xn2, wu, null, dup)
         let [dxn2_u, g_wu] ← r_wu
         dwu ← g_wu
         lora.add_2d(dxn2_g, dxn2_u, mut dxn2)
-        let _ r_rn2 ← rmsnorm_backward(h1, g2, nil(), dxn2)
+        let _ r_rn2 ← rmsnorm_backward(h1, g2, null, dxn2)
         let [dh1_mlp, g_g2] ← r_rn2
         dg2 ← g_g2
         lora.add_2d(dy, dh1_mlp, mut dh1)
-        let _ r_wo ← projection_backward(attn_o, wo, nil(), dh1)
+        let _ r_wo ← projection_backward(attn_o, wo, null, dh1)
         let [do_attn, g_wo] ← r_wo
         dwo ← g_wo
         pack_q_group(do_attn, mut dog0, 0)
         pack_q_group(do_attn, mut dog1, 1)
-        let _ r_ag0 ← attend_group_backward(qg0, ktg0, vg0, mask, nil(), dog0)
+        let _ r_ag0 ← attend_group_backward(qg0, ktg0, vg0, mask, null, dog0)
         let [dqg0, dktg0, dvg0, ?] ← r_ag0
-        let _ r_ag1 ← attend_group_backward(qg1, ktg1, vg1, mask, nil(), dog1)
+        let _ r_ag1 ← attend_group_backward(qg1, ktg1, vg1, mask, null, dog1)
         let [dqg1, dktg1, dvg1, ?] ← r_ag1
         unpack_o_groups(dqg0, dqg1, mut dqr)
         unpack_dk_groups(dktg0, dktg1, mut dkr)
         unpack_dv_groups(dvg0, dvg1, mut dv)
-        let _ r_rq ← rope_q_backward(q, perm_q, cq, sq, nil(), dqr)
+        let _ r_rq ← rope_q_backward(q, perm_q, cq, sq, null, dqr)
         let [dq, ?, ?, ?] ← r_rq
-        let _ r_rk ← rope_k_backward(k, perm_k, ck, sk, nil(), dkr)
+        let _ r_rk ← rope_k_backward(k, perm_k, ck, sk, null, dkr)
         let [dk, ?, ?, ?] ← r_rk
-        let _ r_wq ← projection_backward(xn1, wq, nil(), dq)
+        let _ r_wq ← projection_backward(xn1, wq, null, dq)
         let [dxn1_q, g_wq] ← r_wq
         dwq ← g_wq
-        let _ r_wk ← projection_backward(xn1, wk, nil(), dk)
+        let _ r_wk ← projection_backward(xn1, wk, null, dk)
         let [dxn1_k, g_wk] ← r_wk
         dwk ← g_wk
-        let _ r_wv ← projection_backward(xn1, wv, nil(), dv)
+        let _ r_wv ← projection_backward(xn1, wv, null, dv)
         let [dxn1_v, g_wv] ← r_wv
         dwv ← g_wv
         lora.add3_2d(dxn1_q, dxn1_k, dxn1_v, mut dxn1)
-        let _ r_rn1 ← rmsnorm_backward(x, g1, nil(), dxn1)
+        let _ r_rn1 ← rmsnorm_backward(x, g1, null, dxn1)
         let [dx_norm, g_g1] ← r_rn1
         dg1 ← g_g1
         lora.add_2d(dh1, dx_norm, mut dx)
@@ -849,10 +846,10 @@ main args args {
     let list<f32> fwu ← dwu.flatten()
     let list<f32> fwd ← dwd.flatten()
     let f64 dev_dir ← dot_1d(fg1, 1) + dot_2d(fwq, 96, 96, 1) + dot_2d(fwk, 96, 32, 2) + dot_2d(fwv, 96, 32, 3) + dot_2d(fwo, 96, 96, 4) + dot_1d(fg2, 2) + dot_2d(fwg, 96, 256, 5) + dot_2d(fwu, 96, 256, 6) + dot_2d(fwd, 256, 96, 7)
-    let int bad_adamw ← check_adamw_1d(fg1, pn_g1.flatten(), 1) + check_adamw_2d(fwq, pn_wq.flatten(), 96, 96, 1) + check_adamw_2d(fwk, pn_wk.flatten(), 96, 32, 2) + check_adamw_2d(fwv, pn_wv.flatten(), 96, 32, 3) + check_adamw_2d(fwo, pn_wo.flatten(), 96, 96, 4) + check_adamw_1d(fg2, pn_g2.flatten(), 2) + check_adamw_2d(fwg, pn_wg.flatten(), 96, 256, 5) + check_adamw_2d(fwu, pn_wu.flatten(), 96, 256, 6) + check_adamw_2d(fwd, pn_wd.flatten(), 256, 96, 7)
+    let signed bad_adamw ← check_adamw_1d(fg1, pn_g1.flatten(), 1) + check_adamw_2d(fwq, pn_wq.flatten(), 96, 96, 1) + check_adamw_2d(fwk, pn_wk.flatten(), 96, 32, 2) + check_adamw_2d(fwv, pn_wv.flatten(), 96, 32, 3) + check_adamw_2d(fwo, pn_wo.flatten(), 96, 96, 4) + check_adamw_1d(fg2, pn_g2.flatten(), 2) + check_adamw_2d(fwg, pn_wg.flatten(), 96, 256, 5) + check_adamw_2d(fwu, pn_wu.flatten(), 96, 256, 6) + check_adamw_2d(fwd, pn_wd.flatten(), 256, 96, 7)
     print "unit train-layer"
     print "flops_per_unit 9619968"
-    print "loss_e4 §"(dev_loss * 10000.0 ↦ int via half_even ⊥ 0)
+    print "loss_e4 §"(dev_loss * 10000.0 ↦ signed via half_even ⊥ 0)
     print "loss_outside_tolerance §"(outside(dev_loss, ref_loss, 0.0001, 0.0001))
     print "dir_grad_outside_tolerance §"(outside(dev_dir, 4.1483, 0.0001, 0.0005))
     print "fd_grad_outside_tolerance §"(outside(dev_dir, fd_grad, 0.0001, 0.0005))

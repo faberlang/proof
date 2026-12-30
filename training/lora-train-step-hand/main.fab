@@ -113,31 +113,31 @@ kernel fill_v<size R, size C>(mut tensor<f32, [R, C]> v, i32 seed) → void {
 
 # --- host f64 oracle helpers ---
 
-fn mat_f64(int r, int c, int seed) → f64 {
+fn mat_f64(signed r, signed c, signed seed) → f64 {
     return (((r * 7 + c * 11 + seed * 13 + 3) % 19 ↦ f64) - 9.0) * 0.03125
 }
 
-fn adapter_f64(int r, int c, int seed) → f64 {
+fn adapter_f64(signed r, signed c, signed seed) → f64 {
     return (((r * 5 + c * 9 + seed * 17 + 1) % 15 ↦ f64) - 7.0) * 0.0625
 }
 
-fn gamma_f64(int c, int seed) → f64 {
+fn gamma_f64(signed c, signed seed) → f64 {
     return 1.0 + (((c * 5 + seed * 7 + 1) % 9 ↦ f64) - 4.0) * 0.03125
 }
 
-fn m_f64(int r, int c, int seed) → f64 {
+fn m_f64(signed r, signed c, signed seed) → f64 {
     return (((r * 3 + c * 5 + seed * 7 + 1) % 11 ↦ f64) - 5.0) * 0.00390625
 }
 
-fn v_f64(int r, int c, int seed) → f64 {
+fn v_f64(signed r, signed c, signed seed) → f64 {
     return (((r * 5 + c * 3 + seed * 11 + 2) % 9 ↦ f64) + 1.0) * 0.0009765625
 }
 
-fn dir_f64(int r, int c, int seed) → f64 {
+fn dir_f64(signed r, signed c, signed seed) → f64 {
     return (((r * 13 + c * 7 + seed * 5 + 1) % 7 ↦ f64) - 3.0) * 0.25
 }
 
-fn host_rmsnorm(list<f64> x, int rows, int seed) → list<f64> {
+fn host_rmsnorm(list<f64> x, signed rows, signed seed) → list<f64> {
     mut list<f64> out ← empty
 
     for exclusive rows let t {
@@ -158,7 +158,7 @@ fn host_rmsnorm(list<f64> x, int rows, int seed) → list<f64> {
     return out
 }
 
-fn host_build_mat(int rows, int cols, int seed) → list<f64> {
+fn host_build_mat(signed rows, signed cols, signed seed) → list<f64> {
     mut list<f64> out ← empty
 
     for exclusive rows let r {
@@ -170,7 +170,7 @@ fn host_build_mat(int rows, int cols, int seed) → list<f64> {
     return out
 }
 
-fn host_build_adapter(int rows, int cols, int seed, f64 eps) → list<f64> {
+fn host_build_adapter(signed rows, signed cols, signed seed, f64 eps) → list<f64> {
     mut list<f64> out ← empty
 
     for exclusive rows let r {
@@ -182,11 +182,11 @@ fn host_build_adapter(int rows, int cols, int seed, f64 eps) → list<f64> {
     return out
 }
 
-fn host_mm(list<f64> a, list<f64> b, int m, int k, int n) → list<f64> {
+fn host_mm(list<f64> a, list<f64> b, signed m, signed k, signed n) → list<f64> {
     mut list<f64> out ← empty
 
     for exclusive m let i {
-        let int a_base ← i * k
+        let signed a_base ← i * k
 
         for exclusive n let j {
             mut f64 acc ← 0.0
@@ -202,7 +202,7 @@ fn host_mm(list<f64> a, list<f64> b, int m, int k, int n) → list<f64> {
     return out
 }
 
-fn host_lora_add_base(list<f64> x, list<f64> base, int rows, int k, int n, int a_seed, int b_seed, f64 eps) → list<f64> {
+fn host_lora_add_base(list<f64> x, list<f64> base, signed rows, signed k, signed n, signed a_seed, signed b_seed, f64 eps) → list<f64> {
     let list<f64> a ← host_build_adapter(k, 8, a_seed, eps)
     let list<f64> b ← host_build_adapter(8, n, b_seed, eps)
     let list<f64> h ← host_mm(x, a, rows, k, 8)
@@ -216,12 +216,12 @@ fn host_lora_add_base(list<f64> x, list<f64> base, int rows, int k, int n, int a
     return out
 }
 
-fn host_lora_linear(list<f64> x, list<f64> w, int rows, int k, int n, int a_seed, int b_seed, f64 eps) → list<f64> {
+fn host_lora_linear(list<f64> x, list<f64> w, signed rows, signed k, signed n, signed a_seed, signed b_seed, f64 eps) → list<f64> {
     let list<f64> base ← host_mm(x, w, rows, k, n)
     return host_lora_add_base(x, base, rows, k, n, a_seed, b_seed, eps)
 }
 
-fn host_forward_loss(list<f64> x, list<f64> l0_xn, list<f64> l0_bg_base, list<f64> l0_bu_base, list<f64> w_lm, list<f64> l0_wd, list<f64> l1_wg, list<f64> l1_wu, list<f64> l1_wd, list<int> tgts, f64 eps) → f64 {
+fn host_forward_loss(list<f64> x, list<f64> l0_xn, list<f64> l0_bg_base, list<f64> l0_bu_base, list<f64> w_lm, list<f64> l0_wd, list<f64> l1_wg, list<f64> l1_wu, list<f64> l1_wd, list<signed> tgts, f64 eps) → f64 {
     let list<f64> l0_gate ← host_lora_add_base(l0_xn, l0_bg_base, 10, 64, 160, 15, 16, eps)
     let list<f64> l0_up ← host_lora_add_base(l0_xn, l0_bu_base, 10, 64, 160, 17, 18, eps)
     mut list<f64> l0_act ← empty
@@ -287,7 +287,7 @@ fn host_forward_loss(list<f64> x, list<f64> l0_xn, list<f64> l0_bg_base, list<f6
             se ← se + (row[j] - mx).exp()
         }
 
-        let int y ← tgts[t]
+        let signed y ← tgts[t]
         total ← total + (mx + se.ln() - row[y])
     }
 
@@ -295,7 +295,7 @@ fn host_forward_loss(list<f64> x, list<f64> l0_xn, list<f64> l0_bg_base, list<f6
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 atol, f64 rtol) → int {
+fn outside(f64 got, f64 want, f64 atol, f64 rtol) → signed {
     if got.nan() or got.infinite() or want.nan() or want.infinite() then return 1
 
     if (got - want).abs() ≻ atol + rtol * want.abs() then return 1
@@ -303,7 +303,7 @@ fn outside(f64 got, f64 want, f64 atol, f64 rtol) → int {
     return 0
 }
 
-fn dot_adapter(list<f32> flat, int rows, int cols, int seed) → f64 {
+fn dot_adapter(list<f32> flat, signed rows, signed cols, signed seed) → f64 {
     mut f64 acc ← 0.0
 
     for exclusive rows let r {
@@ -326,12 +326,12 @@ fn sq_list(list<f32> flat) → f64 {
     return acc
 }
 
-fn check_adamw_adapter(list<f32> g_flat, list<f32> p_flat, list<f32> m_flat, list<f32> v_flat, f64 scale, int rows, int cols, int seed) → int {
-    mut int bad ← 0
+fn check_adamw_adapter(list<f32> g_flat, list<f32> p_flat, list<f32> m_flat, list<f32> v_flat, f64 scale, signed rows, signed cols, signed seed) → signed {
+    mut signed bad ← 0
 
     for exclusive rows let r {
         for exclusive cols let c {
-            let int idx ← r * cols + c
+            let signed idx ← r * cols + c
             let f64 pv ← adapter_f64(r, c, seed)
             let f64 gv ← (g_flat[idx] ↦ f64) * scale
             let f64 m1 ← 0.9 * m_f64(r, c, seed) + 0.1 * gv
@@ -351,9 +351,9 @@ fn check_adamw_adapter(list<f32> g_flat, list<f32> p_flat, list<f32> m_flat, lis
 # --- main driver (all kernel launches stay directly inside `do batch` for zero mid-step sync) ---
 
 @ cli { name = "lora-train-step-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     # Frozen inputs and base weights
     mut tensor<i32, [16]> inp0 ← empty
     mut tensor<i32, [16]> tgt0 ← empty
@@ -865,13 +865,13 @@ main args args {
     let list<f64> h_l1_wu ← host_build_mat(64, 160, 23)
     let list<f64> h_l1_wd ← host_build_mat(160, 64, 24)
     mut list<f64> h_x ← empty
-    mut list<int> h_tgts ← empty
+    mut list<signed> h_tgts ← empty
 
     for exclusive 2 let mb {
-        let int start ← 10 + mb * 2
+        let signed start ← 10 + mb * 2
 
         for range start ‥ 16 let t {
-            let int tok ← (t * 17 + mb * 29 + 5) % 128
+            let signed tok ← (t * 17 + mb * 29 + 5) % 128
             h_tgts.append((t * 13 + mb * 23 + 11) % 128)
 
             for exclusive 64 let c {
@@ -912,18 +912,18 @@ main args args {
     let list<f32> nsh ← ns.flatten()
     let f64 dev_norm ← nsh[0] ↦ f64
     let f64 dev_scale ← nsh[1] ↦ f64
-    mut int clipped ← 0
+    mut signed clipped ← 0
 
     if dev_norm ≻ 0.25 {
         clipped ← 1
     }
 
-    let int bad_adamw ← check_adamw_adapter(f_l0_ag, pn_l0_ag.flatten(), mn_l0_ag.flatten(), vn_l0_ag.flatten(), want_scale, 64, 8, 15) + check_adamw_adapter(f_l0_bg, pn_l0_bg.flatten(), mn_l0_bg.flatten(), vn_l0_bg.flatten(), want_scale, 8, 160, 16) + check_adamw_adapter(f_l0_au, pn_l0_au.flatten(), mn_l0_au.flatten(), vn_l0_au.flatten(), want_scale, 64, 8, 17) + check_adamw_adapter(f_l0_bu, pn_l0_bu.flatten(), mn_l0_bu.flatten(), vn_l0_bu.flatten(), want_scale, 8, 160, 18) + check_adamw_adapter(f_l0_ad, pn_l0_ad.flatten(), mn_l0_ad.flatten(), vn_l0_ad.flatten(), want_scale, 160, 8, 19) + check_adamw_adapter(f_l0_bd, pn_l0_bd.flatten(), mn_l0_bd.flatten(), vn_l0_bd.flatten(), want_scale, 8, 64, 20) + check_adamw_adapter(f_l1_ag, pn_l1_ag.flatten(), mn_l1_ag.flatten(), vn_l1_ag.flatten(), want_scale, 64, 8, 25) + check_adamw_adapter(f_l1_bg, pn_l1_bg.flatten(), mn_l1_bg.flatten(), vn_l1_bg.flatten(), want_scale, 8, 160, 26) + check_adamw_adapter(f_l1_au, pn_l1_au.flatten(), mn_l1_au.flatten(), vn_l1_au.flatten(), want_scale, 64, 8, 27) + check_adamw_adapter(f_l1_bu, pn_l1_bu.flatten(), mn_l1_bu.flatten(), vn_l1_bu.flatten(), want_scale, 8, 160, 28) + check_adamw_adapter(f_l1_ad, pn_l1_ad.flatten(), mn_l1_ad.flatten(), vn_l1_ad.flatten(), want_scale, 160, 8, 29) + check_adamw_adapter(f_l1_bd, pn_l1_bd.flatten(), mn_l1_bd.flatten(), vn_l1_bd.flatten(), want_scale, 8, 64, 30)
+    let signed bad_adamw ← check_adamw_adapter(f_l0_ag, pn_l0_ag.flatten(), mn_l0_ag.flatten(), vn_l0_ag.flatten(), want_scale, 64, 8, 15) + check_adamw_adapter(f_l0_bg, pn_l0_bg.flatten(), mn_l0_bg.flatten(), vn_l0_bg.flatten(), want_scale, 8, 160, 16) + check_adamw_adapter(f_l0_au, pn_l0_au.flatten(), mn_l0_au.flatten(), vn_l0_au.flatten(), want_scale, 64, 8, 17) + check_adamw_adapter(f_l0_bu, pn_l0_bu.flatten(), mn_l0_bu.flatten(), vn_l0_bu.flatten(), want_scale, 8, 160, 18) + check_adamw_adapter(f_l0_ad, pn_l0_ad.flatten(), mn_l0_ad.flatten(), vn_l0_ad.flatten(), want_scale, 160, 8, 19) + check_adamw_adapter(f_l0_bd, pn_l0_bd.flatten(), mn_l0_bd.flatten(), vn_l0_bd.flatten(), want_scale, 8, 64, 20) + check_adamw_adapter(f_l1_ag, pn_l1_ag.flatten(), mn_l1_ag.flatten(), vn_l1_ag.flatten(), want_scale, 64, 8, 25) + check_adamw_adapter(f_l1_bg, pn_l1_bg.flatten(), mn_l1_bg.flatten(), vn_l1_bg.flatten(), want_scale, 8, 160, 26) + check_adamw_adapter(f_l1_au, pn_l1_au.flatten(), mn_l1_au.flatten(), vn_l1_au.flatten(), want_scale, 64, 8, 27) + check_adamw_adapter(f_l1_bu, pn_l1_bu.flatten(), mn_l1_bu.flatten(), vn_l1_bu.flatten(), want_scale, 8, 160, 28) + check_adamw_adapter(f_l1_ad, pn_l1_ad.flatten(), mn_l1_ad.flatten(), vn_l1_ad.flatten(), want_scale, 160, 8, 29) + check_adamw_adapter(f_l1_bd, pn_l1_bd.flatten(), mn_l1_bd.flatten(), vn_l1_bd.flatten(), want_scale, 8, 64, 30)
 
     console.print("unit lora-train-step")
     console.print("flops_per_unit 9601024")
-    console.print("loss_e4 §"(dev_loss * 10000.0 ↦ int via half_even ⊥ 0))
-    console.print("dir_grad_e4 §"(dev_dir * 10000.0 ↦ int via half_even ⊥ 0))
+    console.print("loss_e4 §"(dev_loss * 10000.0 ↦ signed via half_even ⊥ 0))
+    console.print("dir_grad_e4 §"(dev_dir * 10000.0 ↦ signed via half_even ⊥ 0))
     console.print("clipped §"(clipped))
     console.print("loss_outside_tolerance §"(outside(dev_loss, ref_loss, 0.0001, 0.0001)))
     console.print("fd_grad_outside_tolerance §"(outside(dev_dir, fd_dir, 0.0001, 0.0005)))
