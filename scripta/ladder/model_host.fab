@@ -1,0 +1,1544 @@
++++ toml
+locale = "en"
+
++++ faber
+# Host benchmark suite (bench:*) workload classification and useful-work models.
+# Covers all 62 bench:* IDs one-to-one with shared formulas per family.
+# Startup, controls, launch overhead, allocations, branches, and data-dependent
+# cases remain explicitly Unrated with concrete missing evidence.
+# Process latency and peer implementations never substitute for theoretical peaks.
+
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+@ public
+const unsigned EXPECTED_HOST_WORKLOAD_COUNT = 62
+
+const unsigned INT_DEPTH_BOUND = 3000
+const unsigned INT_OPERAND_ITERS = 20000000
+const unsigned INTEGER_LOOP_OUTER = 4000
+const unsigned INTEGER_LOOP_INNER = 500
+const unsigned BITS_XORSHIFT_STEPS = 3400000
+const unsigned FLOAT_ACCUM_BOUND = 6000000
+const unsigned NBODY_BODIES = 4
+const unsigned NBODY_STEPS = 116000
+const unsigned POLICY_BLEND_PASSES = 1000
+const unsigned POLICY_BLEND_PIXELS = 2048
+const unsigned POLICY_TRAPPING_STEPS = 3450000
+const unsigned POLICY_WRAPPING_STEPS = 2700000
+const unsigned LANES_COMPUTE_LAUNCHES = 2
+const unsigned LANES_COMPUTE_LANES = 4096
+const unsigned LANES_COMPUTE_STEPS = 20000
+const unsigned LANES_MEMORY_LAUNCHES = 200
+const unsigned LANES_MEMORY_LANES = 1000000
+const unsigned LANES_SMALL_LAUNCHES = 20000
+const unsigned LANES_SMALL_LANES = 100
+const unsigned TENSOR_ELEM_ROUNDS = 4400
+const unsigned TENSOR_ELEM_SIZE = 4096
+const unsigned TENSOR_MATMUL_ROUNDS = 150
+const unsigned TENSOR_MATMUL_DIM = 64
+const unsigned HOST_MAP_LANES = 512
+const unsigned HOST_MAP_STEPS = 27000
+const unsigned WORKLOAD_DOT_REPEATS = 6800
+const unsigned WORKLOAD_DOT_LEN = 1000
+const unsigned HEAT2D_SWEEPS = 1200
+const unsigned HEAT2D_SIDE = 64
+const unsigned F64_BYTES = 8
+const unsigned I64_BYTES = 8
+const unsigned U8_BYTES = 1
+const unsigned DEPTH_0 = 0
+const unsigned DEPTH_1 = 1
+const unsigned DEPTH_2 = 2
+const unsigned DEPTH_3 = 3
+const unsigned DEPTH_4 = 4
+const unsigned ONE = 1
+const unsigned TWO = 2
+const unsigned ELEM_OPS_PER_ELEM = 6
+const unsigned HEAT2D_FLOPS_PER_CELL = 7
+
+@ public
+enum HostWorkloadClass {
+    NumericLoop = 0,
+    LaneKernel = 1,
+    TensorOp = 2,
+    MixedNumeric = 3,
+    StartupBaseline = 4,
+    ControlBaseline = 5,
+    LaunchOverhead = 6,
+    AllocationChurn = 7,
+    BranchDispatch = 8,
+    DataDependent = 9,
+    CollectionRuntime = 10,
+    TextProcessing = 11,
+    CallOverhead = 12,
+    AsyncRuntime = 13,
+    ErrorHandling = 14,
+    BigInt = 15,
+    HostParallel = 16
+}
+
+@ public
+enum RatingDisposition {
+    Modeled = 0,
+    Unrated = 1
+}
+
+@ public
+union HostModelError {
+    @ shared
+    string message
+
+    MissingWorkload,
+    DuplicateWorkload,
+    UnknownWorkload,
+    NonPeakSubstituteForbidden,
+    ModelFailure
+}
+
+@ public
+class HostWorkloadSpec {
+    let string workload_id
+    let string family
+    let HostWorkloadClass workload_class
+    let RatingDisposition disposition
+    let bool peak_eligible
+    let m.WorkModel ∪ none work_model
+    let string formula
+    let string source_note
+    let string unrated_reason
+    let string missing_evidence
+}
+
+@ public
+class HostCoverageReport {
+    let unsigned expected_count
+    let unsigned catalog_count
+    let unsigned spec_count
+    let unsigned modeled_count
+    let unsigned unrated_count
+    let list<string> missing_from_specs
+    let list<string> unknown_in_specs
+    let list<string> duplicate_in_specs
+    let bool exact_one_to_one
+}
+
+@ public
+class HostEvaluation {
+    let string workload_id
+    let string family
+    let RatingDisposition disposition
+    let g.GradeMode mode
+    let g.GradeBand band
+    let bool qualifies
+    let bool grade_withheld
+    let string reason
+    let string missing_evidence
+    let m.ModelEvaluation ∪ none model_eval
+}
+
+@ public
+fn workload_class_name(HostWorkloadClass cls) → string {
+    match all cls {
+        case HostWorkloadClass.NumericLoop then return "numeric_loop"
+        case HostWorkloadClass.LaneKernel then return "lane_kernel"
+        case HostWorkloadClass.TensorOp then return "tensor_op"
+        case HostWorkloadClass.MixedNumeric then return "mixed_numeric"
+        case HostWorkloadClass.StartupBaseline then return "startup_baseline"
+        case HostWorkloadClass.ControlBaseline then return "control_baseline"
+        case HostWorkloadClass.LaunchOverhead then return "launch_overhead"
+        case HostWorkloadClass.AllocationChurn then return "allocation_churn"
+        case HostWorkloadClass.BranchDispatch then return "branch_dispatch"
+        case HostWorkloadClass.DataDependent then return "data_dependent"
+        case HostWorkloadClass.CollectionRuntime then return "collection_runtime"
+        case HostWorkloadClass.TextProcessing then return "text_processing"
+        case HostWorkloadClass.CallOverhead then return "call_overhead"
+        case HostWorkloadClass.AsyncRuntime then return "async_runtime"
+        case HostWorkloadClass.ErrorHandling then return "error_handling"
+        case HostWorkloadClass.BigInt then return "big_int"
+        case HostWorkloadClass.HostParallel then return "host_parallel"
+    }
+}
+
+@ public
+fn disposition_name(RatingDisposition disp) → string {
+    match all disp {
+        case RatingDisposition.Modeled then return "modeled"
+        case RatingDisposition.Unrated then return "unrated"
+    }
+}
+
+@ public
+fn is_modeled(HostWorkloadSpec spec) → bool {
+    match all spec.disposition {
+        case RatingDisposition.Modeled then return true
+        case RatingDisposition.Unrated then return false
+    }
+}
+
+@ public
+fn is_unrated(HostWorkloadSpec spec) → bool {
+    return ¬ is_modeled(spec)
+}
+
+@ public
+fn int_depth_iterations(unsigned bound) → unsigned {
+    let unsigned side ← bound + 1
+    return side * side
+}
+
+@ public
+fn int_depth_ops(unsigned bound, unsigned depth) → unsigned {
+    return int_depth_iterations(bound) * depth
+}
+
+@ public
+fn lane_transfer_bytes(unsigned launches, unsigned lanes, unsigned elem_bytes, unsigned arrays_touched) → unsigned {
+    return launches * lanes * elem_bytes * arrays_touched
+}
+
+@ public
+fn lane_f64_flops(unsigned launches, unsigned lanes, unsigned steps, unsigned flops_per_step) → unsigned {
+    return launches * lanes * steps * flops_per_step
+}
+
+@ public
+fn matmul_flops(unsigned rounds, unsigned products_per_round, unsigned m_dim, unsigned n_dim, unsigned k_dim) → unsigned {
+    return rounds * products_per_round * 2 * m_dim * n_dim * k_dim
+}
+
+@ public
+fn matmul_matrix_bytes(unsigned rounds, unsigned products_per_round, unsigned m_dim, unsigned n_dim, unsigned k_dim, unsigned elem_bytes) → unsigned {
+    let unsigned elems ← m_dim * k_dim + k_dim * n_dim + m_dim * n_dim
+    return rounds * products_per_round * elems * elem_bytes
+}
+
+@ public
+fn elementwise_round_flops(unsigned elems, unsigned ops_per_elem) → unsigned {
+    return elems * ops_per_elem
+}
+
+@ public
+fn heat2d_interior_flops(unsigned sweeps, unsigned side, unsigned flops_per_cell) → unsigned {
+    if side ≼ 2 then return 0
+
+    let unsigned inner ← side - 2
+    return sweeps * inner * inner * flops_per_cell
+}
+
+@ public
+fn heat2d_grid_bytes(unsigned sweeps, unsigned side, unsigned elem_bytes) → unsigned {
+    return sweeps * 2 * side * side * elem_bytes
+}
+
+@ public
+fn dot_pair_ops(unsigned repeats, unsigned len) → unsigned {
+    return repeats * len * 2
+}
+
+@ public
+fn nbody_pair_count(unsigned bodies) → unsigned {
+    if bodies ≺ 2 then return 0
+
+    return bodies * (bodies - 1) / 2
+}
+
+fn single_phase_model(string id, string name, list<m.WorkDemand> demands, m.EvidenceQuality evidence, list<string> assumptions, string uncertainty_note coalesce "") → m.WorkModel {
+    let m.WorkPhase phase ← m.WorkPhase {
+        name ← "main",
+        demands ← demands,
+        required_serial ← true,
+        dependency_reason ← "",
+        evidence ← evidence,
+        assumptions ← assumptions
+    }
+    return m.WorkModel {
+        name ← name,
+        workload_id ← id,
+        phases ← [phase],
+        evidence ← evidence,
+        assumptions ← assumptions,
+        uncertainty_note ← uncertainty_note
+    }
+}
+
+fn modeled_spec(string id, string family, HostWorkloadClass cls, m.WorkModel model, string formula, string source_note) → HostWorkloadSpec {
+    return HostWorkloadSpec {
+        workload_id ← id,
+        family ← family,
+        workload_class ← cls,
+        disposition ← RatingDisposition.Modeled,
+        peak_eligible ← true,
+        work_model ← model,
+        formula ← formula,
+        source_note ← source_note,
+        unrated_reason ← "",
+        missing_evidence ← ""
+    }
+}
+
+fn unrated_spec(string id, string family, HostWorkloadClass cls, string formula, string source_note, string unrated_reason, string missing_evidence) → HostWorkloadSpec {
+    return HostWorkloadSpec {
+        workload_id ← id,
+        family ← family,
+        workload_class ← cls,
+        disposition ← RatingDisposition.Unrated,
+        peak_eligible ← false,
+        work_model ← null,
+        formula ← formula,
+        source_note ← source_note,
+        unrated_reason ← unrated_reason,
+        missing_evidence ← missing_evidence
+    }
+}
+
+fn build_int_depth_spec(string id, unsigned depth) → HostWorkloadSpec {
+    if depth ≡ 0 {
+        return unrated_spec(
+            id,
+            "int-depth",
+            HostWorkloadClass.ControlBaseline,
+            "(3000 + 1)^2 * 0 additions (baseline control)",
+            "for inclusive 3000 x inclusive 3000 assigns acc <- i with zero arithmetic operations",
+            "baseline control has zero arithmetic operations; dividing by a compute peak is undefined",
+            "use as a loop-overhead baseline control only, never grade against a throughput peak"
+        )
+    }
+
+    let unsigned ops ← int_depth_ops(INT_DEPTH_BOUND, depth)
+    let string note ← when depth ≽ 3 then "depth >= 3 chains signed additions in one statement; source intentionally probes wide-integer escalation" else "chained signed additions inside 3001 x 3001 inclusive loop"
+    let m.WorkModel model ← single_phase_model(
+        id,
+        "int-depth-§"(depth),
+        [
+            m.compute_demand(
+                "chained_i64_adds",
+                "i64",
+                "i64",
+                "scalar",
+                false,
+                ops ↦ f64,
+                m.QuantityUnit.Ops,
+                m.EvidenceQuality.DerivedExact,
+                note
+            )
+        ],
+        m.EvidenceQuality.DerivedExact,
+        [note]
+    )
+    return modeled_spec(
+        id,
+        "int-depth",
+        HostWorkloadClass.NumericLoop,
+        model,
+        "(3000 + 1)^2 * § i64 adds"(depth),
+        "9,006,001 iterations (inclusive 3000 squared); § chained add(s)/iter"(depth)
+    )
+}
+
+fn build_int_operand_spec(string id, string op_name, string unit_kind, bool with_u64, string source_note) → HostWorkloadSpec {
+    mut list<m.WorkDemand> demands ← [
+        m.compute_demand(
+            op_name,
+            "i64",
+            "i64",
+            unit_kind,
+            false,
+            INT_OPERAND_ITERS ↦ f64,
+            m.QuantityUnit.Ops,
+            m.EvidenceQuality.DerivedExact,
+            "primary operation executed once per iteration"
+        ),
+        m.compute_demand(
+            "mod_1000003",
+            "i64",
+            "i64",
+            "scalar_rem",
+            false,
+            INT_OPERAND_ITERS ↦ f64,
+            m.QuantityUnit.Ops,
+            m.EvidenceQuality.DerivedExact,
+            "loop-bound remainder separated from add/mul unit kind"
+        )
+    ]
+
+    if with_u64 {
+        demands.append(
+            m.compute_demand(
+                "u64_step_add",
+                "u64",
+                "u64",
+                "scalar",
+                false,
+                INT_OPERAND_ITERS ↦ f64,
+                m.QuantityUnit.Ops,
+                m.EvidenceQuality.DerivedExact,
+                "u <- u + 1 per iteration"
+            )
+        )
+        demands.append(
+            m.compute_demand(
+                "u64_step_rem",
+                "u64",
+                "u64",
+                "scalar_rem",
+                false,
+                INT_OPERAND_ITERS ↦ f64,
+                m.QuantityUnit.Ops,
+                m.EvidenceQuality.DerivedExact,
+                "u <- u % 1000003 per iteration"
+            )
+        )
+    }
+
+    let string extra ← when with_u64 then " + 20,000,000 u64 add + 20,000,000 u64 rem" else ""
+    let m.WorkModel model ← single_phase_model(
+        id,
+        id,
+        demands,
+        m.EvidenceQuality.DerivedExact,
+        [source_note, "loop-bound remainder kept on separate scalar_rem unit kind"]
+    )
+    return modeled_spec(
+        id,
+        "int-operand",
+        HostWorkloadClass.NumericLoop,
+        model,
+        "20,000,000 * (1 § + 1 i64 rem)§"(op_name, extra),
+        source_note
+    )
+}
+
+fn build_integer_family_specs() → list<HostWorkloadSpec> {
+    let unsigned int_loop_iters ← (INTEGER_LOOP_OUTER + 1) * (INTEGER_LOOP_INNER + 1)
+    let m.WorkModel int_loop_model ← single_phase_model(
+        "bench:integer-loop",
+        "integer-loop",
+        [
+            m.compute_demand("mul_and_adds", "i64", "i64", "scalar", false, (int_loop_iters * 4) ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "1 mul + 3 adds per inner iteration"),
+            m.compute_demand("mod_100003", "i64", "i64", "scalar_rem", false, int_loop_iters ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "1 remainder per inner iteration")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["source loops are inclusive 4000 x inclusive 500 = 2,004,501 iterations"]
+    )
+    let m.WorkModel xorshift_model ← single_phase_model(
+        "bench:bits-xorshift",
+        "bits-xorshift",
+        [
+            m.compute_demand("b64_shift_xor", "b64", "b64", "bitwise", false, (BITS_XORSHIFT_STEPS * 7) ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "3 xor + 4 shift ops per generator step"),
+            m.compute_demand("checksum_add", "i64", "i64", "scalar", false, BITS_XORSHIFT_STEPS ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "1 signed accumulation per step")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["fixed 3,400,000 xorshift64 steps with zero branches or allocations"]
+    )
+    return [
+        build_int_depth_spec("bench:int-depth-0", DEPTH_0),
+        build_int_depth_spec("bench:int-depth-1", DEPTH_1),
+        build_int_depth_spec("bench:int-depth-2", DEPTH_2),
+        build_int_depth_spec("bench:int-depth-3", DEPTH_3),
+        build_int_depth_spec("bench:int-depth-4", DEPTH_4),
+        build_int_operand_spec("bench:int-operand-const", "i64_add_const", "scalar", false, "for exclusive 20,000,000: x <- (x + 500011) % 1000003"),
+        build_int_operand_spec("bench:int-operand-counter", "i64_add_counter", "scalar", false, "for exclusive 20,000,000: x <- (x + i) % 1000003"),
+        unrated_spec(
+            "bench:int-operand-mod",
+            "int-operand",
+            HostWorkloadClass.ControlBaseline,
+            "20,000,000 * (1 i64 rem, 0 ops under test)",
+            "for exclusive 20,000,000: x <- x % 1000003 control baseline",
+            "operand-ladder control isolates remainder and loop overhead with no operation under test",
+            "use as a control baseline for int-operand-*, not a standalone peak-rated benchmark"
+        ),
+        build_int_operand_spec("bench:int-operand-times", "i64_mul_const", "scalar", false, "for exclusive 20,000,000: x <- (x * 31) % 1000003"),
+        build_int_operand_spec("bench:int-operand-u64", "i64_add_u64", "scalar", true, "for exclusive 20,000,000: x <- (x + u) % 1000003; u <- (u + 1) % 1000003"),
+        build_int_operand_spec("bench:int-operand-var", "i64_add_var", "scalar", false, "for exclusive 20,000,000: x <- (x + y) % 1000003"),
+        modeled_spec(
+            "bench:integer-loop",
+            "integer-loop",
+            HostWorkloadClass.NumericLoop,
+            int_loop_model,
+            "(4000 + 1) * (500 + 1) * (4 i64 add/mul + 1 i64 rem)",
+            "inclusive bounds give 2,004,501 iterations (summary text rounds to 2,000,000)"
+        ),
+        modeled_spec(
+            "bench:bits-xorshift",
+            "bits-xorshift",
+            HostWorkloadClass.NumericLoop,
+            xorshift_model,
+            "3,400,000 * (7 b64 bitwise + 1 i64 add)",
+            "exact b64 shift/xor chain with top 24 bits summed into checksum"
+        )
+    ]
+}
+
+fn build_float_and_policy_specs() → list<HostWorkloadSpec> {
+    let unsigned accum_iters ← FLOAT_ACCUM_BOUND + 1
+    let m.WorkModel accum_model ← single_phase_model(
+        "bench:float-accum",
+        "float-accum",
+        [
+            m.compute_demand("f64_mul_add_chain", "fp64", "fp64", "scalar", false, (accum_iters * 3) ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1 mul + 2 adds per iteration; serial loop-carried recurrence")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["inclusive 6,000,000 gives 6,000,001 iterations (18,000,003 f64 FLOPs)", "loop-carried dependency limits throughput to latency peak unless reassociated"]
+    )
+    let unsigned pairs ← nbody_pair_count(NBODY_BODIES)
+    let unsigned pair_updates ← NBODY_STEPS * pairs
+    let unsigned nbody_flops ← pair_updates * 18 + NBODY_STEPS * NBODY_BODIES * 4
+    let m.WorkModel nbody_model ← single_phase_model(
+        "bench:float-nbody",
+        "float-nbody",
+        [
+            m.compute_demand("nbody_add_mul", "fp64", "fp64", "scalar", false, nbody_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "18 add/mul/sub per pair update + 16 per step position update"),
+            m.compute_demand("nbody_sqrt", "fp64", "fp64", "scalar_sqrt", false, pair_updates ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1 sqrt per pair update separated from add/mul"),
+            m.compute_demand("nbody_div", "fp64", "fp64", "scalar_div", false, pair_updates ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1 div per pair update separated from add/mul")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["4 bodies yield 6 unique pairs/step; 116,000 steps = 696,000 pair updates", "initial velocity and final energy tail (< 0.001% of work) omitted"]
+    )
+    let unsigned blend_stores ← POLICY_BLEND_PASSES * POLICY_BLEND_PIXELS * 2
+    let m.WorkModel blend_model ← single_phase_model(
+        "bench:policy-saturating-blend",
+        "policy-saturating-blend",
+        [
+            m.compute_demand("saturating_u8_stores", "u8", "i64", "scalar_sat", false, blend_stores ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "2 saturating<u8> stores per pixel per pass"),
+            m.memory_demand("logical_u8_traffic", "cache", (blend_stores * U8_BYTES * 2) ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.AnalyticBound, "logical 1 B/elem read+write minimum; actual host list cell stride may differ")
+        ],
+        m.EvidenceQuality.AnalyticBound,
+        ["working set is 2 x 2,048 logical u8 pixels (4 KiB); cache-resident, not DRAM-bound"]
+    )
+    let m.WorkModel trap_model ← single_phase_model(
+        "bench:policy-trapping-narrow",
+        "policy-trapping-narrow",
+        [
+            m.compute_demand("trapping_narrow_stores", "i32", "i64", "scalar_checked", false, (POLICY_TRAPPING_STEPS * 3) ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "3 range-checked narrow stores (u16, u8, i32) per step")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["3,450,000 steps with 10,350,000 non-trapping range-checked stores plus PRNG step"]
+    )
+    let m.WorkModel wrap_model ← single_phase_model(
+        "bench:policy-wrapping-hash",
+        "policy-wrapping-hash",
+        [
+            m.compute_demand("wrapping_u32_ops", "u32", "u32", "scalar_wrap", false, (POLICY_WRAPPING_STEPS * 3) ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "1 xor + 1 mul + 1 add per hashed byte under wrapping<u32>"),
+            m.compute_demand("prng_step", "i64", "i64", "scalar_rem", false, POLICY_WRAPPING_STEPS ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "seed advance remainder separated from wrapping hash ops")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["2,700,000 hashed bytes; exact multiply reduced modulo 2^32 only at destination store"]
+    )
+    return [
+        modeled_spec(
+            "bench:float-accum",
+            "float-fma",
+            HostWorkloadClass.NumericLoop,
+            accum_model,
+            "(6,000,000 + 1) * 3 f64 FLOPs",
+            "inclusive 6,000,000 loop gives 6,000,001 iterations (summary rounds to 6,000,000)"
+        ),
+        unrated_spec(
+            "bench:float-mandelbrot",
+            "float-escape",
+            HostWorkloadClass.DataDependent,
+            "500 * 500 points * [1 .. 200] escape iterations",
+            "fixed 500 x 500 grid has 11,334,557 realized iterations vs 50,000,000 upper bound",
+            "escape iteration count varies per pixel with set geometry and branches early",
+            "per-input escape-iteration count or fixed-iteration kernel variant before peak grading"
+        ),
+        modeled_spec(
+            "bench:float-nbody",
+            "float-nbody",
+            HostWorkloadClass.MixedNumeric,
+            nbody_model,
+            "116,000 * 6 * (18 FLOP + 1 sqrt + 1 div) + 116,000 * 16 FLOP",
+            "separates add/mul FLOPs from sqrt and div unit kinds so ceilings do not conflate them"
+        ),
+        modeled_spec(
+            "bench:policy-saturating-blend",
+            "policy-store",
+            HostWorkloadClass.MixedNumeric,
+            blend_model,
+            "1,000 * 2,048 * 2 saturating<u8> stores",
+            "4,096,000 clamped stores over 4,096 logical u8 pixels"
+        ),
+        modeled_spec(
+            "bench:policy-trapping-narrow",
+            "policy-store",
+            HostWorkloadClass.MixedNumeric,
+            trap_model,
+            "3,450,000 * 3 range-checked narrow stores",
+            "u16, u8, and i32 stores fit without trapping; checks remain in loop"
+        ),
+        modeled_spec(
+            "bench:policy-wrapping-hash",
+            "policy-store",
+            HostWorkloadClass.NumericLoop,
+            wrap_model,
+            "2,700,000 * (3 wrapping<u32> ops + 1 PRNG rem)",
+            "FNV-1a hash chain with wrapping<u32> policy"
+        )
+    ]
+}
+
+fn build_lane_and_tensor_specs() → list<HostWorkloadSpec> {
+    let unsigned lc_flops ← lane_f64_flops(LANES_COMPUTE_LAUNCHES, LANES_COMPUTE_LANES, LANES_COMPUTE_STEPS, TWO)
+    let unsigned lc_bytes ← lane_transfer_bytes(LANES_COMPUTE_LAUNCHES, LANES_COMPUTE_LANES, F64_BYTES, TWO)
+    let m.WorkModel lc_model ← single_phase_model(
+        "bench:lanes-compute",
+        "lanes-compute",
+        [
+            m.compute_demand("settle_f64_fma", "fp64", "fp64", "simd", false, lc_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "2 launches x 4,096 lanes x 20,000 steps x 2 f64 FLOPs"),
+            m.memory_demand("tensor_io", "dram", lc_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "2 launches reading seeds and writing out (4,096 * 8 B each)")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["exact count: 327,680,000 f64 FLOPs and 131,072 B tensor traffic"]
+    )
+    let unsigned lm_flops ← lane_f64_flops(LANES_MEMORY_LAUNCHES, LANES_MEMORY_LANES, ONE, TWO)
+    let unsigned lm_bytes ← lane_transfer_bytes(LANES_MEMORY_LAUNCHES, LANES_MEMORY_LANES, F64_BYTES, TWO)
+    let m.WorkModel lm_model ← single_phase_model(
+        "bench:lanes-memory",
+        "lanes-memory",
+        [
+            m.memory_demand("tensor_stream", "dram", lm_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "200 launches x 1,000,000 f64 elems x (read + write) = 3.2 GB"),
+            m.compute_demand("halve_f64_fma", "fp64", "fp64", "simd", false, lm_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "200 launches x 1,000,000 lanes x 2 f64 FLOPs")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["decimal bytes: 3,200,000,000 B (3.2 GB) across 200 launches"]
+    )
+    let unsigned ls_bytes ← lane_transfer_bytes(LANES_SMALL_LAUNCHES, LANES_SMALL_LANES, F64_BYTES, TWO)
+    let unsigned ls_flops ← lane_f64_flops(LANES_SMALL_LAUNCHES, LANES_SMALL_LANES, ONE, TWO)
+    let unsigned elem_round_flops ← elementwise_round_flops(TENSOR_ELEM_SIZE, ELEM_OPS_PER_ELEM)
+    let unsigned elem_total_flops ← TENSOR_ELEM_ROUNDS * elem_round_flops + TENSOR_ELEM_SIZE
+    let unsigned elem_min_bytes ← TENSOR_ELEM_ROUNDS * TENSOR_ELEM_SIZE * F64_BYTES * 6
+    let m.WorkModel elem_model ← single_phase_model(
+        "bench:tensor-elementwise",
+        "tensor-elementwise",
+        [
+            m.compute_demand("elementwise_and_sum", "fp64", "fp64", "simd", false, elem_total_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "4,400 rounds x 4,096 x 6 FLOPs + final 4,096-elem sum"),
+            m.memory_demand("min_fused_tensor_io", "cache", elem_min_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.AnalyticBound, "minimum fused boundary reads 4 arrays and writes 2 per round (unfused intermediate traffic is 11 arrays)")
+        ],
+        m.EvidenceQuality.AnalyticBound,
+        ["4 x tf64[4096] = 128 KiB working set fits in cache; unfused intermediates reach 1,585,971,200 B"]
+    )
+    let unsigned mm_flops ← matmul_flops(TENSOR_MATMUL_ROUNDS, TWO, TENSOR_MATMUL_DIM, TENSOR_MATMUL_DIM, TENSOR_MATMUL_DIM)
+    let unsigned mm_sum_flops ← TENSOR_MATMUL_ROUNDS * TENSOR_MATMUL_DIM * TENSOR_MATMUL_DIM
+    let unsigned mm_bytes ← matmul_matrix_bytes(TENSOR_MATMUL_ROUNDS, TWO, TENSOR_MATMUL_DIM, TENSOR_MATMUL_DIM, TENSOR_MATMUL_DIM, F64_BYTES)
+    let m.WorkModel mm_model ← single_phase_model(
+        "bench:tensor-matmul",
+        "tensor-matmul",
+        [
+            m.compute_demand("gemm_f64", "fp64", "fp64", "simd", false, mm_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "150 rounds x 2 products x 2 * 64^3 f64 FLOPs"),
+            m.compute_demand("sum_reduce_f64", "fp64", "fp64", "simd", false, mm_sum_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "150 rounds x 4,096 elements for c.sum()"),
+            m.memory_demand("matrix_working_set", "cache", mm_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "minimum 3 matrices (read A/shift, read B, write C/B) per product; 96 KiB fits in L1/L2 cache")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["exact matmul count: 157,286,400 f64 FLOPs (78,643,200 mul-adds) + 614,400 sum FLOPs"]
+    )
+    return [
+        modeled_spec(
+            "bench:lanes-compute",
+            "lanes-stream",
+            HostWorkloadClass.LaneKernel,
+            lc_model,
+            "2 * 4,096 * 20,000 * 2 f64 FLOPs; 2 * 4,096 * 8 * 2 B",
+            "compute-bound lane kernel across 4,096 independent f64 lanes"
+        ),
+        modeled_spec(
+            "bench:lanes-memory",
+            "lanes-stream",
+            HostWorkloadClass.LaneKernel,
+            lm_model,
+            "200 * 1,000,000 * 8 * 2 B; 200 * 1,000,000 * 2 f64 FLOPs",
+            "memory-bound lane kernel streaming 3.2 GB decimal across 200 launches"
+        ),
+        unrated_spec(
+            "bench:lanes-small",
+            "lanes-stream",
+            HostWorkloadClass.LaunchOverhead,
+            "20,000 * 100 * 8 * 2 B = § B; § f64 FLOPs (launch-bound)"(ls_bytes, ls_flops),
+            "20,000 launches of 100 f64 lanes with 1 step/lane",
+            "tiny launch-overhead guard is dominated by dispatch/sync latency, not DRAM or ALU peak",
+            "separate launch-latency model or micro-dispatched kernel ceiling; never use steady-state peak"
+        ),
+        modeled_spec(
+            "bench:tensor-elementwise",
+            "tensor-elementwise",
+            HostWorkloadClass.TensorOp,
+            elem_model,
+            "4,400 * 4,096 * 6 + 4,096 f64 FLOPs",
+            "host tf64[4096] elementwise add/mul/sub plus x.sum() and final acc.sum()"
+        ),
+        modeled_spec(
+            "bench:tensor-matmul",
+            "tensor-matmul",
+            HostWorkloadClass.TensorOp,
+            mm_model,
+            "150 * 2 * (2 * 64^3) f64 FLOPs + 150 * 4,096 sum FLOPs",
+            "two 64x64 tf64 matrix products per round (c <- a . b, b <- shift . b)"
+        )
+    ]
+}
+
+fn build_hash_chain_spec(string id, string source_note) → HostWorkloadSpec {
+    let unsigned steps ← HOST_MAP_LANES * HOST_MAP_STEPS
+    let unsigned bytes ← lane_transfer_bytes(ONE, HOST_MAP_LANES, I64_BYTES, TWO)
+    let m.WorkModel model ← single_phase_model(
+        id,
+        id,
+        [
+            m.compute_demand("lcg_mul", "i64", "i64", "scalar", false, steps ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "512 lanes x 27,000 steps x 1 i64 mul"),
+            m.compute_demand("lcg_rem", "i64", "i64", "scalar_rem", false, steps ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "512 lanes x 27,000 steps x 1 i64 rem"),
+            m.memory_demand("seed_and_hash_io", "cache", bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "512 seeds read + 512 hashes written (8,192 B total)")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["13,824,000 independent LCG steps; compare thread-host-map and loop-host-map against identical work"]
+    )
+    return modeled_spec(
+        id,
+        "host-hash-chain",
+        HostWorkloadClass.HostParallel,
+        model,
+        "512 * 27,000 * (1 i64 mul + 1 i64 rem); 512 * 8 * 2 B",
+        source_note
+    )
+}
+
+fn build_modeled_workload_specs() → list<HostWorkloadSpec> {
+    let unsigned dot_ops ← dot_pair_ops(WORKLOAD_DOT_REPEATS, WORKLOAD_DOT_LEN)
+    let unsigned dot_bytes ← WORKLOAD_DOT_REPEATS * WORKLOAD_DOT_LEN * 4 * I64_BYTES
+    let m.WorkModel dot_model ← single_phase_model(
+        "bench:workload-dot",
+        "workload-dot",
+        [
+            m.compute_demand("i32_dot_ops", "i32", "i32", "scalar", false, dot_ops ↦ f64, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "6,800 repeats x 1,000 elems x 2 (mul + add)"),
+            m.compute_demand("f64_dot_ops", "fp64", "fp64", "scalar", false, dot_ops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "6,800 repeats x 1,000 elems x 2 (mul + add)"),
+            m.memory_demand("vector_reads", "cache", dot_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "4 host lists x 1,000 x 8 B read per repeat (32 KiB working set fits in L1)")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["host list<signed> stores 8 B/elem (logical i32 dot would be 24 KiB/repeat vs 32 KiB host)"]
+    )
+    let unsigned heat_flops ← heat2d_interior_flops(HEAT2D_SWEEPS, HEAT2D_SIDE, HEAT2D_FLOPS_PER_CELL)
+    let unsigned heat_bytes ← heat2d_grid_bytes(HEAT2D_SWEEPS, HEAT2D_SIDE, F64_BYTES)
+    let m.WorkModel heat_model ← single_phase_model(
+        "bench:workload-heat2d",
+        "workload-heat2d",
+        [
+            m.compute_demand("five_point_stencil_f64", "fp64", "fp64", "scalar", false, heat_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1,200 sweeps x 62 x 62 interior cells x 7 f64 FLOPs (5 lap + 2 dst)"),
+            m.memory_demand("grid_ping_pong", "cache", heat_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "2 x 64 x 64 x 8 B per sweep (64 KiB working set fits in cache)")
+        ],
+        m.EvidenceQuality.DerivedExact,
+        ["600 ping-pong pairs = 1,200 sweeps; boundary cells remain fixed"]
+    )
+    return [
+        build_hash_chain_spec("bench:thread-host-map", "512 independent lanes executed via host for-thread loop"),
+        build_hash_chain_spec("bench:loop-host-map", "sequential plain-loop twin of thread-host-map with identical work"),
+        modeled_spec(
+            "bench:workload-dot",
+            "workload-dot",
+            HostWorkloadClass.MixedNumeric,
+            dot_model,
+            "6,800 * 1,000 * 2 i32 ops + 6,800 * 1,000 * 2 f64 FLOPs",
+            "one element mutated per repeat in both vectors between dot products"
+        ),
+        modeled_spec(
+            "bench:workload-heat2d",
+            "workload-heat2d",
+            HostWorkloadClass.MixedNumeric,
+            heat_model,
+            "1,200 * (64 - 2)^2 * 7 f64 FLOPs; 1,200 * 2 * 64^2 * 8 B",
+            "five-point stencil over flat f64 lists with two alternating 64x64 buffers"
+        )
+    ]
+}
+
+fn build_startup_and_runtime_unrated_specs() → list<HostWorkloadSpec> {
+    return [
+        unrated_spec(
+            "bench:runtime-startup",
+            "startup",
+            HostWorkloadClass.StartupBaseline,
+            "none; one print 0",
+            "smallest real program with no loop or compute work",
+            "process startup, dynamic loader, and teardown latency are not a theoretical hardware throughput peak",
+            "track process launch latency separately as a control metric; never promote process latency to a peak"
+        ),
+        unrated_spec(
+            "bench:async-await-chain",
+            "async-runtime",
+            HostWorkloadClass.AsyncRuntime,
+            "7,000,000 rounds * 2 awaited steps (14,000,000 awaits)",
+            "creates and awaits two async<signed> tasks per round",
+            "scheduler, future allocation, and await-resume overhead dominate tiny arithmetic body",
+            "separate async scheduler latency/allocation model; no ALU or DRAM peak applies"
+        ),
+        unrated_spec(
+            "bench:error-channel",
+            "error-handling",
+            HostWorkloadClass.ErrorHandling,
+            "2,400,000 * 2 failable calls (1/7 throw rate)",
+            "do/catch and inline fallback in hot loop where one call in seven throws string",
+            "exception/fault branch and error-payload path dominate over arithmetic work",
+            "separate fault-path latency model; not comparable to a steady-state compute peak"
+        ),
+        unrated_spec(
+            "bench:call-chain",
+            "call-overhead",
+            HostWorkloadClass.CallOverhead,
+            "(700,000 + 1) * 7 function calls (6 nested f2/f1 calls per iter)",
+            "inclusive 700,000 outer iterations calling f3 -> 2*f2 -> 4*f1 (summary cites 4.2M nested calls)",
+            "call/return dispatch and stack frame overhead dominate trivial integer body",
+            "separate call-dispatch latency model; inlining turns this into a constant-body loop"
+        ),
+        unrated_spec(
+            "bench:call-fibonacci",
+            "call-overhead",
+            HostWorkloadClass.CallOverhead,
+            "fib(34) = 18,454,929 recursive calls",
+            "naive binary recursion with no memoization",
+            "recursive call dispatch and branch prediction dominate single integer addition",
+            "separate recursion/call-stack overhead model; not a hardware throughput peak"
+        ),
+        unrated_spec(
+            "bench:closure-pipeline",
+            "closure-runtime",
+            HostWorkloadClass.CallOverhead,
+            "5,000,000 closure calls + 350 * (map, filter, reduce) over 10,000 items",
+            "composed capturing closures plus list allocation in map/filter passes",
+            "indirect closure dispatch, environment captures, and intermediate list allocations dominate",
+            "separate closure-dispatch and allocation cost model"
+        ),
+        unrated_spec(
+            "bench:closure-variable-callback",
+            "closure-runtime",
+            HostWorkloadClass.CallOverhead,
+            "1 pass of 4-element map, filter, and reduce",
+            "minimal closure-binding correctness/micro-overhead check over 4 items",
+            "4-element input is far below steady-state measurement resolution",
+            "larger fixed-shape workload or separate functional micro-latency metric"
+        ),
+        unrated_spec(
+            "bench:decimal-ledger",
+            "decimal-runtime",
+            HostWorkloadClass.BranchDispatch,
+            "450,000 ledger lines (d64 mul/add/compare + branch)",
+            "fixed-point decimal arithmetic with data-dependent > 2500.00 branch",
+            "software/scaled d64 arithmetic and branch mix lack a standard hardware float/int peak",
+            "decimal arithmetic micro-architectural model and branch-rate profile"
+        ),
+        unrated_spec(
+            "bench:integer-inf",
+            "big-int",
+            HostWorkloadClass.BigInt,
+            "470,000 inf adds (up to ~98k digits) + 14,000 inf muls + 1 big*big product",
+            "arbitrary-precision limb buffers grow dynamically across the loop",
+            "limb growth, heap allocation, and multiplication algorithm choice dominate hardware peak",
+            "algorithm-specific bit-complexity and allocator traffic model"
+        ),
+        unrated_spec(
+            "bench:genus-particles",
+            "allocation-churn",
+            HostWorkloadClass.AllocationChurn,
+            "1,000 Particle objects * 18,000 method-call updates",
+            "mut field updates with boundary-bounce branches",
+            "object indirection, method dispatch, and branchy bounce checks dominate simple integer ops",
+            "object-layout and branch-rate model separated from ALU peak"
+        ),
+        unrated_spec(
+            "bench:union-shapes",
+            "branch-dispatch",
+            HostWorkloadClass.BranchDispatch,
+            "7,000 passes * 1,000 tagged-union match dispatches",
+            "uniformly sampled 4-variant Shape union with distinct area formulas",
+            "tagged-union dispatch and branch misprediction dominate heterogeneous small arithmetic",
+            "branch-dispatch cost model; not reducible to one arithmetic peak"
+        ),
+        unrated_spec(
+            "bench:optional-lookup",
+            "branch-dispatch",
+            HostWorkloadClass.BranchDispatch,
+            "2,600,000 optional list.get + coalesce + null test + optional chain",
+            "random index in [0, 1500) over 1,000-element list (1/3 miss rate) and class allocation",
+            "nullable branching, bounds checks, and transient Cell allocation dominate",
+            "allocation and branch-latency breakdown before assigning any peak"
+        )
+    ]
+}
+
+fn build_collection_and_text_unrated_specs() → list<HostWorkloadSpec> {
+    return [
+        unrated_spec(
+            "bench:list-copy-share",
+            "allocation-churn",
+            HostWorkloadClass.AllocationChurn,
+            "64,000 deep copies of 1,000-elem list + 64,000 aliased writes",
+            "copy vs alias mutation over 1,000-element list<signed>",
+            "allocator churn and copy-vs-alias runtime semantics are not a simple DRAM stream peak",
+            "verified allocator byte count and physical element stride for list<signed>"
+        ),
+        unrated_spec(
+            "bench:list-sieve",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "sieve of Eratosthenes below 4,000,000",
+            "prime-dependent strided writes over 4,000,000-element list<bool>",
+            "strided non-uniform writes and prime-dependent inner loop defeat uniform bandwidth peaks",
+            "exact memory-transaction count and element bit-width representation"
+        ),
+        unrated_spec(
+            "bench:list-sort",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "4,000,000 appends + 1 in-place sort",
+            "pseudo-random list<signed> built with growth reallocs then sorted",
+            "comparison-sort branch/swap count depends on input order and sort algorithm",
+            "algorithm-specific comparison/move count and allocation-growth separation"
+        ),
+        unrated_spec(
+            "bench:lista-fold",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "(150,000 + 1) * 12 element visits with 1 call/element",
+            "inclusive 150,000 outer loop over 12-element list calling step()",
+            "per-element function call overhead dominates tiny 12-element list fold",
+            "separate call-dispatch overhead model from memory/ALU peak"
+        ),
+        unrated_spec(
+            "bench:map-histogram",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "5,000,000 map<signed, signed> updates over 10,007 buckets",
+            "hash lookup, insert, and optional coalesce per draw",
+            "hash-table probing, collision rate, and bucket resizing defeat simple bandwidth peaks",
+            "hash-function cost, load factor, and cache-miss counter profile"
+        ),
+        unrated_spec(
+            "bench:queue-fifo",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "6,000,000 appends + 5,999,936 front removals (window 64)",
+            "sliding FIFO queue<signed> of max length 64",
+            "queue representation (ring vs shift/alloc) dominates tiny integer body",
+            "backing-buffer operations and allocation counter evidence"
+        ),
+        unrated_spec(
+            "bench:queue-priority",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "4,096 fills + 1,500,000 heap rounds (34,208,692 realized swaps)",
+            "binary min-heap sift-up/sift-down over 4,096-element list<signed>",
+            "branch-heavy, input-dependent sift depth prevents a fixed theoretical peak",
+            "comparison/branch count model separated from memory throughput"
+        ),
+        unrated_spec(
+            "bench:set-membership",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "4,000,000 inserts + 4,000,000 membership probes",
+            "set<signed> with modulo-200,003 inserts and modulo-400,009 probes",
+            "hash-set probing, collision/resize costs, and known superlinear insert risk dominate",
+            "verified probe/allocation counts and hash-table implementation profile"
+        ),
+        unrated_spec(
+            "bench:sort-keyed-records",
+            "collection-runtime",
+            HostWorkloadClass.CollectionRuntime,
+            "140 asc + 140 desc stable sorts of 20,000 Rec objects",
+            "sort via asc/desc with key extraction over class records",
+            "key-closure calls, object indirection, allocation, and comparison count depend on algorithm",
+            "separate comparator/allocation breakdown from raw hardware peak"
+        ),
+        unrated_spec(
+            "bench:recursion-tree",
+            "allocation-churn",
+            HostWorkloadClass.AllocationChurn,
+            "100 binary trees * 32,767 heap-allocated Node objects",
+            "recursive build(15) and walk() with nullable child pointers",
+            "heap allocation, GC/arena lifecycle, and pointer chasing dominate over arithmetic",
+            "allocator throughput and cache-miss profile; never use an ALU peak"
+        ),
+        unrated_spec(
+            "bench:json-roundtrip",
+            "text-processing",
+            HostWorkloadClass.TextProcessing,
+            "20,000 format + parse + decode + encode + stringify cycles",
+            "faber:json round trip through @ json Record class",
+            "parser branching, string/object allocation, and reflection-style decode dominate",
+            "verified wire byte count and parser-throughput specification"
+        ),
+        unrated_spec(
+            "bench:regex-record-scan",
+            "text-processing",
+            HostWorkloadClass.TextProcessing,
+            "128 records * 400 regex find_all scans (153,600 matches)",
+            "regex capture extraction with heap match objects",
+            "regex NFA/DFA engine behavior and capture-object allocation defeat simple byte peaks",
+            "input byte length, engine complexity bound, and allocation counts"
+        ),
+        unrated_spec(
+            "bench:text-char-scan",
+            "text-processing",
+            HostWorkloadClass.TextProcessing,
+            "7,200 scans * 1,426 UTF-8 chars (10,267,200 chars)",
+            "scalar iteration over string containing multi-byte UTF-8 with branch classification",
+            "UTF-8 variable-width decoding and character-class branches defeat simple byte peaks",
+            "exact UTF-8 byte count and branch-free decoding baseline"
+        ),
+        unrated_spec(
+            "bench:text-concat-format",
+            "text-processing",
+            HostWorkloadClass.TextProcessing,
+            "2,000,000 formatted lines with + concatenation and template slots",
+            "builds short strings via integer formatting and repeated concatenation",
+            "allocator, inline-string threshold, and decimal-formatting branches dominate",
+            "output byte count and allocation-count evidence"
+        ),
+        unrated_spec(
+            "bench:text-split-wordcount",
+            "text-processing",
+            HostWorkloadClass.TextProcessing,
+            "30,000 lines * 100 words (3,000,000 words split and counted)",
+            "builds space-separated line, splits, and tallies in map<string, signed>",
+            "string allocation, splitting, and hash-map updates dominate over scan bandwidth",
+            "separated byte-scan, split-allocation, and hash-map cost evidence"
+        )
+    ]
+}
+
+fn build_data_dependent_workload_specs() → list<HostWorkloadSpec> {
+    return [
+        unrated_spec(
+            "bench:integer-collatz",
+            "data-dependent-loop",
+            HostWorkloadClass.DataDependent,
+            "80,000 starts -> 8,419,699 realized Collatz steps",
+            "unbounded while n != 1 with data-dependent parity branch",
+            "stopping times and even/odd branch outcomes are data-dependent",
+            "fixed-input step profile or branchless fixed-count kernel variant"
+        ),
+        unrated_spec(
+            "bench:workload-bfs",
+            "graph-search",
+            HostWorkloadClass.DataDependent,
+            "78 searches over 100x100 maze (536,638 realized cell visits)",
+            "FIFO frontier search over generated wall maze with ~28% walls",
+            "frontier size, reachability, and neighbor checks depend on maze topology",
+            "graph-edge/visit counter evidence and memory-latency model"
+        ),
+        unrated_spec(
+            "bench:workload-bytecode",
+            "interpreter-dispatch",
+            HostWorkloadClass.DataDependent,
+            "17 runs * ~320k steps (5,442,261 realized opcode dispatches)",
+            "stack-machine switch dispatch across 10 opcodes",
+            "indirect/switch opcode dispatch and stack mutations depend on bytecode stream",
+            "instruction-mix profile and dispatch-latency model; not a hardware ALU peak"
+        ),
+        unrated_spec(
+            "bench:workload-life",
+            "branchy-stencil",
+            HostWorkloadClass.DataDependent,
+            "420 generations * 4,096 cells = 1,720,320 cell updates",
+            "64x64 toroidal grid with modulo-wrapped neighbor indexing and live/dead branches",
+            "wrapped modulo indexing and branchy survival logic dominate over simple stencil FLOPs",
+            "branchless bit/packed-grid formulation with verified memory-boundary byte count"
+        ),
+        unrated_spec(
+            "bench:workload-nqueens",
+            "backtracking-search",
+            HostWorkloadClass.DataDependent,
+            "N=11 solved 3 times",
+            "recursive backtracking pruning over mut bool lists",
+            "pruned search tree node count is algorithm- and problem-dependent",
+            "exact visited-node count and recursion/branch cost model"
+        ),
+        unrated_spec(
+            "bench:workload-raytrace",
+            "raytracing",
+            HostWorkloadClass.DataDependent,
+            "72 frames * 160 * 120 pixels, 3 spheres, shadow rays",
+            "ray-sphere intersection exits early on miss and casts conditional shadow rays",
+            "hit/miss branching and shadow-ray counts depend on scene geometry and camera rays",
+            "exact primary/shadow ray counts and sqrt/div separation per scene"
+        ),
+        unrated_spec(
+            "bench:workload-smith-waterman",
+            "dynamic-programming",
+            HostWorkloadClass.DataDependent,
+            "1,650 * 1,650 = 2,722,500 DP cells with rolling row and 20x20 gather",
+            "affine-gap local alignment over generated 20-letter sequences",
+            "substitution-table gather, multi-way max branches, and best-score updates defeat simple ALU/DRAM peak",
+            "vectorized anti-diagonal cell-update ceiling (GCUPS) with explicit gather/branch assumptions"
+        )
+    ]
+}
+
+@ public
+fn host_workload_specs() → list<HostWorkloadSpec> {
+    mut list<HostWorkloadSpec> specs ← []
+    specs.extend(build_integer_family_specs())
+    specs.extend(build_float_and_policy_specs())
+    specs.extend(build_lane_and_tensor_specs())
+    specs.extend(build_modeled_workload_specs())
+    specs.extend(build_startup_and_runtime_unrated_specs())
+    specs.extend(build_collection_and_text_unrated_specs())
+    specs.extend(build_data_dependent_workload_specs())
+    return specs
+}
+
+@ public
+fn host_workload_ids() → list<string> {
+    mut list<string> ids ← []
+
+    for from host_workload_specs() let spec {
+        ids.append(spec.workload_id)
+    }
+
+    return ids.sorted()
+}
+
+@ public
+fn find_host_spec(string workload_id) → HostWorkloadSpec ∪ none {
+    for from host_workload_specs() let spec {
+        if spec.workload_id ≡ workload_id then return spec
+    }
+
+    return null
+}
+
+@ public
+fn host_modeled_specs() → list<HostWorkloadSpec> {
+    mut list<HostWorkloadSpec> out ← []
+
+    for from host_workload_specs() let spec {
+        if is_modeled(spec) {
+            out.append(spec)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn host_unrated_specs() → list<HostWorkloadSpec> {
+    mut list<HostWorkloadSpec> out ← []
+
+    for from host_workload_specs() let spec {
+        if is_unrated(spec) {
+            out.append(spec)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn host_family_names() → list<string> {
+    mut list<string> raw ← []
+
+    for from host_workload_specs() let spec {
+        if spec.family ∉ raw {
+            raw.append(spec.family)
+        }
+    }
+
+    return raw.sorted()
+}
+
+fn find_duplicates(list<string> items) → list<string> {
+    let list<string> ordered ← items.sorted()
+    mut list<string> dups ← []
+
+    for exclusive ordered.length() let i {
+        if i ≻ 0 and ordered[i] ≡ ordered[i - 1] {
+            if ordered[i] ∉ dups {
+                dups.append(ordered[i])
+            }
+        }
+    }
+
+    return dups
+}
+
+fn collect_bench_catalog_ids(cat.Catalog catalog) → list<string> {
+    mut list<string> ids ← []
+
+    for from cat.entries_in_suite(catalog, "bench") let entry {
+        ids.append(entry.id)
+    }
+
+    return ids.sorted()
+}
+
+fn collect_spec_ids(list<HostWorkloadSpec> specs) → list<string> {
+    mut list<string> ids ← []
+
+    for from specs let spec {
+        ids.append(spec.workload_id)
+    }
+
+    return ids
+}
+
+fn difference_sorted(list<string> left, list<string> right) → list<string> {
+    mut list<string> out ← []
+
+    for from left let item {
+        if item ∉ right and item ∉ out {
+            out.append(item)
+        }
+    }
+
+    return out.sorted()
+}
+
+@ public
+fn host_coverage_report(cat.Catalog catalog) → HostCoverageReport {
+    let list<HostWorkloadSpec> specs ← host_workload_specs()
+    let list<string> cat_ids ← collect_bench_catalog_ids(catalog)
+    let list<string> spec_ids ← collect_spec_ids(specs)
+    let list<string> duplicates ← find_duplicates(spec_ids)
+    let list<string> missing ← difference_sorted(cat_ids, spec_ids)
+    let list<string> unknown ← difference_sorted(spec_ids, cat_ids)
+    let unsigned modeled ← host_modeled_specs().length()
+    let unsigned unrated ← host_unrated_specs().length()
+    let bool exact ← cat_ids.length() ≡ EXPECTED_HOST_WORKLOAD_COUNT and specs.length() ≡ EXPECTED_HOST_WORKLOAD_COUNT and duplicates.length() ≡ 0 and missing.length() ≡ 0 and unknown.length() ≡ 0
+
+    return HostCoverageReport {
+        expected_count ← EXPECTED_HOST_WORKLOAD_COUNT,
+        catalog_count ← cat_ids.length(),
+        spec_count ← specs.length(),
+        modeled_count ← modeled,
+        unrated_count ← unrated,
+        missing_from_specs ← missing,
+        unknown_in_specs ← unknown,
+        duplicate_in_specs ← duplicates,
+        exact_one_to_one ← exact
+    }
+}
+
+@ public
+fn check_host_coverage(cat.Catalog catalog) → void ⇥ HostModelError {
+    let HostCoverageReport r ← host_coverage_report(catalog)
+    reject r.duplicate_in_specs.length() ≻ 0 throw variant DuplicateWorkload { message ← "duplicate host workload spec(s): §"(r.duplicate_in_specs.join(", ")) }
+    reject r.missing_from_specs.length() ≻ 0 throw variant MissingWorkload { message ← "missing host workload spec(s): §"(r.missing_from_specs.join(", ")) }
+    reject r.unknown_in_specs.length() ≻ 0 throw variant UnknownWorkload { message ← "unknown host workload spec(s): §"(r.unknown_in_specs.join(", ")) }
+    require r.exact_one_to_one throw variant MissingWorkload { message ← "expected § host workloads, got catalog=§ specs=§"(r.expected_count, r.catalog_count, r.spec_count) }
+}
+
+@ public
+fn reject_non_peak_substitute(string workload_id, string candidate_kind) → void ⇥ HostModelError {
+    let string normalized ← candidate_kind.trim().lowercase()
+    let bool forbidden ← normalized ∈ ["process_latency", "peer_impl", "prior_impl", "vendor_library", "sustained_copy", "os_quota"]
+    reject forbidden throw variant NonPeakSubstituteForbidden { message ← "workload «§» forbids substituting «§» for a theoretical hardware peak"(workload_id, normalized) }
+}
+
+@ public
+fn grade_host_workload(HostWorkloadSpec spec, hw.HardwareProfile profile, f64 ∪ none elapsed_seconds, g.GradeMode mode, bool correct coalesce true, hw.ProfileKey ∪ none expected_key coalesce null) → HostEvaluation ⇥ HostModelError {
+    if ¬ correct {
+        return HostEvaluation {
+            workload_id ← spec.workload_id,
+            family ← spec.family,
+            disposition ← spec.disposition,
+            mode ← mode,
+            band ← g.GradeBand.Disqualified,
+            qualifies ← false,
+            grade_withheld ← true,
+            reason ← "failed correctness",
+            missing_evidence ← spec.missing_evidence,
+            model_eval ← null
+        }
+    }
+
+    let m.WorkModel ∪ none model ← spec.work_model
+    if is_unrated(spec) or ¬ spec.peak_eligible or model ⊨ none {
+        return HostEvaluation {
+            workload_id ← spec.workload_id,
+            family ← spec.family,
+            disposition ← RatingDisposition.Unrated,
+            mode ← mode,
+            band ← g.GradeBand.Unrated,
+            qualifies ← false,
+            grade_withheld ← true,
+            reason ← spec.unrated_reason,
+            missing_evidence ← spec.missing_evidence,
+            model_eval ← null
+        }
+    }
+
+    do {
+        let m.ModelEvaluation ev ← m.evaluate_model(model, profile, elapsed_seconds, mode, true, expected_key)
+        return HostEvaluation {
+            workload_id ← spec.workload_id,
+            family ← spec.family,
+            disposition ← spec.disposition,
+            mode ← mode,
+            band ← ev.band,
+            qualifies ← ev.qualifies,
+            grade_withheld ← ev.grade_withheld,
+            reason ← ev.withholding_reason,
+            missing_evidence ← spec.missing_evidence,
+            model_eval ← ev
+        }
+    }
+    catch err {
+        throw variant ModelFailure { message ← "failed to evaluate «§»: §"(spec.workload_id, err.message) }
+    }
+}
+
++++ faber test
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+import from "./model_host" let host
+
+describe "host catalog coverage" {
+    test "one-to-one coverage across all 62 bench:* IDs" {
+        do {
+            let cat.Catalog catalog ← cat.load_catalog(".")
+            let host.HostCoverageReport report ← host.host_coverage_report(catalog)
+            assert report.expected_count ≡ 62
+            assert report.catalog_count ≡ 62
+            assert report.spec_count ≡ 62
+            assert report.modeled_count + report.unrated_count ≡ 62
+            assert report.modeled_count ≡ 24
+            assert report.unrated_count ≡ 38
+            assert report.missing_from_specs.length() ≡ 0
+            assert report.unknown_in_specs.length() ≡ 0
+            assert report.duplicate_in_specs.length() ≡ 0
+            assert report.exact_one_to_one
+            host.check_host_coverage(catalog)
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "every modeled spec passes model validation and every unrated spec records reason and missing evidence" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        for from host.host_workload_specs() let spec {
+            assert spec.family.length() ≻ 0
+            assert spec.formula.length() ≻ 0
+            assert spec.source_note.length() ≻ 0
+
+            if host.is_modeled(spec) {
+                assert spec.peak_eligible
+                let m.WorkModel ∪ none model ← spec.work_model
+                assert model ⊭ none
+                if model ⊭ none {
+                    do {
+                        let m.TimeBound ? ← m.compute_time_bound(model, synth)
+                    }
+                    catch err {
+                        assert false
+                    }
+                }
+            }
+            else {
+                assert ¬ spec.peak_eligible
+                assert spec.work_model ⊨ none
+                assert spec.unrated_reason.length() ≻ 0
+                assert spec.missing_evidence.length() ≻ 0
+            }
+        }
+    }
+
+    test "shared families collapse equivalent workloads" {
+        let host.HostWorkloadSpec ∪ none d1 ← host.find_host_spec("bench:int-depth-1")
+        let host.HostWorkloadSpec ∪ none d4 ← host.find_host_spec("bench:int-depth-4")
+        let host.HostWorkloadSpec ∪ none lc ← host.find_host_spec("bench:lanes-compute")
+        let host.HostWorkloadSpec ∪ none lm ← host.find_host_spec("bench:lanes-memory")
+        let host.HostWorkloadSpec ∪ none ls ← host.find_host_spec("bench:lanes-small")
+        let host.HostWorkloadSpec ∪ none th ← host.find_host_spec("bench:thread-host-map")
+        let host.HostWorkloadSpec ∪ none lp ← host.find_host_spec("bench:loop-host-map")
+
+        assert d1 ⊭ none and d4 ⊭ none
+        if d1 ⊭ none and d4 ⊭ none {
+            assert d1.family ≡ "int-depth"
+            assert d4.family ≡ "int-depth"
+        }
+
+        assert lc ⊭ none and lm ⊭ none and ls ⊭ none
+        if lc ⊭ none and lm ⊭ none and ls ⊭ none {
+            assert lc.family ≡ "lanes-stream"
+            assert lm.family ≡ "lanes-stream"
+            assert ls.family ≡ "lanes-stream"
+            assert host.is_modeled(lc)
+            assert host.is_modeled(lm)
+            assert host.is_unrated(ls)
+        }
+
+        assert th ⊭ none and lp ⊭ none
+        if th ⊭ none and lp ⊭ none {
+            assert th.family ≡ lp.family
+            assert th.formula ≡ lp.formula
+        }
+    }
+}
+
+describe "independently derived useful-work counts" {
+    test "int-depth loop count and operation count match independent derivation" {
+        # (3000 + 1) * (3000 + 1) = 9,006,001 iterations; depth 3 => 27,018,003 adds
+        let unsigned bound ← 3000
+        let unsigned d3_n ← 3
+        let unsigned d4_n ← 4
+        assert host.int_depth_iterations(bound) ≡ 9006001
+        assert host.int_depth_ops(bound, d3_n) ≡ 27018003
+        assert host.int_depth_ops(bound, d4_n) ≡ 36024004
+
+        let host.HostWorkloadSpec ∪ none d3 ← host.find_host_spec("bench:int-depth-3")
+        assert d3 ⊭ none
+        if d3 ⊭ none {
+            let m.WorkModel ∪ none model ← d3.work_model
+            assert model ⊭ none
+            if model ⊭ none {
+                let m.WorkDemand demand ← model.phases[0].demands[0]
+                assert demand.quantity_nominal ≡ 27018003.0
+            }
+        }
+    }
+
+    test "lanes-memory transfer byte count matches independent derivation" {
+        # 200 launches * 1,000,000 lanes * 8 bytes/f64 * 2 arrays (read + write) = 3,200,000,000 B
+        let unsigned lm_launches ← 200
+        let unsigned lm_lanes ← 1000000
+        let unsigned f64_bytes ← 8
+        let unsigned arrays ← 2
+        let unsigned lc_launches ← 2
+        let unsigned lc_lanes ← 4096
+        let unsigned lc_steps ← 20000
+        let unsigned flops_per_step ← 2
+        assert host.lane_transfer_bytes(lm_launches, lm_lanes, f64_bytes, arrays) ≡ 3200000000
+        assert host.lane_f64_flops(lc_launches, lc_lanes, lc_steps, flops_per_step) ≡ 327680000
+
+        let host.HostWorkloadSpec ∪ none lm ← host.find_host_spec("bench:lanes-memory")
+        assert lm ⊭ none
+        if lm ⊭ none {
+            let m.WorkModel ∪ none model ← lm.work_model
+            assert model ⊭ none
+            if model ⊭ none {
+                let m.WorkDemand mem_demand ← model.phases[0].demands[0]
+                assert mem_demand.quantity_nominal ≡ 3200000000.0
+                let m.WorkDemand cmp_demand ← model.phases[0].demands[1]
+                assert cmp_demand.quantity_nominal ≡ 400000000.0
+            }
+        }
+    }
+
+    test "tensor-matmul operation count matches independent derivation" {
+        # 150 rounds * 2 products * (2 * 64 * 64 * 64) = 157,286,400 f64 FLOPs
+        # c.sum() over 150 rounds = 150 * 4,096 = 614,400 f64 adds
+        let unsigned rounds ← 150
+        let unsigned products ← 2
+        let unsigned dim ← 64
+        let unsigned elem_bytes ← 8
+        assert host.matmul_flops(rounds, products, dim, dim, dim) ≡ 157286400
+        assert host.matmul_matrix_bytes(rounds, products, dim, dim, dim, elem_bytes) ≡ 29491200
+
+        let host.HostWorkloadSpec ∪ none mm ← host.find_host_spec("bench:tensor-matmul")
+        assert mm ⊭ none
+        if mm ⊭ none {
+            let m.WorkModel ∪ none model ← mm.work_model
+            assert model ⊭ none
+            if model ⊭ none {
+                let m.WorkDemand gemm ← model.phases[0].demands[0]
+                let m.WorkDemand sum_d ← model.phases[0].demands[1]
+                let m.WorkDemand mem_d ← model.phases[0].demands[2]
+                assert gemm.quantity_nominal ≡ 157286400.0
+                assert sum_d.quantity_nominal ≡ 614400.0
+                assert mem_d.quantity_nominal ≡ 29491200.0
+            }
+        }
+    }
+
+    test "heat2d and dot formulas match independent derivation" {
+        # 1,200 sweeps * 62 * 62 * 7 = 32,289,600 FLOPs (5 lap + 2 dst)
+        let unsigned sweeps ← 1200
+        let unsigned side ← 64
+        let unsigned flops_per_cell ← 7
+        let unsigned elem_bytes ← 8
+        let unsigned repeats ← 6800
+        let unsigned vec_len ← 1000
+        assert host.heat2d_interior_flops(sweeps, side, flops_per_cell) ≡ 32289600
+        # 1,200 * 2 * 64 * 64 * 8 = 78,643,200 B
+        assert host.heat2d_grid_bytes(sweeps, side, elem_bytes) ≡ 78643200
+        # 6,800 * 1,000 * 2 = 13,600,000 ops per dot kind
+        assert host.dot_pair_ops(repeats, vec_len) ≡ 13600000
+
+        let host.HostWorkloadSpec ∪ none heat ← host.find_host_spec("bench:workload-heat2d")
+        assert heat ⊭ none
+        if heat ⊭ none {
+            let m.WorkModel ∪ none model ← heat.work_model
+            assert model ⊭ none
+            if model ⊭ none {
+                let m.WorkDemand flop_d ← model.phases[0].demands[0]
+                let m.WorkDemand mem_d ← model.phases[0].demands[1]
+                assert flop_d.quantity_nominal ≡ 32289600.0
+                assert mem_d.quantity_nominal ≡ 78643200.0
+            }
+        }
+    }
+}
+
+describe "unrated families and non-peak substitution guards" {
+    test "runtime-startup and data-dependent workloads remain explicitly unrated even with empirical controls" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        assert synth.empirical.prior_implementations.length() ≡ 1
+        assert synth.empirical.vendor_libraries.length() ≡ 1
+
+        for from ["bench:runtime-startup", "bench:float-mandelbrot", "bench:workload-bfs", "bench:lanes-small", "bench:int-depth-0", "bench:int-operand-mod"] let id {
+            let host.HostWorkloadSpec ∪ none spec ← host.find_host_spec(id)
+            assert spec ⊭ none
+            if spec ⊭ none {
+                assert host.is_unrated(spec)
+                assert ¬ spec.peak_eligible
+                assert spec.work_model ⊨ none
+                assert spec.unrated_reason.length() ≻ 0
+                assert spec.missing_evidence.length() ≻ 0
+
+                do {
+                    let host.HostEvaluation ev ← host.grade_host_workload(spec, synth, 0.001, g.GradeMode.Production)
+                    assert ev.band ≡ g.GradeBand.Unrated
+                    assert ¬ ev.qualifies
+                    assert ev.grade_withheld
+                    assert ev.model_eval ⊨ none
+                }
+                catch err {
+                    assert false
+                }
+            }
+        }
+    }
+
+    test "rejects process latency and peer implementations as theoretical peaks" {
+        for from ["process_latency", "peer_impl", "prior_impl", "vendor_library", "sustained_copy", "os_quota"] let kind {
+            mut bool blocked ← false
+            do {
+                host.reject_non_peak_substitute("bench:runtime-startup", kind)
+            }
+            catch err {
+                match err {
+                    case NonPeakSubstituteForbidden let ? then blocked ← true
+                    default then blocked ← false
+                }
+            }
+
+            assert blocked
+        }
+    }
+
+    test "failed correctness disqualifies even unrated workloads" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let host.HostWorkloadSpec ∪ none startup ← host.find_host_spec("bench:runtime-startup")
+        assert startup ⊭ none
+        if startup ⊭ none {
+            do {
+                let host.HostEvaluation ev ← host.grade_host_workload(startup, synth, 0.001, g.GradeMode.Production, false)
+                assert ev.band ≡ g.GradeBand.Disqualified
+                assert ¬ ev.qualifies
+            }
+            catch err {
+                assert false
+            }
+        }
+    }
+}
