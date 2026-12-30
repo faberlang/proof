@@ -1,0 +1,2003 @@
++++ toml
+locale = "en"
+
++++ faber
+# Join workload models to checked receipts and report hardware efficiency grades.
+# Accepts caller-supplied WorkModel bindings for any subset of cases/shapes,
+# resolves exact hardware profiles, rejects profile mismatches and failed checks,
+# computes timing spread and yellow budgets, highlights next diagnostics, derives
+# concurrent aggregate throughput over a common wall interval without averaging
+# stage percentages, and retains raw inputs for offline recomputation.
+
+import from "faber:json"
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./manifest" let man
+import from "./model" let md
+import from "./plan" let pl
+import from "./receipt" let rc
+
+@ public
+const string REPORT_SCHEMA = "proof.ladder.report.v1"
+
+@ public
+enum SampleStatus {
+    Graded = 0,
+    Ambiguous = 1,
+    Unrated = 2,
+    OverPeak = 3,
+    Disqualified = 4,
+    RejectedProfile = 5,
+    MissingModel = 6,
+    NoSamples = 7,
+    Invalid = 8
+}
+
+@ public
+union ReportError {
+    @ shared
+    string message
+
+    ProfileMismatch,
+    MissingModel,
+    InvalidInput,
+    ModelFailure,
+    JsonFailure
+}
+
+@ public
+class ModelBinding {
+    let string case_id
+    let string input_shape
+    let string work_count
+    let md.WorkModel model
+    let string diagnostic_hint
+}
+
+@ public
+class TimingSpread {
+    let unsigned sample_count
+    let unsigned excluded_count
+    let unsigned failed_correctness_count
+    let unsigned warmup_count
+    let f64 ∪ none min_seconds
+    let f64 ∪ none median_seconds
+    let f64 ∪ none max_seconds
+    let f64 ∪ none mean_seconds
+    let f64 ∪ none spread_seconds
+    let f64 ∪ none relative_spread
+    let list<f64> sorted_timings_seconds
+}
+
+@ public
+class RateSummary {
+    let string limiting_phase
+    let string limiting_resource
+    let f64 useful_quantity_base
+    let string useful_unit
+    let f64 ∪ none achieved_rate_base
+    let f64 ∪ none theoretical_rate_base
+    let f64 ∪ none achieved_rate_display
+    let f64 ∪ none theoretical_rate_display
+    let string rate_unit
+    let bool cross_check_consistent
+}
+
+@ public
+class YellowBudget {
+    let f64 min_efficiency
+    let f64 ∪ none time_budget_seconds
+    let f64 ∪ none rate_budget_base
+    let f64 ∪ none rate_budget_display
+    let f64 ∪ none time_over_yellow_seconds
+    let f64 ∪ none rate_below_yellow_display
+    let f64 ∪ none efficiency_below_yellow
+}
+
+@ public
+class RawSampleInput {
+    let pl.PlannedPoint point
+    let string profile_id
+    let hw.ProfileKey profile_key
+    let hw.ProfileKey ∪ none expected_key
+    let string model_name
+    let string workload_id
+    let md.WorkModel ∪ none model
+    let list<rc.AttemptReceipt> receipts
+}
+
+@ public
+class SampleReport {
+    let string schema
+    let SampleStatus status
+    let g.GradeMode mode
+    let g.GradeBand band
+    let bool qualifies
+    let bool correctness_passed
+    let bool grade_withheld
+    let f64 ∪ none efficiency_low
+    let f64 ∪ none efficiency_nominal
+    let f64 ∪ none efficiency_high
+    let bool spans_threshold
+    let string grade_label
+    let string grade_color
+    let string grade_badge
+    let string limiting_resource
+    let TimingSpread timing
+    let RateSummary ∪ none rate
+    let YellowBudget budget
+    let md.TimeBound ∪ none bound
+    let string reason
+    let string next_diagnostic
+    let list<string> assumptions
+    let list<string> uncertainty_notes
+    let RawSampleInput raw
+}
+
+@ public
+class AggregateStage {
+    let string name
+    let md.WorkModel model
+    let f64 ∪ none solo_elapsed_seconds
+    let bool correctness_passed
+    let string reason
+}
+
+@ public
+class StageSummary {
+    let string name
+    let g.GradeBand band
+    let string grade_label
+    let string grade_badge
+    let f64 ∪ none solo_elapsed_seconds
+    let f64 ∪ none solo_efficiency
+    let string limiting_resource
+    let bool correctness_passed
+    let bool qualifies
+    let string reason
+}
+
+@ public
+class AggregateReport {
+    let string schema
+    let string name
+    let g.GradeMode mode
+    let string profile_id
+    let f64 common_wall_seconds
+    let list<StageSummary> stages
+    let unsigned disqualified_stage_count
+    let bool correctness_passed
+    let SampleStatus status
+    let g.GradeBand band
+    let bool qualifies
+    let bool grade_withheld
+    let string grade_label
+    let string grade_color
+    let string grade_badge
+    let f64 ∪ none efficiency_low
+    let f64 ∪ none efficiency_nominal
+    let f64 ∪ none efficiency_high
+    let bool spans_threshold
+    let string limiting_resource
+    let f64 aggregate_useful_bytes
+    let f64 aggregate_useful_ops
+    let f64 aggregate_bytes_per_sec
+    let f64 aggregate_ops_per_sec
+    let md.TimeBound ∪ none bound
+    let YellowBudget budget
+    let string reason
+    let string next_diagnostic
+}
+
+@ public
+class LadderSummary {
+    let unsigned total_samples
+    let unsigned qualified_count
+    let unsigned green_count
+    let unsigned yellow_count
+    let unsigned orange_count
+    let unsigned red_count
+    let unsigned ambiguous_count
+    let unsigned unrated_count
+    let unsigned over_peak_count
+    let unsigned disqualified_count
+    let unsigned rejected_profile_count
+    let unsigned missing_model_count
+    let unsigned no_samples_count
+    let unsigned invalid_count
+    let unsigned excluded_attempt_count
+    let unsigned failed_correctness_attempt_count
+}
+
+@ public
+class LadderReport {
+    let string schema
+    let string name
+    let string profile_id
+    let list<SampleReport> samples
+    let list<AggregateReport> aggregates
+    let LadderSummary summary
+}
+
+fn err_profile(string msg) → ReportError {
+    return variant ProfileMismatch { message ← msg }
+}
+
+fn err_missing_model(string msg) → ReportError {
+    return variant ReportError.MissingModel { message ← msg }
+}
+
+fn err_input(string msg) → ReportError {
+    return variant InvalidInput { message ← msg }
+}
+
+fn err_model(string msg) → ReportError {
+    return variant ModelFailure { message ← msg }
+}
+
+fn err_json(string msg) → ReportError {
+    return variant JsonFailure { message ← msg }
+}
+
+@ public
+fn sample_status_name(SampleStatus status) → string {
+    match all status {
+        case SampleStatus.Graded then return "graded"
+        case SampleStatus.Ambiguous then return "ambiguous"
+        case SampleStatus.Unrated then return "unrated"
+        case SampleStatus.OverPeak then return "over_peak"
+        case SampleStatus.Disqualified then return "disqualified"
+        case SampleStatus.RejectedProfile then return "rejected_profile"
+        case SampleStatus.MissingModel then return "missing_model"
+        case SampleStatus.NoSamples then return "no_samples"
+        case SampleStatus.Invalid then return "invalid"
+    }
+}
+
+fn grade_band_to_status(g.GradeBand band, bool spans_threshold) → SampleStatus {
+    if spans_threshold then return SampleStatus.Ambiguous
+
+    match all band {
+        case g.GradeBand.Green then return SampleStatus.Graded
+        case g.GradeBand.Yellow then return SampleStatus.Graded
+        case g.GradeBand.Orange then return SampleStatus.Graded
+        case g.GradeBand.Red then return SampleStatus.Graded
+        case g.GradeBand.OverPeak then return SampleStatus.OverPeak
+        case g.GradeBand.Unrated then return SampleStatus.Unrated
+        case g.GradeBand.Disqualified then return SampleStatus.Disqualified
+        case g.GradeBand.Invalid then return SampleStatus.Invalid
+    }
+}
+
+fn is_band_green(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Green then return true
+        default then return false
+    }
+}
+
+fn is_band_yellow(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Yellow then return true
+        default then return false
+    }
+}
+
+fn is_band_orange(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Orange then return true
+        default then return false
+    }
+}
+
+fn is_band_red(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Red then return true
+        default then return false
+    }
+}
+
+fn is_band_below_yellow(g.GradeBand band) → bool {
+    return is_band_orange(band) or is_band_red(band)
+}
+
+fn is_attempt_warmup(rc.AttemptKind kind) → bool {
+    match all kind {
+        case rc.AttemptKind.Warmup then return true
+        case rc.AttemptKind.Measured then return false
+    }
+}
+
+fn is_attempt_failed_correctness(rc.CorrectnessVerdict verdict) → bool {
+    match verdict {
+        case rc.CorrectnessVerdict.Failed then return true
+        default then return false
+    }
+}
+
+fn is_attempt_status_failed(rc.AttemptStatus status) → bool {
+    match status {
+        case rc.AttemptStatus.Failed then return true
+        default then return false
+    }
+}
+
+@ public
+fn needs_diagnostic(SampleStatus status, g.GradeBand band) → bool {
+    if is_band_below_yellow(band) then return true
+
+    match all status {
+        case SampleStatus.Ambiguous then return true
+        case SampleStatus.Unrated then return true
+        case SampleStatus.OverPeak then return true
+        case SampleStatus.Disqualified then return true
+        case SampleStatus.RejectedProfile then return true
+        case SampleStatus.MissingModel then return true
+        case SampleStatus.NoSamples then return true
+        case SampleStatus.Invalid then return true
+        case SampleStatus.Graded then return false
+    }
+}
+
+@ public
+fn plan_mode_to_grade_mode(pl.PlanMode mode) → g.GradeMode ⇥ ReportError {
+    match all mode {
+        case pl.PlanMode.Production then return g.GradeMode.Production
+        case pl.PlanMode.Research then return g.GradeMode.Research
+        case pl.PlanMode.Check then throw err_input("check mode plans are not graded for hardware efficiency")
+    }
+}
+
+@ public
+fn model_binding(string case_id, md.WorkModel model, string input_shape coalesce "", string work_count coalesce "", string diagnostic_hint coalesce "") → ModelBinding {
+    return ModelBinding { case_id ← case_id.trim(), input_shape ← input_shape.trim(), work_count ← work_count.trim(), model ← model, diagnostic_hint ← diagnostic_hint.trim() }
+}
+
+@ public
+fn bindings_from_map(map<string, md.WorkModel> models) → list<ModelBinding> {
+    mut list<ModelBinding> out ← empty
+
+    for ref models let k {
+        let md.WorkModel ∪ none found ← models.get(k)
+        if found ⊭ none {
+            let list<string> parts ← k.split("|")
+            let string cid ← parts[0].trim()
+            let string shape ← when parts.length() ≻ 1 then parts[1].trim() else ""
+            let string work ← when parts.length() ≻ 2 then parts[2].trim() else ""
+            out.append(model_binding(cid, found, shape, work))
+        }
+    }
+
+    return sort via asc from out let b {
+        return "§|§|§"(b.case_id, b.input_shape, b.work_count)
+    }
+}
+
+fn binding_specificity(ModelBinding b, pl.PlannedPoint point) → signed {
+    if b.case_id ≢ point.case_id then return -1
+
+    let bool shape_wild ← b.input_shape.length() ≡ 0
+    let bool work_wild ← b.work_count.length() ≡ 0
+    if ¬ shape_wild and b.input_shape ≢ point.input_shape then return -1
+    if ¬ work_wild and b.work_count ≢ point.work_count then return -1
+
+    mut signed score ← 1
+    if ¬ shape_wild then score ← score + 2
+    if ¬ work_wild then score ← score + 1
+    return score
+}
+
+@ public
+fn resolve_model_binding(list<ModelBinding> bindings, pl.PlannedPoint point) → ModelBinding ∪ none {
+    mut signed best_score ← -1
+    mut ModelBinding ∪ none best ← null
+
+    for from bindings let b {
+        let signed score ← binding_specificity(b, point)
+        if score ≻ best_score {
+            best_score ← score
+            best ← b
+        }
+    }
+
+    return best
+}
+
+@ public
+fn resolve_profile_for_key(list<hw.HardwareProfile> profiles, hw.ProfileKey expected) → hw.HardwareProfile ⇥ ReportError {
+    for from profiles let prof {
+        if hw.profile_matches_key(prof, expected) then return prof
+    }
+
+    throw err_profile("no hardware profile matches variant=«§» allocation=«§» mode=«§»"(expected.device_variant, expected.allocation, hw.numeric_mode_name(expected.numeric_mode)))
+}
+
+@ public
+fn profile_matches_manifest_env(hw.HardwareProfile profile, man.EnvironmentProfile env, hw.NumericMode mode) → bool {
+    return hw.matches_environment(profile, env, mode)
+}
+
+fn check_profile_key(hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key) → string ∪ none {
+    if expected_key ⊨ none then return null
+
+    do {
+        hw.require_matching_key(profile, expected_key)
+        return null
+    }
+    catch err {
+        return err.message
+    }
+}
+
+@ public
+fn validate_profile_for_sample(hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key) → void ⇥ ReportError {
+    let string ∪ none mismatch ← check_profile_key(profile, expected_key)
+    if mismatch ⊭ none then throw err_profile(mismatch)
+}
+
+fn receipt_matches_point(rc.AttemptReceipt rec, pl.PlannedPoint point) → bool {
+    let string key ← rec.identity.logical_key
+    if key ≡ point.point_key then return true
+
+    return key.starts_with("§|rep="(point.point_key))
+}
+
+@ public
+fn filter_receipts_for_point(list<rc.AttemptReceipt> receipts, pl.PlannedPoint point) → list<rc.AttemptReceipt> {
+    mut list<rc.AttemptReceipt> out ← empty
+
+    for from receipts let rec {
+        if receipt_matches_point(rec, point) {
+            out.append(rec)
+        }
+    }
+
+    return out
+}
+
+fn empty_spread(unsigned excluded, unsigned failed_correctness, unsigned warmups) → TimingSpread {
+    return TimingSpread { sample_count ← 0, excluded_count ← excluded, failed_correctness_count ← failed_correctness, warmup_count ← warmups, min_seconds ← null, median_seconds ← null, max_seconds ← null, mean_seconds ← null, spread_seconds ← null, relative_spread ← null, sorted_timings_seconds ← empty }
+}
+
+fn compute_median(list<f64> sorted_vals) → f64 {
+    let unsigned n ← sorted_vals.length()
+    let unsigned half_u ← n / 2
+    let signed mid ← half_u ↦ signed ⊥ 0
+    if n % 2 ≡ 1 then return sorted_vals[mid]
+
+    return (sorted_vals[mid - 1] + sorted_vals[mid]) ÷ 2.0
+}
+
+fn compute_mean(list<f64> vals) → f64 {
+    mut f64 total ← 0.0
+
+    for from vals let v {
+        total ← total + v
+    }
+
+    let f64 denom ← vals.length() ↦ f64
+    return total ÷ denom
+}
+
+@ public
+fn compute_timing_spread(list<rc.AttemptReceipt> receipts) → TimingSpread {
+    mut list<f64> ok_times ← empty
+    mut unsigned excluded ← 0
+    mut unsigned failed_correct ← 0
+    mut unsigned warmups ← 0
+
+    for from receipts let rec {
+        if is_attempt_warmup(rec.kind) {
+            warmups ↑
+            excluded ↑
+            continue
+        }
+
+        if is_attempt_failed_correctness(rec.correctness) or is_attempt_status_failed(rec.status) {
+            failed_correct ↑
+            excluded ↑
+            continue
+        }
+
+        if ¬ rc.is_qualifying_pass(rec) {
+            excluded ↑
+            continue
+        }
+
+        let f64 secs ← rc.duration_to_seconds(rec.duration)
+        if ¬ secs.finite() or secs ≼ 0.0 {
+            excluded ↑
+            continue
+        }
+
+        ok_times.append(secs)
+    }
+
+    if ok_times.length() ≡ 0 then return empty_spread(excluded, failed_correct, warmups)
+
+    let list<f64> ordered ← sort via asc from ok_times let t {
+        return t
+    }
+    let unsigned n ← ordered.length()
+    let signed last_idx ← (n - 1) ↦ signed ⊥ 0
+    let f64 min_s ← ordered[0]
+    let f64 max_s ← ordered[last_idx]
+    let f64 med_s ← compute_median(ordered)
+    let f64 mean_s ← compute_mean(ordered)
+    let f64 spread_s ← max_s - min_s
+    let f64 ∪ none rel_spread ← when med_s ≻ 0.0 then spread_s ÷ med_s else null
+    return TimingSpread { sample_count ← n, excluded_count ← excluded, failed_correctness_count ← failed_correct, warmup_count ← warmups, min_seconds ← min_s, median_seconds ← med_s, max_seconds ← max_s, mean_seconds ← mean_s, spread_seconds ← spread_s, relative_spread ← rel_spread, sorted_timings_seconds ← ordered }
+}
+
+fn empty_budget(g.GradeMode mode) → YellowBudget {
+    return YellowBudget { min_efficiency ← g.min_acceptable_efficiency(mode), time_budget_seconds ← null, rate_budget_base ← null, rate_budget_display ← null, time_over_yellow_seconds ← null, rate_below_yellow_display ← null, efficiency_below_yellow ← null }
+}
+
+class RateBudgetTriplet {
+    let f64 ∪ none base
+    let f64 ∪ none disp
+    let f64 ∪ none below
+}
+
+fn rate_budget_pair(g.GradeMode mode, RateSummary ∪ none rate) → RateBudgetTriplet {
+    if rate ⊨ none then return RateBudgetTriplet { base ← null, disp ← null, below ← null }
+
+    let f64 ∪ none peak_base ← rate.theoretical_rate_base
+    let f64 ∪ none peak_disp ← rate.theoretical_rate_display
+    let f64 ∪ none ach_disp ← rate.achieved_rate_display
+    let f64 ∪ none r_base ← when peak_base ⊭ none then g.rate_budget(peak_base, mode) else null
+    let f64 ∪ none r_disp ← when peak_disp ⊭ none then g.rate_budget(peak_disp, mode) else null
+    mut f64 ∪ none r_below ← null
+    if r_disp ⊭ none and ach_disp ⊭ none {
+        r_below ← r_disp - ach_disp
+    }
+
+    return RateBudgetTriplet { base ← r_base, disp ← r_disp, below ← r_below }
+}
+
+fn compute_yellow_budget(g.GradeMode mode, f64 ∪ none t_min_nominal, f64 ∪ none elapsed_seconds, f64 ∪ none eff_nominal, RateSummary ∪ none rate) → YellowBudget {
+    let f64 min_eff ← g.min_acceptable_efficiency(mode)
+    let f64 ∪ none t_budget ← when t_min_nominal ⊭ none then g.time_budget(t_min_nominal, mode) else null
+    mut f64 ∪ none t_over ← null
+    if t_budget ⊭ none and elapsed_seconds ⊭ none {
+        t_over ← elapsed_seconds - t_budget
+    }
+
+    let RateBudgetTriplet rb ← rate_budget_pair(mode, rate)
+    let f64 ∪ none eff_below ← when eff_nominal ⊭ none then min_eff - eff_nominal else null
+    return YellowBudget { min_efficiency ← min_eff, time_budget_seconds ← t_budget, rate_budget_base ← rb.base, rate_budget_display ← rb.disp, time_over_yellow_seconds ← t_over, rate_below_yellow_display ← rb.below, efficiency_below_yellow ← eff_below }
+}
+
+fn find_limiting_resource_bound(md.TimeBound bound) → md.ResourceBound ∪ none {
+    for from bound.phases let phase {
+        if phase.name ≢ bound.limiting_phase then continue
+
+        for from phase.resources let rb {
+            if rb.resource_key ≡ bound.limiting_resource then return rb
+        }
+    }
+
+    for from bound.phases let phase {
+        for from phase.resources let rb {
+            if rb.useful_demand_count ≻ 0 then return rb
+        }
+    }
+
+    return null
+}
+
+fn build_rate_summary(md.TimeBound bound, f64 ∪ none elapsed_seconds, md.CrossCheckResult ∪ none check) → RateSummary ∪ none {
+    let md.ResourceBound ∪ none rb ← find_limiting_resource_bound(bound)
+    if rb ⊨ none then return null
+
+    let f64 q_base ← rb.useful_nominal
+    let f64 ∪ none peak_base ← rb.peak_rate_base
+    let f64 ∪ none peak_raw ← rb.peak_rate_raw
+    mut string unit_name ← "§/s"(rb.base_unit)
+    mut f64 ∪ none ach_base ← null
+    mut f64 ∪ none ach_disp ← null
+    mut f64 ∪ none theo_disp ← null
+    mut f64 scale ← 1.0
+    if peak_base ⊭ none and peak_raw ⊭ none and peak_raw ≻ 0.0 {
+        scale ← peak_base ÷ peak_raw
+        theo_disp ← peak_raw
+        unit_name ← hw.rate_unit_name(rb.peak_unit)
+    }
+
+    if elapsed_seconds ⊭ none and elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 {
+        let f64 rate_base ← q_base ÷ elapsed_seconds
+        ach_base ← rate_base
+        if scale.finite() and scale ≻ 0.0 {
+            ach_disp ← rate_base ÷ scale
+        }
+    }
+
+    let bool cc_ok ← when check ⊭ none then check.consistent else true
+    return RateSummary { limiting_phase ← bound.limiting_phase, limiting_resource ← rb.resource_key, useful_quantity_base ← q_base, useful_unit ← rb.base_unit, achieved_rate_base ← ach_base, theoretical_rate_base ← peak_base, achieved_rate_display ← ach_disp, theoretical_rate_display ← theo_disp, rate_unit ← unit_name, cross_check_consistent ← cc_ok }
+}
+
+fn format_shortfall_clause(YellowBudget budget, RateSummary ∪ none rate) → string {
+    mut list<string> parts ← empty
+    let f64 ∪ none r_below ← budget.rate_below_yellow_display
+    let f64 ∪ none r_target ← budget.rate_budget_display
+    if r_below ⊭ none and r_target ⊭ none and r_below ≻ 0.0 and rate ⊭ none {
+        parts.append("yellow requires § § (+§ §)"(r_target, rate.rate_unit, r_below, rate.rate_unit))
+    }
+
+    let f64 ∪ none t_over ← budget.time_over_yellow_seconds
+    if t_over ⊭ none and t_over ≻ 0.0 {
+        parts.append("over yellow time budget by § s"(t_over))
+    }
+
+    let f64 ∪ none e_below ← budget.efficiency_below_yellow
+    if e_below ⊭ none and e_below ≻ 0.0 {
+        parts.append("§ below yellow"(g.format_percent(e_below)))
+    }
+
+    return parts.join("; ")
+}
+
+fn append_hint(string base_msg, string hint) → string {
+    if hint.trim().length() ≡ 0 then return base_msg
+
+    return "§ | hint: §"(base_msg, hint.trim())
+}
+
+fn below_yellow_diagnostic(string limit_res, YellowBudget budget, RateSummary ∪ none rate, md.TimeBound ∪ none bound, string hint) → string {
+    let string shortfall ← format_shortfall_clause(budget, rate)
+    mut string wasted_note ← ""
+    if bound ⊭ none and (bound.wasted_bytes ≻ 0.0 or bound.wasted_ops ≻ 0.0) {
+        wasted_note ← "; inspect modeled wasted work (bytes=§, ops=§)"(bound.wasted_bytes, bound.wasted_ops)
+    }
+
+    let string msg ← when shortfall.length() ≻ 0 then "limit=§; §; inspect redundant work, emitted code, and dispatch path§"(limit_res, shortfall, wasted_note) else "limit=§; inspect redundant work, emitted code, and dispatch path§"(limit_res, wasted_note)
+    return append_hint(msg, hint)
+}
+
+fn build_diagnostic(SampleStatus status, g.GradeBand band, string limit_res, YellowBudget budget, RateSummary ∪ none rate, md.TimeBound ∪ none bound, string reason, string hint) → string {
+    if ¬ needs_diagnostic(status, band) then return ""
+
+    match all status {
+        case SampleStatus.Disqualified then return append_hint("failed correctness check; fix output mismatch before evaluating throughput or timing", hint)
+        case SampleStatus.RejectedProfile then return append_hint("hardware profile mismatch: §; bind the exact profile matching device variant, allocation, and numeric mode"(reason), hint)
+        case SampleStatus.MissingModel then return append_hint("no WorkModel binding supplied for case/shape; attach a WorkModel descriptor before grading", hint)
+        case SampleStatus.NoSamples then return append_hint("no qualifying measured repetitions available; collect passing measured runs before grading", hint)
+        case SampleStatus.OverPeak then return append_hint("efficiency exceeds 100%; recheck units, hardware variant, work count, reuse, timing, and ceiling", hint)
+        case SampleStatus.Ambiguous then return append_hint("uncertainty spans a grade cutoff: §"(reason), hint)
+        case SampleStatus.Unrated then return append_hint("missing theoretical ceiling (§); record a cited peak rate — never substitute empirical controls"(reason), hint)
+        case SampleStatus.Invalid then return append_hint("invalid evaluation input: §"(reason), hint)
+        case SampleStatus.Graded then return below_yellow_diagnostic(limit_res, budget, rate, bound, hint)
+    }
+}
+
+fn make_raw_input(pl.PlannedPoint point, hw.HardwareProfile profile, hw.ProfileKey ∪ none expected_key, md.WorkModel ∪ none model, list<rc.AttemptReceipt> receipts) → RawSampleInput {
+    let string m_name ← when model ⊭ none then model.name else ""
+    let string w_id ← when model ⊭ none then model.workload_id else ""
+    return RawSampleInput { point ← point, profile_id ← profile.profile_id, profile_key ← profile.key, expected_key ← expected_key, model_name ← m_name, workload_id ← w_id, model ← model, receipts ← receipts }
+}
+
+fn make_non_graded_sample(SampleStatus status, g.GradeMode mode, g.GradeBand band, bool correctness_passed, TimingSpread timing, string reason, RawSampleInput raw, string hint) → SampleReport {
+    let YellowBudget budget ← empty_budget(mode)
+    let string diag ← build_diagnostic(status, band, "none", budget, null, null, reason, hint)
+    return SampleReport { schema ← REPORT_SCHEMA, status ← status, mode ← mode, band ← band, qualifies ← false, correctness_passed ← correctness_passed, grade_withheld ← true, efficiency_low ← null, efficiency_nominal ← null, efficiency_high ← null, spans_threshold ← false, grade_label ← g.band_label(band), grade_color ← g.band_color(band), grade_badge ← g.band_badge(band), limiting_resource ← "none", timing ← timing, rate ← null, budget ← budget, bound ← null, reason ← reason, next_diagnostic ← diag, assumptions ← empty, uncertainty_notes ← empty, raw ← raw }
+}
+
+fn build_evaluated_sample(g.GradeMode mode, md.ModelEvaluation eval, TimingSpread timing, RawSampleInput raw, string hint) → SampleReport {
+    let md.EfficiencyRange ∪ none eff ← eval.efficiency
+    let bool spans ← when eff ⊭ none then eff.spans_threshold else false
+    let f64 ∪ none eff_lo ← when eff ⊭ none then eff.low else null
+    let f64 ∪ none eff_nom ← when eff ⊭ none then eff.nominal else null
+    let f64 ∪ none eff_hi ← when eff ⊭ none then eff.high else null
+    let SampleStatus status ← grade_band_to_status(eval.band, spans)
+    let RateSummary ∪ none rate ← build_rate_summary(eval.bound, timing.median_seconds, eval.cross_check)
+    let YellowBudget budget ← compute_yellow_budget(mode, eval.bound.t_min_nominal, timing.median_seconds, eff_nom, rate)
+    let string reason ← eval.withholding_reason
+    let string diag ← build_diagnostic(status, eval.band, eval.bound.limiting_resource, budget, rate, eval.bound, reason, hint)
+    return SampleReport { schema ← REPORT_SCHEMA, status ← status, mode ← mode, band ← eval.band, qualifies ← eval.qualifies, correctness_passed ← eval.correctness_passed, grade_withheld ← eval.grade_withheld, efficiency_low ← eff_lo, efficiency_nominal ← eff_nom, efficiency_high ← eff_hi, spans_threshold ← spans, grade_label ← eval.label, grade_color ← eval.color, grade_badge ← eval.badge, limiting_resource ← eval.bound.limiting_resource, timing ← timing, rate ← rate, budget ← budget, bound ← eval.bound, reason ← reason, next_diagnostic ← diag, assumptions ← eval.assumptions, uncertainty_notes ← eval.uncertainty_notes, raw ← raw }
+}
+
+fn resolve_sample_mode(pl.PlanMode plan_mode) → g.GradeMode {
+    match all plan_mode {
+        case pl.PlanMode.Production then return g.GradeMode.Production
+        case pl.PlanMode.Research then return g.GradeMode.Research
+        case pl.PlanMode.Check then return g.GradeMode.Production
+    }
+}
+
+@ public
+fn evaluate_sample(pl.PlannedPoint point, list<rc.AttemptReceipt> receipts, hw.HardwareProfile profile, list<ModelBinding> bindings, hw.ProfileKey ∪ none expected_key coalesce null) → SampleReport {
+    let g.GradeMode mode ← resolve_sample_mode(point.mode)
+    let list<rc.AttemptReceipt> matched ← filter_receipts_for_point(receipts, point)
+    let TimingSpread timing ← compute_timing_spread(matched)
+    let ModelBinding ∪ none binding ← resolve_model_binding(bindings, point)
+    let md.WorkModel ∪ none model ← when binding ⊭ none then binding.model else null
+    let string hint ← when binding ⊭ none then binding.diagnostic_hint else ""
+    let RawSampleInput raw ← make_raw_input(point, profile, expected_key, model, matched)
+    if point.mode ≡ pl.PlanMode.Check then return make_non_graded_sample(SampleStatus.Invalid, mode, g.GradeBand.Invalid, true, timing, "check mode plans are not graded", raw, hint)
+
+    let bool any_failed_correct ← timing.failed_correctness_count ≻ 0
+    if timing.sample_count ≡ 0 and any_failed_correct then return make_non_graded_sample(SampleStatus.Disqualified, mode, g.GradeBand.Disqualified, false, timing, "failed correctness (§ failed attempt(s))"(timing.failed_correctness_count), raw, hint)
+
+    let string ∪ none profile_err ← check_profile_key(profile, expected_key)
+    if profile_err ⊭ none then return make_non_graded_sample(SampleStatus.RejectedProfile, mode, g.GradeBand.Invalid, true, timing, profile_err, raw, hint)
+
+    if binding ⊨ none then return make_non_graded_sample(SampleStatus.MissingModel, mode, g.GradeBand.Unrated, true, timing, "missing WorkModel for case=§ shape=§"(point.case_id, point.input_shape), raw, "")
+
+    if timing.sample_count ≡ 0 then return make_non_graded_sample(SampleStatus.NoSamples, mode, g.GradeBand.Unrated, true, timing, "no qualifying measured samples", raw, hint)
+
+    do {
+        let md.ModelEvaluation eval ← md.evaluate_model(binding.model, profile, timing.median_seconds, mode, true, expected_key)
+        return build_evaluated_sample(mode, eval, timing, raw, hint)
+    }
+    catch err {
+        return make_non_graded_sample(SampleStatus.Invalid, mode, g.GradeBand.Invalid, true, timing, err.message, raw, hint)
+    }
+}
+
+@ public
+fn recompute_sample_from_raw(SampleReport sample, hw.HardwareProfile profile) → SampleReport {
+    mut list<ModelBinding> bindings ← empty
+    let md.WorkModel ∪ none model ← sample.raw.model
+    if model ⊭ none {
+        bindings.append(model_binding(sample.raw.point.case_id, model, sample.raw.point.input_shape, sample.raw.point.work_count))
+    }
+
+    return evaluate_sample(sample.raw.point, sample.raw.receipts, profile, bindings, sample.raw.expected_key)
+}
+
+fn merge_concurrent_demands(string name, list<AggregateStage> stages) → md.WorkModel ⇥ ReportError {
+    mut list<md.WorkDemand> combined ← empty
+    mut list<string> assumptions ← empty
+    mut list<string> notes ← empty
+    mut md.EvidenceQuality evidence ← md.EvidenceQuality.MeasuredExact
+
+    for from stages let stage {
+        if stage.model.phases.length() ≢ 1 {
+            throw err_input("stage «§» has § phases; pass an explicit whole_model to model serial dependencies"(stage.name, stage.model.phases.length()))
+        }
+
+        let md.WorkPhase ph ← stage.model.phases[0]
+        evidence ← md.weakest_evidence(evidence, stage.model.evidence)
+        evidence ← md.weakest_evidence(evidence, ph.evidence)
+        for from ph.demands let d {
+            combined.append(d)
+        }
+
+        for from ph.assumptions let a {
+            assumptions.append(a)
+        }
+
+        if stage.model.uncertainty_note.trim().length() ≻ 0 {
+            notes.append(stage.model.uncertainty_note.trim())
+        }
+    }
+
+    let md.WorkPhase concurrent ← md.WorkPhase { name ← "concurrent", demands ← combined, required_serial ← true, dependency_reason ← "concurrent stages sharing common wall interval", evidence ← evidence, assumptions ← assumptions }
+    return md.WorkModel { name ← name, workload_id ← "aggregate:§"(name), phases ← [concurrent], evidence ← evidence, assumptions ← assumptions, uncertainty_note ← notes.join("; ") }
+}
+
+fn evaluate_model_checked(md.WorkModel model, hw.HardwareProfile profile, f64 elapsed_seconds, g.GradeMode mode, bool all_correct, hw.ProfileKey ∪ none expected_key) → md.ModelEvaluation ⇥ ReportError {
+    do {
+        return md.evaluate_model(model, profile, elapsed_seconds, mode, all_correct, expected_key)
+    }
+    catch err {
+        throw err_model("failed to evaluate aggregate model: §"(err.message))
+    }
+}
+
+fn evaluate_stage_summary(AggregateStage stage, hw.HardwareProfile profile, g.GradeMode mode, hw.ProfileKey ∪ none expected_key) → StageSummary ⇥ ReportError {
+    do {
+        let md.ModelEvaluation eval ← md.evaluate_model(stage.model, profile, stage.solo_elapsed_seconds, mode, stage.correctness_passed, expected_key)
+        let md.EfficiencyRange ∪ none eff ← eval.efficiency
+        let f64 ∪ none solo_eff ← when eff ⊭ none then eff.nominal else null
+        let string reason ← when eval.withholding_reason.length() ≻ 0 then eval.withholding_reason else stage.reason
+        return StageSummary { name ← stage.name, band ← eval.band, grade_label ← eval.label, grade_badge ← eval.badge, solo_elapsed_seconds ← stage.solo_elapsed_seconds, solo_efficiency ← solo_eff, limiting_resource ← eval.bound.limiting_resource, correctness_passed ← eval.correctness_passed, qualifies ← eval.qualifies, reason ← reason }
+    }
+    catch err {
+        throw err_model("stage «§» evaluation failed: §"(stage.name, err.message))
+    }
+}
+
+fn build_aggregate_report(string name, g.GradeMode mode, string profile_id, f64 common_wall_seconds, list<StageSummary> stage_summaries, unsigned disq_count, md.ModelEvaluation whole_eval) → AggregateReport {
+    let md.EfficiencyRange ∪ none eff ← whole_eval.efficiency
+    let bool spans ← when eff ⊭ none then eff.spans_threshold else false
+    let f64 ∪ none eff_lo ← when eff ⊭ none then eff.low else null
+    let f64 ∪ none eff_nom ← when eff ⊭ none then eff.nominal else null
+    let f64 ∪ none eff_hi ← when eff ⊭ none then eff.high else null
+    let SampleStatus status ← grade_band_to_status(whole_eval.band, spans)
+    let RateSummary ∪ none rate ← build_rate_summary(whole_eval.bound, common_wall_seconds, whole_eval.cross_check)
+    let YellowBudget budget ← compute_yellow_budget(mode, whole_eval.bound.t_min_nominal, common_wall_seconds, eff_nom, rate)
+    let string diag ← build_diagnostic(status, whole_eval.band, whole_eval.bound.limiting_resource, budget, rate, whole_eval.bound, whole_eval.withholding_reason, "")
+    let f64 agg_bytes ← whole_eval.bound.useful_bytes_nominal
+    let f64 agg_ops ← whole_eval.bound.useful_ops_nominal
+    return AggregateReport { schema ← REPORT_SCHEMA, name ← name.trim(), mode ← mode, profile_id ← profile_id, common_wall_seconds ← common_wall_seconds, stages ← stage_summaries, disqualified_stage_count ← disq_count, correctness_passed ← disq_count ≡ 0, status ← status, band ← whole_eval.band, qualifies ← whole_eval.qualifies, grade_withheld ← whole_eval.grade_withheld, grade_label ← whole_eval.label, grade_color ← whole_eval.color, grade_badge ← whole_eval.badge, efficiency_low ← eff_lo, efficiency_nominal ← eff_nom, efficiency_high ← eff_hi, spans_threshold ← spans, limiting_resource ← whole_eval.bound.limiting_resource, aggregate_useful_bytes ← agg_bytes, aggregate_useful_ops ← agg_ops, aggregate_bytes_per_sec ← agg_bytes ÷ common_wall_seconds, aggregate_ops_per_sec ← agg_ops ÷ common_wall_seconds, bound ← whole_eval.bound, budget ← budget, reason ← whole_eval.withholding_reason, next_diagnostic ← diag }
+}
+
+@ public
+fn evaluate_aggregate(string name, list<AggregateStage> stages, f64 common_wall_seconds, hw.HardwareProfile profile, g.GradeMode mode, hw.ProfileKey ∪ none expected_key coalesce null, md.WorkModel ∪ none whole_model coalesce null) → AggregateReport ⇥ ReportError {
+    require name.trim().length() ≻ 0 throw err_input("aggregate name must not be empty")
+    require stages.length() ≻ 0 throw err_input("aggregate requires at least one stage")
+    require common_wall_seconds.finite() and common_wall_seconds ≻ 0.0 throw err_input("common_wall_seconds must be positive and finite")
+    validate_profile_for_sample(profile, expected_key)
+    mut list<StageSummary> stage_summaries ← empty
+    mut unsigned disq_count ← 0
+
+    for from stages let stage {
+        let StageSummary s ← evaluate_stage_summary(stage, profile, mode, expected_key)
+        if ¬ s.correctness_passed {
+            disq_count ↑
+        }
+
+        stage_summaries.append(s)
+    }
+
+    let md.WorkModel combined ← when whole_model ⊭ none then whole_model else merge_concurrent_demands(name, stages)
+    let md.ModelEvaluation whole_eval ← evaluate_model_checked(combined, profile, common_wall_seconds, mode, disq_count ≡ 0, expected_key)
+    return build_aggregate_report(name, mode, profile.profile_id, common_wall_seconds, stage_summaries, disq_count, whole_eval)
+}
+
+@ public
+fn evaluate_aggregate_from_samples(string name, list<SampleReport> samples, f64 common_wall_seconds, hw.HardwareProfile profile, g.GradeMode mode, hw.ProfileKey ∪ none expected_key coalesce null, md.WorkModel ∪ none whole_model coalesce null) → AggregateReport ⇥ ReportError {
+    validate_profile_for_sample(profile, expected_key)
+    mut list<AggregateStage> stages ← empty
+
+    for from samples let sample {
+        if sample.raw.profile_id ≢ profile.profile_id then throw err_profile("sample «§» used profile «§», expected «§»"(sample.raw.point.case_id, sample.raw.profile_id, profile.profile_id))
+
+        let md.WorkModel ∪ none model ← sample.raw.model
+        if model ⊨ none then throw err_missing_model("sample «§» has no raw WorkModel"(sample.raw.point.case_id))
+
+        stages.append(AggregateStage { name ← sample.raw.point.case_id, model ← model, solo_elapsed_seconds ← sample.timing.median_seconds, correctness_passed ← sample.correctness_passed, reason ← sample.reason })
+    }
+
+    return evaluate_aggregate(name, stages, common_wall_seconds, profile, mode, expected_key, whole_model)
+}
+
+fn count_sample_into_summary(SampleReport s, LadderSummary acc) → LadderSummary {
+    mut unsigned qualified ← acc.qualified_count
+    mut unsigned green ← acc.green_count
+    mut unsigned yellow ← acc.yellow_count
+    mut unsigned orange ← acc.orange_count
+    mut unsigned red ← acc.red_count
+    mut unsigned ambiguous ← acc.ambiguous_count
+    mut unsigned unrated ← acc.unrated_count
+    mut unsigned over_peak ← acc.over_peak_count
+    mut unsigned disq ← acc.disqualified_count
+    mut unsigned rej_prof ← acc.rejected_profile_count
+    mut unsigned miss_mod ← acc.missing_model_count
+    mut unsigned no_samp ← acc.no_samples_count
+    mut unsigned invalid ← acc.invalid_count
+    if s.qualifies {
+        qualified ↑
+    }
+
+    if is_band_green(s.band) {
+        green ↑
+    }
+    elif is_band_yellow(s.band) {
+        yellow ↑
+    }
+    elif is_band_orange(s.band) {
+        orange ↑
+    }
+    elif is_band_red(s.band) {
+        red ↑
+    }
+
+    match all s.status {
+        case SampleStatus.Ambiguous then ambiguous ↑
+        case SampleStatus.Unrated then unrated ↑
+        case SampleStatus.OverPeak then over_peak ↑
+        case SampleStatus.Disqualified then disq ↑
+        case SampleStatus.RejectedProfile then rej_prof ↑
+        case SampleStatus.MissingModel then miss_mod ↑
+        case SampleStatus.NoSamples then no_samp ↑
+        case SampleStatus.Invalid then invalid ↑
+        case SampleStatus.Graded then pass
+    }
+
+    return LadderSummary { total_samples ← acc.total_samples + 1, qualified_count ← qualified, green_count ← green, yellow_count ← yellow, orange_count ← orange, red_count ← red, ambiguous_count ← ambiguous, unrated_count ← unrated, over_peak_count ← over_peak, disqualified_count ← disq, rejected_profile_count ← rej_prof, missing_model_count ← miss_mod, no_samples_count ← no_samp, invalid_count ← invalid, excluded_attempt_count ← acc.excluded_attempt_count + s.timing.excluded_count, failed_correctness_attempt_count ← acc.failed_correctness_attempt_count + s.timing.failed_correctness_count }
+}
+
+@ public
+fn summarize_samples(list<SampleReport> samples) → LadderSummary {
+    mut LadderSummary acc ← LadderSummary { total_samples ← 0, qualified_count ← 0, green_count ← 0, yellow_count ← 0, orange_count ← 0, red_count ← 0, ambiguous_count ← 0, unrated_count ← 0, over_peak_count ← 0, disqualified_count ← 0, rejected_profile_count ← 0, missing_model_count ← 0, no_samples_count ← 0, invalid_count ← 0, excluded_attempt_count ← 0, failed_correctness_attempt_count ← 0 }
+
+    for from samples let s {
+        acc ← count_sample_into_summary(s, acc)
+    }
+
+    return acc
+}
+
+@ public
+fn build_report(string name, pl.BenchmarkPlan plan, list<rc.AttemptReceipt> receipts, hw.HardwareProfile profile, list<ModelBinding> bindings, hw.ProfileKey ∪ none expected_key coalesce null, list<AggregateReport> aggregates coalesce []) → LadderReport {
+    mut list<SampleReport> samples ← empty
+
+    for from plan.points let pt {
+        samples.append(evaluate_sample(pt, receipts, profile, bindings, expected_key))
+    }
+
+    return LadderReport { schema ← REPORT_SCHEMA, name ← name.trim(), profile_id ← profile.profile_id, samples ← samples, aggregates ← aggregates, summary ← summarize_samples(samples) }
+}
+
+fn format_efficiency_text(f64 ∪ none low, f64 ∪ none nom, f64 ∪ none high, bool spans) → string {
+    if spans and low ⊭ none and high ⊭ none then return "§..§ (withheld)"(g.format_percent(low), g.format_percent(high))
+
+    if nom ⊭ none then return g.format_percent(nom)
+
+    return "—"
+}
+
+fn format_rate_value(f64 ∪ none val, string unit) → string {
+    if val ⊨ none then return "—"
+
+    return "§ §"(val, unit)
+}
+
+fn format_spread_text(TimingSpread t) → string {
+    if t.sample_count ≡ 0 then return "n=0 (excluded=§, failed=§)"(t.excluded_count, t.failed_correctness_count)
+
+    let f64 ∪ none lo ← t.min_seconds
+    let f64 ∪ none med ← t.median_seconds
+    let f64 ∪ none hi ← t.max_seconds
+    return "n=§ min=§ s median=§ s max=§ s (excluded=§)"(t.sample_count, lo ⁇ 0.0, med ⁇ 0.0, hi ⁇ 0.0, t.excluded_count)
+}
+
+@ public
+fn format_sample_report(SampleReport s) → string {
+    let RateSummary ∪ none rate ← s.rate
+    let string ach ← when rate ⊭ none then format_rate_value(rate.achieved_rate_display, rate.rate_unit) else "—"
+    let string theo ← when rate ⊭ none then format_rate_value(rate.theoretical_rate_display, rate.rate_unit) else "—"
+    let string eff ← format_efficiency_text(s.efficiency_low, s.efficiency_nominal, s.efficiency_high, s.spans_threshold)
+    let string corr ← when s.correctness_passed then "Passed" else "Failed"
+    let string shortfall ← format_shortfall_clause(s.budget, rate)
+    mut list<string> lines ← ["case=§ shape=§ mode=§ status=§"(s.raw.point.case_id, s.raw.point.input_shape, g.mode_label(s.mode), sample_status_name(s.status)), "grade: § [§] efficiency=§ correctness=§"(s.grade_badge, s.grade_color, eff, corr), "rate: achieved=§ theoretical=§ limit=§"(ach, theo, s.limiting_resource), "timing: §"(format_spread_text(s.timing))]
+    if shortfall.length() ≻ 0 {
+        lines.append("shortfall: §"(shortfall))
+    }
+
+    if s.next_diagnostic.length() ≻ 0 {
+        lines.append("next: §"(s.next_diagnostic))
+    }
+
+    return lines.join("\n")
+}
+
+@ public
+fn format_sample_table_row(SampleReport s) → string {
+    let RateSummary ∪ none rate ← s.rate
+    let string ach ← when rate ⊭ none then format_rate_value(rate.achieved_rate_display, rate.rate_unit) else "—"
+    let string theo ← when rate ⊭ none then format_rate_value(rate.theoretical_rate_display, rate.rate_unit) else "—"
+    let string eff ← format_efficiency_text(s.efficiency_low, s.efficiency_nominal, s.efficiency_high, s.spans_threshold)
+    let string corr ← when s.correctness_passed then "Passed" else "Failed"
+    let string scope ← "§ (shape=§)"(s.raw.point.case_id, s.raw.point.input_shape)
+    return "| § | § | § | § | § | § | § | § |"(g.mode_label(s.mode), scope, corr, ach, theo, eff, s.grade_badge, s.limiting_resource)
+}
+
+@ public
+fn format_aggregate_report(AggregateReport agg) → string {
+    let string eff ← format_efficiency_text(agg.efficiency_low, agg.efficiency_nominal, agg.efficiency_high, agg.spans_threshold)
+    let string corr ← when agg.correctness_passed then "Passed" else "Failed (§ failed stage(s))"(agg.disqualified_stage_count)
+    mut list<string> lines ← ["aggregate=§ mode=§ wall=§ s profile=§"(agg.name, g.mode_label(agg.mode), agg.common_wall_seconds, agg.profile_id), "grade: § [§] efficiency=§ correctness=§ limit=§"(agg.grade_badge, agg.grade_color, eff, corr, agg.limiting_resource), "throughput: § B/s, § OP/s"(agg.aggregate_bytes_per_sec, agg.aggregate_ops_per_sec)]
+
+    for from agg.stages let st {
+        let string st_eff ← when st.solo_efficiency ⊭ none then g.format_percent(st.solo_efficiency) else "—"
+        lines.append("  stage=§: § (§) limit=§"(st.name, st.grade_badge, st_eff, st.limiting_resource))
+    }
+
+    if agg.next_diagnostic.length() ≻ 0 {
+        lines.append("next: §"(agg.next_diagnostic))
+    }
+
+    return lines.join("\n")
+}
+
+@ public
+fn format_ladder_report(LadderReport report) → string {
+    mut list<string> lines ← ["# Ladder report: § (profile=§)"(report.name, report.profile_id), "| Mode | Work and scope | Correctness | Achieved | Theoretical | Efficiency | Grade | Limit |", "| --- | --- | --- | ---: | ---: | ---: | --- | --- |"]
+
+    for from report.samples let s {
+        lines.append(format_sample_table_row(s))
+    }
+
+    for from report.aggregates let agg {
+        lines.append("")
+        lines.append(format_aggregate_report(agg))
+    }
+
+    for from report.samples let s {
+        if s.next_diagnostic.length() ≻ 0 {
+            lines.append("")
+            lines.append("NEXT [§ / §]: §"(s.raw.point.case_id, s.grade_badge, s.next_diagnostic))
+        }
+    }
+
+    lines.append("")
+    lines.append("summary: total=§ qualified=§ green=§ yellow=§ orange=§ red=§ ambiguous=§ unrated=§ over_peak=§ disqualified=§ rejected_profile=§ excluded_attempts=§"(report.summary.total_samples, report.summary.qualified_count, report.summary.green_count, report.summary.yellow_count, report.summary.orange_count, report.summary.red_count, report.summary.ambiguous_count, report.summary.unrated_count, report.summary.over_peak_count, report.summary.disqualified_count, report.summary.rejected_profile_count, report.summary.excluded_attempt_count))
+    return lines.join("\n")
+}
+
+fn put_opt_f64(mut map<string, value> obj, string key, f64 ∪ none val) → void {
+    if val ⊨ none {
+        obj[key] ↤ null
+        return
+    }
+
+    let f64 x ← val
+    obj[key] ↤ x
+}
+
+fn strings_to_val(list<string> items) → value {
+    mut list<value> out ← empty
+
+    for from items let s {
+        out.append(s ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn floats_to_val(list<f64> items) → value {
+    mut list<value> out ← empty
+
+    for from items let x {
+        out.append(x ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn point_to_val(pl.PlannedPoint p) → value {
+    mut map<string, value> obj ← empty
+    obj["point_key"] ↤ p.point_key
+    obj["case_id"] ↤ p.case_id
+    obj["suite"] ↤ p.suite
+    obj["domain"] ↤ p.domain
+    obj["category"] ↤ p.category
+    obj["source_path"] ↤ p.source_path
+    obj["variant"] ↤ p.variant
+    obj["input_shape"] ↤ p.input_shape
+    obj["work_count"] ↤ p.work_count
+    obj["target"] ↤ p.target
+    obj["device"] ↤ p.device
+    obj["threads"] ↤ p.threads ↦ signed ⊥ 0
+    obj["mode"] ↤ pl.plan_mode_name(p.mode)
+    obj["warmups"] ↤ p.warmups ↦ signed ⊥ 0
+    obj["repetitions"] ↤ p.repetitions ↦ signed ⊥ 0
+    return obj ↦ value
+}
+
+fn timing_to_val(TimingSpread t) → value {
+    mut map<string, value> obj ← empty
+    obj["sample_count"] ↤ t.sample_count ↦ signed ⊥ 0
+    obj["excluded_count"] ↤ t.excluded_count ↦ signed ⊥ 0
+    obj["failed_correctness_count"] ↤ t.failed_correctness_count ↦ signed ⊥ 0
+    obj["warmup_count"] ↤ t.warmup_count ↦ signed ⊥ 0
+    put_opt_f64(mut obj, "min_seconds", t.min_seconds)
+    put_opt_f64(mut obj, "median_seconds", t.median_seconds)
+    put_opt_f64(mut obj, "max_seconds", t.max_seconds)
+    put_opt_f64(mut obj, "mean_seconds", t.mean_seconds)
+    put_opt_f64(mut obj, "spread_seconds", t.spread_seconds)
+    put_opt_f64(mut obj, "relative_spread", t.relative_spread)
+    obj["sorted_timings_seconds"] ← floats_to_val(t.sorted_timings_seconds)
+    return obj ↦ value
+}
+
+fn rate_to_val(RateSummary ∪ none rate) → value {
+    if rate ⊨ none then return null ↦ value
+
+    mut map<string, value> obj ← empty
+    obj["limiting_phase"] ↤ rate.limiting_phase
+    obj["limiting_resource"] ↤ rate.limiting_resource
+    obj["useful_quantity_base"] ↤ rate.useful_quantity_base
+    obj["useful_unit"] ↤ rate.useful_unit
+    put_opt_f64(mut obj, "achieved_rate_base", rate.achieved_rate_base)
+    put_opt_f64(mut obj, "theoretical_rate_base", rate.theoretical_rate_base)
+    put_opt_f64(mut obj, "achieved_rate_display", rate.achieved_rate_display)
+    put_opt_f64(mut obj, "theoretical_rate_display", rate.theoretical_rate_display)
+    obj["rate_unit"] ↤ rate.rate_unit
+    obj["cross_check_consistent"] ↤ rate.cross_check_consistent
+    return obj ↦ value
+}
+
+fn budget_to_val(YellowBudget b) → value {
+    mut map<string, value> obj ← empty
+    obj["min_efficiency"] ↤ b.min_efficiency
+    put_opt_f64(mut obj, "time_budget_seconds", b.time_budget_seconds)
+    put_opt_f64(mut obj, "rate_budget_base", b.rate_budget_base)
+    put_opt_f64(mut obj, "rate_budget_display", b.rate_budget_display)
+    put_opt_f64(mut obj, "time_over_yellow_seconds", b.time_over_yellow_seconds)
+    put_opt_f64(mut obj, "rate_below_yellow_display", b.rate_below_yellow_display)
+    put_opt_f64(mut obj, "efficiency_below_yellow", b.efficiency_below_yellow)
+    return obj ↦ value
+}
+
+fn demand_kind_name(md.ResourceKind kind) → string {
+    match all kind {
+        case md.ResourceKind.Memory then return "memory"
+        case md.ResourceKind.Compute then return "compute"
+    }
+}
+
+fn demand_class_name(md.WorkClassification cls) → string {
+    match all cls {
+        case md.WorkClassification.Useful then return "useful"
+        case md.WorkClassification.Wasted then return "wasted"
+    }
+}
+
+fn demand_to_val(md.WorkDemand d) → value {
+    mut map<string, value> res ← empty
+    res["kind"] ↤ demand_kind_name(d.resource.kind)
+    res["boundary"] ↤ d.resource.boundary
+    res["precision"] ↤ d.resource.precision
+    res["accumulation"] ↤ d.resource.accumulation
+    res["unit_kind"] ↤ d.resource.unit_kind
+    res["sparse"] ↤ d.resource.sparse
+    res["expected_rate_unit"] ↤ hw.rate_unit_name(d.resource.expected_rate_unit)
+    mut map<string, value> obj ← empty
+    obj["name"] ↤ d.name
+    obj["resource"] ↤ res
+    obj["classification"] ↤ demand_class_name(d.classification)
+    obj["quantity_low"] ↤ d.quantity_low
+    obj["quantity_nominal"] ↤ d.quantity_nominal
+    obj["quantity_high"] ↤ d.quantity_high
+    obj["unit"] ↤ md.quantity_unit_name(d.unit)
+    obj["evidence"] ↤ md.evidence_label(d.evidence)
+    obj["assumption"] ↤ d.assumption
+    obj["uncertainty_note"] ↤ d.uncertainty_note
+    return obj ↦ value
+}
+
+fn model_to_val(md.WorkModel ∪ none model) → value {
+    if model ⊨ none then return null ↦ value
+
+    mut list<value> phases ← empty
+
+    for from model.phases let ph {
+        mut list<value> demands ← empty
+
+        for from ph.demands let d {
+            demands.append(demand_to_val(d))
+        }
+
+        mut map<string, value> p_obj ← empty
+        p_obj["name"] ↤ ph.name
+        p_obj["required_serial"] ↤ ph.required_serial
+        p_obj["dependency_reason"] ↤ ph.dependency_reason
+        p_obj["evidence"] ↤ md.evidence_label(ph.evidence)
+        p_obj["assumptions"] ← strings_to_val(ph.assumptions)
+        p_obj["demands"] ← demands ↦ value
+        phases.append(p_obj ↦ value)
+    }
+
+    mut map<string, value> obj ← empty
+    obj["name"] ↤ model.name
+    obj["workload_id"] ↤ model.workload_id
+    obj["evidence"] ↤ md.evidence_label(model.evidence)
+    obj["assumptions"] ← strings_to_val(model.assumptions)
+    obj["uncertainty_note"] ↤ model.uncertainty_note
+    obj["phases"] ← phases ↦ value
+    return obj ↦ value
+}
+
+fn receipt_entry_to_val(rc.AttemptReceipt rec) → value ⇥ ReportError {
+    do {
+        let json doc ← rc.receipt_to_json(rec)
+        let value out ↤ doc
+        return out
+    }
+    catch err {
+        throw err_json("failed to encode raw receipt §: §"(rec.attempt_id, err.message))
+    }
+}
+
+fn profile_key_to_val(hw.ProfileKey k) → value {
+    mut map<string, value> obj ← empty
+    obj["device_variant"] ↤ k.device_variant
+    obj["allocation"] ↤ k.allocation
+    obj["numeric_mode"] ↤ hw.numeric_mode_name(k.numeric_mode)
+    return obj ↦ value
+}
+
+fn raw_to_val(RawSampleInput raw) → value ⇥ ReportError {
+    mut list<value> receipt_vals ← empty
+
+    for from raw.receipts let rec {
+        receipt_vals.append(receipt_entry_to_val(rec))
+    }
+
+    mut map<string, value> obj ← empty
+    obj["point"] ← point_to_val(raw.point)
+    obj["profile_id"] ↤ raw.profile_id
+    obj["profile_key"] ← profile_key_to_val(raw.profile_key)
+    let hw.ProfileKey ∪ none exp_k ← raw.expected_key
+    if exp_k ⊭ none {
+        obj["expected_key"] ← profile_key_to_val(exp_k)
+    }
+    else {
+        obj["expected_key"] ↤ null
+    }
+
+    obj["model_name"] ↤ raw.model_name
+    obj["workload_id"] ↤ raw.workload_id
+    obj["model"] ← model_to_val(raw.model)
+    obj["receipts"] ← receipt_vals ↦ value
+    return obj ↦ value
+}
+
+fn sample_to_map(SampleReport s) → map<string, value> ⇥ ReportError {
+    mut map<string, value> root ← empty
+    root["schema"] ↤ s.schema
+    root["status"] ↤ sample_status_name(s.status)
+    root["mode"] ↤ g.mode_label(s.mode)
+    root["band"] ↤ s.grade_label
+    root["color"] ↤ s.grade_color
+    root["badge"] ↤ s.grade_badge
+    root["qualifies"] ↤ s.qualifies
+    root["correctness_passed"] ↤ s.correctness_passed
+    root["grade_withheld"] ↤ s.grade_withheld
+    put_opt_f64(mut root, "efficiency_low", s.efficiency_low)
+    put_opt_f64(mut root, "efficiency_nominal", s.efficiency_nominal)
+    put_opt_f64(mut root, "efficiency_high", s.efficiency_high)
+    root["spans_threshold"] ↤ s.spans_threshold
+    root["limiting_resource"] ↤ s.limiting_resource
+    root["timing"] ← timing_to_val(s.timing)
+    root["rate"] ← rate_to_val(s.rate)
+    root["budget"] ← budget_to_val(s.budget)
+    root["reason"] ↤ s.reason
+    root["next_diagnostic"] ↤ s.next_diagnostic
+    root["assumptions"] ← strings_to_val(s.assumptions)
+    root["uncertainty_notes"] ← strings_to_val(s.uncertainty_notes)
+    root["raw"] ← raw_to_val(s.raw)
+    return root
+}
+
+fn aggregate_to_map(AggregateReport agg) → map<string, value> {
+    mut list<value> stages ← empty
+
+    for from agg.stages let st {
+        mut map<string, value> s_obj ← empty
+        s_obj["name"] ↤ st.name
+        s_obj["band"] ↤ st.grade_label
+        s_obj["badge"] ↤ st.grade_badge
+        put_opt_f64(mut s_obj, "solo_elapsed_seconds", st.solo_elapsed_seconds)
+        put_opt_f64(mut s_obj, "solo_efficiency", st.solo_efficiency)
+        s_obj["limiting_resource"] ↤ st.limiting_resource
+        s_obj["correctness_passed"] ↤ st.correctness_passed
+        s_obj["qualifies"] ↤ st.qualifies
+        s_obj["reason"] ↤ st.reason
+        stages.append(s_obj ↦ value)
+    }
+
+    mut map<string, value> root ← empty
+    root["schema"] ↤ agg.schema
+    root["name"] ↤ agg.name
+    root["mode"] ↤ g.mode_label(agg.mode)
+    root["profile_id"] ↤ agg.profile_id
+    root["common_wall_seconds"] ↤ agg.common_wall_seconds
+    root["stages"] ← stages ↦ value
+    root["disqualified_stage_count"] ↤ agg.disqualified_stage_count ↦ signed ⊥ 0
+    root["correctness_passed"] ↤ agg.correctness_passed
+    root["status"] ↤ sample_status_name(agg.status)
+    root["band"] ↤ agg.grade_label
+    root["color"] ↤ agg.grade_color
+    root["badge"] ↤ agg.grade_badge
+    root["qualifies"] ↤ agg.qualifies
+    root["grade_withheld"] ↤ agg.grade_withheld
+    put_opt_f64(mut root, "efficiency_low", agg.efficiency_low)
+    put_opt_f64(mut root, "efficiency_nominal", agg.efficiency_nominal)
+    put_opt_f64(mut root, "efficiency_high", agg.efficiency_high)
+    root["spans_threshold"] ↤ agg.spans_threshold
+    root["limiting_resource"] ↤ agg.limiting_resource
+    root["aggregate_useful_bytes"] ↤ agg.aggregate_useful_bytes
+    root["aggregate_useful_ops"] ↤ agg.aggregate_useful_ops
+    root["aggregate_bytes_per_sec"] ↤ agg.aggregate_bytes_per_sec
+    root["aggregate_ops_per_sec"] ↤ agg.aggregate_ops_per_sec
+    root["budget"] ← budget_to_val(agg.budget)
+    root["reason"] ↤ agg.reason
+    root["next_diagnostic"] ↤ agg.next_diagnostic
+    return root
+}
+
+fn summary_to_val(LadderSummary s) → value {
+    mut map<string, value> obj ← empty
+    obj["total_samples"] ↤ s.total_samples ↦ signed ⊥ 0
+    obj["qualified_count"] ↤ s.qualified_count ↦ signed ⊥ 0
+    obj["green_count"] ↤ s.green_count ↦ signed ⊥ 0
+    obj["yellow_count"] ↤ s.yellow_count ↦ signed ⊥ 0
+    obj["orange_count"] ↤ s.orange_count ↦ signed ⊥ 0
+    obj["red_count"] ↤ s.red_count ↦ signed ⊥ 0
+    obj["ambiguous_count"] ↤ s.ambiguous_count ↦ signed ⊥ 0
+    obj["unrated_count"] ↤ s.unrated_count ↦ signed ⊥ 0
+    obj["over_peak_count"] ↤ s.over_peak_count ↦ signed ⊥ 0
+    obj["disqualified_count"] ↤ s.disqualified_count ↦ signed ⊥ 0
+    obj["rejected_profile_count"] ↤ s.rejected_profile_count ↦ signed ⊥ 0
+    obj["missing_model_count"] ↤ s.missing_model_count ↦ signed ⊥ 0
+    obj["no_samples_count"] ↤ s.no_samples_count ↦ signed ⊥ 0
+    obj["invalid_count"] ↤ s.invalid_count ↦ signed ⊥ 0
+    obj["excluded_attempt_count"] ↤ s.excluded_attempt_count ↦ signed ⊥ 0
+    obj["failed_correctness_attempt_count"] ↤ s.failed_correctness_attempt_count ↦ signed ⊥ 0
+    return obj ↦ value
+}
+
+fn map_to_json(map<string, value> root) → json ⇥ ReportError {
+    do {
+        return (root ↦ value) ↦ json
+    }
+    catch err {
+        throw err_json("failed to convert report to json: §"(err))
+    }
+}
+
+@ public
+fn sample_to_json(SampleReport sample) → json ⇥ ReportError {
+    return map_to_json(sample_to_map(sample))
+}
+
+@ public
+fn sample_to_json_string(SampleReport sample) → string ⇥ ReportError {
+    return json.stringify(sample_to_json(sample))
+}
+
+@ public
+fn aggregate_to_json(AggregateReport agg) → json ⇥ ReportError {
+    return map_to_json(aggregate_to_map(agg))
+}
+
+@ public
+fn report_to_json(LadderReport report) → json ⇥ ReportError {
+    mut list<value> sample_vals ← empty
+
+    for from report.samples let s {
+        sample_vals.append((sample_to_map(s)) ↦ value)
+    }
+
+    mut list<value> agg_vals ← empty
+
+    for from report.aggregates let a {
+        agg_vals.append((aggregate_to_map(a)) ↦ value)
+    }
+
+    mut map<string, value> root ← empty
+    root["schema"] ↤ report.schema
+    root["name"] ↤ report.name
+    root["profile_id"] ↤ report.profile_id
+    root["samples"] ← sample_vals ↦ value
+    root["aggregates"] ← agg_vals ↦ value
+    root["summary"] ← summary_to_val(report.summary)
+    return map_to_json(root)
+}
+
+@ public
+fn report_to_json_string(LadderReport report) → string ⇥ ReportError {
+    return json.stringify(report_to_json(report))
+}
+
++++ faber test
+import from "faber:json"
+import from "faber:value" let val
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./manifest" let man
+import from "./model" let md
+import from "./plan" let pl
+import from "./receipt" let rc
+import from "./report" let rp
+
+fn test_manifest() → man.RunManifest {
+    let string bin_sha ← man.sha256_text("synthetic-compiler-1.44.0") ⊥ ""
+    let string oracle_sha ← man.sha256_text("synthetic-oracle-v1") ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return man.RunManifest {
+        schema ← man.MANIFEST_SCHEMA,
+        compiler ← man.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← bin_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            man.ProviderIdentity {
+                name ← "clif",
+                kind ← "target",
+                state ← man.ProviderState.Builtin,
+                version ← "1.44.0",
+                sha256 ← ""
+            }
+        ],
+        workload_digests ← [
+            man.DigestEntry {
+                rel_path ← "bench/sample.fab",
+                sha256 ← "1111111111111111111111111111111111111111111111111111111111111111"
+            }
+        ],
+        oracle_digests ← [
+            man.DigestEntry {
+                rel_path ← "bench/oracle.json",
+                sha256 ← oracle_sha
+            }
+        ],
+        effective_flags ← ["--device=cpu"],
+        repo ← man.RepoState {
+            revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            dirty ← false,
+            dirty_digest ← ""
+        },
+        env ← man.EnvironmentProfile {
+            device_variant ← "synthetic-accel-a",
+            os_name ← "linux",
+            os_version ← "6.8",
+            arch ← "x86_64",
+            allocation ← "shared-4-slice",
+            thread_budget ← 4,
+            limits ← limits
+        }
+    }
+}
+
+fn make_point(string case_id, string shape, pl.PlanMode mode) → pl.PlannedPoint {
+    let string pkey ← pl.make_point_key(mode, case_id, "default", shape, "4gb", "clif", "cpu", 1, 1)
+    return pl.PlannedPoint {
+        point_key ← pkey,
+        case_id ← case_id,
+        suite ← "bench",
+        domain ← "tensors",
+        category ← "memory",
+        source_path ← "bench/sample.fab",
+        variant ← "default",
+        input_shape ← shape,
+        work_count ← "4gb",
+        target ← "clif",
+        device ← "cpu",
+        threads ← 1,
+        mode ← mode,
+        warmups ← 1,
+        repetitions ← 3
+    }
+}
+
+fn make_receipt(pl.PlannedPoint pt, string attempt_id, unsigned rep_idx, f64 ms, rc.AttemptKind kind, rc.AttemptStatus status, rc.CorrectnessVerdict correctness, string reason) → rc.AttemptReceipt {
+    let string plan_sha ← man.sha256_text("plan-v1") ⊥ ""
+    let string lkey ← pl.make_logical_key(pt.point_key, rep_idx)
+    do {
+        let rc.ReceiptIdentity id ← rc.bind_receipt_identity(lkey, plan_sha, test_manifest())
+        let signed ∪ none exit_code ← when status ≡ rc.AttemptStatus.Passed then 0 else 1
+        let rc.AttemptReceipt draft ← rc.AttemptReceipt {
+            schema ← rc.RECEIPT_SCHEMA,
+            identity ← id,
+            attempt_id ← attempt_id,
+            kind ← kind,
+            status ← status,
+            correctness ← correctness,
+            duration ← rc.Duration { value ← ms, unit ← rc.TimeUnit.Ms },
+            work_counters ← [rc.WorkCounter { name ← "bytes", value ← 4.0e9, unit ← "B" }],
+            exit_status ← exit_code,
+            reason ← reason,
+            artifact_digests ← [],
+            record_sha256 ← ""
+        }
+        return rc.seal_receipt(draft)
+    }
+    catch err {
+        panic "failed to build synthetic receipt: §"(err.message)
+    }
+}
+
+fn dram_model(string name, f64 gb) → md.WorkModel {
+    let md.WorkPhase ph ← md.WorkPhase {
+        name ← "main",
+        demands ← [
+            md.memory_demand("weights", "dram", gb, md.QuantityUnit.GB, md.EvidenceQuality.DerivedExact, "weights streamed once from dram")
+        ],
+        required_serial ← true,
+        dependency_reason ← "",
+        evidence ← md.EvidenceQuality.DerivedExact,
+        assumptions ← ["cold dram"]
+    }
+    return md.WorkModel {
+        name ← name,
+        workload_id ← name,
+        phases ← [ph],
+        evidence ← md.EvidenceQuality.DerivedExact,
+        assumptions ← [],
+        uncertainty_note ← ""
+    }
+}
+
+describe "single-sample hardware efficiency grading" {
+    test "grades Green with timing spread and zero shortfall" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let pl.PlannedPoint pt ← make_point("bench:proj-green", "4gb-stream", pl.PlanMode.Production)
+        # 4.0 GB / 500 GB/s = 8.0 ms; median 8.2 ms -> 97.56% (Green in Production >= 95%)
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "warmup-0", 0, 20.0, rc.AttemptKind.Warmup, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, ""),
+            make_receipt(pt, "rep-0", 0, 8.1, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, ""),
+            make_receipt(pt, "rep-1", 1, 8.2, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, ""),
+            make_receipt(pt, "rep-2", 2, 8.4, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let list<rp.ModelBinding> bindings ← [rp.model_binding(pt.case_id, dram_model("proj-green", 4.0), pt.input_shape)]
+        let rp.SampleReport rep ← rp.evaluate_sample(pt, recs, prof, bindings, prof.key)
+        assert rep.status ≡ rp.SampleStatus.Graded
+        assert rep.band ≡ g.GradeBand.Green
+        assert rep.qualifies
+        assert rep.correctness_passed
+        assert ¬ rep.grade_withheld
+        assert rep.next_diagnostic ≡ ""
+        assert rep.timing.sample_count ≡ 3
+        assert rep.timing.warmup_count ≡ 1
+        assert rep.timing.excluded_count ≡ 1
+        assert (rep.timing.min_seconds ⁇ -1.0) ≈ 0.0081
+        assert (rep.timing.median_seconds ⁇ -1.0) ≈ 0.0082
+        assert (rep.timing.max_seconds ⁇ -1.0) ≈ 0.0084
+        assert (rep.efficiency_nominal ⁇ -1.0) ≈ 0.008 ÷ 0.0082
+        assert rep.limiting_resource ≡ "mem:dram"
+        let rp.RateSummary ∪ none rate ← rep.rate
+        assert rate ⊭ none
+        if rate ⊭ none {
+            assert (rate.theoretical_rate_display ⁇ -1.0) ≈ 500.0
+            assert rate.rate_unit ≡ "GB/s"
+            assert rate.cross_check_consistent
+        }
+        assert rep.grade_label ≡ "Green"
+        assert rep.grade_color ≡ "green"
+    }
+
+    test "grades boundary Yellow (90% production, 80% research)" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        # 450.0 GB / 500 GB/s = 0.9 s; elapsed = 1.0 s (1000 ms) -> exact 0.9 (Yellow in Production)
+        let pl.PlannedPoint pt_prod ← make_point("bench:proj-yellow-prod", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> recs_prod ← [
+            make_receipt(pt_prod, "rep-0", 0, 1000.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport rep_prod ← rp.evaluate_sample(pt_prod, recs_prod, prof, [rp.model_binding(pt_prod.case_id, dram_model("y-prod", 450.0))], prof.key)
+        assert rep_prod.status ≡ rp.SampleStatus.Graded
+        assert rep_prod.band ≡ g.GradeBand.Yellow
+        assert rep_prod.qualifies
+        assert (rep_prod.efficiency_nominal ⁇ -1.0) ≡ 0.9
+        assert (rep_prod.budget.rate_below_yellow_display ⁇ -1.0) ≡ 0.0
+        assert rep_prod.next_diagnostic ≡ ""
+
+        # 4.0 GB / 500 GB/s = 8.0 ms; elapsed = 10.0 ms -> exact 80% (Yellow in Research)
+        let pl.PlannedPoint pt_res ← make_point("bench:proj-yellow-res", "default", pl.PlanMode.Research)
+        let list<rc.AttemptReceipt> recs_res ← [
+            make_receipt(pt_res, "rep-0", 0, 10.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport rep_res ← rp.evaluate_sample(pt_res, recs_res, prof, [rp.model_binding(pt_res.case_id, dram_model("y-res", 4.0))], prof.key)
+        assert rep_res.status ≡ rp.SampleStatus.Graded
+        assert rep_res.band ≡ g.GradeBand.Yellow
+        assert rep_res.qualifies
+        assert (rep_res.efficiency_nominal ⁇ -1.0) ≡ 0.8
+        assert (rep_res.budget.rate_budget_display ⁇ -1.0) ≡ 400.0
+        assert (rep_res.budget.rate_below_yellow_display ⁇ -1.0) ≡ 0.0
+        assert rep_res.next_diagnostic ≡ ""
+    }
+
+    test "grades below-Yellow Orange with shortfall and next diagnostic" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        # BENCHMARKS.md worked example: 4 GB / 10 ms = 400 GB/s vs 500 GB/s peak -> 80% Orange in Production
+        # Yellow requires 450 GB/s (+50 GB/s shortfall)
+        let pl.PlannedPoint pt ← make_point("bench:proj-orange", "4gb-stream", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "rep-0", 0, 10.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let list<rp.ModelBinding> bindings ← [rp.model_binding(pt.case_id, dram_model("proj-orange", 4.0), pt.input_shape, "", "inspect L2 cache misses")]
+        let rp.SampleReport rep ← rp.evaluate_sample(pt, recs, prof, bindings, prof.key)
+        assert rep.status ≡ rp.SampleStatus.Graded
+        assert rep.band ≡ g.GradeBand.Orange
+        assert ¬ rep.qualifies
+        assert (rep.efficiency_nominal ⁇ -1.0) ≈ 0.8
+        assert (rep.budget.rate_budget_display ⁇ -1.0) ≈ 450.0
+        assert (rep.budget.rate_below_yellow_display ⁇ -1.0) ≈ 50.0
+        assert (rep.budget.efficiency_below_yellow ⁇ -1.0) ≈ 0.1
+        assert rep.next_diagnostic.contains("mem:dram")
+        assert rep.next_diagnostic.contains("450")
+        assert rep.next_diagnostic.contains("inspect L2 cache misses")
+        let string text ← rp.format_sample_report(rep)
+        assert text.contains("400.0 GB/s")
+        assert text.contains("500.0 GB/s")
+        assert text.contains("🟠 Orange")
+        assert text.contains("next:")
+    }
+
+    test "grades Red when far below Yellow and surfaces wasted work" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let md.WorkPhase ph ← md.WorkPhase {
+            name ← "main",
+            demands ← [
+                md.memory_demand("weights", "dram", 4.0, md.QuantityUnit.GB),
+                md.wasted_memory_demand("redundant_copy", "dram", 1.0, md.QuantityUnit.GB, "avoidable staging")
+            ],
+            required_serial ← true,
+            dependency_reason ← "",
+            evidence ← md.EvidenceQuality.DerivedExact,
+            assumptions ← []
+        }
+        let md.WorkModel model ← md.WorkModel {
+            name ← "red-copy",
+            workload_id ← "red-copy",
+            phases ← [ph],
+            evidence ← md.EvidenceQuality.DerivedExact,
+            assumptions ← [],
+            uncertainty_note ← ""
+        }
+        let pl.PlannedPoint pt ← make_point("bench:proj-red", "default", pl.PlanMode.Production)
+        # 4 GB / 16 ms = 250 GB/s -> 50% Red in Production
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "rep-0", 0, 16.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport rep ← rp.evaluate_sample(pt, recs, prof, [rp.model_binding(pt.case_id, model)], prof.key)
+        assert rep.status ≡ rp.SampleStatus.Graded
+        assert rep.band ≡ g.GradeBand.Red
+        assert ¬ rep.qualifies
+        assert rep.next_diagnostic.contains("wasted work")
+    }
+
+    test "withholds Ambiguous grade when uncertainty spans cutoff" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        # 4.3..4.7 GB / 500 GB/s = 8.6..9.4 ms -> 86% (Orange) .. 94% (Yellow) in 10 ms
+        let md.WorkPhase ph ← md.WorkPhase {
+            name ← "main",
+            demands ← [
+                md.memory_demand_range(
+                    "effective_weights",
+                    "dram",
+                    4.3,
+                    4.55,
+                    4.7,
+                    md.QuantityUnit.GB,
+                    md.EvidenceQuality.AnalyticBound,
+                    "cache reuse bounded",
+                    "measure DRAM read counter"
+                )
+            ],
+            required_serial ← true,
+            dependency_reason ← "",
+            evidence ← md.EvidenceQuality.AnalyticBound,
+            assumptions ← []
+        }
+        let md.WorkModel model ← md.WorkModel {
+            name ← "ambig",
+            workload_id ← "ambig",
+            phases ← [ph],
+            evidence ← md.EvidenceQuality.AnalyticBound,
+            assumptions ← [],
+            uncertainty_note ← ""
+        }
+        let pl.PlannedPoint pt ← make_point("bench:ambig", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "rep-0", 0, 10.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport rep ← rp.evaluate_sample(pt, recs, prof, [rp.model_binding(pt.case_id, model)], prof.key)
+        assert rep.status ≡ rp.SampleStatus.Ambiguous
+        assert rep.spans_threshold
+        assert rep.grade_withheld
+        assert ¬ rep.qualifies
+        assert (rep.efficiency_low ⁇ -1.0) ≈ 0.86
+        assert (rep.efficiency_high ⁇ -1.0) ≈ 0.94
+        assert rep.next_diagnostic.contains("measure DRAM read counter")
+        let string text ← rp.format_sample_report(rep)
+        assert text.contains("86.0%..94.0% (withheld)")
+    }
+
+    test "marks missing ceiling as Unrated without substituting empirical controls" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        # synthetic_accel_fixture has NO theoretical l2 peak (only sustained copy control l2_copy_control)
+        let md.WorkPhase ph ← md.WorkPhase {
+            name ← "main",
+            demands ← [md.memory_demand("l2_reads", "l2", 8.0, md.QuantityUnit.GB)],
+            required_serial ← true,
+            dependency_reason ← "",
+            evidence ← md.EvidenceQuality.DerivedExact,
+            assumptions ← []
+        }
+        let md.WorkModel model ← md.WorkModel {
+            name ← "l2-only",
+            workload_id ← "l2-only",
+            phases ← [ph],
+            evidence ← md.EvidenceQuality.DerivedExact,
+            assumptions ← [],
+            uncertainty_note ← ""
+        }
+        let pl.PlannedPoint pt ← make_point("bench:unrated-l2", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "rep-0", 0, 10.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport rep ← rp.evaluate_sample(pt, recs, prof, [rp.model_binding(pt.case_id, model)], prof.key)
+        assert rep.status ≡ rp.SampleStatus.Unrated
+        assert rep.band ≡ g.GradeBand.Unrated
+        assert ¬ rep.qualifies
+        assert rep.grade_withheld
+        assert rep.next_diagnostic.contains("mem:l2")
+        assert rep.next_diagnostic.contains("l2_copy_control")
+        let rp.RateSummary ∪ none rate ← rep.rate
+        assert rate ⊭ none
+        if rate ⊭ none {
+            assert rate.rate_unit ≡ "B/s"
+            assert (rate.achieved_rate_display ⁇ -1.0) ≈ 8.0e11
+            assert rate.theoretical_rate_display ⊨ none
+        }
+    }
+}
+
+describe "profile and correctness rejection" {
+    test "rejects wrong hardware profile without qualifying" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let hw.HardwareProfile h100 ← hw.nvidia_h100_sxm_80gb_profile()
+        let pl.PlannedPoint pt ← make_point("bench:wrong-prof", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "rep-0", 0, 8.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let list<rp.ModelBinding> bindings ← [rp.model_binding(pt.case_id, dram_model("wrong", 4.0))]
+        let rp.SampleReport rep ← rp.evaluate_sample(pt, recs, synth, bindings, h100.key)
+        assert rep.status ≡ rp.SampleStatus.RejectedProfile
+        assert rep.band ≡ g.GradeBand.Invalid
+        assert ¬ rep.qualifies
+        assert rep.grade_withheld
+        assert rep.next_diagnostic.contains("hardware profile mismatch")
+        mut bool threw_mismatch ← false
+        do {
+            rp.validate_profile_for_sample(synth, h100.key)
+        }
+        catch err {
+            match err {
+                case ProfileMismatch let ? then threw_mismatch ← true
+                default then threw_mismatch ← false
+            }
+        }
+        assert threw_mismatch
+    }
+
+    test "excludes failed correctness receipts and disqualifies when none pass" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let pl.PlannedPoint pt ← make_point("bench:bad-check", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> failed_recs ← [
+            make_receipt(pt, "fail-0", 0, 7.5, rc.AttemptKind.Measured, rc.AttemptStatus.Failed, rc.CorrectnessVerdict.Failed, "oracle mismatch")
+        ]
+        let rp.SampleReport disq ← rp.evaluate_sample(pt, failed_recs, prof, [rp.model_binding(pt.case_id, dram_model("bad-check", 4.0))], prof.key)
+        assert disq.status ≡ rp.SampleStatus.Disqualified
+        assert disq.band ≡ g.GradeBand.Disqualified
+        assert ¬ disq.qualifies
+        assert ¬ disq.correctness_passed
+        assert disq.timing.sample_count ≡ 0
+        assert disq.timing.failed_correctness_count ≡ 1
+        assert disq.timing.excluded_count ≡ 1
+        assert disq.next_diagnostic.contains("correctness")
+
+        # Mixed: one failed attempt excluded from timing spread, passing attempts still tracked
+        let list<rc.AttemptReceipt> mixed_recs ← [
+            make_receipt(pt, "fail-0", 0, 1.0, rc.AttemptKind.Measured, rc.AttemptStatus.Failed, rc.CorrectnessVerdict.Failed, "oracle mismatch"),
+            make_receipt(pt, "ok-0", 1, 8.2, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, ""),
+            make_receipt(pt, "ok-1", 2, 8.2, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport mixed ← rp.evaluate_sample(pt, mixed_recs, prof, [rp.model_binding(pt.case_id, dram_model("bad-check", 4.0))], prof.key)
+        assert mixed.timing.sample_count ≡ 2
+        assert mixed.timing.failed_correctness_count ≡ 1
+        assert (mixed.timing.min_seconds ⁇ -1.0) ≈ 0.0082
+    }
+
+    test "handles missing model binding without requiring full suite descriptors" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let pl.PlannedPoint pt ← make_point("bench:unmodeled", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "ok-0", 0, 8.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport rep ← rp.evaluate_sample(pt, recs, prof, empty, prof.key)
+        assert rep.status ≡ rp.SampleStatus.MissingModel
+        assert ¬ rep.qualifies
+        assert rep.next_diagnostic.contains("WorkModel")
+    }
+
+    test "all-failed correctness stays Disqualified even with wrong profile or missing binding" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let hw.HardwareProfile h100 ← hw.nvidia_h100_sxm_80gb_profile()
+        let pl.PlannedPoint pt ← make_point("bench:all-failed-masked", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> failed_recs ← [
+            make_receipt(pt, "fail-0", 0, 8.0, rc.AttemptKind.Measured, rc.AttemptStatus.Failed, rc.CorrectnessVerdict.Failed, "oracle mismatch")
+        ]
+        let list<rp.ModelBinding> bindings ← [rp.model_binding(pt.case_id, dram_model("all-failed", 4.0))]
+        let rp.SampleReport wrong_prof ← rp.evaluate_sample(pt, failed_recs, synth, bindings, h100.key)
+        assert wrong_prof.status ≡ rp.SampleStatus.Disqualified
+        assert wrong_prof.band ≡ g.GradeBand.Disqualified
+        assert ¬ wrong_prof.correctness_passed
+        assert ¬ wrong_prof.qualifies
+
+        let rp.SampleReport no_binding ← rp.evaluate_sample(pt, failed_recs, synth, empty, synth.key)
+        assert no_binding.status ≡ rp.SampleStatus.Disqualified
+        assert no_binding.band ≡ g.GradeBand.Disqualified
+        assert ¬ no_binding.correctness_passed
+        assert ¬ no_binding.qualifies
+    }
+}
+
+describe "common-interval aggregate throughput" {
+    test "whole-workload efficiency differs from naive average of stage percentages" {
+        do {
+            let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+            # Stage A: 3.0 GB dram (6 ms) + 0.01 TFLOP (0.5 ms); solo elapsed 6.2 ms -> 96.77% Green
+            let md.WorkPhase ph_a ← md.WorkPhase {
+                name ← "stage_a",
+                demands ← [
+                    md.memory_demand("a_dram", "dram", 3.0, md.QuantityUnit.GB),
+                    md.compute_demand("a_cmp", "fp32", "fp32", "simd", false, 0.01, md.QuantityUnit.TFlops)
+                ],
+                required_serial ← true,
+                dependency_reason ← "",
+                evidence ← md.EvidenceQuality.DerivedExact,
+                assumptions ← []
+            }
+            let md.WorkModel m_a ← md.WorkModel {
+                name ← "stage_a",
+                workload_id ← "stage_a",
+                phases ← [ph_a],
+                evidence ← md.EvidenceQuality.DerivedExact,
+                assumptions ← [],
+                uncertainty_note ← ""
+            }
+            # Stage B: 1.0 GB dram (2 ms) + 0.10 TFLOP (5 ms); solo elapsed 5.2 ms -> 96.15% Green
+            let md.WorkPhase ph_b ← md.WorkPhase {
+                name ← "stage_b",
+                demands ← [
+                    md.memory_demand("b_dram", "dram", 1.0, md.QuantityUnit.GB),
+                    md.compute_demand("b_cmp", "fp32", "fp32", "simd", false, 0.10, md.QuantityUnit.TFlops)
+                ],
+                required_serial ← true,
+                dependency_reason ← "",
+                evidence ← md.EvidenceQuality.DerivedExact,
+                assumptions ← []
+            }
+            let md.WorkModel m_b ← md.WorkModel {
+                name ← "stage_b",
+                workload_id ← "stage_b",
+                phases ← [ph_b],
+                evidence ← md.EvidenceQuality.DerivedExact,
+                assumptions ← [],
+                uncertainty_note ← ""
+            }
+            let list<rp.AggregateStage> stages ← [
+                rp.AggregateStage { name ← "stage_a", model ← m_a, solo_elapsed_seconds ← 0.0062, correctness_passed ← true, reason ← "" },
+                rp.AggregateStage { name ← "stage_b", model ← m_b, solo_elapsed_seconds ← 0.0052, correctness_passed ← true, reason ← "" }
+            ]
+            # Common wall interval = 10 ms:
+            # Shared dram = 3.0 + 1.0 = 4.0 GB -> 8.0 ms; shared compute = 0.11 TFLOP -> 5.5 ms
+            # Whole efficiency = 8.0 ms / 10.0 ms = 80.0% (Orange in Production!)
+            # Naive mean of stage percentages = (96.77% + 96.15%) / 2 = 96.46% (Green — WRONG!)
+            let rp.AggregateReport agg ← rp.evaluate_aggregate("concurrent-pair", stages, 0.010, prof, g.GradeMode.Production, prof.key)
+            assert agg.stages.length() ≡ 2
+            assert agg.stages[0].band ≡ g.GradeBand.Green
+            assert agg.stages[1].band ≡ g.GradeBand.Green
+            let f64 naive_mean ← ((agg.stages[0].solo_efficiency ⁇ 0.0) + (agg.stages[1].solo_efficiency ⁇ 0.0)) ÷ 2.0
+            assert naive_mean ≻ 0.95
+            assert (agg.efficiency_nominal ⁇ -1.0) ≈ 0.8
+            assert abs ((agg.efficiency_nominal ⁇ 0.0) - naive_mean) ≻ 0.15
+            assert agg.band ≡ g.GradeBand.Orange
+            assert ¬ agg.qualifies
+            assert agg.limiting_resource ≡ "mem:dram"
+            assert agg.aggregate_bytes_per_sec ≈ 4.0e11
+            assert agg.aggregate_ops_per_sec ≈ 1.1e13
+            assert agg.next_diagnostic.contains("mem:dram")
+            let string agg_text ← rp.format_aggregate_report(agg)
+            assert agg_text.contains("concurrent-pair")
+            assert agg_text.contains("stage_a")
+            assert agg_text.contains("stage_b")
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "disqualifies aggregate when any stage fails correctness" {
+        do {
+            let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+            let list<rp.AggregateStage> stages ← [
+                rp.AggregateStage { name ← "ok", model ← dram_model("ok", 2.0), solo_elapsed_seconds ← 0.004, correctness_passed ← true, reason ← "" },
+                rp.AggregateStage { name ← "bad", model ← dram_model("bad", 2.0), solo_elapsed_seconds ← 0.004, correctness_passed ← false, reason ← "checksum mismatch" }
+            ]
+            let rp.AggregateReport agg ← rp.evaluate_aggregate("with-failure", stages, 0.010, prof, g.GradeMode.Production, prof.key)
+            assert agg.status ≡ rp.SampleStatus.Disqualified
+            assert agg.band ≡ g.GradeBand.Disqualified
+            assert ¬ agg.qualifies
+            assert ¬ agg.correctness_passed
+            assert agg.disqualified_stage_count ≡ 1
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects wrong hardware profile in evaluate_aggregate_from_samples" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let hw.HardwareProfile h100 ← hw.nvidia_h100_sxm_80gb_profile()
+        let pl.PlannedPoint pt ← make_point("bench:agg-stage", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> recs ← [
+            make_receipt(pt, "rep-0", 0, 10.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+        ]
+        let rp.SampleReport sample ← rp.evaluate_sample(pt, recs, synth, [rp.model_binding(pt.case_id, dram_model("agg-stage", 4.0))], synth.key)
+        mut bool rejected ← false
+        do {
+            let rp.AggregateReport ? ← rp.evaluate_aggregate_from_samples("bad-prof", [sample], 0.010, h100, g.GradeMode.Production, h100.key)
+        }
+        catch err {
+            match err {
+                case ProfileMismatch let ? then rejected ← true
+                default then rejected ← false
+            }
+        }
+        assert rejected
+    }
+}
+
+describe "offline JSON, raw retention, and recomputation" {
+    test "retains raw inputs in JSON and recomputes identical sample grades offline" {
+        do {
+            let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+            let pl.PlannedPoint pt ← make_point("bench:roundtrip", "4gb-stream", pl.PlanMode.Production)
+            let list<rc.AttemptReceipt> recs ← [
+                make_receipt(pt, "rep-0", 0, 10.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, ""),
+                make_receipt(pt, "rep-1", 1, 10.0, rc.AttemptKind.Measured, rc.AttemptStatus.Passed, rc.CorrectnessVerdict.Passed, "")
+            ]
+            mut map<string, md.WorkModel> model_map ← empty
+            model_map["bench:roundtrip|4gb-stream"] ← dram_model("rt", 4.0)
+            let list<rp.ModelBinding> bindings ← rp.bindings_from_map(model_map)
+            let rp.SampleReport sample ← rp.evaluate_sample(pt, recs, prof, bindings, prof.key)
+            let rp.SampleReport recomputed ← rp.recompute_sample_from_raw(sample, prof)
+            assert recomputed.band ≡ sample.band
+            assert (recomputed.efficiency_nominal ⁇ -1.0) ≡ (sample.efficiency_nominal ⁇ -2.0)
+            assert recomputed.timing.sample_count ≡ sample.timing.sample_count
+
+            let pl.BenchmarkPlan plan ← pl.BenchmarkPlan {
+                schema ← pl.PLAN_SCHEMA,
+                version ← pl.PLAN_VERSION,
+                name ← "synthetic-plan",
+                mode ← pl.PlanMode.Production,
+                catalog_digest ← man.sha256_text("cat") ⊥ "",
+                plan_digest ← man.sha256_text("plan") ⊥ "",
+                points ← [pt],
+                attempts ← [],
+                coverage ← pl.PlanCoverage {
+                    selected_cases ← 1,
+                    planned_points ← 1,
+                    planned_attempts ← 2,
+                    unsupported_points ← 0,
+                    domains ← ["tensors"],
+                    suites ← ["bench"],
+                    targets ← ["clif"],
+                    devices ← ["cpu"],
+                    unsupported ← []
+                }
+            }
+            let rp.LadderReport report ← rp.build_report("synthetic-report", plan, recs, prof, bindings, prof.key)
+            assert report.summary.total_samples ≡ 1
+            assert report.summary.orange_count ≡ 1
+            assert report.summary.qualified_count ≡ 0
+            let string text ← rp.format_ladder_report(report)
+            assert text.contains("bench:roundtrip")
+            assert text.contains("🟠 Orange")
+            assert text.contains("NEXT")
+
+            let string wire ← rp.report_to_json_string(report)
+            let json parsed ← json.parse(wire)
+            let value root ↤ parsed
+            assert val.is_map(root)
+            let value samples_v ← val.get(root, "samples")
+            assert val.is_list(samples_v)
+            let value s0 ← val.get_index(samples_v, 0)
+            let value raw_v ← val.get(s0, "raw")
+            assert val.is_map(raw_v)
+            let value raw_recs ← val.get(raw_v, "receipts")
+            assert val.is_list(raw_recs)
+            assert val.is_map(val.get(raw_v, "model"))
+            assert val.is_map(val.get(raw_v, "point"))
+            assert wire.contains("record_sha256")
+            assert wire.contains("weights streamed once from dram")
+        }
+        catch err {
+            assert false
+        }
+    }
+}
