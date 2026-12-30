@@ -1,0 +1,1163 @@
++++ toml
+locale = "en"
+
++++ faber
+# Local, read-only preflight validator for portable workload profiles under
+# workload_profiles/. Distinguishes missing in-repository files and stale
+# catalog paths from externally supplied cloud, toolchain, library, and
+# sibling-repository prerequisites. Never contacts cloud services, installs
+# tools, executes profile commands, or implies a GPU pass.
+
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+import from "faber:process"
+import from "faber:value"
+import from "./catalog" let cat
+
+@ public
+const unsigned PROFILES_VERSION = 1
+
+const string STALE_LADDER_WORKDIR = "scripta/cloud-gpu/ladder"
+const unsigned ZERO_UINT = 0
+
+@ public
+enum ProfileRoute {
+    Source = 0,
+    Python = 1,
+    Descriptor = 2,
+    Unknown = 3
+}
+
+@ public
+enum FindingKind {
+    MissingWorkdir = 0,
+    MissingSourcePath = 1,
+    MissingInput = 2,
+    MissingEntryPoint = 3,
+    MissingExecutable = 4,
+    MissingPackage = 5,
+    StaleCatalogPath = 6,
+    ExternalProvider = 7,
+    ExternalToolchain = 8,
+    ExternalLibrary = 9,
+    ExternalFixture = 10,
+    ExternalRepoPath = 11,
+    InvalidProfile = 12
+}
+
+@ public
+enum FindingSeverity {
+    MissingRepoFile = 0,
+    StalePath = 1,
+    ExternalPrerequisite = 2,
+    SchemaIssue = 3
+}
+
+@ public
+enum ProfileStatus {
+    Runnable = 0,
+    NeedsExternal = 1,
+    Blocked = 2
+}
+
+@ public
+union ProfileError {
+    @ shared
+    string message
+
+    MissingProfilesDir,
+    InvalidJson,
+    IoFailure
+}
+
+@ public
+class StaleLadderMapping {
+    let string profile_id
+    let string stale_path
+    let string check_id
+    let string catalog_id
+    let bool catalog_present
+    let string note
+}
+
+@ public
+class PreflightFinding {
+    let FindingKind kind
+    let FindingSeverity severity
+    let string subject
+    let string target_path
+    let string detail
+    let string replacement
+}
+
+@ public
+class ProfileReport {
+    let string workload_id
+    let string file_path
+    let unsigned schema_version
+    let ProfileRoute route
+    let ProfileStatus status
+    let string workdir
+    let list<PreflightFinding> findings
+    let list<StaleLadderMapping> stale_mappings
+    let unsigned missing_repo_count
+    let unsigned stale_path_count
+    let unsigned external_count
+    let unsigned schema_issue_count
+    let bool gpu_verified
+}
+
+@ public
+class AuditSummary {
+    let unsigned total_profiles
+    let unsigned runnable_count
+    let unsigned needs_external_count
+    let unsigned blocked_count
+    let unsigned total_missing_repo
+    let unsigned total_stale_paths
+    let unsigned total_external
+    let unsigned total_schema_issues
+}
+
+@ public
+class ProfileAudit {
+    let unsigned version
+    let string repo_root
+    let string profiles_dir
+    let list<ProfileReport> reports
+    let AuditSummary summary
+}
+
+@ public
+fn profile_route_name(ProfileRoute route) → string {
+    match route {
+        case Source then return "source"
+        case Python then return "python"
+        case Descriptor then return "descriptor"
+        case Unknown then return "unknown"
+    }
+}
+
+@ public
+fn finding_kind_name(FindingKind kind) → string {
+    match kind {
+        case MissingWorkdir then return "missing_workdir"
+        case MissingSourcePath then return "missing_source_path"
+        case MissingInput then return "missing_input"
+        case MissingEntryPoint then return "missing_entry_point"
+        case MissingExecutable then return "missing_executable"
+        case MissingPackage then return "missing_package"
+        case StaleCatalogPath then return "stale_catalog_path"
+        case ExternalProvider then return "external_provider"
+        case ExternalToolchain then return "external_toolchain"
+        case ExternalLibrary then return "external_library"
+        case ExternalFixture then return "external_fixture"
+        case ExternalRepoPath then return "external_repo_path"
+        case InvalidProfile then return "invalid_profile"
+    }
+}
+
+@ public
+fn finding_severity_name(FindingSeverity severity) → string {
+    match severity {
+        case MissingRepoFile then return "missing_repo_file"
+        case StalePath then return "stale_path"
+        case ExternalPrerequisite then return "external_prerequisite"
+        case SchemaIssue then return "schema_issue"
+    }
+}
+
+@ public
+fn profile_status_name(ProfileStatus status) → string {
+    match status {
+        case Runnable then return "runnable"
+        case NeedsExternal then return "needs_external"
+        case Blocked then return "blocked"
+    }
+}
+
+fn val_str(value obj, string key, string fallback) → string {
+    let value v ← value.get(obj, key)
+    if ¬ value.is_string(v) then return fallback
+    let string out ↤ v ⊥ fallback
+    return out
+}
+
+fn val_bool(value obj, string key, bool fallback) → bool {
+    let value v ← value.get(obj, key)
+    if ¬ value.is_bool(v) then return fallback
+    let bool out ↤ v ⊥ fallback
+    return out
+}
+
+fn val_uint(value obj, string key, unsigned fallback) → unsigned {
+    let value v ← value.get(obj, key)
+    if ¬ value.is_int(v) then return fallback
+    let signed n ↤ v ⊥ -1
+    if n ≺ 0 then return fallback
+    return n ↦ unsigned ⊥ fallback
+}
+
+fn val_list(value obj, string key) → list<value> {
+    let value v ← value.get(obj, key)
+    if ¬ value.is_list(v) then return empty
+    let list<value> items ↤ v ⊥ empty
+    return items
+}
+
+fn val_string_list(value obj, string key) → list<string> {
+    mut list<string> out ← empty
+
+    for from val_list(obj, key) let item {
+        if value.is_string(item) {
+            let string s ↤ item ⊥ ""
+            out.append(s)
+        }
+    }
+
+    return out
+}
+
+fn normalize_segments(string raw) → string {
+    if raw.starts_with("/") then return raw
+    mut list<string> stack ← empty
+    mut bool escaped ← false
+
+    for from raw.split("/") let part {
+        if part.length() ≡ 0 or part ≡ "." {
+            continue
+        }
+        if part ≡ ".." {
+            if stack.length() ≻ 0 {
+                stack ← stack.slice(0, stack.length() - 1) ⊥ empty
+            }
+            else {
+                escaped ← true
+            }
+            continue
+        }
+        stack.append(part)
+    }
+
+    if escaped then return "../§"(stack.join("/"))
+    if stack.length() ≡ 0 then return "."
+    return stack.join("/")
+}
+
+fn resolve_rel(string base_rel, string target) → string {
+    if target.starts_with("/") then return target
+    if base_rel.length() ≡ 0 or base_rel ≡ "." {
+        return normalize_segments(target)
+    }
+    return normalize_segments("§/§"(base_rel, target))
+}
+
+fn is_escaped_rel(string rel) → bool {
+    return rel ≡ ".." or rel.starts_with("../")
+}
+
+fn repo_abs(string repo_root, string rel) → string {
+    if rel.starts_with("/") then return rel
+    if rel ≡ "." then return repo_root
+    return path.join([repo_root, rel])
+}
+
+fn is_executable_file(string file_path) → bool {
+    if ¬ fs.is_regular(file_path) then return false
+    let signed mode ← fs.mode(file_path) ⊥ -1
+    if mode ≺ 0 then return false
+    return mode % 2 ≡ 1 or (mode / 8) % 2 ≡ 1 or (mode / 64) % 2 ≡ 1
+}
+
+fn find_executable_in_path(string exe_name) → bool {
+    if exe_name.length() ≡ 0 then return false
+    if exe_name.starts_with("/") then return is_executable_file(exe_name)
+    let _ path_env ← process.read_env("PATH")
+    if path_env ⊨ none then return false
+
+    for from path_env.split(":") let dir {
+        if dir.length() ≡ 0 then continue
+        let string candidate ← path.join([dir, exe_name])
+        if is_executable_file(candidate) then return true
+    }
+
+    return false
+}
+
+fn has_catalog_entry(cat.Catalog ∪ none catalog, string entry_id) → bool {
+    if catalog ⊨ none then return false
+    return cat.find_entry(catalog, entry_id) ⊭ none
+}
+
+fn clean_room_replacement(string repo_root, cat.Catalog ∪ none catalog, string pkg) → string {
+    let signed slash ← pkg.find("/") ⁇ (-1)
+    if slash ≼ 0 then return ""
+    let string suite ← pkg.slice(0, slash) ⊥ ""
+    let string rest ← pkg.slice(slash + 1, pkg.length()) ⊥ ""
+    if rest.starts_with("clean-room/") then return ""
+    if suite ∉ ["bench", "bench-gpu", "inference", "training", "stencil"] then return ""
+    let string alt_rel ← "§/clean-room/§"(suite, rest)
+    let string alt_id ← "§:clean-room/§"(suite, rest)
+    if has_catalog_entry(catalog, alt_id) or fs.exists(repo_abs(repo_root, alt_rel)) {
+        return alt_id
+    }
+    return ""
+}
+
+fn classify_route(value root) → ProfileRoute {
+    let string raw ← val_str(root, "route", "")
+    switch raw {
+        case "source" then return Source
+        case "python" then return Python
+        case "" {
+            if value.is_map(value.get(root, "descriptor")) then return Descriptor
+            return Unknown
+        }
+        default then return Unknown
+    }
+}
+
+fn add_finding(mut list<PreflightFinding> findings, FindingKind kind, FindingSeverity severity, string subject, string target_path, string detail, string replacement) → void {
+    findings.append(PreflightFinding { kind ← kind, severity ← severity, subject ← subject, target_path ← target_path, detail ← detail, replacement ← replacement })
+}
+
+fn make_ladder_mapping(cat.Catalog ∪ none catalog, string check_id, string catalog_id, string note) → StaleLadderMapping {
+    let bool present ← when catalog_id.length() ≻ 0 then has_catalog_entry(catalog, catalog_id) else false
+    return StaleLadderMapping { profile_id ← "inference-ladder-cuda", stale_path ← STALE_LADDER_WORKDIR, check_id ← check_id, catalog_id ← catalog_id, catalog_present ← present, note ← note }
+}
+
+@ public
+fn stale_inference_ladder_mappings(cat.Catalog ∪ none catalog) → list<StaleLadderMapping> {
+    return [make_ladder_mapping(catalog, "prefill-layer", "inference:prefill-layer", "covers prefill-T1..512-f0/f1, prefill-launches-f0/f1, and prefill-layer-64/512-0/1-r1/r2"), make_ladder_mapping(catalog, "decode-layer", "inference:decode-layer", "covers decode-layer correctness check"), make_ladder_mapping(catalog, "decode-token", "inference:decode-token", "covers decode-token-readback0/1 and decode-token-64-0/1-r1/r2"), make_ladder_mapping(catalog, "training-gemm-layer-backward-hand", "training:clean-room/gemm-layer-backward-hand", "moved under training/clean-room/"), make_ladder_mapping(catalog, "training-attention-forward-expr", "training:clean-room/attention-forward-expr", "moved under training/clean-room/"), make_ladder_mapping(catalog, "training-embedding-backward-ad", "training:clean-room/embedding-backward-ad", "moved under training/clean-room/"), make_ladder_mapping(catalog, "transposed-product-*", "", "no matching case checked into this repository's catalog")]
+}
+
+fn check_cloud_provider(value root, mut list<PreflightFinding> findings) → void {
+    let string image ← val_str(root, "image", "")
+    let string cloud_type ← val_str(root, "cloud_type", "")
+    if image.length() ≡ 0 and cloud_type.length() ≡ 0 {
+        return
+    }
+    let unsigned driver_floor ← val_uint(root, "driver_floor_major", ZERO_UINT)
+    let string target ← when image.length() ≻ 0 then image else cloud_type
+    let string detail ← when driver_floor ≻ 0 then "external cloud container/provider required (driver >= §, not checked locally)"(driver_floor) else "external cloud container/provider required (not contacted locally)"
+    add_finding(mut findings, ExternalProvider, ExternalPrerequisite, "provider:cloud", target, detail, "")
+}
+
+fn check_device_provider(value root, mut list<PreflightFinding> findings) → void {
+    let string subject_device ← val_str(root, "subject_device", "")
+    let value gpu_count ← value.get(root, "gpu_count")
+    if subject_device.length() ≡ 0 and value.is_null(gpu_count) {
+        return
+    }
+    let string gpu_arch ← val_str(root, "gpu_arch", "")
+    let string dev ← when subject_device.length() ≻ 0 then subject_device else "gpu"
+    let string target ← when gpu_arch.length() ≻ 0 then "§/§"(dev, gpu_arch) else dev
+    add_finding(mut findings, ExternalProvider, ExternalPrerequisite, "provider:device", target, "external GPU hardware execution required (preflight never implies a GPU pass)", "")
+}
+
+fn check_provider_requirements(value root, mut list<PreflightFinding> findings) → void {
+    check_cloud_provider(root, mut findings)
+    check_device_provider(root, mut findings)
+}
+
+fn check_toolchain_requirements(value root, mut list<PreflightFinding> findings) → void {
+    let value tc ← value.get(root, "toolchain")
+    if ¬ value.is_map(tc) then return
+    let string llvm_dir ← val_str(tc, "llvm_bindir", "")
+    let string rust_tc ← val_str(tc, "rust_toolchain", "")
+    let list<string> apt_pkgs ← val_string_list(tc, "apt_packages")
+
+    if llvm_dir.length() ≻ 0 and ¬ fs.is_directory(llvm_dir) {
+        add_finding(mut findings, ExternalToolchain, ExternalPrerequisite, "toolchain:llvm", llvm_dir, "external LLVM toolchain directory expected on target image", "")
+    }
+
+    if rust_tc.length() ≻ 0 {
+        add_finding(mut findings, ExternalToolchain, ExternalPrerequisite, "toolchain:rust", rust_tc, "external Rust toolchain pin provisioned for remote build", "")
+    }
+
+    if apt_pkgs.length() ≻ 0 {
+        add_finding(mut findings, ExternalToolchain, ExternalPrerequisite, "toolchain:apt", apt_pkgs.join(","), "external system packages installed by target environment", "")
+    }
+}
+
+fn check_build_argv(value root, mut list<PreflightFinding> findings) → void {
+    let list<string> build_argv ← val_string_list(root, "build_argv")
+    if build_argv.length() ≡ 0 then return
+    let string exe ← build_argv[0]
+    if ¬ find_executable_in_path(exe) {
+        add_finding(mut findings, ExternalToolchain, ExternalPrerequisite, "build_argv", exe, "build executable not found on local PATH (expected in target environment)", "")
+    }
+}
+
+fn check_package_ref(string repo_root, cat.Catalog ∪ none catalog, string subject, string pkg, mut list<PreflightFinding> findings) → void {
+    if pkg.length() ≡ 0 then return
+    if pkg.starts_with("corpus/") {
+        add_finding(mut findings, ExternalRepoPath, ExternalPrerequisite, subject, pkg, "external compiler-repository corpus path (not stored in this repository)", "")
+        return
+    }
+    if is_escaped_rel(pkg) {
+        add_finding(mut findings, InvalidProfile, SchemaIssue, subject, pkg, "package path escapes repository root", "")
+        return
+    }
+    if fs.exists(repo_abs(repo_root, pkg)) then return
+    let string replacement ← clean_room_replacement(repo_root, catalog, pkg)
+    if replacement.length() ≻ 0 {
+        add_finding(mut findings, StaleCatalogPath, StalePath, subject, pkg, "stale package path moved under clean-room/", replacement)
+        return
+    }
+    add_finding(mut findings, MissingPackage, MissingRepoFile, subject, pkg, "referenced package directory is missing from this repository", "")
+}
+
+fn check_source_cases(string repo_root, cat.Catalog ∪ none catalog, value root, mut list<PreflightFinding> findings) → void {
+    for from val_list(root, "cases") let item {
+        let string id ← val_str(item, "id", "unnamed")
+        let string pkg ← val_str(item, "package", "")
+        check_package_ref(repo_root, catalog, "case:§"(id), pkg, mut findings)
+    }
+
+    for from val_list(root, "trains") let item {
+        let string id ← val_str(item, "id", "unnamed")
+        let string pkg ← val_str(item, "package", "")
+        check_package_ref(repo_root, catalog, "train:§"(id), pkg, mut findings)
+    }
+}
+
+fn check_solve_file(string repo_root, FindingKind kind, string subject, string rel_path, string detail, mut list<PreflightFinding> findings) → void {
+    if rel_path.length() ≡ 0 then return
+    if is_escaped_rel(rel_path) {
+        add_finding(mut findings, InvalidProfile, SchemaIssue, subject, rel_path, "path escapes repository root", "")
+        return
+    }
+    if fs.exists(repo_abs(repo_root, rel_path)) then return
+    add_finding(mut findings, kind, MissingRepoFile, subject, rel_path, detail, "")
+}
+
+fn check_solve_shim(string repo_root, string pkg, string subject_prefix, value item, mut list<PreflightFinding> findings) → void {
+    let value shim ← value.get(item, "shim")
+    if ¬ value.is_map(shim) then return
+    let string shim_src ← val_str(shim, "source", "")
+    if shim_src.length() ≡ 0 then return
+    let string pkg_shim ← resolve_rel(pkg, shim_src)
+    if fs.exists(repo_abs(repo_root, pkg_shim)) or fs.exists(repo_abs(repo_root, shim_src)) {
+        return
+    }
+    add_finding(mut findings, MissingInput, MissingRepoFile, "§:shim"(subject_prefix), pkg_shim, "timing shim source file is missing from this repository", "")
+}
+
+fn check_solve_item(string repo_root, cat.Catalog ∪ none catalog, value item, mut list<PreflightFinding> findings) → void {
+    let string id ← val_str(item, "id", "unnamed")
+    let string pkg ← val_str(item, "package", "")
+    let string subject_prefix ← "solve:§"(id)
+    check_package_ref(repo_root, catalog, "§:package"(subject_prefix), pkg, mut findings)
+    check_solve_file(repo_root, MissingInput, "§:inputs"(subject_prefix), val_str(item, "inputs", ""), "required solve input directory is missing from this repository", mut findings)
+    check_solve_file(repo_root, MissingInput, "§:reference"(subject_prefix), val_str(item, "reference", ""), "required solve reference output is missing from this repository", mut findings)
+    check_solve_file(repo_root, MissingEntryPoint, "§:compare_script"(subject_prefix), val_str(item, "compare_script", ""), "solve compare script is missing from this repository", mut findings)
+
+    let value oracle ← value.get(item, "oracle")
+    if value.is_map(oracle) {
+        check_solve_file(repo_root, MissingEntryPoint, "§:oracle"(subject_prefix), val_str(oracle, "script", ""), "solve oracle script is missing from this repository", mut findings)
+    }
+
+    check_solve_shim(repo_root, pkg, subject_prefix, item, mut findings)
+}
+
+fn check_source_solves(string repo_root, cat.Catalog ∪ none catalog, value root, mut list<PreflightFinding> findings) → void {
+    for from val_list(root, "solves") let item {
+        check_solve_item(repo_root, catalog, item, mut findings)
+    }
+}
+
+fn check_unittest_discovery(string repo_root, string workdir, string step_id, list<string> argv, mut list<PreflightFinding> findings) → void {
+    mut string start_dir ← ""
+    mut string pattern ← ""
+    mut signed i ← 0
+
+    for ∞ while i ≺ argv.length() {
+        let string tok ← argv[i]
+        if tok ≡ "-s" and i + 1 ≺ argv.length() {
+            start_dir ← resolve_rel(workdir, argv[i + 1])
+            i ← i + 2
+            continue
+        }
+        if tok ≡ "-p" and i + 1 ≺ argv.length() {
+            pattern ← argv[i + 1]
+            i ← i + 2
+            continue
+        }
+        i ↑
+    }
+
+    if start_dir.length() ≻ 0 {
+        check_solve_file(repo_root, MissingInput, "step:§:discovery_dir"(step_id), start_dir, "unittest discovery directory is missing from this repository", mut findings)
+        if pattern.length() ≻ 0 and ¬ pattern.contains("*") and ¬ pattern.contains("?") {
+            let string test_file ← resolve_rel(start_dir, pattern)
+            check_solve_file(repo_root, MissingEntryPoint, "step:§:test_file"(step_id), test_file, "unittest entry file is missing from this repository", mut findings)
+        }
+    }
+}
+
+fn check_flag_pair(string repo_root, string workdir, string step_id, string flag, string raw_val, mut list<PreflightFinding> findings) → void {
+    let string resolved ← resolve_rel(workdir, raw_val)
+    if flag ≡ "--faber" {
+        if ¬ is_escaped_rel(resolved) and ¬ fs.exists(repo_abs(repo_root, resolved)) {
+            add_finding(mut findings, ExternalToolchain, ExternalPrerequisite, "step:§:faber"(step_id), resolved, "built compiler binary expected from setup/build step (not checked into repository)", "")
+        }
+        return
+    }
+    if flag ≡ "--repo" {
+        if is_escaped_rel(resolved) or ¬ fs.is_directory(repo_abs(repo_root, resolved)) {
+            add_finding(mut findings, MissingWorkdir, MissingRepoFile, "step:§:repo"(step_id), resolved, "step --repo directory does not resolve inside this repository", "")
+        }
+    }
+}
+
+fn check_step_flag_paths(string repo_root, string workdir, string step_id, list<string> argv, mut list<PreflightFinding> findings) → void {
+    mut signed i ← 0
+
+    for ∞ while i + 1 ≺ argv.length() {
+        let string tok ← argv[i]
+        if tok ∈ ["--faber", "--repo"] {
+            check_flag_pair(repo_root, workdir, step_id, tok, argv[i + 1], mut findings)
+            i ← i + 2
+            continue
+        }
+        i ↑
+    }
+}
+
+fn record_setup_dependencies(list<string> argv, mut set<string> seen_libs, mut list<PreflightFinding> findings) → void {
+    if argv.length() ≺ 4 then return
+
+    for from argv[3].split(",") let pkg {
+        if pkg ∉ ["cupy", "apt", "rustup"] or pkg ∈ seen_libs {
+            continue
+        }
+        seen_libs.add(pkg)
+        let FindingKind kind ← when pkg ≡ "cupy" then ExternalLibrary else ExternalToolchain
+        add_finding(mut findings, kind, ExternalPrerequisite, "step:setup:§"(pkg), pkg, "externally provisioned dependency installed or required on target environment", "")
+    }
+}
+
+fn record_python_step_libraries(string step_id, list<string> argv, mut set<string> seen_libs, mut list<PreflightFinding> findings) → void {
+    if step_id ≡ "setup" {
+        record_setup_dependencies(argv, mut seen_libs, mut findings)
+    }
+
+    if argv.length() ≻ 0 and argv[0].contains("torch") and "pytorch" ∉ seen_libs {
+        seen_libs.add("pytorch")
+        add_finding(mut findings, ExternalLibrary, ExternalPrerequisite, "runtime:pytorch", "pytorch", "external PyTorch runtime with CUDA support required by step script", "")
+    }
+}
+
+fn check_python_steps(string repo_root, string workdir, value root, mut list<PreflightFinding> findings) → void {
+    mut set<string> seen_libs ← empty
+
+    for from val_list(root, "steps") let item {
+        let string step_id ← val_str(item, "id", "unnamed")
+        let list<string> argv ← val_string_list(item, "argv")
+        if argv.length() ≡ 0 {
+            add_finding(mut findings, InvalidProfile, SchemaIssue, "step:§"(step_id), "", "python step has empty argv", "")
+            continue
+        }
+
+        record_python_step_libraries(step_id, argv, mut seen_libs, mut findings)
+        check_step_flag_paths(repo_root, workdir, step_id, argv, mut findings)
+
+        if argv[0] ≡ "-m" {
+            check_unittest_discovery(repo_root, workdir, step_id, argv, mut findings)
+            continue
+        }
+
+        if argv[0].starts_with("-") then continue
+        let string script_rel ← resolve_rel(workdir, argv[0])
+        check_solve_file(repo_root, MissingEntryPoint, "step:§"(step_id), script_rel, "step entry-point script is missing from this repository", mut findings)
+    }
+}
+
+fn check_python_executable(string repo_root, string workdir, value root, mut list<PreflightFinding> findings) → void {
+    let string py ← val_str(root, "python", "")
+    if py.length() ≡ 0 then return
+    let string local_py ← resolve_rel(workdir, py)
+    if ¬ py.starts_with("/") and py.contains("/") {
+        if ¬ is_escaped_rel(local_py) and is_executable_file(repo_abs(repo_root, local_py)) {
+            return
+        }
+        add_finding(mut findings, MissingExecutable, MissingRepoFile, "python", local_py, "configured relative executable is missing or not executable", "")
+        return
+    }
+    if find_executable_in_path(py) then return
+    add_finding(mut findings, ExternalToolchain, ExternalPrerequisite, "python", py, "executable not found on local PATH (expected in target environment)", "")
+}
+
+fn check_python_workdir_and_sources(string repo_root, string workload_id, string workdir, value root, mut list<PreflightFinding> findings) → void {
+    if workdir.length() ≡ 0 {
+        add_finding(mut findings, InvalidProfile, SchemaIssue, "workdir", "", "python-route profile is missing workdir", "")
+        return
+    }
+    if is_escaped_rel(workdir) {
+        add_finding(mut findings, InvalidProfile, SchemaIssue, "workdir", workdir, "workdir escapes repository root", "")
+        return
+    }
+    let bool is_stale_ladder ← workload_id ≡ "inference-ladder-cuda" or workdir ≡ STALE_LADDER_WORKDIR
+    if is_stale_ladder and ¬ fs.is_directory(repo_abs(repo_root, workdir)) {
+        add_finding(mut findings, StaleCatalogPath, StalePath, "workdir", workdir, "stale CUDA inference ladder directory is no longer present under scripta/", "inference:prefill-layer, inference:decode-layer, inference:decode-token, training:clean-room/*")
+    }
+    elif ¬ fs.is_directory(repo_abs(repo_root, workdir)) {
+        add_finding(mut findings, MissingWorkdir, MissingRepoFile, "workdir", workdir, "working directory does not exist in this repository", "")
+    }
+
+    for from val_string_list(root, "source_paths") let sp {
+        if sp ≡ "." then continue
+        let string resolved ← normalize_segments(sp)
+        if resolved ≡ workdir then continue
+        check_solve_file(repo_root, MissingSourcePath, "source_path", resolved, "declared source_path is missing from this repository", mut findings)
+    }
+}
+
+fn check_descriptor_profile(value root, mut list<PreflightFinding> findings) → void {
+    let string fixture_source ← val_str(root, "fixture_source", "")
+    if fixture_source.length() ≻ 0 {
+        add_finding(mut findings, ExternalFixture, ExternalPrerequisite, "fixture_source", fixture_source, "descriptor references an external sibling-repository fixture (not a missing file in this repository)", "")
+    }
+
+    let value ptx ← value.get(root, "ptx")
+    if value.is_map(ptx) {
+        let string target ← val_str(ptx, "target", "")
+        let string isa ← val_str(ptx, "isa", "")
+        if target.length() ≻ 0 {
+            add_finding(mut findings, ExternalProvider, ExternalPrerequisite, "provider:ptx", "§/isa-§"(target, isa), "external CUDA/PTX runtime target required (preflight never implies a GPU pass)", "")
+        }
+    }
+}
+
+fn build_report(string workload_id, string file_path, unsigned schema_version, ProfileRoute route, string workdir, list<PreflightFinding> findings, list<StaleLadderMapping> stale_mappings) → ProfileReport {
+    mut unsigned missing_repo ← 0
+    mut unsigned stale_paths ← 0
+    mut unsigned external ← 0
+    mut unsigned schema_issues ← 0
+
+    for from findings let f {
+        match f.severity {
+            case MissingRepoFile then missing_repo ↑
+            case StalePath then stale_paths ↑
+            case ExternalPrerequisite then external ↑
+            case SchemaIssue then schema_issues ↑
+        }
+    }
+
+    mut ProfileStatus status ← Runnable
+    if missing_repo ≻ 0 or stale_paths ≻ 0 or schema_issues ≻ 0 {
+        status ← Blocked
+    }
+    elif external ≻ 0 {
+        status ← NeedsExternal
+    }
+
+    return ProfileReport { workload_id ← workload_id, file_path ← file_path, schema_version ← schema_version, route ← route, status ← status, workdir ← workdir, findings ← findings, stale_mappings ← stale_mappings, missing_repo_count ← missing_repo, stale_path_count ← stale_paths, external_count ← external, schema_issue_count ← schema_issues, gpu_verified ← false }
+}
+
+@ public
+fn validate_profile_json(string repo_root, string file_path, json doc, cat.Catalog ∪ none catalog) → ProfileReport {
+    let value root ↤ doc
+    mut list<PreflightFinding> findings ← empty
+    mut list<StaleLadderMapping> stale_mappings ← empty
+
+    if ¬ value.is_map(root) {
+        add_finding(mut findings, InvalidProfile, SchemaIssue, "root", file_path, "profile JSON must be an object", "")
+        return build_report(path.file_name(file_path), file_path, ZERO_UINT, Unknown, "", findings, stale_mappings)
+    }
+
+    let string workload_id ← val_str(root, "workload_id", path.file_name(file_path))
+    let unsigned schema_version ← val_uint(root, "schema_version", ZERO_UINT)
+    let ProfileRoute route ← classify_route(root)
+    let string workdir ← val_str(root, "workdir", "")
+
+    if schema_version ≡ 0 {
+        add_finding(mut findings, InvalidProfile, SchemaIssue, "schema_version", file_path, "missing or invalid schema_version", "")
+    }
+
+    check_provider_requirements(root, mut findings)
+    check_toolchain_requirements(root, mut findings)
+    check_build_argv(root, mut findings)
+
+    if val_bool(root, "link_probe", false) {
+        add_finding(mut findings, ExternalLibrary, ExternalPrerequisite, "runtime:link_probe", "pytorch-cuda-link-probe", "external PyTorch/CUDA link probe required on multi-GPU host", "")
+    }
+
+    match route {
+        case Source {
+            check_source_cases(repo_root, catalog, root, mut findings)
+            check_source_solves(repo_root, catalog, root, mut findings)
+        }
+        case Python {
+            check_python_workdir_and_sources(repo_root, workload_id, workdir, root, mut findings)
+            check_python_executable(repo_root, workdir, root, mut findings)
+            check_python_steps(repo_root, workdir, root, mut findings)
+            if workload_id ≡ "inference-ladder-cuda" or workdir ≡ STALE_LADDER_WORKDIR {
+                stale_mappings ← stale_inference_ladder_mappings(catalog)
+            }
+        }
+        case Descriptor then check_descriptor_profile(root, mut findings)
+        case Unknown then add_finding(mut findings, InvalidProfile, SchemaIssue, "route", file_path, "unsupported or missing profile route", "")
+    }
+
+    return build_report(workload_id, file_path, schema_version, route, workdir, findings, stale_mappings)
+}
+
+@ public
+fn validate_profile_file(string repo_root, string profile_path, cat.Catalog ∪ none catalog) → ProfileReport ⇥ ProfileError {
+    mut string raw ← ""
+    do {
+        raw ← fs.read_file<string>(profile_path)
+    }
+    catch err {
+        throw variant IoFailure { message ← "failed to read profile §: §"(profile_path, err) }
+    }
+
+    do {
+        let json doc ← json.parse(raw)
+        return validate_profile_json(repo_root, profile_path, doc, catalog)
+    }
+    catch err {
+        throw variant InvalidJson { message ← "invalid JSON in profile §: §"(profile_path, err) }
+    }
+}
+
+fn summarize_reports(list<ProfileReport> reports) → AuditSummary {
+    mut unsigned runnable ← 0
+    mut unsigned needs_external ← 0
+    mut unsigned blocked ← 0
+    mut unsigned missing_repo ← 0
+    mut unsigned stale_paths ← 0
+    mut unsigned external ← 0
+    mut unsigned schema_issues ← 0
+
+    for from reports let r {
+        match r.status {
+            case Runnable then runnable ↑
+            case NeedsExternal then needs_external ↑
+            case Blocked then blocked ↑
+        }
+        missing_repo ← missing_repo + r.missing_repo_count
+        stale_paths ← stale_paths + r.stale_path_count
+        external ← external + r.external_count
+        schema_issues ← schema_issues + r.schema_issue_count
+    }
+
+    return AuditSummary { total_profiles ← reports.length(), runnable_count ← runnable, needs_external_count ← needs_external, blocked_count ← blocked, total_missing_repo ← missing_repo, total_stale_paths ← stale_paths, total_external ← external, total_schema_issues ← schema_issues }
+}
+
+@ public
+fn audit_profiles_dir(string repo_root, string profiles_dir, cat.Catalog ∪ none catalog) → ProfileAudit ⇥ ProfileError {
+    require fs.is_directory(profiles_dir) throw variant MissingProfilesDir { message ← "missing profiles directory: §"(profiles_dir) }
+
+    mut list<string> names ← empty
+    do {
+        let list<string> raw_names ← fs.list_dir(profiles_dir)
+        names ← raw_names.sorted()
+    }
+    catch err {
+        throw variant IoFailure { message ← "failed to list profiles directory §: §"(profiles_dir, err) }
+    }
+
+    mut list<ProfileReport> reports ← empty
+    for from names let name {
+        if ¬ name.ends_with(".json") then continue
+        let string rel_or_abs ← path.join([profiles_dir, name])
+        reports.append(validate_profile_file(repo_root, rel_or_abs, catalog))
+    }
+
+    return ProfileAudit { version ← PROFILES_VERSION, repo_root ← repo_root, profiles_dir ← profiles_dir, reports ← reports, summary ← summarize_reports(reports) }
+}
+
+@ public
+fn audit_profiles(string repo_root, cat.Catalog ∪ none catalog) → ProfileAudit ⇥ ProfileError {
+    return audit_profiles_dir(repo_root, path.join([repo_root, "workload_profiles"]), catalog)
+}
+
+@ public
+fn report_to_text(ProfileReport report) → string {
+    mut list<string> lines ← ["§ [§] route=§ missing=§ stale=§ external=§ schema=§ gpu_verified=§"(report.workload_id, profile_status_name(report.status), profile_route_name(report.route), report.missing_repo_count, report.stale_path_count, report.external_count, report.schema_issue_count, report.gpu_verified)]
+
+    for from report.findings let f {
+        let string repl ← when f.replacement.length() ≻ 0 then " -> §"(f.replacement) else ""
+        lines.append("  - [§/§] §: § (§)§"(finding_severity_name(f.severity), finding_kind_name(f.kind), f.subject, f.target_path, f.detail, repl))
+    }
+
+    for from report.stale_mappings let m {
+        let string target ← when m.catalog_id.length() ≻ 0 then m.catalog_id else "unmapped"
+        lines.append("  * map § -> § (present=§): §"(m.check_id, target, m.catalog_present, m.note))
+    }
+
+    return lines.join("\n")
+}
+
+@ public
+fn audit_to_text(ProfileAudit audit) → string {
+    let AuditSummary s ← audit.summary
+    mut list<string> lines ← ["profiles audit: total=§ runnable=§ needs_external=§ blocked=§ missing_repo=§ stale=§ external=§ schema=§"(s.total_profiles, s.runnable_count, s.needs_external_count, s.blocked_count, s.total_missing_repo, s.total_stale_paths, s.total_external, s.total_schema_issues)]
+
+    for from audit.reports let r {
+        lines.append(report_to_text(r))
+    }
+
+    return lines.join("\n")
+}
+
+fn json_q(string raw) → string {
+    let string escaped ← raw.replace("\\", "\\\\").replace(«"», «\"»).replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return «"§"»(escaped)
+}
+
+fn json_kv(string key, string encoded) → string {
+    return "§:§"(json_q(key), encoded)
+}
+
+fn finding_to_json_text(PreflightFinding f) → string {
+    let list<string> fields ← [json_kv("detail", json_q(f.detail)), json_kv("kind", json_q(finding_kind_name(f.kind))), json_kv("replacement", json_q(f.replacement)), json_kv("severity", json_q(finding_severity_name(f.severity))), json_kv("subject", json_q(f.subject)), json_kv("target_path", json_q(f.target_path))]
+    return "{§}"(fields.join(","))
+}
+
+fn mapping_to_json_text(StaleLadderMapping m) → string {
+    let list<string> fields ← [json_kv("catalog_id", json_q(m.catalog_id)), json_kv("catalog_present", "§"(m.catalog_present)), json_kv("check_id", json_q(m.check_id)), json_kv("note", json_q(m.note)), json_kv("profile_id", json_q(m.profile_id)), json_kv("stale_path", json_q(m.stale_path))]
+    return "{§}"(fields.join(","))
+}
+
+@ public
+fn report_to_json_text(ProfileReport report) → string {
+    mut list<string> f_docs ← empty
+    for from report.findings let f {
+        f_docs.append(finding_to_json_text(f))
+    }
+
+    mut list<string> m_docs ← empty
+    for from report.stale_mappings let m {
+        m_docs.append(mapping_to_json_text(m))
+    }
+
+    let list<string> fields ← [json_kv("external_count", "§"(report.external_count)), json_kv("file_path", json_q(report.file_path)), json_kv("findings", "[§]"(f_docs.join(","))), json_kv("gpu_verified", "§"(report.gpu_verified)), json_kv("missing_repo_count", "§"(report.missing_repo_count)), json_kv("route", json_q(profile_route_name(report.route))), json_kv("schema_issue_count", "§"(report.schema_issue_count)), json_kv("schema_version", "§"(report.schema_version)), json_kv("stale_mappings", "[§]"(m_docs.join(","))), json_kv("stale_path_count", "§"(report.stale_path_count)), json_kv("status", json_q(profile_status_name(report.status))), json_kv("workdir", json_q(report.workdir)), json_kv("workload_id", json_q(report.workload_id))]
+    return "{§}"(fields.join(","))
+}
+
+@ public
+fn audit_to_json_text(ProfileAudit audit) → string {
+    let AuditSummary s ← audit.summary
+    mut list<string> r_docs ← empty
+    for from audit.reports let r {
+        r_docs.append(report_to_json_text(r))
+    }
+
+    let list<string> s_fields ← [json_kv("blocked_count", "§"(s.blocked_count)), json_kv("needs_external_count", "§"(s.needs_external_count)), json_kv("runnable_count", "§"(s.runnable_count)), json_kv("total_external", "§"(s.total_external)), json_kv("total_missing_repo", "§"(s.total_missing_repo)), json_kv("total_profiles", "§"(s.total_profiles)), json_kv("total_schema_issues", "§"(s.total_schema_issues)), json_kv("total_stale_paths", "§"(s.total_stale_paths))]
+    let list<string> fields ← [json_kv("profiles_dir", json_q(audit.profiles_dir)), json_kv("reports", "[§]"(r_docs.join(","))), json_kv("summary", "{§}"(s_fields.join(","))), json_kv("version", "§"(audit.version))]
+    return "{§}"(fields.join(","))
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+import from "./catalog" let cat
+
+fn fixture_root() → string {
+    if fs.is_directory("workload_profiles") then return "."
+    if fs.is_directory("../../workload_profiles") then return "../.."
+    panic "unable to locate repository root for profiles tests"
+}
+
+fn must_temp_dir(string prefix) → string {
+    do {
+        return fs.create_temp_dir("", prefix)
+    }
+    catch err {
+        panic "temp dir failed: §"(err)
+    }
+}
+
+fn must_load_catalog(string root) → cat.Catalog {
+    do {
+        return cat.load_catalog(root)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_audit(string root, cat.Catalog ∪ none catalog) → ProfileAudit {
+    do {
+        return audit_profiles(root, catalog)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_validate_file(string root, string profile_path, cat.Catalog ∪ none catalog) → ProfileReport {
+    do {
+        return validate_profile_file(root, profile_path, catalog)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn find_report(ProfileAudit audit, string workload_id) → ProfileReport ∪ none {
+    for from audit.reports let r {
+        if r.workload_id ≡ workload_id then return r
+    }
+
+    return null
+}
+
+fn has_finding(ProfileReport report, FindingKind kind, FindingSeverity severity, string target_substr) → bool {
+    for from report.findings let f {
+        if f.kind ≡ kind and f.severity ≡ severity and f.target_path.contains(target_substr) {
+            return true
+        }
+    }
+
+    return false
+}
+
+describe "checked-in workload_profiles audit" {
+    test "audits all 12 profiles with no cloud calls or implied GPU pass" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let ProfileAudit audit ← must_audit(root, catalog)
+
+        assert audit.summary.total_profiles ≡ 12
+        assert audit.summary.runnable_count ≡ 0
+        assert audit.summary.total_schema_issues ≡ 0
+        assert audit.summary.total_external ≻ 0
+
+        for from audit.reports let r {
+            assert r.gpu_verified ≡ false
+        }
+
+        let _ parsed ← json.try_parse(audit_to_json_text(audit))
+        assert parsed ⊭ none
+        let string rendered ← audit_to_text(audit)
+        assert rendered.contains("total=12")
+    }
+
+    test "flags stale CUDA inference ladder path and maps current catalog entries" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let ProfileAudit audit ← must_audit(root, catalog)
+        let _ report ← find_report(audit, "inference-ladder-cuda")
+        assert report ⊭ none
+
+        assert report.status ≡ Blocked
+        assert report.gpu_verified ≡ false
+        assert has_finding(report, StaleCatalogPath, StalePath, "scripta/cloud-gpu/ladder")
+        assert has_finding(report, MissingEntryPoint, MissingRepoFile, "simulations/drone-mission/bench/pod_setup.py")
+        assert has_finding(report, MissingEntryPoint, MissingRepoFile, "scripta/cloud-gpu/ladder/ladder_cuda.py")
+        assert has_finding(report, ExternalToolchain, ExternalPrerequisite, "target/release/faber")
+        assert has_finding(report, ExternalProvider, ExternalPrerequisite, "gpu")
+        assert report.stale_mappings.length() ≡ 7
+
+        mut unsigned present_count ← 0
+        for from report.stale_mappings let m {
+            if m.catalog_present then present_count ↑
+        }
+        assert present_count ≡ 6
+    }
+
+    test "distinguishes external corpus paths and stale clean-room paths across source profiles" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let ProfileAudit audit ← must_audit(root, catalog)
+
+        let _ amd_smoke ← find_report(audit, "amd-smoke")
+        assert amd_smoke ⊭ none
+        assert amd_smoke.status ≡ NeedsExternal
+        assert amd_smoke.missing_repo_count ≡ 0
+        assert has_finding(amd_smoke, ExternalRepoPath, ExternalPrerequisite, "corpus/device/c4-rank1-lane")
+
+        let _ amd_proof ← find_report(audit, "amd-source-proof")
+        assert amd_proof ⊭ none
+        assert amd_proof.status ≡ NeedsExternal
+        assert amd_proof.missing_repo_count ≡ 0
+
+        let _ cuda_proof ← find_report(audit, "cuda-source-proof")
+        assert cuda_proof ⊭ none
+        assert cuda_proof.status ≡ NeedsExternal
+        assert cuda_proof.missing_repo_count ≡ 0
+
+        let _ cluster ← find_report(audit, "cluster-measure")
+        assert cluster ⊭ none
+        assert cluster.status ≡ NeedsExternal
+        assert cluster.missing_repo_count ≡ 0
+
+        let _ kir ← find_report(audit, "kir-rowops-cuda")
+        assert kir ⊭ none
+        assert kir.status ≡ Blocked
+        assert kir.stale_path_count ≡ 7
+        assert has_finding(kir, StaleCatalogPath, StalePath, "inference/softmax-decode")
+        assert has_finding(kir, StaleCatalogPath, StalePath, "training/softmax-wide-lane")
+        assert has_finding(kir, StaleCatalogPath, StalePath, "training/softmax-wide-expr")
+        assert has_finding(kir, StaleCatalogPath, StalePath, "training/attention-forward-expr")
+    }
+
+    test "reports missing in-repo files for a2-full, span-probe, and drone profiles and external fixture for rung-0-matmul" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let ProfileAudit audit ← must_audit(root, catalog)
+
+        let _ a2 ← find_report(audit, "a2-full")
+        assert a2 ⊭ none
+        assert a2.status ≡ Blocked
+        assert has_finding(a2, MissingInput, MissingRepoFile, "simulations/a2-flood/reference/inputs")
+        assert has_finding(a2, MissingInput, MissingRepoFile, "simulations/a2-flood/reference/depth.f32")
+        assert has_finding(a2, MissingEntryPoint, MissingRepoFile, "simulations/a2-flood/compare.py")
+        assert has_finding(a2, MissingEntryPoint, MissingRepoFile, "simulations/a2-flood/crosscheck/oracle.sh")
+        assert has_finding(a2, MissingInput, MissingRepoFile, "simulations/a2-flood/cutime.c")
+
+        let _ span ← find_report(audit, "span-probe")
+        assert span ⊭ none
+        assert span.status ≡ Blocked
+        assert has_finding(span, ExternalRepoPath, ExternalPrerequisite, "corpus/device/span-train-probe")
+        assert has_finding(span, MissingInput, MissingRepoFile, "simulations/a2-flood/reference/inputs")
+
+        let _ drone_bench ← find_report(audit, "drone-bench")
+        assert drone_bench ⊭ none
+        assert drone_bench.status ≡ Blocked
+        assert has_finding(drone_bench, MissingWorkdir, MissingRepoFile, "simulations/drone-mission/bench")
+        assert has_finding(drone_bench, MissingEntryPoint, MissingRepoFile, "simulations/drone-mission/bench/bench_faber.py")
+
+        let _ drone_compile ← find_report(audit, "drone-bench-compile")
+        assert drone_compile ⊭ none
+        assert drone_compile.status ≡ Blocked
+        assert has_finding(drone_compile, MissingWorkdir, MissingRepoFile, "simulations/drone-mission/bench")
+        assert has_finding(drone_compile, MissingEntryPoint, MissingRepoFile, "simulations/drone-mission/bench/bench_torch.py")
+
+        let _ drone_sweep ← find_report(audit, "drone-sweep")
+        assert drone_sweep ⊭ none
+        assert drone_sweep.status ≡ Blocked
+        assert drone_sweep.missing_repo_count ≡ 2
+        assert has_finding(drone_sweep, MissingEntryPoint, MissingRepoFile, "simulations/drone-mission/reference/sweep_torch.py")
+
+        let _ rung0 ← find_report(audit, "rung-0-matmul")
+        assert rung0 ⊭ none
+        assert rung0.status ≡ NeedsExternal
+        assert rung0.missing_repo_count ≡ 0
+        assert has_finding(rung0, ExternalFixture, ExternalPrerequisite, "gpu-workload")
+        assert has_finding(rung0, ExternalProvider, ExternalPrerequisite, "sm_80")
+    }
+}
+
+describe "local temp fixture preflight" {
+    test "passes a runnable local fixture" {
+        let string tmp ← must_temp_dir("proof-profiles-ok-")
+        let string workdir ← path.join([tmp, "local", "work"])
+        fs.create_dir(path.join([tmp, "local"])) ⊥ pass
+        fs.create_dir(workdir) ⊥ pass
+        let string script_path ← path.join([workdir, "run.sh"])
+        fs.write_file(script_path, "#!/bin/sh\nexit 0\n") ⊥ pass
+        let string profile_path ← path.join([tmp, "ok.json"])
+        fs.write_file(profile_path, «{
+  "schema_version": 1,
+  "workload_id": "local-ok",
+  "route": "python",
+  "python": "sh",
+  "workdir": "local/work",
+  "source_paths": ["."],
+  "steps": [
+    { "id": "run", "argv": ["run.sh"] }
+  ]
+}
+») ⊥ pass
+
+        let ProfileReport report ← must_validate_file(tmp, profile_path, null)
+        fs.remove_tree(tmp) ⊥ pass
+
+        assert report.status ≡ Runnable
+        assert report.missing_repo_count ≡ 0
+        assert report.stale_path_count ≡ 0
+        assert report.external_count ≡ 0
+        assert report.schema_issue_count ≡ 0
+        assert report.gpu_verified ≡ false
+    }
+
+    test "flags a missing working directory" {
+        let string tmp ← must_temp_dir("proof-profiles-wd-")
+        let string profile_path ← path.join([tmp, "missing-wd.json"])
+        fs.write_file(profile_path, «{
+  "schema_version": 1,
+  "workload_id": "missing-wd",
+  "route": "python",
+  "python": "sh",
+  "workdir": "does/not/exist",
+  "source_paths": ["."],
+  "steps": [
+    { "id": "run", "argv": ["run.sh"] }
+  ]
+}
+») ⊥ pass
+
+        let ProfileReport report ← must_validate_file(tmp, profile_path, null)
+        fs.remove_tree(tmp) ⊥ pass
+
+        assert report.status ≡ Blocked
+        assert has_finding(report, MissingWorkdir, MissingRepoFile, "does/not/exist")
+    }
+
+    test "flags a missing script entry point" {
+        let string tmp ← must_temp_dir("proof-profiles-script-")
+        let string workdir ← path.join([tmp, "work"])
+        fs.create_dir(workdir) ⊥ pass
+        let string profile_path ← path.join([tmp, "missing-script.json"])
+        fs.write_file(profile_path, «{
+  "schema_version": 1,
+  "workload_id": "missing-script",
+  "route": "python",
+  "python": "sh",
+  "workdir": "work",
+  "source_paths": ["."],
+  "steps": [
+    { "id": "run", "argv": ["missing_entry.py"] }
+  ]
+}
+») ⊥ pass
+
+        let ProfileReport report ← must_validate_file(tmp, profile_path, null)
+        fs.remove_tree(tmp) ⊥ pass
+
+        assert report.status ≡ Blocked
+        assert has_finding(report, MissingEntryPoint, MissingRepoFile, "work/missing_entry.py")
+    }
+
+    test "classifies external provider requirement distinctly from missing repo file" {
+        let string tmp ← must_temp_dir("proof-profiles-ext-")
+        let string workdir ← path.join([tmp, "work"])
+        fs.create_dir(workdir) ⊥ pass
+        fs.write_file(path.join([workdir, "run.sh"]), "#!/bin/sh\nexit 0\n") ⊥ pass
+        let string profile_path ← path.join([tmp, "ext.json"])
+        fs.write_file(profile_path, «{
+  "schema_version": 1,
+  "workload_id": "external-provider-only",
+  "route": "python",
+  "python": "sh",
+  "cloud_type": "SECURE",
+  "image": "example/cuda-base:12.8",
+  "subject_device": "cuda",
+  "driver_floor_major": 570,
+  "workdir": "work",
+  "source_paths": ["."],
+  "steps": [
+    { "id": "run", "argv": ["run.sh"] }
+  ]
+}
+») ⊥ pass
+
+        let ProfileReport report ← must_validate_file(tmp, profile_path, null)
+        fs.remove_tree(tmp) ⊥ pass
+
+        assert report.status ≡ NeedsExternal
+        assert report.missing_repo_count ≡ 0
+        assert report.external_count ≡ 2
+        assert has_finding(report, ExternalProvider, ExternalPrerequisite, "example/cuda-base:12.8")
+        assert has_finding(report, ExternalProvider, ExternalPrerequisite, "cuda")
+        assert report.gpu_verified ≡ false
+    }
+}
