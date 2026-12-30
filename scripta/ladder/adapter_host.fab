@@ -1,0 +1,2028 @@
++++ toml
+locale = "en"
+
++++ faber
+# Host fixed-work benchmark adapter connecting `faber corpus` and `faber perf`
+# (exact case IDs such as `integer-loop/main.fab`) to the ladder modules.
+# Validates every requested target and worker cell, rejects zero-exit failed
+# rows, missing thread cells, duplicate rows, and truncated summaries, marks
+# startup-inclusive timing explicitly, separates warmup from measured records,
+# and supports bounded batched invocations and safe resume after interruption.
+
+import from "faber:fs"
+import from "faber:json"
+import from "faber:value"
+import from "./catalog" let cat
+import from "./manifest" let m
+import from "./plan" let p
+import from "./queue" let q
+import from "./queue" let { QueueError, WorkloadAdapter }
+import from "./receipt" let r
+import from "./resume" let res
+
+@ public
+const string HOST_ADAPTER_SCHEMA = "proof.ladder.adapter_host.v1"
+
+@ public
+const string HOST_WORKER_DEFAULT_VARIANT = "worker-default"
+
+@ public
+const string HOST_STARTUP_INCLUSIVE_COUNTER = "startup_inclusive"
+
+@ public
+const string HOST_DEFAULT_SUITE = "bench"
+
+@ public
+const unsigned HOST_CORPUS_SCHEMA = 1
+
+@ public
+const unsigned HOST_PERF_SCHEMA = 2
+
+@ public
+const unsigned DEFAULT_MAX_BATCH_SIZE = 16
+
+@ public
+enum HostCommandKind {
+    Corpus = 0,
+    Perf = 1
+}
+
+@ public
+enum WorkerMode {
+    Default = 0,
+    Fixed = 1
+}
+
+@ public
+enum TimingScope {
+    StartupInclusive = 0
+}
+
+@ public
+enum SamplePhase {
+    Warmup = 0,
+    Measured = 1
+}
+
+@ public
+union HostAdapterError {
+    @ shared
+    string message
+
+    InvalidConfig,
+    InvalidCaseId,
+    InvalidReceipt,
+    ValidationFailed,
+    MissingCell,
+    DuplicateRow,
+    TruncatedSummary,
+    FailedRow,
+    ExecutionFailed,
+    Interrupted,
+    PlanFailure,
+    ReceiptFailure,
+    ResumeFailure,
+    QueueFailure,
+    ManifestFailure,
+    IoFailure
+}
+
+@ public
+class WorkerBinding {
+    let WorkerMode mode
+    let unsigned count
+    let string variant_tag
+    let string cell_suffix
+}
+
+@ public
+class HostCellSpec {
+    let string case_id
+    let string catalog_id
+    let string target
+    let string device
+    let WorkerBinding worker
+    let string input_shape
+    let string work_count
+    let p.PlanMode plan_mode
+    let unsigned warmups
+    let unsigned repetitions
+    let string point_key
+}
+
+@ public
+class HostAdapterConfig {
+    let string faber_bin
+    let string suite_dir
+    let string library_home
+    let string device
+    let unsigned max_batch_size
+    let signed point_timeout_ms
+    let signed wall_budget_ms
+    let signed poll_interval_ms
+    let signed kill_grace_ms
+    let f64 max_load
+    let string cancel_file
+    let bool allow_perf_release
+}
+
+@ public
+class CorpusCaseRow {
+    let string case_id
+    let string target
+    let string status
+    let signed exit_code
+    let string reason
+    let string fingerprint
+    let list<string> command_argv
+    let string command_cwd
+    let f64 run_ms
+    let f64 total_ms
+    let f64 read_ms
+    let f64 compare_ms
+    let bool startup_inclusive
+}
+
+@ public
+class CorpusSummaryRow {
+    let unsigned cases
+    let unsigned passed
+    let unsigned failed
+    let unsigned refused
+    let unsigned not_applicable
+    let string status
+    let string target
+    let string device
+    let f64 total_ms
+    let f64 discover_ms
+}
+
+@ public
+class CorpusBatchReceipt {
+    let list<CorpusCaseRow> rows
+    let CorpusSummaryRow summary
+    let bool startup_inclusive
+}
+
+@ public
+class PerfSampleRecord {
+    let string case_id
+    let string target
+    let string cell_name
+    let WorkerBinding worker
+    let string logical_key
+    let SamplePhase phase
+    let unsigned sample_index
+    let f64 duration_ms
+    let bool duration_reported
+    let bool startup_inclusive
+    let r.AttemptKind kind
+}
+
+@ public
+class PerfCellResult {
+    let string case_id
+    let string target
+    let string cell_name
+    let WorkerBinding worker
+    let string logical_key
+    let string status
+    let string reason
+    let list<f64> raw_samples_ms
+    let f64 median_ms
+    let f64 ∪ none first_rep_ms
+    let bool startup_inclusive
+    let list<PerfSampleRecord> warmup_records
+    let list<PerfSampleRecord> measured_records
+}
+
+@ public
+class PerfBatchReceipt {
+    let unsigned schema
+    let unsigned warmup_count
+    let unsigned repeat_count
+    let list<string> targets
+    let list<unsigned> threads
+    let bool startup_inclusive
+    let list<PerfCellResult> cells
+}
+
+@ public
+class HostBatchInvocation {
+    let HostCommandKind kind
+    let list<string> case_ids
+    let list<string> targets
+    let list<unsigned> threads
+    let unsigned warmups
+    let unsigned repetitions
+    let string device
+    let string json_output_path
+    let list<string> argv
+}
+
+@ public
+class BatchPublishReport {
+    let string invocation_status
+    let signed exit_code
+    let unsigned batches_executed
+    let unsigned warmup_receipts_published
+    let unsigned measured_receipts_published
+    let unsigned interrupted_receipts_published
+    let unsigned failed_receipts_published
+    let list<string> errors
+    let list<r.AttemptReceipt> published_receipts
+}
+
+class CorpusParseState {
+    mut unsigned summary_count
+    mut unsigned passed_rows
+    mut unsigned failed_rows
+    mut unsigned refused_rows
+    mut unsigned na_rows
+    mut CorpusSummaryRow ∪ none summary
+    mut list<CorpusCaseRow> rows
+    mut set<string> seen
+}
+
+class JsonDupCursor {
+    let string text
+    let signed len
+    mut signed pos
+    mut signed depth
+    mut list<bool> is_object
+    mut list<bool> expect_key
+    mut list<set<string>> seen_keys
+}
+
+class CellExpectation {
+    let string case_id
+    let string target
+    let string cell_name
+    let WorkerBinding worker
+}
+
+class BatchPublishTally {
+    mut unsigned warmups
+    mut unsigned measured
+    mut unsigned interrupted
+    mut unsigned failed
+    mut list<string> errors
+    mut list<r.AttemptReceipt> receipts
+}
+
+fn err_config(string msg) → HostAdapterError {
+    return variant InvalidConfig { message ← msg }
+}
+
+fn err_case_id(string msg) → HostAdapterError {
+    return variant InvalidCaseId { message ← msg }
+}
+
+fn err_invalid(string msg) → HostAdapterError {
+    return variant InvalidReceipt { message ← msg }
+}
+
+fn err_validation(string msg) → HostAdapterError {
+    return variant ValidationFailed { message ← msg }
+}
+
+fn err_missing(string msg) → HostAdapterError {
+    return variant MissingCell { message ← msg }
+}
+
+fn err_dup(string msg) → HostAdapterError {
+    return variant DuplicateRow { message ← msg }
+}
+
+fn err_truncated(string msg) → HostAdapterError {
+    return variant TruncatedSummary { message ← msg }
+}
+
+fn err_failed_row(string msg) → HostAdapterError {
+    return variant FailedRow { message ← msg }
+}
+
+fn err_exec(string msg) → HostAdapterError {
+    return variant ExecutionFailed { message ← msg }
+}
+
+@ public
+@ conversion
+fn from_manifest_error(m.ManifestError err) → HostAdapterError {
+    return variant ManifestFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_plan_error(p.PlanError err) → HostAdapterError {
+    return variant PlanFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_receipt_error(r.ReceiptError err) → HostAdapterError {
+    return variant ReceiptFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_resume_error(res.ResumeError err) → HostAdapterError {
+    return variant ResumeFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_queue_error(q.QueueError err) → HostAdapterError {
+    return variant QueueFailure { message ← "§"(err) }
+}
+
+@ public
+fn host_adapter_error_tag(HostAdapterError err) → string {
+    match all err {
+        case InvalidConfig let ? then return "invalid_config"
+        case InvalidCaseId let ? then return "invalid_case_id"
+        case InvalidReceipt let ? then return "invalid_receipt"
+        case ValidationFailed let ? then return "validation_failed"
+        case MissingCell let ? then return "missing_cell"
+        case DuplicateRow let ? then return "duplicate_row"
+        case TruncatedSummary let ? then return "truncated_summary"
+        case FailedRow let ? then return "failed_row"
+        case ExecutionFailed let ? then return "execution_failed"
+        case Interrupted let ? then return "interrupted"
+        case PlanFailure let ? then return "plan_failure"
+        case ReceiptFailure let ? then return "receipt_failure"
+        case ResumeFailure let ? then return "resume_failure"
+        case QueueFailure let ? then return "queue_failure"
+        case ManifestFailure let ? then return "manifest_failure"
+        case IoFailure let ? then return "io_failure"
+    }
+}
+
+@ public
+fn host_command_kind_name(HostCommandKind kind) → string {
+    match all kind {
+        case HostCommandKind.Corpus then return "corpus"
+        case HostCommandKind.Perf then return "perf"
+    }
+}
+
+@ public
+fn worker_mode_name(WorkerMode mode) → string {
+    match all mode {
+        case WorkerMode.Default then return "default"
+        case WorkerMode.Fixed then return "fixed"
+    }
+}
+
+@ public
+fn timing_scope_name(TimingScope scope) → string {
+    match all scope {
+        case TimingScope.StartupInclusive then return "startup_inclusive"
+    }
+}
+
+@ public
+fn sample_phase_name(SamplePhase phase) → string {
+    match all phase {
+        case SamplePhase.Warmup then return "warmup"
+        case SamplePhase.Measured then return "measured"
+    }
+}
+
+@ public
+fn default_worker() → WorkerBinding {
+    return WorkerBinding { mode ← WorkerMode.Default, count ← 0, variant_tag ← HOST_WORKER_DEFAULT_VARIANT, cell_suffix ← "" }
+}
+
+@ public
+fn fixed_worker(unsigned count) → WorkerBinding ⇥ HostAdapterError {
+    require count ≻ 0 throw err_config("fixed worker count must be at least 1")
+    return WorkerBinding { mode ← WorkerMode.Fixed, count ← count, variant_tag ← "threads-§"(count), cell_suffix ← "@§"(count) }
+}
+
+@ public
+fn worker_cell_name(string target, WorkerBinding worker) → string {
+    return "§ §"(target, worker.cell_suffix).replace(" ", "")
+}
+
+@ public
+fn parse_cell_worker(string target, string cell_name) → WorkerBinding ⇥ HostAdapterError {
+    let string trimmed ← cell_name.trim()
+    if trimmed ≡ target then return default_worker()
+
+    let string prefix ← "§@"(target)
+    require trimmed.starts_with(prefix) throw err_validation("cell '§' does not match target '§'"(trimmed, target))
+    let string suffix ← trimmed.slice(prefix.length(), trimmed.length()) ⊥ ""
+    require suffix.length() ≻ 0 throw err_validation("empty thread count in cell '§'"(trimmed))
+    let signed n ↤ suffix ⊥ -1
+    require n ≻ 0 throw err_validation("invalid thread count in cell '§'"(trimmed))
+    let unsigned count ↤ n ⊥ 0
+    return fixed_worker(count)
+}
+
+fn check_safe_case_segment(string seg) → void ⇥ HostAdapterError {
+    require seg.length() ≻ 0 throw err_case_id("case id segment must not be empty")
+    reject seg.contains("..") throw err_case_id("case id must not contain '..': §"(seg))
+    reject seg.starts_with("/") or seg.starts_with("\\") throw err_case_id("case id must be relative: §"(seg))
+    reject seg.contains("\\") throw err_case_id("case id must use forward slashes: §"(seg))
+    reject seg.contains(",") throw err_case_id("case id must not contain commas: §"(seg))
+    reject seg.contains(" ") throw err_case_id("case id must not contain spaces: §"(seg))
+}
+
+@ public
+fn normalize_exact_case_id(string raw) → string ⇥ HostAdapterError {
+    let string trimmed ← raw.trim()
+    require trimmed.length() ≻ 0 throw err_case_id("case id must not be empty")
+    reject trimmed.starts_with("/") throw err_case_id("case id must be relative: §"(trimmed))
+    let signed ∪ none colon_idx ← trimmed.find(":")
+    mut string candidate ← trimmed
+    if colon_idx ⊭ none {
+        let string stem ← trimmed.slice(colon_idx + 1, trimmed.length()) ⊥ ""
+        check_safe_case_segment(stem)
+        candidate ← when stem.ends_with(".fab") then stem else "§/main.fab"(stem)
+    }
+
+    check_safe_case_segment(candidate)
+    require candidate.ends_with("/main.fab") throw err_case_id("exact host case id must end with '/main.fab': §"(trimmed))
+    let string dir_part ← candidate.slice(0, candidate.length() - 9) ⊥ ""
+    require dir_part.length() ≻ 0 throw err_case_id("exact host case id missing directory: §"(trimmed))
+    return candidate
+}
+
+@ public
+fn catalog_id_from_exact(string suite, string exact_case_id) → string ⇥ HostAdapterError {
+    let string clean_suite ← suite.trim()
+    require clean_suite.length() ≻ 0 throw err_case_id("suite name must not be empty")
+    require clean_suite ∈ cat.suite_names() throw err_case_id("unknown benchmark suite: §"(clean_suite))
+    let string exact ← normalize_exact_case_id(exact_case_id)
+    let string stem ← exact.slice(0, exact.length() - 9) ⊥ ""
+    return "§:§"(clean_suite, stem)
+}
+
+@ public
+fn host_point_key(p.PlanMode mode, string catalog_id, string target, string device, WorkerBinding worker, string input_shape coalesce "default", string work_count coalesce "default", unsigned warmups coalesce 0) → string {
+    return p.make_point_key(mode, catalog_id, worker.variant_tag, input_shape, work_count, target, device, worker.count, warmups)
+}
+
+@ public
+fn host_logical_key(HostCellSpec spec, unsigned repetition_index) → string {
+    return p.make_logical_key(spec.point_key, repetition_index)
+}
+
+fn parse_worker_from_attempt(string variant_name, unsigned threads) → WorkerBinding ⇥ HostAdapterError {
+    let string trimmed ← variant_name.trim()
+    if trimmed ≡ HOST_WORKER_DEFAULT_VARIANT then return default_worker()
+
+    if trimmed.starts_with("threads-") {
+        let string num_raw ← trimmed.slice(8, trimmed.length()) ⊥ ""
+        let signed n ↤ num_raw ⊥ -1
+        require n ≻ 0 throw err_config("invalid worker variant '§'"(trimmed))
+        let unsigned count ↤ n ⊥ 0
+        return fixed_worker(count)
+    }
+
+    if threads ≡ 0 then return default_worker()
+
+    return fixed_worker(threads)
+}
+
+@ public
+fn build_host_cell(string case_id, string target, string device, WorkerBinding worker, unsigned warmups, unsigned repetitions, p.PlanMode ∪ none mode_opt coalesce null, string input_shape coalesce "default", string work_count coalesce "default", string suite coalesce HOST_DEFAULT_SUITE) → HostCellSpec ⇥ HostAdapterError {
+    let p.PlanMode mode ← when mode_opt ⊭ none then mode_opt else p.PlanMode.Production
+    let string exact ← normalize_exact_case_id(case_id)
+    let string cat_id ← catalog_id_from_exact(suite, exact)
+    let string clean_target ← target.trim()
+    let string clean_device ← device.trim()
+    require clean_target.length() ≻ 0 throw err_config("target must not be empty")
+    require clean_device.length() ≻ 0 throw err_config("device must not be empty")
+    require repetitions ≻ 0 throw err_config("repetitions must be at least 1")
+    let string pkey ← host_point_key(mode, cat_id, clean_target, clean_device, worker, input_shape, work_count, warmups)
+    return HostCellSpec { case_id ← exact, catalog_id ← cat_id, target ← clean_target, device ← clean_device, worker ← worker, input_shape ← input_shape, work_count ← work_count, plan_mode ← mode, warmups ← warmups, repetitions ← repetitions, point_key ← pkey }
+}
+
+@ public
+fn host_cell_from_planned_attempt(p.PlannedAttempt attempt) → HostCellSpec ⇥ HostAdapterError {
+    let string exact ← normalize_exact_case_id(attempt.case_id)
+    let WorkerBinding worker ← parse_worker_from_attempt(attempt.variant, attempt.threads)
+    let unsigned reps ← when attempt.repetition_count ≻ 0 then attempt.repetition_count else 1
+    return HostCellSpec { case_id ← exact, catalog_id ← attempt.case_id, target ← attempt.target, device ← attempt.device, worker ← worker, input_shape ← attempt.input_shape, work_count ← attempt.work_count, plan_mode ← attempt.mode, warmups ← attempt.warmups, repetitions ← reps, point_key ← attempt.point_key }
+}
+
+@ public
+fn default_host_config(string faber_bin coalesce "faber", string suite_dir coalesce HOST_DEFAULT_SUITE, string library_home coalesce "") → HostAdapterConfig {
+    return HostAdapterConfig { faber_bin ← faber_bin, suite_dir ← suite_dir, library_home ← library_home, device ← "cpu", max_batch_size ← DEFAULT_MAX_BATCH_SIZE, point_timeout_ms ← 30000, wall_budget_ms ← 120000, poll_interval_ms ← 15, kill_grace_ms ← 150, max_load ← 0.0, cancel_file ← "", allow_perf_release ← true }
+}
+
+@ public
+fn validate_host_config(HostAdapterConfig cfg) → void ⇥ HostAdapterError {
+    require cfg.faber_bin.trim().length() ≻ 0 throw err_config("faber_bin must not be empty")
+    require cfg.suite_dir.trim().length() ≻ 0 throw err_config("suite_dir must not be empty")
+    require cfg.device.trim().length() ≻ 0 throw err_config("device must not be empty")
+    require cfg.max_batch_size ≻ 0 throw err_config("max_batch_size must be at least 1")
+    require cfg.point_timeout_ms ≻ 0 throw err_config("point_timeout_ms must be positive")
+    require cfg.wall_budget_ms ≻ 0 throw err_config("wall_budget_ms must be positive")
+    require cfg.poll_interval_ms ≻ 0 throw err_config("poll_interval_ms must be positive")
+    require cfg.kill_grace_ms ≽ 0 throw err_config("kill_grace_ms must be non-negative")
+    require cfg.max_load.finite() and cfg.max_load ≽ 0.0 throw err_config("max_load must be finite and non-negative")
+}
+
+fn unique_sorted_exact_ids(list<string> raw_ids) → list<string> ⇥ HostAdapterError {
+    require raw_ids.length() ≻ 0 throw err_case_id("at least one case id is required")
+    mut set<string> seen ← empty
+    mut list<string> cleaned ← empty
+
+    for from raw_ids let raw {
+        let string exact ← normalize_exact_case_id(raw)
+        if exact ∉ seen {
+            seen.add(exact)
+            cleaned.append(exact)
+        }
+    }
+
+    return cleaned.sorted()
+}
+
+fn unique_sorted_strings(list<string> items, string label) → list<string> ⇥ HostAdapterError {
+    require items.length() ≻ 0 throw err_config("§ must not be empty"(label))
+    mut set<string> seen ← empty
+    mut list<string> cleaned ← empty
+
+    for from items let raw {
+        let string t ← raw.trim()
+        require t.length() ≻ 0 throw err_config("§ contains empty value"(label))
+        if t ∉ seen {
+            seen.add(t)
+            cleaned.append(t)
+        }
+    }
+
+    return cleaned.sorted()
+}
+
+fn unique_sorted_threads(list<unsigned> threads) → list<unsigned> ⇥ HostAdapterError {
+    mut set<unsigned> seen ← empty
+    mut list<unsigned> cleaned ← empty
+
+    for from threads let count {
+        require count ≻ 0 throw err_config("thread count must be at least 1")
+        if count ∉ seen {
+            seen.add(count)
+            cleaned.append(count)
+        }
+    }
+
+    return sort via asc from cleaned let c {
+        return c
+    }
+}
+
+fn join_uints(list<unsigned> values) → string {
+    mut list<string> parts ← empty
+
+    for from values let v {
+        parts.append("§"(v))
+    }
+
+    return parts.join(",")
+}
+
+@ public
+fn partition_case_batches(list<string> raw_case_ids, unsigned max_batch_size) → list<list<string>> ⇥ HostAdapterError {
+    require max_batch_size ≻ 0 throw err_config("max_batch_size must be at least 1")
+    let list<string> ordered ← unique_sorted_exact_ids(raw_case_ids)
+    mut list<list<string>> batches ← empty
+    mut list<string> current ← empty
+
+    for from ordered let case_id {
+        current.append(case_id)
+        if current.length() ≡ max_batch_size {
+            batches.append(current)
+            current ← empty
+        }
+    }
+
+    if current.length() ≻ 0 {
+        batches.append(current)
+    }
+
+    return batches
+}
+
+@ public
+fn build_corpus_command(HostAdapterConfig cfg, list<string> raw_case_ids, string target, string device) → HostBatchInvocation ⇥ HostAdapterError {
+    validate_host_config(cfg)
+    let list<string> case_ids ← unique_sorted_exact_ids(raw_case_ids)
+    require case_ids.length() ≼ cfg.max_batch_size throw err_config("batch exceeds max_batch_size (got §, max §)"(case_ids.length(), cfg.max_batch_size))
+    let string clean_target ← target.trim()
+    let string clean_device ← device.trim()
+    require clean_target.length() ≻ 0 throw err_config("target must not be empty")
+    require clean_device.length() ≻ 0 throw err_config("device must not be empty")
+    mut list<string> argv ← [cfg.faber_bin, "corpus", cfg.suite_dir]
+    if cfg.library_home.trim().length() ≻ 0 {
+        argv.append("--library-home")
+        argv.append(cfg.library_home.trim())
+    }
+
+    argv.append("--target")
+    argv.append(clean_target)
+    argv.append("--device")
+    argv.append(clean_device)
+    argv.append("--case")
+    argv.append(case_ids.join(","))
+    return HostBatchInvocation { kind ← HostCommandKind.Corpus, case_ids ← case_ids, targets ← [clean_target], threads ← empty, warmups ← 0, repetitions ← 1, device ← clean_device, json_output_path ← "", argv ← argv }
+}
+
+@ public
+fn build_perf_command(HostAdapterConfig cfg, list<string> raw_case_ids, list<string> raw_targets, list<unsigned> raw_threads, unsigned warmups, unsigned repetitions, string json_output_path) → HostBatchInvocation ⇥ HostAdapterError {
+    validate_host_config(cfg)
+    require repetitions ≻ 0 throw err_config("repetitions must be at least 1")
+    require json_output_path.trim().length() ≻ 0 throw err_config("json_output_path must not be empty")
+    let list<string> case_ids ← unique_sorted_exact_ids(raw_case_ids)
+    require case_ids.length() ≼ cfg.max_batch_size throw err_config("batch exceeds max_batch_size (got §, max §)"(case_ids.length(), cfg.max_batch_size))
+    let list<string> targets ← unique_sorted_strings(raw_targets, "targets")
+    let list<unsigned> threads ← unique_sorted_threads(raw_threads)
+    mut list<string> argv ← [cfg.faber_bin, "perf", cfg.suite_dir]
+    if cfg.library_home.trim().length() ≻ 0 {
+        argv.append("--library-home")
+        argv.append(cfg.library_home.trim())
+    }
+
+    argv.append("--targets")
+    argv.append(targets.join(","))
+    if threads.length() ≻ 0 {
+        argv.append("--threads")
+        argv.append(join_uints(threads))
+    }
+
+    argv.append("--warmup")
+    argv.append("§"(warmups))
+    argv.append("--reps")
+    argv.append("§"(repetitions))
+    if cfg.max_load ≻ 0.0 {
+        argv.append("--max-load")
+        argv.append("§"(cfg.max_load))
+    }
+
+    argv.append("--case")
+    argv.append(case_ids.join(","))
+    argv.append("--json")
+    argv.append(json_output_path.trim())
+    return HostBatchInvocation { kind ← HostCommandKind.Perf, case_ids ← case_ids, targets ← targets, threads ← threads, warmups ← warmups, repetitions ← repetitions, device ← cfg.device, json_output_path ← json_output_path.trim(), argv ← argv }
+}
+
+fn read_opt_string(value obj, string key) → string ∪ none {
+    let value v ← value.get(obj, key)
+    if ¬ value.is_string(v) then return null
+
+    do {
+        return v ↦ string
+    }
+    catch err {
+        return null
+    }
+}
+
+fn read_opt_signed(value obj, string key) → signed ∪ none {
+    let value v ← value.get(obj, key)
+    if ¬ value.is_int(v) then return null
+
+    do {
+        return v ↦ signed
+    }
+    catch err {
+        return null
+    }
+}
+
+fn read_opt_f64(value obj, string key) → f64 ∪ none {
+    let value v ← value.get(obj, key)
+    if value.is_float(v) {
+        let float f ↤ v ⊥ 0.0
+        return f ↦ f64
+    }
+    if value.is_int(v) {
+        let signed n ↤ v ⊥ 0
+        return n ↦ f64
+    }
+
+    return null
+}
+
+fn read_string_list_opt(value obj, string key) → list<string> {
+    let value arr_v ← value.get(obj, key)
+    if ¬ value.is_list(arr_v) then return empty
+
+    let list<value> items ↤ arr_v ⊥ empty
+    mut list<string> out ← empty
+
+    for from items let item {
+        if value.is_string(item) {
+            let string s ↤ item ⊥ ""
+            out.append(s)
+        }
+    }
+
+    return out
+}
+
+fn read_req_uint_summary(value obj, string key) → unsigned ⇥ HostAdapterError {
+    let signed ∪ none raw ← read_opt_signed(obj, key)
+    if raw ⊨ none then throw err_truncated("truncated summary row: missing integer field '§'"(key))
+
+    require raw ≽ 0 throw err_truncated("truncated summary row: negative field '§'"(key))
+    return raw ↦ unsigned ⊥ 0
+}
+
+fn parse_timing_field(value timing, string key) → f64 {
+    if ¬ value.is_map(timing) then return 0.0
+
+    let f64 ∪ none val ← read_opt_f64(timing, key)
+    if val ⊨ none then return 0.0
+
+    if ¬ val.finite() or val ≺ 0.0 then return 0.0
+
+    return val
+}
+
+fn record_corpus_status(mut CorpusParseState state, string case_id, string status, string reason) → void ⇥ HostAdapterError {
+    if status ≡ "pass" {
+        state.passed_rows ↑
+        return
+    }
+    if status ≡ "refused" {
+        state.refused_rows ↑
+    }
+    elif status ≡ "not-applicable" {
+        state.na_rows ↑
+    }
+    else {
+        state.failed_rows ↑
+    }
+
+    if reason.length() ≻ 0 {
+        throw err_failed_row("failed host case '§' (status=§, reason=§)"(case_id, status, reason))
+    }
+
+    throw err_failed_row("failed host case '§' (status=§)"(case_id, status))
+}
+
+fn parse_corpus_case_row(value row, unsigned line_no, set<string> expected, string expected_target, mut CorpusParseState state) → void ⇥ HostAdapterError {
+    let string ∪ none case_id ← read_opt_string(row, "case")
+    if case_id ⊨ none then throw err_invalid("case row at line § missing string 'case'"(line_no))
+
+    let string ∪ none status ← read_opt_string(row, "status")
+    if status ⊨ none then throw err_invalid("case row at line § missing string 'status'"(line_no))
+
+    reject case_id ∈ state.seen throw err_dup("duplicate corpus row for '§'"(case_id))
+    require case_id ∈ expected throw err_validation("unexpected corpus case '§'"(case_id))
+    state.seen.add(case_id)
+    let string row_target ← read_opt_string(row, "target") ⁇ ""
+    if expected_target.length() ≻ 0 and row_target.length() ≻ 0 {
+        require row_target ≡ expected_target throw err_validation("target mismatch for '§': expected '§', got '§'"(case_id, expected_target, row_target))
+    }
+
+    let signed exit_code ← read_opt_signed(row, "exit") ⁇ -1
+    let string reason ← read_opt_string(row, "reason") ⁇ ""
+    record_corpus_status(mut state, case_id, status, reason)
+    require exit_code ≡ 0 throw err_failed_row("case '§' passed with non-zero exit §"(case_id, exit_code))
+    let value cmd_obj ← value.get(row, "command")
+    let list<string> argv ← when value.is_map(cmd_obj) then read_string_list_opt(cmd_obj, "argv") else empty
+    let string cwd ← when value.is_map(cmd_obj) then read_opt_string(cmd_obj, "cwd") ⁇ "" else ""
+    let value timing ← value.get(row, "timing_ms")
+    let CorpusCaseRow parsed ← CorpusCaseRow { case_id ← case_id, target ← row_target, status ← status, exit_code ← exit_code, reason ← reason, fingerprint ← read_opt_string(row, "fingerprint") ⁇ "", command_argv ← argv, command_cwd ← cwd, run_ms ← parse_timing_field(timing, "run"), total_ms ← parse_timing_field(timing, "total"), read_ms ← parse_timing_field(timing, "read"), compare_ms ← parse_timing_field(timing, "compare"), startup_inclusive ← true }
+    state.rows.append(parsed)
+}
+
+fn parse_corpus_summary_row(value row, unsigned line_no, unsigned expected_count, string expected_target, mut CorpusParseState state) → void ⇥ HostAdapterError {
+    state.summary_count ↑
+    reject state.summary_count ≻ 1 throw err_dup("duplicate corpus summary row at line §"(line_no))
+    let unsigned cases ← read_req_uint_summary(row, "cases")
+    let unsigned passed ← read_req_uint_summary(row, "passed")
+    let unsigned failed ← read_req_uint_summary(row, "failed")
+    let unsigned refused ← read_req_uint_summary(row, "refused")
+    let unsigned not_applicable ← read_req_uint_summary(row, "not_applicable")
+    let string ∪ none status ← read_opt_string(row, "status")
+    if status ⊨ none then throw err_truncated("truncated summary row: missing string field 'status'")
+
+    let string target ← read_opt_string(row, "target") ⁇ ""
+    let string device ← read_opt_string(row, "device") ⁇ ""
+    if expected_target.length() ≻ 0 and target.length() ≻ 0 {
+        require target ≡ expected_target throw err_validation("summary target mismatch: expected '§', got '§'"(expected_target, target))
+    }
+
+    require cases ≡ expected_count throw err_validation("summary cases mismatch: expected §, got §"(expected_count, cases))
+    require passed ≡ expected_count throw err_validation("summary passed mismatch: expected §, got §"(expected_count, passed))
+    require failed ≡ 0 throw err_failed_row("summary reports § failed case(s)"(failed))
+    require refused ≡ 0 throw err_failed_row("summary reports § refused case(s)"(refused))
+    require not_applicable ≡ 0 throw err_failed_row("summary reports § not-applicable case(s)"(not_applicable))
+    require status ≡ "pass" throw err_failed_row("summary status expected 'pass', got '§'"(status))
+    let value timing ← value.get(row, "timing_ms")
+    state.summary ← CorpusSummaryRow { cases ← cases, passed ← passed, failed ← failed, refused ← refused, not_applicable ← not_applicable, status ← status, target ← target, device ← device, total_ms ← parse_timing_field(timing, "total"), discover_ms ← parse_timing_field(timing, "discover") }
+}
+
+fn parse_corpus_jsonl_line(string line, unsigned line_no, set<string> expected, unsigned expected_count, string expected_target, mut CorpusParseState state) → void ⇥ HostAdapterError {
+    check_json_duplicate_keys(line)
+    let json ∪ none parsed ← json.try_parse(line)
+    if parsed ⊨ none then throw err_invalid("invalid JSONL row at line §"(line_no))
+
+    let value row ← parsed ↦ value
+    require value.is_map(row) throw err_invalid("JSONL row at line § must be an object"(line_no))
+    let string ∪ none row_type ← read_opt_string(row, "type")
+    if row_type ⊨ none then throw err_invalid("JSONL row at line § missing string 'type'"(line_no))
+
+    if row_type ≡ "case" {
+        parse_corpus_case_row(row, line_no, expected, expected_target, mut state)
+        return
+    }
+    if row_type ≡ "summary" {
+        parse_corpus_summary_row(row, line_no, expected_count, expected_target, mut state)
+        return
+    }
+
+    throw err_invalid("unexpected JSONL row type '§' at line §"(row_type, line_no))
+}
+
+@ public
+fn validate_corpus_receipt(string jsonl, list<string> expected_cases, string expected_target, signed exit_code) → CorpusBatchReceipt ⇥ HostAdapterError {
+    require exit_code ≡ 0 throw err_exec("corpus command exited with status §"(exit_code))
+    let list<string> expected_list ← unique_sorted_exact_ids(expected_cases)
+    mut set<string> expected ← empty
+
+    for from expected_list let cid {
+        expected.add(cid)
+    }
+
+    mut CorpusParseState state ← CorpusParseState { summary_count ← 0, passed_rows ← 0, failed_rows ← 0, refused_rows ← 0, na_rows ← 0, summary ← null, rows ← empty, seen ← empty }
+    let list<string> lines ← jsonl.split("\n")
+
+    for from lines at [idx] let raw_line {
+        let string line ← raw_line.trim()
+        if line.length() ≻ 0 {
+            parse_corpus_jsonl_line(line, idx + 1, expected, expected_list.length(), expected_target, mut state)
+        }
+    }
+
+    for from expected_list let cid {
+        require cid ∈ state.seen throw err_missing("missing corpus case row: '§'"(cid))
+    }
+
+    let CorpusSummaryRow ∪ none summary ← state.summary
+    if summary ⊨ none then throw err_truncated("missing or truncated corpus summary row")
+
+    require state.rows.length() ≡ summary.cases throw err_validation("observed corpus rows (§) != summary.cases (§)"(state.rows.length(), summary.cases))
+    require state.passed_rows ≡ summary.passed throw err_validation("observed passed rows (§) != summary.passed (§)"(state.passed_rows, summary.passed))
+    let list<CorpusCaseRow> ordered ← sort via asc from state.rows let row {
+        return row.case_id
+    }
+    return CorpusBatchReceipt { rows ← ordered, summary ← summary, startup_inclusive ← true }
+}
+
+fn scan_json_string(mut JsonDupCursor cur) → string ⇥ HostAdapterError {
+    require cur.pos ≺ cur.len throw err_invalid("unterminated JSON string")
+    cur.pos ↑
+    mut list<string> parts ← empty
+
+    for ∞ while cur.pos ≺ cur.len {
+        let string ch ← cur.text.get(cur.pos) ⁇ ""
+        if ch ≡ «"» {
+            cur.pos ↑
+            return parts.join("")
+        }
+        if ch ≡ "\\" {
+            cur.pos ↑
+            require cur.pos ≺ cur.len throw err_invalid("unterminated JSON escape")
+            let string esc ← cur.text.get(cur.pos) ⁇ ""
+            parts.append("\\§"(esc))
+            cur.pos ↑
+            continue
+        }
+
+        parts.append(ch)
+        cur.pos ↑
+    }
+
+    throw err_invalid("unterminated JSON string")
+}
+
+fn handle_json_open(mut JsonDupCursor cur, bool is_obj) → void {
+    let set<string> fresh ← empty
+    if cur.depth ≺ cur.is_object.length() {
+        cur.is_object[cur.depth] ← is_obj
+        cur.expect_key[cur.depth] ← is_obj
+        cur.seen_keys[cur.depth] ← fresh
+    }
+    else {
+        cur.is_object.append(is_obj)
+        cur.expect_key.append(is_obj)
+        cur.seen_keys.append(fresh)
+    }
+
+    cur.depth ↑
+}
+
+fn handle_json_close(mut JsonDupCursor cur) → void {
+    if cur.depth ≻ 0 {
+        cur.depth ↓
+    }
+}
+
+fn handle_json_comma(mut JsonDupCursor cur) → void {
+    let signed depth ← cur.depth
+    if depth ≻ 0 and cur.is_object[depth - 1] {
+        cur.expect_key[depth - 1] ← true
+    }
+}
+
+fn handle_json_string_token(mut JsonDupCursor cur, string key_text) → void ⇥ HostAdapterError {
+    let signed depth ← cur.depth
+    if depth ≡ 0 then return
+
+    if ¬ cur.is_object[depth - 1] or ¬ cur.expect_key[depth - 1] then return
+
+    mut set<string> seen ← cur.seen_keys[depth - 1]
+    reject key_text ∈ seen throw err_dup("duplicate JSON object key '§' at depth §"(key_text, depth))
+    seen.add(key_text)
+    cur.seen_keys[depth - 1] ← seen
+    cur.expect_key[depth - 1] ← false
+}
+
+fn check_json_duplicate_keys(string text) → void ⇥ HostAdapterError {
+    mut JsonDupCursor cur ← JsonDupCursor { text ← text, len ← text.length(), pos ← 0, depth ← 0, is_object ← empty, expect_key ← empty, seen_keys ← empty }
+    let list<string> close_chars ← ["}", "]"]
+
+    for ∞ while cur.pos ≺ cur.len {
+        let string ch ← cur.text.get(cur.pos) ⁇ ""
+        if ch ≡ «"» {
+            let string token ← scan_json_string(mut cur)
+            handle_json_string_token(mut cur, token)
+            continue
+        }
+        if ch ≡ "{" {
+            handle_json_open(mut cur, true)
+        }
+        elif ch ≡ "[" {
+            handle_json_open(mut cur, false)
+        }
+        elif ch ∈ close_chars {
+            handle_json_close(mut cur)
+        }
+        elif ch ≡ "," {
+            handle_json_comma(mut cur)
+        }
+
+        cur.pos ↑
+    }
+}
+
+fn append_expected_target_cells(string cid, string target, list<unsigned> threads, bool require_default_cell, mut list<CellExpectation> out) → void ⇥ HostAdapterError {
+    if target ≢ "clif-jit" {
+        let WorkerBinding dw ← default_worker()
+        out.append(CellExpectation { case_id ← cid, target ← target, cell_name ← worker_cell_name(target, dw), worker ← dw })
+        return
+    }
+    if require_default_cell or threads.length() ≡ 0 {
+        let WorkerBinding dw ← default_worker()
+        out.append(CellExpectation { case_id ← cid, target ← target, cell_name ← worker_cell_name(target, dw), worker ← dw })
+    }
+
+    for from threads let count {
+        let WorkerBinding fw ← fixed_worker(count)
+        out.append(CellExpectation { case_id ← cid, target ← target, cell_name ← worker_cell_name(target, fw), worker ← fw })
+    }
+}
+
+fn build_expected_cells(list<string> case_ids, list<string> targets, list<unsigned> threads, bool require_default_cell) → list<CellExpectation> ⇥ HostAdapterError {
+    mut list<CellExpectation> out ← empty
+
+    for from case_ids let cid {
+        for from targets let target {
+            append_expected_target_cells(cid, target, threads, require_default_cell, mut out)
+        }
+    }
+
+    return out
+}
+
+fn read_positive_samples(value cell_obj, string case_id, string cell_name, unsigned expected_reps) → list<f64> ⇥ HostAdapterError {
+    let value arr_v ← value.get(cell_obj, "samples_ms")
+    require value.is_list(arr_v) throw err_truncated("cell '§/§' missing samples_ms list"(case_id, cell_name))
+    let list<value> items ↤ arr_v ⊥ empty
+    mut list<f64> samples ← empty
+
+    for from items let item {
+        mut f64 sample ← -1.0
+        if value.is_float(item) {
+            let float f ↤ item ⊥ -1.0
+            sample ← f ↦ f64
+        }
+        elif value.is_int(item) {
+            let signed n ↤ item ⊥ -1
+            sample ← n ↦ f64
+        }
+
+        require sample.finite() and sample ≻ 0.0 throw err_invalid("cell '§/§' has non-finite or non-positive sample"(case_id, cell_name))
+        samples.append(sample)
+    }
+
+    require samples.length() ≡ expected_reps throw err_validation("cell '§/§' sample count mismatch: expected §, got §"(case_id, cell_name, expected_reps, samples.length()))
+    return samples
+}
+
+fn build_warmup_records(CellExpectation exp, string point_key, unsigned warmups, f64 ∪ none first_rep_ms) → list<PerfSampleRecord> {
+    mut list<PerfSampleRecord> out ← empty
+
+    for exclusive warmups let idx {
+        let bool has_duration ← idx ≡ 0 and first_rep_ms ⊭ none
+        let f64 dur ← when has_duration then first_rep_ms ⁇ 0.0 else 0.0
+        let string lkey ← "§|warmup=§"(point_key, idx)
+        out.append(PerfSampleRecord { case_id ← exp.case_id, target ← exp.target, cell_name ← exp.cell_name, worker ← exp.worker, logical_key ← lkey, phase ← SamplePhase.Warmup, sample_index ← idx, duration_ms ← dur, duration_reported ← has_duration, startup_inclusive ← true, kind ← r.AttemptKind.Warmup })
+    }
+
+    return out
+}
+
+fn build_measured_records(CellExpectation exp, string point_key, list<f64> raw_samples_ms) → list<PerfSampleRecord> {
+    mut list<PerfSampleRecord> out ← empty
+
+    for from raw_samples_ms at [idx] let sample_ms {
+        let string lkey ← p.make_logical_key(point_key, idx)
+        out.append(PerfSampleRecord { case_id ← exp.case_id, target ← exp.target, cell_name ← exp.cell_name, worker ← exp.worker, logical_key ← lkey, phase ← SamplePhase.Measured, sample_index ← idx, duration_ms ← sample_ms, duration_reported ← true, startup_inclusive ← true, kind ← r.AttemptKind.Measured })
+    }
+
+    return out
+}
+
+fn parse_perf_cell(value cell_obj, CellExpectation exp, unsigned warmups, unsigned expected_reps, p.PlanMode mode, string device) → PerfCellResult ⇥ HostAdapterError {
+    require value.is_map(cell_obj) throw err_invalid("cell '§/§' must be an object"(exp.case_id, exp.cell_name))
+    let string ∪ none status ← read_opt_string(cell_obj, "status")
+    if status ⊨ none then throw err_truncated("cell '§/§' missing string status"(exp.case_id, exp.cell_name))
+
+    let string reason ← read_opt_string(cell_obj, "reason") ⁇ ""
+    if status ≢ "pass" {
+        if reason.length() ≻ 0 {
+            throw err_failed_row("failed perf cell '§/§' (status=§, reason=§)"(exp.case_id, exp.cell_name, status, reason))
+        }
+
+        throw err_failed_row("failed perf cell '§/§' (status=§)"(exp.case_id, exp.cell_name, status))
+    }
+
+    let list<f64> samples ← read_positive_samples(cell_obj, exp.case_id, exp.cell_name, expected_reps)
+    let f64 ∪ none median_ms ← read_opt_f64(cell_obj, "median_ms")
+    if median_ms ⊨ none then throw err_truncated("cell '§/§' missing median_ms"(exp.case_id, exp.cell_name))
+
+    require median_ms.finite() and median_ms ≻ 0.0 throw err_invalid("cell '§/§' has invalid median_ms"(exp.case_id, exp.cell_name))
+    let f64 ∪ none first_rep ← read_opt_f64(cell_obj, "first_rep_ms")
+    if first_rep ⊭ none {
+        require first_rep.finite() and first_rep ≻ 0.0 throw err_invalid("cell '§/§' has invalid first_rep_ms"(exp.case_id, exp.cell_name))
+    }
+
+    let string cat_id ← catalog_id_from_exact(HOST_DEFAULT_SUITE, exp.case_id)
+    let string point_key ← host_point_key(mode, cat_id, exp.target, device, exp.worker, "default", "default", warmups)
+    let list<PerfSampleRecord> warm_recs ← build_warmup_records(exp, point_key, warmups, first_rep)
+    let list<PerfSampleRecord> meas_recs ← build_measured_records(exp, point_key, samples)
+    return PerfCellResult { case_id ← exp.case_id, target ← exp.target, cell_name ← exp.cell_name, worker ← exp.worker, logical_key ← point_key, status ← status, reason ← reason, raw_samples_ms ← samples, median_ms ← median_ms, first_rep_ms ← first_rep, startup_inclusive ← true, warmup_records ← warm_recs, measured_records ← meas_recs }
+}
+
+fn check_unexpected_perf_keys(value results_val, set<string> expected_cases, map<string, set<string>> expected_cells_by_case) → void ⇥ HostAdapterError {
+    let map<string, value> results_map ↤ results_val ⊥ empty
+
+    for ref results_map let case_id {
+        require case_id ∈ expected_cases throw err_validation("unexpected perf case row: '§'"(case_id))
+        let value case_obj ← value.get(results_val, case_id)
+        require value.is_map(case_obj) throw err_invalid("perf case entry '§' must be an object"(case_id))
+        let map<string, value> cell_map ↤ case_obj ⊥ empty
+        let set<string> ∪ none maybe_allowed ← expected_cells_by_case.get(case_id)
+        if maybe_allowed ⊨ none then throw err_validation("unexpected perf case row: '§'"(case_id))
+
+        for ref cell_map let cell_name {
+            require cell_name ∈ maybe_allowed throw err_validation("unexpected perf cell '§/§'"(case_id, cell_name))
+        }
+    }
+}
+
+fn validate_perf_header(value root, unsigned expected_warmups, unsigned expected_reps) → void ⇥ HostAdapterError {
+    let signed ∪ none schema ← read_opt_signed(root, "schema")
+    if schema ⊨ none then throw err_truncated("truncated perf receipt: missing integer schema")
+
+    require schema ≡ HOST_PERF_SCHEMA throw err_validation("unsupported perf schema: §"(schema))
+    let signed ∪ none got_warm ← read_opt_signed(root, "warmup")
+    let signed ∪ none got_rep ← read_opt_signed(root, "repeat")
+    if got_warm ⊨ none or got_rep ⊨ none {
+        throw err_truncated("truncated perf receipt: missing warmup or repeat count")
+    }
+
+    require got_warm ≡ expected_warmups throw err_validation("perf warmup mismatch: expected §, got §"(expected_warmups, got_warm))
+    require got_rep ≡ expected_reps throw err_validation("perf repeat mismatch: expected §, got §"(expected_reps, got_rep))
+}
+
+@ public
+fn validate_perf_receipt(string json_text, list<string> expected_cases, list<string> expected_targets, list<unsigned> expected_threads, unsigned expected_warmups, unsigned expected_reps, bool require_default_cell, signed exit_code, p.PlanMode ∪ none mode_opt coalesce null, string device coalesce "cpu") → PerfBatchReceipt ⇥ HostAdapterError {
+    let p.PlanMode mode ← when mode_opt ⊭ none then mode_opt else p.PlanMode.Production
+    require exit_code ≡ 0 throw err_exec("perf command exited with status §"(exit_code))
+    require json_text.trim().length() ≻ 0 throw err_truncated("empty perf receipt")
+    require expected_reps ≻ 0 throw err_config("expected_reps must be at least 1")
+    let list<string> case_ids ← unique_sorted_exact_ids(expected_cases)
+    let list<string> targets ← unique_sorted_strings(expected_targets, "expected_targets")
+    let list<unsigned> threads ← unique_sorted_threads(expected_threads)
+    check_json_duplicate_keys(json_text)
+    let json ∪ none parsed ← json.try_parse(json_text)
+    if parsed ⊨ none then throw err_invalid("invalid perf JSON receipt")
+
+    let value root ← parsed ↦ value
+    require value.is_map(root) throw err_invalid("perf receipt root must be an object")
+    validate_perf_header(root, expected_warmups, expected_reps)
+    let value results_val ← value.get(root, "results")
+    require value.is_map(results_val) throw err_truncated("truncated perf receipt: missing results object")
+    let list<CellExpectation> expected_cells ← build_expected_cells(case_ids, targets, threads, require_default_cell)
+    mut set<string> expected_case_set ← empty
+    mut map<string, set<string>> allowed_by_case ← empty
+
+    for from expected_cells let exp {
+        expected_case_set.add(exp.case_id)
+        let set<string> ∪ none existing_set ← allowed_by_case.get(exp.case_id)
+        if existing_set ⊨ none {
+            mut set<string> fresh_set ← empty
+            fresh_set.add(exp.cell_name)
+            allowed_by_case[exp.case_id] ← fresh_set
+        }
+        else {
+            mut set<string> cells_set ← copy existing_set
+            cells_set.add(exp.cell_name)
+            allowed_by_case[exp.case_id] ← cells_set
+        }
+    }
+
+    check_unexpected_perf_keys(results_val, expected_case_set, allowed_by_case)
+    mut list<PerfCellResult> cells ← empty
+
+    for from expected_cells let exp {
+        let value case_obj ← value.get(results_val, exp.case_id)
+        if ¬ value.is_map(case_obj) then throw err_missing("missing perf case row: '§'"(exp.case_id))
+
+        let value cell_obj ← value.get(case_obj, exp.cell_name)
+        if value.is_null(cell_obj) then throw err_missing("missing perf cell '§/§'"(exp.case_id, exp.cell_name))
+
+        cells.append(parse_perf_cell(cell_obj, exp, expected_warmups, expected_reps, mode, device))
+    }
+
+    return PerfBatchReceipt { schema ← HOST_PERF_SCHEMA, warmup_count ← expected_warmups, repeat_count ← expected_reps, targets ← targets, threads ← threads, startup_inclusive ← true, cells ← cells }
+}
+
+fn worker_counters(WorkerBinding worker, bool startup_inclusive) → list<r.WorkCounter> {
+    let f64 is_default ← when worker_mode_name(worker.mode) ≡ "default" then 1.0 else 0.0
+    let f64 inc ← when startup_inclusive then 1.0 else 0.0
+    return [
+        r.WorkCounter { name ← HOST_STARTUP_INCLUSIVE_COUNTER, value ← inc, unit ← "bool" },
+        r.WorkCounter { name ← "worker_count", value ← worker.count ↦ f64, unit ← "threads" },
+        r.WorkCounter { name ← "worker_is_default", value ← is_default, unit ← "bool" }
+    ]
+}
+
+fn corpus_counters(CorpusCaseRow row, WorkerBinding worker) → list<r.WorkCounter> {
+    mut list<r.WorkCounter> out ← worker_counters(worker, row.startup_inclusive)
+    out.append(r.WorkCounter { name ← "corpus_run_ms", value ← row.run_ms, unit ← "ms" })
+    out.append(r.WorkCounter { name ← "corpus_total_ms", value ← row.total_ms, unit ← "ms" })
+    out.append(r.WorkCounter { name ← "corpus_read_ms", value ← row.read_ms, unit ← "ms" })
+    out.append(r.WorkCounter { name ← "corpus_compare_ms", value ← row.compare_ms, unit ← "ms" })
+    return out
+}
+
+fn perf_sample_counters(PerfSampleRecord rec, f64 median_ms, f64 ∪ none first_rep_ms) → list<r.WorkCounter> {
+    mut list<r.WorkCounter> out ← worker_counters(rec.worker, rec.startup_inclusive)
+    out.append(r.WorkCounter { name ← "sample_index", value ← rec.sample_index ↦ f64, unit ← "index" })
+    out.append(r.WorkCounter { name ← "duration_reported", value ← when rec.duration_reported then 1.0 else 0.0, unit ← "bool" })
+    out.append(r.WorkCounter { name ← "median_ms", value ← median_ms, unit ← "ms" })
+    if first_rep_ms ⊭ none {
+        out.append(r.WorkCounter { name ← "first_rep_ms", value ← first_rep_ms, unit ← "ms" })
+    }
+
+    return out
+}
+
+fn corpus_failure_reason(bool passed, string raw_reason) → string {
+    if passed then return ""
+    if raw_reason.length() ≻ 0 then return raw_reason
+
+    return "corpus row failed"
+}
+
+@ public
+fn corpus_row_to_receipt(CorpusCaseRow row, HostCellSpec cell, string plan_digest, m.RunManifest manifest, string attempt_id, unsigned rep_index) → r.AttemptReceipt ⇥ HostAdapterError {
+    let string lkey ← host_logical_key(cell, rep_index)
+    let r.ReceiptIdentity id ← r.bind_receipt_identity(lkey, plan_digest, manifest)
+    let bool passed ← row.status ≡ "pass" and row.exit_code ≡ 0
+    let r.AttemptStatus status ← when passed then r.AttemptStatus.Passed else r.AttemptStatus.Failed
+    let r.CorrectnessVerdict verdict ← when passed then r.CorrectnessVerdict.Passed else r.CorrectnessVerdict.Failed
+    let f64 ms ← when row.run_ms ≻ 0.0 then row.run_ms else (row.total_ms ⊔ 0.001)
+    let string reason ← corpus_failure_reason(passed, row.reason)
+    let r.AttemptReceipt draft ← r.AttemptReceipt { schema ← r.RECEIPT_SCHEMA, identity ← id, attempt_id ← attempt_id, kind ← r.AttemptKind.Measured, status ← status, correctness ← verdict, duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms }, work_counters ← corpus_counters(row, cell.worker), exit_status ← row.exit_code, reason ← reason, artifact_digests ← empty, record_sha256 ← "" }
+    return r.seal_receipt(draft)
+}
+
+@ public
+fn perf_cell_to_receipts(PerfCellResult cell, string plan_digest, m.RunManifest manifest, string attempt_id_prefix) → list<r.AttemptReceipt> ⇥ HostAdapterError {
+    mut list<r.AttemptReceipt> out ← empty
+
+    for from cell.warmup_records let rec {
+        let r.ReceiptIdentity id ← r.bind_receipt_identity(rec.logical_key, plan_digest, manifest)
+        let string att_id ← "§-w§"(attempt_id_prefix, rec.sample_index)
+        let r.AttemptReceipt draft ← r.AttemptReceipt { schema ← r.RECEIPT_SCHEMA, identity ← id, attempt_id ← att_id, kind ← r.AttemptKind.Warmup, status ← r.AttemptStatus.Passed, correctness ← r.CorrectnessVerdict.Passed, duration ← r.Duration { value ← rec.duration_ms, unit ← r.TimeUnit.Ms }, work_counters ← perf_sample_counters(rec, cell.median_ms, cell.first_rep_ms), exit_status ← 0, reason ← "", artifact_digests ← empty, record_sha256 ← "" }
+        out.append(r.seal_receipt(draft))
+    }
+
+    for from cell.measured_records let rec {
+        let r.ReceiptIdentity id ← r.bind_receipt_identity(rec.logical_key, plan_digest, manifest)
+        let string att_id ← "§-m§"(attempt_id_prefix, rec.sample_index)
+        let r.AttemptReceipt draft ← r.AttemptReceipt { schema ← r.RECEIPT_SCHEMA, identity ← id, attempt_id ← att_id, kind ← r.AttemptKind.Measured, status ← r.AttemptStatus.Passed, correctness ← r.CorrectnessVerdict.Passed, duration ← r.Duration { value ← rec.duration_ms, unit ← r.TimeUnit.Ms }, work_counters ← perf_sample_counters(rec, cell.median_ms, cell.first_rep_ms), exit_status ← 0, reason ← "", artifact_digests ← empty, record_sha256 ← "" }
+        out.append(r.seal_receipt(draft))
+    }
+
+    return out
+}
+
+@ public
+fn interrupted_receipt(HostCellSpec cell, string plan_digest, m.RunManifest manifest, string attempt_id, unsigned rep_index, f64 elapsed_ms, string reason) → r.AttemptReceipt ⇥ HostAdapterError {
+    let string lkey ← host_logical_key(cell, rep_index)
+    let r.ReceiptIdentity id ← r.bind_receipt_identity(lkey, plan_digest, manifest)
+    let f64 safe_ms ← when elapsed_ms ≻ 0.0 and elapsed_ms.finite() then elapsed_ms else 0.0
+    let string clean_reason ← when reason.trim().length() ≻ 0 then reason.trim() else "invocation interrupted"
+    let r.AttemptReceipt draft ← r.AttemptReceipt { schema ← r.RECEIPT_SCHEMA, identity ← id, attempt_id ← attempt_id, kind ← r.AttemptKind.Measured, status ← r.AttemptStatus.Interrupted, correctness ← r.CorrectnessVerdict.NotRun, duration ← r.Duration { value ← safe_ms, unit ← r.TimeUnit.Ms }, work_counters ← worker_counters(cell.worker, true), exit_status ← null, reason ← clean_reason, artifact_digests ← empty, record_sha256 ← "" }
+    return r.seal_receipt(draft)
+}
+
+@ public
+fn publish_perf_receipt_to_store(PerfBatchReceipt batch, string plan_digest, m.RunManifest manifest, r.ReceiptStore store, string attempt_id_prefix coalesce "host-perf") → BatchPublishReport ⇥ HostAdapterError {
+    mut BatchPublishTally tally ← BatchPublishTally { warmups ← 0, measured ← 0, interrupted ← 0, failed ← 0, errors ← empty, receipts ← empty }
+
+    for from batch.cells at [cell_idx] let cell {
+        let string cell_prefix ← "§-c§"(attempt_id_prefix, cell_idx)
+        let list<r.AttemptReceipt> recs ← perf_cell_to_receipts(cell, plan_digest, manifest, cell_prefix)
+
+        for from recs let draft {
+            let r.AttemptReceipt pub ← r.publish_receipt(store, draft)
+            tally.receipts.append(pub)
+            if r.attempt_kind_name(pub.kind) ≡ "warmup" {
+                tally.warmups ↑
+            }
+            else {
+                tally.measured ↑
+            }
+        }
+    }
+
+    return BatchPublishReport { invocation_status ← "completed", exit_code ← 0, batches_executed ← 1, warmup_receipts_published ← tally.warmups, measured_receipts_published ← tally.measured, interrupted_receipts_published ← 0, failed_receipts_published ← 0, errors ← tally.errors, published_receipts ← tally.receipts }
+}
+
+fn has_completed_attempt(r.ReceiptStore store, string logical_key, string plan_digest, string resume_key) → bool {
+    let list<r.AttemptReceipt> existing ← r.list_attempts(store, logical_key, "") ⊥ empty
+
+    for from existing let rec {
+        if rec.identity.logical_key ≢ logical_key then continue
+        if rec.identity.plan_digest ≢ plan_digest then continue
+        if rec.identity.resume_key ≢ resume_key then continue
+        if r.is_qualifying_pass(rec) then return true
+    }
+
+    return false
+}
+
+fn publish_interrupted_batch(list<HostCellSpec> cells, string plan_digest, m.RunManifest manifest, r.ReceiptStore store, string resume_key, string attempt_prefix, unsigned batch_idx, f64 wall_ms, string reason, mut BatchPublishTally tally) → void ⇥ HostAdapterError {
+    for from cells at [cell_idx] let cell {
+        let string lkey ← host_logical_key(cell, 0)
+        if has_completed_attempt(store, lkey, plan_digest, resume_key) then continue
+
+        let string att_id ← "§-b§-c§-int"(attempt_prefix, batch_idx, cell_idx)
+        let r.AttemptReceipt draft ← interrupted_receipt(cell, plan_digest, manifest, att_id, 0, wall_ms, reason)
+        let r.AttemptReceipt pub ← r.publish_receipt(store, draft)
+        tally.receipts.append(pub)
+        tally.interrupted ↑
+    }
+}
+
+fn index_corpus_rows(CorpusBatchReceipt receipt) → map<string, CorpusCaseRow> {
+    mut map<string, CorpusCaseRow> out ← empty
+
+    for from receipt.rows let row {
+        out[row.case_id] ← row
+    }
+
+    return out
+}
+
+fn run_single_corpus_batch(HostAdapterConfig cfg, list<HostCellSpec> batch_cells, string target, string device, unsigned batch_idx, string plan_digest, m.RunManifest manifest, r.ReceiptStore store, string resume_key, string attempt_prefix, mut BatchPublishTally tally) → string ⇥ HostAdapterError {
+    mut list<string> ids ← empty
+
+    for from batch_cells let cell {
+        ids.append(cell.case_id)
+    }
+
+    let HostBatchInvocation inv ← build_corpus_command(cfg, ids, target, device)
+    if cfg.cancel_file.trim().length() ≻ 0 and fs.exists(cfg.cancel_file.trim()) {
+        let string reason ← "batch cancelled before launch"
+        publish_interrupted_batch(batch_cells, plan_digest, manifest, store, resume_key, attempt_prefix, batch_idx, 0.0, reason, mut tally)
+        tally.errors.append(reason)
+        return "cancelled"
+    }
+
+    let string work_dir ← fs.create_temp_dir("", "proof-host-batch-") ⊥ ""
+    require work_dir.length() ≻ 0 throw err_exec("failed to create batch scratch directory")
+    let map<string, string> env ← empty
+    let q.WorkloadCommand cmd ← q.WorkloadCommand { argv ← inv.argv, cwd ← ".", env ← env, env_remove ← empty }
+    let q.ChildExecution exec ← q.run_supervised_command(cmd, work_dir, cfg.point_timeout_ms, cfg.wall_budget_ms, cfg.poll_interval_ms, cfg.kill_grace_ms, cfg.cancel_file, 0.0)
+    fs.remove_tree(work_dir) ⊥ pass
+    let string outcome_tag ← q.child_outcome_name(exec.outcome)
+    if outcome_tag ∈ ["cancelled", "timed_out"] {
+        let string reason ← when outcome_tag ≡ "cancelled" then "batch cancelled before completion" else "batch timed out before completion"
+        publish_interrupted_batch(batch_cells, plan_digest, manifest, store, resume_key, attempt_prefix, batch_idx, exec.wall_ms, reason, mut tally)
+        tally.errors.append(reason)
+        return outcome_tag
+    }
+
+    let CorpusBatchReceipt validated ← validate_corpus_receipt(exec.stdout_text, ids, target, exec.exit_code)
+    let map<string, CorpusCaseRow> row_map ← index_corpus_rows(validated)
+
+    for from batch_cells at [cell_idx] let cell {
+        let CorpusCaseRow ∪ none maybe_row ← row_map.get(cell.case_id)
+        if maybe_row ⊨ none then throw err_missing("missing validated corpus row for '§'"(cell.case_id))
+
+        let string att_id ← "§-b§-c§"(attempt_prefix, batch_idx, cell_idx)
+        let r.AttemptReceipt draft ← corpus_row_to_receipt(maybe_row, cell, plan_digest, manifest, att_id, 0)
+        let r.AttemptReceipt pub ← r.publish_receipt(store, draft)
+        tally.receipts.append(pub)
+        tally.measured ↑
+    }
+
+    return "completed"
+}
+
+fn filter_pending_cells(list<HostCellSpec> cells, r.ReceiptStore store, string plan_digest, string resume_key) → list<HostCellSpec> {
+    mut list<HostCellSpec> pending ← empty
+
+    for from cells let cell {
+        let string lkey ← host_logical_key(cell, 0)
+        if ¬ has_completed_attempt(store, lkey, plan_digest, resume_key) {
+            pending.append(cell)
+        }
+    }
+
+    return pending
+}
+
+fn batch_exit_code(string final_status) → signed {
+    if final_status ≡ "completed" then return 0
+    if final_status ≡ "cancelled" then return q.EXIT_INTERRUPTED
+
+    return q.EXIT_TIMED_OUT
+}
+
+fn require_corpus_default_worker(HostCellSpec cell, string context) → void ⇥ HostAdapterError {
+    require worker_mode_name(cell.worker.mode) ≡ "default" throw err_config("§ only supports default-worker cells (got '§' for '§'); use faber perf for fixed thread counts"(context, cell.worker.variant_tag, cell.case_id))
+}
+
+fn validate_corpus_batch_cells(list<HostCellSpec> cells) → void ⇥ HostAdapterError {
+    require cells.length() ≻ 0 throw err_config("at least one host cell is required")
+    let string target ← cells[0].target
+    let string device ← cells[0].device
+    mut map<string, string> point_by_case ← empty
+
+    for from cells let cell {
+        require_corpus_default_worker(cell, "run_corpus_batch")
+        require cell.repetitions ≡ 1 throw err_config("run_corpus_batch requires repetitions = 1 (got § for '§')"(cell.repetitions, cell.case_id))
+        require cell.target ≡ target throw err_config("all cells in a corpus batch must share target")
+        require cell.device ≡ device throw err_config("all cells in a corpus batch must share device")
+        let string ∪ none prev_point ← point_by_case.get(cell.case_id)
+        if prev_point ⊭ none {
+            require prev_point ≡ cell.point_key throw err_config("duplicate case_id '§' with differing point_key in corpus batch"(cell.case_id))
+        }
+        else {
+            point_by_case[cell.case_id] ← cell.point_key
+        }
+    }
+}
+
+@ public
+fn run_corpus_batch(HostAdapterConfig cfg, list<HostCellSpec> cells, string plan_digest, m.RunManifest manifest, r.ReceiptStore store, string attempt_id_prefix coalesce "host") → BatchPublishReport ⇥ HostAdapterError {
+    validate_host_config(cfg)
+    validate_corpus_batch_cells(cells)
+    let string target ← cells[0].target
+    let string device ← cells[0].device
+    let m.RunManifest canon ← m.canonical_manifest(manifest)
+    let string resume_key ← m.resume_key(canon)
+    let list<HostCellSpec> pending ← filter_pending_cells(cells, store, plan_digest, resume_key)
+    mut BatchPublishTally tally ← BatchPublishTally { warmups ← 0, measured ← 0, interrupted ← 0, failed ← 0, errors ← empty, receipts ← empty }
+    if pending.length() ≡ 0 {
+        return BatchPublishReport { invocation_status ← "completed", exit_code ← 0, batches_executed ← 0, warmup_receipts_published ← 0, measured_receipts_published ← 0, interrupted_receipts_published ← 0, failed_receipts_published ← 0, errors ← tally.errors, published_receipts ← tally.receipts }
+    }
+
+    mut list<string> pending_ids ← empty
+
+    for from pending let cell {
+        pending_ids.append(cell.case_id)
+    }
+
+    let list<list<string>> id_batches ← partition_case_batches(pending_ids, cfg.max_batch_size)
+    mut unsigned executed ← 0
+    mut string final_status ← "completed"
+
+    for from id_batches at [batch_idx] let id_batch {
+        mut set<string> batch_set ← empty
+
+        for from id_batch let cid {
+            batch_set.add(cid)
+        }
+
+        mut list<HostCellSpec> batch_cells ← empty
+
+        for from pending let cell {
+            if cell.case_id ∈ batch_set {
+                batch_cells.append(cell)
+            }
+        }
+
+        let string status ← run_single_corpus_batch(cfg, batch_cells, target, device, batch_idx, plan_digest, manifest, store, resume_key, attempt_id_prefix, mut tally)
+        executed ↑
+        if status ≢ "completed" {
+            final_status ← status
+            break
+        }
+    }
+
+    let signed exit_code ← batch_exit_code(final_status)
+    return BatchPublishReport { invocation_status ← final_status, exit_code ← exit_code, batches_executed ← executed, warmup_receipts_published ← tally.warmups, measured_receipts_published ← tally.measured, interrupted_receipts_published ← tally.interrupted, failed_receipts_published ← tally.failed, errors ← tally.errors, published_receipts ← tally.receipts }
+}
+
+@ public
+class HostQueueAdapter implements WorkloadAdapter {
+    let HostAdapterConfig config
+
+    fn prepare(p.PlannedAttempt attempt, string ?) → void ⇥ q.QueueError {
+        do {
+            let HostCellSpec cell ← host_cell_from_planned_attempt(attempt)
+            require_corpus_default_worker(cell, "HostQueueAdapter.prepare")
+            validate_host_config(self.config)
+        }
+        catch err {
+            throw variant QueueError.SetupFailed { message ← "host adapter prepare failed: §"(err.message) }
+        }
+    }
+
+    fn build_command(p.PlannedAttempt attempt, string ?) → q.WorkloadCommand ⇥ q.QueueError {
+        do {
+            let HostCellSpec cell ← host_cell_from_planned_attempt(attempt)
+            require_corpus_default_worker(cell, "HostQueueAdapter.build_command")
+            let HostBatchInvocation inv ← build_corpus_command(self.config, [cell.case_id], cell.target, cell.device)
+            let map<string, string> env ← empty
+            return q.WorkloadCommand { argv ← inv.argv, cwd ← ".", env ← env, env_remove ← empty }
+        }
+        catch err {
+            throw variant QueueError.SetupFailed { message ← "host adapter build_command failed: §"(err.message) }
+        }
+    }
+
+    fn interpret(p.PlannedAttempt attempt, q.ChildExecution exec, string ?) → q.WorkloadResult ⇥ q.QueueError {
+        do {
+            let HostCellSpec cell ← host_cell_from_planned_attempt(attempt)
+            require_corpus_default_worker(cell, "HostQueueAdapter.interpret")
+            let CorpusBatchReceipt receipt ← validate_corpus_receipt(exec.stdout_text, [cell.case_id], cell.target, exec.exit_code)
+            let CorpusCaseRow row ← receipt.rows[0]
+            let f64 ms ← when row.run_ms ≻ 0.0 then row.run_ms else (exec.wall_ms ⊔ 0.001)
+            return q.WorkloadResult { status ← r.AttemptStatus.Passed, correctness ← r.CorrectnessVerdict.Passed, duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms }, work_counters ← corpus_counters(row, cell.worker), artifact_digests ← empty, reason ← "" }
+        }
+        catch err {
+            return q.WorkloadResult { status ← r.AttemptStatus.Failed, correctness ← r.CorrectnessVerdict.Failed, duration ← r.Duration { value ← exec.wall_ms ⊔ 0.001, unit ← r.TimeUnit.Ms }, work_counters ← empty, artifact_digests ← empty, reason ← err.message }
+        }
+    }
+}
+
+@ public
+fn default_host_queue_adapter(HostAdapterConfig cfg) → HostQueueAdapter {
+    return HostQueueAdapter { config ← cfg }
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:process"
+import from "./manifest" let m
+import from "./plan" let p
+import from "./queue" let q
+import from "./receipt" let r
+import from "./resume" let res
+
+fn fixture_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+
+    panic "unable to locate repository root for adapter_host tests"
+}
+
+fn faber_bin() → string {
+    let string ∪ none configured ← process.read_env("FABER_BIN")
+    if configured ⊨ none then return "faber"
+    if configured ≡ "" then return "faber"
+
+    return configured
+}
+
+fn make_manifest() → m.RunManifest {
+    let string comp_sha ← m.sha256_text("faber-1.44.0-host-adapter-test") ⊥ ""
+    let string oracle_sha ← m.sha256_text("host-adapter-oracle") ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← comp_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif-jit",
+        providers ← [
+            m.ProviderIdentity { name ← "clif-jit", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "bench/integer-loop/main.fab", sha256 ← "1111111111111111111111111111111111111111111111111111111111111111" }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "bench/oracle.json", sha256 ← oracle_sha }
+        ],
+        effective_flags ← ["--target=clif-jit", "--device=cpu"],
+        repo ← m.RepoState { revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← "cpu-host",
+            os_name ← "darwin",
+            os_version ← "15.0",
+            arch ← "arm64",
+            allocation ← "dedicated",
+            thread_budget ← 8,
+            limits ← limits
+        }
+    }
+}
+
+fn corpus_case_line(string case_id, string target, string status, signed exit_code, f64 run_ms, string reason coalesce "") → string {
+    let string rjson ← when reason.length() ≻ 0 then «"§"»(reason) else "null"
+    return «{"case":"§","command":{"argv":["faber","run","--target","§","§"],"cwd":"."},"exit":§,"fingerprint":"abcd","reason":§,"schema":1,"status":"§","target":"§","timing_ms":{"compare":0.01,"read":0.02,"run":§,"total":§},"type":"case"}»(case_id, target, case_id, exit_code, rjson, status, target, run_ms, run_ms + 0.05)
+}
+
+fn corpus_summary_line(unsigned cases, unsigned passed, unsigned failed, string status, string target) → string {
+    return «{"cases":§,"device":"cpu","failed":§,"not_applicable":0,"passed":§,"refused":0,"refused_designed":0,"refused_never":0,"refused_not_yet":0,"schema":1,"status":"§","target":"§","timing_ms":{"discover":1.0,"total":10.0},"type":"summary"}»(cases, failed, passed, status, target)
+}
+
+fn sample_perf_json(bool include_default, bool include_t1, bool include_t8, string t8_status coalesce "pass") → string {
+    mut list<string> cells ← empty
+    if include_default {
+        cells.append(«"clif-jit":{"status":"pass","samples_ms":[10.5,10.2],"median_ms":10.35,"first_rep_ms":15.0}»)
+    }
+    if include_t1 {
+        cells.append(«"clif-jit@1":{"status":"pass","samples_ms":[11.0,11.2],"median_ms":11.1,"first_rep_ms":16.0}»)
+    }
+    if include_t8 {
+        if t8_status ≡ "pass" {
+            cells.append(«"clif-jit@8":{"status":"pass","samples_ms":[4.5,4.3],"median_ms":4.4,"first_rep_ms":7.0}»)
+        }
+        else {
+            cells.append(«"clif-jit@8":{"status":"§","reason":"worker crash"}»(t8_status))
+        }
+    }
+
+    return «{"schema":2,"repeat":2,"warmup":1,"targets":["clif-jit"],"threads":[1,8],"results":{"integer-loop/main.fab":{§}}}»(cells.join(","))
+}
+
+fn expect_corpus_err_tag(string jsonl, list<string> cases, string target, signed exit_code, string expected_tag) → bool {
+    do {
+        let CorpusBatchReceipt ? ← validate_corpus_receipt(jsonl, cases, target, exit_code)
+        return false
+    }
+    catch err {
+        return host_adapter_error_tag(err) ≡ expected_tag
+    }
+}
+
+fn expect_perf_err_tag(string json_text, list<string> cases, list<string> targets, list<unsigned> threads, unsigned warmups, unsigned reps, bool require_default, signed exit_code, string expected_tag) → bool {
+    do {
+        let PerfBatchReceipt ? ← validate_perf_receipt(json_text, cases, targets, threads, warmups, reps, require_default, exit_code)
+        return false
+    }
+    catch err {
+        return host_adapter_error_tag(err) ≡ expected_tag
+    }
+}
+
+fn must_fixed(unsigned n) → WorkerBinding {
+    do {
+        return fixed_worker(n)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_cell(string case_id, WorkerBinding worker, unsigned reps coalesce 2) → HostCellSpec {
+    do {
+        return build_host_cell(case_id, "clif-jit", "cpu", worker, 1, reps)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn make_single_point_plan(string name, list<HostCellSpec> cells) → p.BenchmarkPlan {
+    mut list<p.PlannedPoint> pts ← empty
+    mut list<p.PlannedAttempt> atts ← empty
+
+    for from cells let cell {
+        pts.append(p.PlannedPoint { point_key ← cell.point_key, case_id ← cell.catalog_id, suite ← "bench", domain ← "numerics", category ← "integer", source_path ← "bench/§"(cell.case_id), variant ← cell.worker.variant_tag, input_shape ← cell.input_shape, work_count ← cell.work_count, target ← cell.target, device ← cell.device, threads ← cell.worker.count, mode ← cell.plan_mode, warmups ← cell.warmups, repetitions ← 1 })
+        atts.append(p.PlannedAttempt { logical_key ← host_logical_key(cell, 0), point_key ← cell.point_key, case_id ← cell.catalog_id, suite ← "bench", domain ← "numerics", variant ← cell.worker.variant_tag, input_shape ← cell.input_shape, work_count ← cell.work_count, target ← cell.target, device ← cell.device, threads ← cell.worker.count, mode ← cell.plan_mode, warmups ← cell.warmups, repetition_index ← 0, repetition_count ← 1 })
+    }
+
+    let p.PlanCoverage cov ← p.PlanCoverage { selected_cases ← cells.length(), planned_points ← pts.length(), planned_attempts ← atts.length(), unsupported_points ← 0, domains ← ["numerics"], suites ← ["bench"], targets ← ["clif-jit"], devices ← ["cpu"], unsupported ← empty }
+    let p.BenchmarkPlan raw ← p.BenchmarkPlan { schema ← p.PLAN_SCHEMA, version ← p.PLAN_VERSION, name ← name, mode ← p.PlanMode.Production, catalog_digest ← "0000000000000000000000000000000000000000000000000000000000000000", plan_digest ← "", points ← pts, attempts ← atts, coverage ← cov }
+    let string digest ← m.sha256_text(p.plan_to_json_text(raw)) ⊥ ""
+    return p.BenchmarkPlan { plan_digest ← digest } from raw
+}
+
+fn find_resume_state(res.ResumeReport report, string logical_key) → string {
+    for from report.entries let e {
+        if e.logical_key ≡ logical_key then return res.point_state_name(e.state)
+    }
+
+    return "missing"
+}
+
+describe "host adapter IDs and worker keys" {
+    test "normalizes exact IDs and catalog IDs" {
+        do {
+            assert normalize_exact_case_id("integer-loop/main.fab") ≡ "integer-loop/main.fab"
+            assert normalize_exact_case_id("bench:integer-loop") ≡ "integer-loop/main.fab"
+            assert catalog_id_from_exact("bench", "lanes-memory/main.fab") ≡ "bench:lanes-memory"
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "binds default, 1, and 8 workers to distinct logical keys" {
+        let HostCellSpec c_def ← must_cell("integer-loop/main.fab", default_worker())
+        let HostCellSpec c_1 ← must_cell("integer-loop/main.fab", must_fixed(1))
+        let HostCellSpec c_8 ← must_cell("integer-loop/main.fab", must_fixed(8))
+        let string k_def ← host_logical_key(c_def, 0)
+        let string k_1 ← host_logical_key(c_1, 0)
+        let string k_8 ← host_logical_key(c_8, 0)
+        assert k_def ≢ k_1
+        assert k_def ≢ k_8
+        assert k_1 ≢ k_8
+        assert worker_cell_name("clif-jit", c_def.worker) ≡ "clif-jit"
+        assert worker_cell_name("clif-jit", c_1.worker) ≡ "clif-jit@1"
+        assert worker_cell_name("clif-jit", c_8.worker) ≡ "clif-jit@8"
+    }
+
+    test "builds bounded batched invocations" {
+        do {
+            let HostAdapterConfig cfg ← default_host_config("faber", "bench", "")
+            let list<string> ids ← ["runtime-startup/main.fab", "integer-loop/main.fab", "lanes-memory/main.fab"]
+            let list<list<string>> batches ← partition_case_batches(ids, 2)
+            assert batches.length() ≡ 2
+            assert batches[0].length() ≡ 2
+            assert batches[1].length() ≡ 1
+            let HostBatchInvocation inv ← build_corpus_command(cfg, ids, "clif-jit", "cpu")
+            assert inv.case_ids.length() ≡ 3
+            assert "--case" ∈ inv.argv
+            assert "integer-loop/main.fab,lanes-memory/main.fab,runtime-startup/main.fab" ∈ inv.argv
+            let HostBatchInvocation perf_inv ← build_perf_command(cfg, ids, ["clif-jit"], [8, 1], 1, 2, "perf-out.json")
+            assert host_command_kind_name(perf_inv.kind) ≡ "perf"
+            assert "--threads" ∈ perf_inv.argv
+            assert "1,8" ∈ perf_inv.argv
+            assert "--json" ∈ perf_inv.argv
+            assert "perf-out.json" ∈ perf_inv.argv
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "corpus receipt validation" {
+    test "parses clean multi-cell receipt and marks startup-inclusive" {
+        let list<string> cases ← ["integer-loop/main.fab", "runtime-startup/main.fab"]
+        let list<string> lines ← [
+            corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 12.5),
+            corpus_case_line("runtime-startup/main.fab", "clif-jit", "pass", 0, 4.2),
+            corpus_summary_line(2, 2, 0, "pass", "clif-jit")
+        ]
+        do {
+            let CorpusBatchReceipt rec ← validate_corpus_receipt(lines.join("\n"), cases, "clif-jit", 0)
+            assert rec.startup_inclusive
+            assert rec.rows.length() ≡ 2
+            assert rec.rows[0].case_id ≡ "integer-loop/main.fab"
+            assert rec.rows[0].startup_inclusive
+            assert rec.rows[0].run_ms ≈ 12.5
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects zero-exit failed row even when summary claims pass" {
+        let list<string> cases ← ["integer-loop/main.fab"]
+        let list<string> lines ← [
+            corpus_case_line("integer-loop/main.fab", "clif-jit", "fail", 0, 12.5, "checksum mismatch"),
+            corpus_summary_line(1, 1, 0, "pass", "clif-jit")
+        ]
+        assert expect_corpus_err_tag(lines.join("\n"), cases, "clif-jit", 0, "failed_row")
+    }
+
+    test "rejects duplicate rows and truncated summaries" {
+        let list<string> cases ← ["integer-loop/main.fab"]
+        let list<string> dup_lines ← [
+            corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 12.5),
+            corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 12.6),
+            corpus_summary_line(1, 1, 0, "pass", "clif-jit")
+        ]
+        assert expect_corpus_err_tag(dup_lines.join("\n"), cases, "clif-jit", 0, "duplicate_row")
+        let list<string> trunc_lines ← [
+            corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 12.5),
+            «{"type":"summary","cases":1,"status":"pass"}»
+        ]
+        assert expect_corpus_err_tag(trunc_lines.join("\n"), cases, "clif-jit", 0, "truncated_summary")
+        let list<string> no_summary ← [corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 12.5)]
+        assert expect_corpus_err_tag(no_summary.join("\n"), cases, "clif-jit", 0, "truncated_summary")
+    }
+
+    test "rejects duplicate status key inside a corpus JSONL line" {
+        let list<string> cases ← ["integer-loop/main.fab"]
+        let list<string> dup_key_lines ← [
+            «{"case":"integer-loop/main.fab","command":{"argv":["faber","run"],"cwd":"."},"exit":0,"fingerprint":"abcd","reason":null,"schema":1,"status":"fail","status":"pass","target":"clif-jit","timing_ms":{"compare":0.01,"read":0.02,"run":12.5,"total":12.55},"type":"case"}»,
+            corpus_summary_line(1, 1, 0, "pass", "clif-jit")
+        ]
+        assert expect_corpus_err_tag(dup_key_lines.join("\n"), cases, "clif-jit", 0, "duplicate_row")
+    }
+}
+
+describe "perf receipt validation and warmup separation" {
+    test "parses default, 1, and 8 worker cells with distinct keys and separated warmup" {
+        let string wire ← sample_perf_json(true, true, true)
+        do {
+            let PerfBatchReceipt rec ← validate_perf_receipt(wire, ["integer-loop/main.fab"], ["clif-jit"], [1, 8], 1, 2, true, 0)
+            assert rec.startup_inclusive
+            assert rec.cells.length() ≡ 3
+            let PerfCellResult c_def ← rec.cells[0]
+            let PerfCellResult c_1 ← rec.cells[1]
+            let PerfCellResult c_8 ← rec.cells[2]
+            assert c_def.cell_name ≡ "clif-jit"
+            assert c_1.cell_name ≡ "clif-jit@1"
+            assert c_8.cell_name ≡ "clif-jit@8"
+            assert c_def.logical_key ≢ c_1.logical_key
+            assert c_def.logical_key ≢ c_8.logical_key
+            assert c_1.logical_key ≢ c_8.logical_key
+            assert c_def.warmup_records.length() ≡ 1
+            assert c_def.measured_records.length() ≡ 2
+            assert r.attempt_kind_name(c_def.warmup_records[0].kind) ≡ "warmup"
+            assert r.attempt_kind_name(c_def.measured_records[0].kind) ≡ "measured"
+            assert c_def.warmup_records[0].duration_ms ≈ 15.0
+            assert c_def.raw_samples_ms.length() ≡ 2
+            assert c_def.raw_samples_ms[0] ≈ 10.5
+            assert c_def.raw_samples_ms[1] ≈ 10.2
+            assert c_8.startup_inclusive
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects missing thread cell, zero-exit failed cell, and duplicate cell key" {
+        let string missing_t8 ← sample_perf_json(true, true, false)
+        assert expect_perf_err_tag(missing_t8, ["integer-loop/main.fab"], ["clif-jit"], [1, 8], 1, 2, true, 0, "missing_cell")
+        let string failed_t8 ← sample_perf_json(true, true, true, "error")
+        assert expect_perf_err_tag(failed_t8, ["integer-loop/main.fab"], ["clif-jit"], [1, 8], 1, 2, true, 0, "failed_row")
+        let string dup_cell ← «{"schema":2,"repeat":2,"warmup":1,"targets":["clif-jit"],"threads":[1],"results":{"integer-loop/main.fab":{"clif-jit":{"status":"pass","samples_ms":[10.0,10.1],"median_ms":10.05},"clif-jit":{"status":"pass","samples_ms":[10.0,10.1],"median_ms":10.05},"clif-jit@1":{"status":"pass","samples_ms":[11.0,11.1],"median_ms":11.05}}}}»
+        assert expect_perf_err_tag(dup_cell, ["integer-loop/main.fab"], ["clif-jit"], [1], 1, 2, true, 0, "duplicate_row")
+    }
+
+    test "separates warmup and measured receipts in store" {
+        let string tmp ← fs.create_temp_dir("", "proof-host-perf-store-") ⊥ ""
+        assert tmp.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"]))
+            let m.RunManifest man ← make_manifest()
+            let string digest ← "2222222222222222222222222222222222222222222222222222222222222222"
+            let PerfBatchReceipt batch ← validate_perf_receipt(sample_perf_json(true, true, true), ["integer-loop/main.fab"], ["clif-jit"], [1, 8], 1, 2, true, 0)
+            let BatchPublishReport pub ← publish_perf_receipt_to_store(batch, digest, man, store)
+            assert pub.warmup_receipts_published ≡ 3
+            assert pub.measured_receipts_published ≡ 6
+            let PerfCellResult c_def ← batch.cells[0]
+            let list<r.AttemptReceipt> warm_stored ← r.list_attempts(store, c_def.warmup_records[0].logical_key)
+            assert warm_stored.length() ≡ 1
+            assert r.attempt_kind_name(warm_stored[0].kind) ≡ "warmup"
+            assert ¬ r.is_qualifying_pass(warm_stored[0])
+            let list<r.AttemptReceipt> meas_stored ← r.list_attempts(store, c_def.measured_records[0].logical_key)
+            assert meas_stored.length() ≡ 1
+            assert r.attempt_kind_name(meas_stored[0].kind) ≡ "measured"
+            assert r.is_qualifying_pass(meas_stored[0])
+        }
+        catch err {
+            fs.remove_tree(tmp) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp) ⊥ pass
+    }
+}
+
+describe "interruption and resume survival" {
+    test "completed observation survives resume after interrupted invocation" {
+        let string tmp ← fs.create_temp_dir("", "proof-host-resume-") ⊥ ""
+        assert tmp.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"]))
+            let m.RunManifest man ← make_manifest()
+            let HostCellSpec done_cell ← must_cell("runtime-startup/main.fab", default_worker())
+            let HostCellSpec int_cell ← must_cell("integer-loop/main.fab", must_fixed(8))
+            let p.BenchmarkPlan plan ← make_single_point_plan("host-resume-test", [done_cell, int_cell])
+            let CorpusCaseRow done_row ← CorpusCaseRow { case_id ← "runtime-startup/main.fab", target ← "clif-jit", status ← "pass", exit_code ← 0, reason ← "", fingerprint ← "ok", command_argv ← empty, command_cwd ← ".", run_ms ← 12.0, total_ms ← 12.5, read_ms ← 0.1, compare_ms ← 0.1, startup_inclusive ← true }
+            let r.AttemptReceipt pass_draft ← corpus_row_to_receipt(done_row, done_cell, plan.plan_digest, man, "done-0", 0)
+            let r.AttemptReceipt ? ← r.publish_receipt(store, pass_draft)
+            let r.AttemptReceipt int_draft ← interrupted_receipt(int_cell, plan.plan_digest, man, "int-0", 0, 50.0, "cancelled by operator")
+            let r.AttemptReceipt ? ← r.publish_receipt(store, int_draft)
+            let res.ResumeReport report ← res.plan_resume(plan, store, man, res.default_resume_options())
+            assert find_resume_state(report, host_logical_key(done_cell, 0)) ≡ "completed"
+            assert find_resume_state(report, host_logical_key(int_cell, 0)) ≡ "interrupted"
+            assert report.skipped_completed_keys.length() ≡ 1
+            assert report.selected_keys.length() ≡ 1
+            assert report.selected_keys[0] ≡ host_logical_key(int_cell, 0)
+        }
+        catch err {
+            fs.remove_tree(tmp) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "cancelled batch publishes interrupted receipt without overwriting completed cell" {
+        let string tmp ← fs.create_temp_dir("", "proof-host-cancel-") ⊥ ""
+        assert tmp.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"]))
+            let m.RunManifest man ← make_manifest()
+            let string cancel_path ← path.join([tmp, "cancel.flag"])
+            fs.write_file(cancel_path, "stop\n")
+            let HostAdapterConfig cfg ← HostAdapterConfig { cancel_file ← cancel_path } from default_host_config("faber", "bench", "")
+            let HostCellSpec done_cell ← must_cell("runtime-startup/main.fab", default_worker(), 1)
+            let HostCellSpec int_cell ← must_cell("integer-loop/main.fab", default_worker(), 1)
+            let p.BenchmarkPlan plan ← make_single_point_plan("host-cancel-batch", [done_cell, int_cell])
+            let CorpusCaseRow done_row ← CorpusCaseRow { case_id ← "runtime-startup/main.fab", target ← "clif-jit", status ← "pass", exit_code ← 0, reason ← "", fingerprint ← "ok", command_argv ← empty, command_cwd ← ".", run_ms ← 8.0, total_ms ← 8.2, read_ms ← 0.1, compare_ms ← 0.1, startup_inclusive ← true }
+            let r.AttemptReceipt ? ← r.publish_receipt(store, corpus_row_to_receipt(done_row, done_cell, plan.plan_digest, man, "done-0", 0))
+            let BatchPublishReport batch ← run_corpus_batch(cfg, [done_cell, int_cell], plan.plan_digest, man, store, "cancel")
+            assert batch.invocation_status ≡ "cancelled"
+            assert batch.exit_code ≡ q.EXIT_INTERRUPTED
+            assert batch.interrupted_receipts_published ≡ 1
+            assert batch.measured_receipts_published ≡ 0
+            let res.ResumeReport after ← res.plan_resume(plan, store, man, res.default_resume_options())
+            assert find_resume_state(after, host_logical_key(done_cell, 0)) ≡ "completed"
+            assert find_resume_state(after, host_logical_key(int_cell, 0)) ≡ "interrupted"
+        }
+        catch err {
+            fs.remove_tree(tmp) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "corpus batch rejects mixed default and fixed-worker cells without publishing" {
+        let string tmp ← fs.create_temp_dir("", "proof-host-mixed-") ⊥ ""
+        assert tmp.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"]))
+            let m.RunManifest man ← make_manifest()
+            let HostAdapterConfig cfg ← default_host_config("faber", "bench", "")
+            let HostCellSpec def_cell ← must_cell("integer-loop/main.fab", default_worker(), 1)
+            let HostCellSpec t8_cell ← must_cell("integer-loop/main.fab", must_fixed(8), 1)
+            let string digest ← "4444444444444444444444444444444444444444444444444444444444444444"
+            mut string err_tag ← ""
+            do {
+                let BatchPublishReport ? ← run_corpus_batch(cfg, [def_cell, t8_cell], digest, man, store, "mixed")
+            }
+            catch err {
+                err_tag ← host_adapter_error_tag(err)
+            }
+
+            assert err_tag ≡ "invalid_config"
+            let list<r.AttemptReceipt> def_recs ← r.list_attempts(store, host_logical_key(def_cell, 0))
+            let list<r.AttemptReceipt> t8_recs ← r.list_attempts(store, host_logical_key(t8_cell, 0))
+            assert def_recs.length() ≡ 0
+            assert t8_recs.length() ≡ 0
+            mut string rep_tag ← ""
+            let HostCellSpec rep2_cell ← must_cell("integer-loop/main.fab", default_worker(), 2)
+            do {
+                let BatchPublishReport ? ← run_corpus_batch(cfg, [rep2_cell], digest, man, store, "rep2")
+            }
+            catch err {
+                rep_tag ← host_adapter_error_tag(err)
+            }
+
+            assert rep_tag ≡ "invalid_config"
+        }
+        catch err {
+            fs.remove_tree(tmp) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "queue adapter interprets default pass rows, rejects zero-exit failures, and refuses fixed workers" {
+        let HostAdapterConfig cfg ← default_host_config("faber", "bench", "")
+        let HostQueueAdapter adapter ← default_host_queue_adapter(cfg)
+        let HostCellSpec def_cell ← must_cell("integer-loop/main.fab", default_worker(), 1)
+        let HostCellSpec t8_cell ← must_cell("integer-loop/main.fab", must_fixed(8), 1)
+        let p.PlannedAttempt def_att ← p.PlannedAttempt { logical_key ← host_logical_key(def_cell, 0), point_key ← def_cell.point_key, case_id ← def_cell.catalog_id, suite ← "bench", domain ← "numerics", variant ← def_cell.worker.variant_tag, input_shape ← def_cell.input_shape, work_count ← def_cell.work_count, target ← def_cell.target, device ← def_cell.device, threads ← def_cell.worker.count, mode ← def_cell.plan_mode, warmups ← def_cell.warmups, repetition_index ← 0, repetition_count ← 1 }
+        let p.PlannedAttempt t8_att ← p.PlannedAttempt { logical_key ← host_logical_key(t8_cell, 0), point_key ← t8_cell.point_key, case_id ← t8_cell.catalog_id, suite ← "bench", domain ← "numerics", variant ← t8_cell.worker.variant_tag, input_shape ← t8_cell.input_shape, work_count ← t8_cell.work_count, target ← t8_cell.target, device ← t8_cell.device, threads ← t8_cell.worker.count, mode ← t8_cell.plan_mode, warmups ← t8_cell.warmups, repetition_index ← 0, repetition_count ← 1 }
+        let list<string> ok_lines ← [
+            corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 9.5),
+            corpus_summary_line(1, 1, 0, "pass", "clif-jit")
+        ]
+        let list<string> bad_lines ← [
+            corpus_case_line("integer-loop/main.fab", "clif-jit", "fail", 0, 9.5, "bad checksum"),
+            corpus_summary_line(1, 1, 0, "pass", "clif-jit")
+        ]
+        let string ok_jsonl ← ok_lines.join("\n")
+        let string bad_jsonl ← bad_lines.join("\n")
+        let q.ChildExecution ok_exec ← q.ChildExecution { outcome ← q.ChildOutcome.Exited, exit_code ← 0, pid ← 1, wall_ms ← 10.0, setup_ms ← 0.1, stdout_text ← ok_jsonl, stderr_text ← "", detail ← "" }
+        let q.ChildExecution bad_exec ← q.ChildExecution { outcome ← q.ChildOutcome.Exited, exit_code ← 0, pid ← 2, wall_ms ← 10.0, setup_ms ← 0.1, stdout_text ← bad_jsonl, stderr_text ← "", detail ← "" }
+        do {
+            let q.WorkloadResult ok_res ← adapter.interpret(def_att, ok_exec, ".")
+            assert r.attempt_status_name(ok_res.status) ≡ "passed"
+            assert ok_res.duration.value ≈ 9.5
+            let q.WorkloadResult bad_res ← adapter.interpret(def_att, bad_exec, ".")
+            assert r.attempt_status_name(bad_res.status) ≡ "failed"
+            assert bad_res.reason.contains("integer-loop/main.fab")
+            let q.WorkloadResult t8_res ← adapter.interpret(t8_att, ok_exec, ".")
+            assert r.attempt_status_name(t8_res.status) ≢ "passed"
+            assert r.attempt_status_name(t8_res.status) ≡ "failed"
+        }
+        catch err {
+            assert false
+        }
+
+        mut string prep_tag ← ""
+        do {
+            adapter.prepare(t8_att, ".")
+        }
+        catch err {
+            prep_tag ← q.queue_error_tag(err)
+        }
+
+        assert prep_tag ≡ "setup_failed"
+        mut string cmd_tag ← ""
+        do {
+            let q.WorkloadCommand ? ← adapter.build_command(t8_att, ".")
+        }
+        catch err {
+            cmd_tag ← q.queue_error_tag(err)
+        }
+
+        assert cmd_tag ≡ "setup_failed"
+    }
+}
+
+describe "live CPU corpus smoke" {
+    test "validates runtime-startup, integer-loop, and lanes-memory via single batch" {
+        let string root ← fixture_root()
+        let HostAdapterConfig cfg ← default_host_config(faber_bin(), path.join([root, "bench"]), "")
+        let list<HostCellSpec> cells ← [
+            must_cell("runtime-startup/main.fab", default_worker(), 1),
+            must_cell("integer-loop/main.fab", default_worker(), 1),
+            must_cell("lanes-memory/main.fab", default_worker(), 1)
+        ]
+        let string tmp ← fs.create_temp_dir("", "proof-host-live-") ⊥ ""
+        assert tmp.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"]))
+            let m.RunManifest man ← make_manifest()
+            let string plan_digest ← "3333333333333333333333333333333333333333333333333333333333333333"
+            let BatchPublishReport report ← run_corpus_batch(cfg, cells, plan_digest, man, store, "live")
+            assert report.invocation_status ≡ "completed"
+            assert report.exit_code ≡ 0
+            assert report.batches_executed ≡ 1
+            assert report.measured_receipts_published ≡ 3
+            assert report.published_receipts.length() ≡ 3
+
+            for from report.published_receipts let rec {
+                assert r.is_qualifying_pass(rec)
+                assert rec.duration.value ≻ 0.0
+            }
+        }
+        catch err {
+            fs.remove_tree(tmp) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp) ⊥ pass
+    }
+}
