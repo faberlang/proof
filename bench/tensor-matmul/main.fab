@@ -5,22 +5,24 @@ summary = "Host matrix multiply with the ⋅ operator on tf64[64, 64] matrices, 
 work = "150 rounds of two 64x64 matrix products (78.6 M multiply-adds)"
 
 +++ faber
+import from "faber:console"
+
 main {
-    mut tf64[64, 64] a ← tf64[64, 64] {}
-    mut tf64[64, 64] b ← tf64[64, 64] {}
-    mut tf64[64, 64] shift ← tf64[64, 64] {}
-    mut int seed ← 7
+    mut tensor<f64, [64, 64]> a ← tensor<f64, [64, 64]> {}
+    mut tensor<f64, [64, 64]> b ← tensor<f64, [64, 64]> {}
+    mut tensor<f64, [64, 64]> shift ← tensor<f64, [64, 64]> {}
+    mut signed seed ← 7
 
     for exclusive 64 let i {
         shift[[i, (i + 1) % 64]] ← 1.0
 
         for exclusive 64 let j {
-            seed ← seed * 48271 % 2147483647
-            let int u ← seed % 5
-            a[[i, j]] ← (u - 2) ↦ f64
-            seed ← seed * 48271 % 2147483647
-            let int v ← seed % 5
-            b[[i, j]] ← (v - 2) ↦ f64
+            seed ← (seed * 48271) % 2147483647
+            let signed u ← seed % 5
+            a[[i, j]] ↤ u - 2
+            seed ← (seed * 48271) % 2147483647
+            let signed v ← seed % 5
+            b[[i, j]] ↤ v - 2
         }
     }
 
@@ -28,17 +30,17 @@ main {
     mut f64 diag ← 0.0
 
     for exclusive 150 let r {
-        let tf64[64, 64] c ← a ⋅ b
+        let tensor<f64, [64, 64]> c ← a ⋅ b
         total ← total + c.sum()
-        let int d ← r % 64
+        let signed d ← r % 64
         diag ← diag + c[[d, d]]
         b ← shift ⋅ b
     }
 
-    let int total_sum ← total ↦ int via floor
-    let int diag_sum ← diag ↦ int via floor
-    print total_sum
-    print diag_sum
+    let signed total_sum ↤ total via floor
+    let signed diag_sum ↤ diag via floor
+    console.out ⇇ "§\n"(total_sum)
+    console.out ⇇ "§\n"(diag_sum)
 }
 
 +++ text stdout
