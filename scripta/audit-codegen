@@ -1,432 +1,2310 @@
-#!/usr/bin/env python3
-"""Audit emitted Metal (MSL) and NVIDIA PTX codegen for any Faber kernel file.
+#!/usr/bin/env fsh
++++ toml
+locale = "en"
 
-Usage:
-    ./scripta/audit-codegen inference/nvfp4-linear/main.fab
-    ./scripta/audit-codegen inference/nvfp4-linear/main.fab --dump-dir /tmp/nvfp4-codegen
-    ./scripta/audit-codegen inference/nvfp4-linear/main.fab --json /tmp/nvfp4-audit.json
-"""
++++ faber
+# Audit emitted Metal (MSL) and NVIDIA PTX codegen for a Faber kernel file.
+import from "faber:console"
+import from "faber:fs"
+import from "faber:json"
+import from "faber:process"
+import from "faber:text"
+import from "faber:value"
 
-from __future__ import annotations
+@ public
+class CliOptions {
+    let string source
+    let string faber
+    let string library_home
+    let string cuda_emitter
+    let bool safe
+    let bool deterministic
+    let string kernel_filter
+    let string dump_dir
+    let string json_path
+    let bool show_help
+}
 
-import argparse
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tempfile
-from collections import Counter
-from pathlib import Path
-from typing import Any
+@ public
+class CaptureResult {
+    let signed status
+    let string stdout
+    let string stderr
+}
 
-ROOT = Path(__file__).resolve().parent.parent
+@ public
+class NamedBody {
+    let string name
+    let string body
+}
 
+@ public
+class MslKernelInfo {
+    let string name
+    let signed lines
+    let list<string> buffers
+    let signed long_locals
+    let signed i32_locals
+    let signed f32_locals
+    let signed f16_locals
+    let signed fault_sites
+    let signed floor_helpers
+    let signed for_loops
+    let signed while_loops
+    let signed unrolls
+    let signed simd_ops
+    let signed barriers
+    let signed vec_loads
+    let signed fma_ops
+}
 
-def default_library_home() -> Path | None:
-    candidate = ROOT.parent
-    if (candidate / "gradus" / "src").is_dir():
-        return candidate
-    return None
+@ public
+class PtxKernelInfo {
+    let string name
+    let signed lines
+    let string maxntid
+    let signed regs_b64
+    let signed regs_b32
+    let signed regs_f32
+    let signed regs_b16
+    let signed regs_pred
+    let map<string, signed> ld_global
+    let map<string, signed> st_global
+    let signed fma_ops
+    let signed cvt_ops
+    let signed div_rem
+    let signed shfl_ops
+    let signed bar_ops
+    let signed branches
+    let signed atom_global
+    let signed mul64
+    let signed shift64
+}
 
+@ public
+class EmitOutcome {
+    let bool ok
+    let string text
+    let string err
+}
 
-def find_faber(explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    env = os.environ.get("FABER_BIN")
-    if env:
-        return env
-    found = shutil.which("faber")
-    if found:
-        return found
-    sys.exit("error: faber binary not found (set --faber or FABER_BIN)")
+@ public
+class PtxEmitOutcome {
+    let bool has_kir
+    let bool has_ptx
+    let string kir_text
+    let string ptx_text
+    let bool used_cli_fallback
+    let string err
+}
 
+@ public
+class AuditReport {
+    let string source
+    let string faber_version
+    let list<string> flags
+    let bool cli_fallback_for_kir
+    let string msl_error
+    let string ptx_error
+    let list<MslKernelInfo> msl_kernels
+    let list<PtxKernelInfo> ptx_kernels
+}
 
-def find_cuda_emitter(explicit: str | None) -> str | None:
-    if explicit:
-        return explicit
-    env = os.environ.get("FABER_EMIT_CUDA")
-    if env:
-        return env
-    found = shutil.which("faber-emit-cuda")
-    if found:
-        return found
-    for rel in (
+class CliCursor {
+    mut signed index = 0
+    mut string source = ""
+    mut string faber = ""
+    mut string library_home = ""
+    mut string cuda_emitter = ""
+    mut bool safe = false
+    mut bool deterministic = false
+    mut string kernel_filter = ""
+    mut string dump_dir = ""
+    mut string json_path = ""
+    mut bool show_help = false
+}
+
+fn emit_out(string msg) → void {
+    console.write_partial(msg) ⊥ pass
+}
+
+fn emit_err_line(string msg) → void {
+    console.warn_line(msg) ⊥ pass
+}
+
+@ public
+fn usage_text() → string {
+    return «usage: audit-codegen <source.fab> [options]
+
+Audit emitted Metal (MSL) and NVIDIA PTX codegen for a Faber file.
+
+Options:
+  --faber <path>           Path to faber binary (or set FABER_BIN)
+  --library-home <dir>     Provider parent directory (auto-detected or FABER_LIBRARY_HOME)
+  --cuda-emitter <path>    Path to external faber-emit-cuda binary (or FABER_EMIT_CUDA)
+  --safe                   Pass --safe to faber emit
+  --deterministic          Pass --deterministic to faber emit
+  --kernel <substring>     Filter to kernel names containing substring
+  --dump-dir <dir>         Save emitted .metal/.kir.sexp/.ptx files
+  --json <path>            Write structured audit JSON
+  -h, --help               Show this help message and exit
+»
+}
+
+fn default_options() → CliCursor {
+    return CliCursor {
+        index ← 0,
+        source ← "",
+        faber ← "",
+        library_home ← "",
+        cuda_emitter ← "",
+        safe ← false,
+        deterministic ← false,
+        kernel_filter ← "",
+        dump_dir ← "",
+        json_path ← "",
+        show_help ← false
+    }
+}
+
+fn split_flag_eq(string arg) → list<string> {
+    let signed ∪ none pos ← arg.find("=")
+
+    if pos ⊨ none then return [arg, ""]
+
+    let string name ← arg.slice(0, pos) ⊥ arg
+    let string val ← arg.slice(pos + 1, arg.length()) ⊥ ""
+    return [name, val]
+}
+
+fn next_flag_value(list<string> args, mut CliCursor state, string flag, string inline_val, bool has_inline) → string ⇥ string {
+    if has_inline {
+        state.index ← state.index + 1
+        return inline_val
+    }
+
+    let signed next ← state.index + 1
+
+    if next ≽ args.length() then throw "error: missing value for §"(flag)
+
+    state.index ← state.index + 2
+    return args[next]
+}
+
+fn apply_value_flag(list<string> args, mut CliCursor state, string flag, string inline_val, bool has_inline) → bool ⇥ string {
+    if flag ∉ ["--faber", "--library-home", "--cuda-emitter", "--kernel", "--dump-dir", "--json"] then return false
+
+    let string val ← next_flag_value(args, mut state, flag, inline_val, has_inline)
+
+    switch flag {
+        case "--faber" { state.faber ← val }
+        case "--library-home" { state.library_home ← val }
+        case "--cuda-emitter" { state.cuda_emitter ← val }
+        case "--kernel" { state.kernel_filter ← val }
+        case "--dump-dir" { state.dump_dir ← val }
+        case "--json" { state.json_path ← val }
+        default then pass
+    }
+
+    return true
+}
+
+fn apply_single_arg(list<string> args, mut CliCursor state) → void ⇥ string {
+    let string raw ← args[state.index]
+
+    if raw ∈ ["-h", "--help"] {
+        state.show_help ← true
+        state.index ← state.index + 1
+        return
+    }
+
+    if raw ≡ "--safe" {
+        state.safe ← true
+        state.index ← state.index + 1
+        return
+    }
+
+    if raw ≡ "--deterministic" {
+        state.deterministic ← true
+        state.index ← state.index + 1
+        return
+    }
+
+    let bool has_inline ← raw.starts_with("--") and raw.contains("=")
+    let list<string> parts ← split_flag_eq(raw)
+    let string flag ← parts[0]
+    let string inline_val ← parts[1]
+
+    if apply_value_flag(args, mut state, flag, inline_val, has_inline) then return
+
+    if raw.starts_with("-") and raw ≢ "-" then throw "error: unknown option: §"(raw)
+
+    if state.source ≢ "" then throw "error: unexpected positional argument: §"(raw)
+
+    state.source ← raw
+    state.index ← state.index + 1
+}
+
+@ public
+fn parse_args(list<string> args) → CliOptions ⇥ string {
+    mut CliCursor state ← default_options()
+
+    for ∞ while state.index ≺ args.length() {
+        apply_single_arg(args, mut state)
+    }
+
+    if ¬ state.show_help and state.source ≡ "" then throw "error: missing required <source.fab> argument"
+
+    return CliOptions {
+        source ← state.source,
+        faber ← state.faber,
+        library_home ← state.library_home,
+        cuda_emitter ← state.cuda_emitter,
+        safe ← state.safe,
+        deterministic ← state.deterministic,
+        kernel_filter ← state.kernel_filter,
+        dump_dir ← state.dump_dir,
+        json_path ← state.json_path,
+        show_help ← state.show_help
+    }
+}
+
+# =============================================================================
+# Byte & Line Helpers (ASCII-safe, matching Python re / splitlines semantics)
+# =============================================================================
+
+@ public
+fn split_lines(string text) → list<string> {
+    if text ≡ "" then return []
+
+    let list<string> raw ← text.split("\n")
+    mut signed count ← raw.length()
+
+    if count ≻ 0 and raw[count - 1] ≡ "" {
+        count ← count - 1
+    }
+
+    mut list<string> out ← empty
+
+    for exclusive count let i {
+        let string line ← raw[i]
+
+        if line.ends_with("\r") {
+            out.append(line.slice(0, line.length() - 1) ⊥ line)
+        }
+        else {
+            out.append(line)
+        }
+    }
+
+    return out
+}
+
+fn byte_at(ref list<b8> bs, signed idx) → signed {
+    return bs[idx] ↦ u8 ↦ signed
+}
+
+fn is_space_byte(signed b) → bool {
+    return b ≡ 32 or b ≡ 9 or b ≡ 13 or b ≡ 10
+}
+
+fn is_hspace_byte(signed b) → bool {
+    return b ≡ 32 or b ≡ 9
+}
+
+fn is_digit_byte(signed b) → bool {
+    return b ≽ 48 and b ≼ 57
+}
+
+fn is_alpha_byte(signed b) → bool {
+    return (b ≽ 65 and b ≼ 90) or (b ≽ 97 and b ≼ 122)
+}
+
+fn is_word_byte(signed b) → bool {
+    return is_alpha_byte(b) or is_digit_byte(b) or b ≡ 95
+}
+
+fn is_word_boundary_left(ref list<b8> bs, signed pos) → bool {
+    if pos ≼ 0 then return true
+
+    return ¬ is_word_byte(byte_at(bs, pos - 1))
+}
+
+fn is_word_boundary_right(ref list<b8> bs, signed pos) → bool {
+    if pos ≽ bs.length() then return true
+
+    return ¬ is_word_byte(byte_at(bs, pos))
+}
+
+fn match_bytes_at(ref list<b8> hay, signed pos, ref list<b8> needle) → bool {
+    let signed nlen ← needle.length()
+
+    if pos ≺ 0 or pos + nlen ≻ hay.length() then return false
+
+    for exclusive nlen let k {
+        if byte_at(hay, pos + k) ≢ byte_at(needle, k) then return false
+    }
+
+    return true
+}
+
+fn match_str_at(ref list<b8> hay, signed pos, string needle) → bool {
+    ref list<b8> nb ← needle.bytes()
+    return match_bytes_at(hay, pos, nb)
+}
+
+fn skip_spaces(ref list<b8> bs, signed start) → signed {
+    mut signed i ← start
+
+    for ∞ while i ≺ bs.length() and is_space_byte(byte_at(bs, i)) {
+        i ← i + 1
+    }
+
+    return i
+}
+
+fn skip_digits(ref list<b8> bs, signed start) → signed {
+    mut signed i ← start
+
+    for ∞ while i ≺ bs.length() and is_digit_byte(byte_at(bs, i)) {
+        i ← i + 1
+    }
+
+    return i
+}
+
+fn skip_word(ref list<b8> bs, signed start) → signed {
+    mut signed i ← start
+
+    for ∞ while i ≺ bs.length() and is_word_byte(byte_at(bs, i)) {
+        i ← i + 1
+    }
+
+    return i
+}
+
+fn skip_leading_hspace(ref list<b8> bs, signed start) → signed {
+    mut signed i ← start
+
+    for ∞ while i ≺ bs.length() and is_hspace_byte(byte_at(bs, i)) {
+        i ← i + 1
+    }
+
+    return i
+}
+
+fn slice_str(string text, signed start, signed end_pos) → string {
+    if end_pos ≼ start then return ""
+
+    return text.slice(start, end_pos) ⊥ ""
+}
+
+fn slice_bytes_str(ref list<b8> bs, signed start, signed end_pos) → string {
+    if end_pos ≼ start then return ""
+
+    let list<b8> chunk ← bs.slice(start, end_pos) ⊥ empty
+    return text.decode(chunk) ⊥ ""
+}
+
+fn collapse_ws(string text) → string {
+    mut list<string> parts ← empty
+    ref list<b8> bs ← text.bytes()
+    let signed n ← bs.length()
+    mut signed i ← 0
+
+    for ∞ while i ≺ n {
+        i ← skip_spaces(bs, i)
+
+        if i ≽ n then break
+
+        let signed start ← i
+
+        for ∞ while i ≺ n and ¬ is_space_byte(byte_at(bs, i)) {
+            i ← i + 1
+        }
+
+        parts.append(slice_bytes_str(bs, start, i))
+    }
+
+    return parts.join(" ")
+}
+
+fn count_exact_word(ref list<b8> bs, string word) → signed {
+    ref list<b8> nb ← word.bytes()
+    let signed n ← bs.length()
+    let signed wlen ← nb.length()
+    mut signed count ← 0
+    mut signed i ← 0
+
+    for ∞ while i + wlen ≼ n {
+        if is_word_boundary_left(bs, i) and match_bytes_at(bs, i, nb) and is_word_boundary_right(bs, i + wlen) {
+            count ← count + 1
+            i ← i + wlen
+        }
+        else {
+            i ← i + 1
+        }
+    }
+
+    return count
+}
+
+fn count_word_prefix(ref list<b8> bs, string prefix) → signed {
+    ref list<b8> pb ← prefix.bytes()
+    let signed n ← bs.length()
+    let signed plen ← pb.length()
+    mut signed count ← 0
+    mut signed i ← 0
+
+    for ∞ while i + plen ≼ n {
+        if is_word_boundary_left(bs, i) and match_bytes_at(bs, i, pb) {
+            count ← count + 1
+            i ← i + plen
+        }
+        else {
+            i ← i + 1
+        }
+    }
+
+    return count
+}
+
+fn count_word_call(ref list<b8> bs, string word) → signed {
+    ref list<b8> wb ← word.bytes()
+    let signed n ← bs.length()
+    let signed wlen ← wb.length()
+    mut signed count ← 0
+    mut signed i ← 0
+
+    for ∞ while i + wlen ≼ n {
+        let signed after ← skip_spaces(bs, i + wlen)
+
+        if is_word_boundary_left(bs, i) and match_bytes_at(bs, i, wb) and after ≺ n and byte_at(bs, after) ≡ 40 {
+            count ← count + 1
+            i ← after + 1
+        }
+        else {
+            i ← i + 1
+        }
+    }
+
+    return count
+}
+
+fn count_any_word(ref list<b8> bs, list<string> words) → signed {
+    mut signed total ← 0
+
+    for from words let w {
+        total ← total + count_exact_word(bs, w)
+    }
+
+    return total
+}
+
+# =============================================================================
+# Environment, Path & Library-Home Resolution
+# =============================================================================
+
+fn repo_root_dir() → string {
+    let string ∪ none sp ← process.script_path()
+
+    if sp ⊭ none and sp ≢ "" {
+        let string resolved ← fs.resolve(sp)
+        let string scripts ← fs.parent(resolved)
+        let string root ← fs.parent(scripts)
+
+        if root ≢ "" then return root
+    }
+
+    return process.cwd()
+}
+
+fn resolve_path_from_cwd(string path) → string {
+    if path ≡ "" then return ""
+
+    return fs.resolve(path)
+}
+
+fn extract_import_provider(string line) → string {
+    let string trimmed ← line.trim()
+
+    if ¬ (trimmed.starts_with("import ") or trimmed.starts_with("importa ")) then return ""
+
+    let signed ∪ none dq1 ← trimmed.find(«"»)
+
+    if dq1 ⊨ none then return ""
+
+    let string rest ← slice_str(trimmed, dq1 + 1, trimmed.length())
+    let signed ∪ none dq2 ← rest.find(«"»)
+
+    if dq2 ⊨ none then return ""
+
+    let string spec ← slice_str(rest, 0, dq2)
+    let signed ∪ none colon ← spec.find(":")
+
+    if colon ⊨ none then return ""
+
+    let string pkg ← slice_str(spec, 0, colon)
+
+    if pkg ≡ "" or pkg ∈ ["faber", "norma"] then return ""
+
+    return pkg
+}
+
+@ public
+fn detect_import_providers(string source_text) → list<string> {
+    mut list<string> providers ← empty
+    mut set<string> seen ← empty
+
+    for from split_lines(source_text) let line {
+        let string pkg ← extract_import_provider(line)
+
+        if pkg ≢ "" and pkg ∉ seen {
+            seen.add(pkg)
+            providers.append(pkg)
+        }
+    }
+
+    return providers
+}
+
+@ public
+fn resolve_library_home(string explicit_home, string source_path, string root_dir) → string {
+    if explicit_home ≢ "" then return resolve_path_from_cwd(explicit_home)
+
+    let string ∪ none env_home ← process.read_env("FABER_LIBRARY_HOME")
+
+    if env_home ⊭ none and env_home ≢ "" then return resolve_path_from_cwd(env_home)
+
+    if source_path ≡ "" or ¬ fs.is_regular(source_path) then return ""
+
+    let string src_text ← fs.read_file<string>(source_path) ⊥ ""
+    let list<string> providers ← detect_import_providers(src_text)
+    let string parent_dir ← fs.parent(root_dir)
+
+    if parent_dir ≡ "" then return ""
+
+    for from providers let pkg {
+        let string cand ← fs.join([parent_dir, pkg, "src"])
+
+        if fs.is_directory(cand) then return fs.resolve(parent_dir)
+    }
+
+    return ""
+}
+
+fn resolve_faber_bin(string explicit_bin) → string {
+    if explicit_bin ≢ "" then return explicit_bin
+
+    let string ∪ none env_bin ← process.read_env("FABER_BIN")
+
+    if env_bin ⊭ none and env_bin ≢ "" then return env_bin
+
+    return "faber"
+}
+
+fn resolve_cuda_emitter(string explicit_bin, string root_dir) → string {
+    if explicit_bin ≢ "" then return explicit_bin
+
+    let string ∪ none env_bin ← process.read_env("FABER_EMIT_CUDA")
+
+    if env_bin ⊭ none and env_bin ≢ "" then return env_bin
+
+    let list<string> rels ← [
         "../faber-emit-cuda/target/release/faber-emit-cuda",
         "../faber-emit-cuda/target/debug/faber-emit-cuda",
         "../../faber-emit-cuda/target/release/faber-emit-cuda",
-        "../../faber-emit-cuda/target/debug/faber-emit-cuda",
-    ):
-        cand = (ROOT / rel).resolve()
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
-    return None
+        "../../faber-emit-cuda/target/debug/faber-emit-cuda"
+    ]
 
+    for from rels let rel {
+        let string cand ← fs.resolve(fs.join([root_dir, rel]))
 
-def strip_cli_surface(source_text: str) -> str:
-    """Rewrite @ cli / @ operand / main args into a plain main {} for KIR emit.
-
-    Used only as a fallback when `faber emit -t kir` rejects the CLI surface
-    with E1742 on corpus-ramp programs.
-    """
-    out_lines: list[str] = []
-    args_ident: str | None = None
-    for line in source_text.splitlines():
-        if re.match(r"^\s*@\s*(cli|operand|option|flag)\b", line):
-            continue
-        m_main = re.match(r"^(\s*)main\s+args\s+(\w+)\s*\{(.*)$", line)
-        if m_main:
-            args_ident = m_main.group(2)
-            out_lines.append(f"{m_main.group(1)}main {{{m_main.group(3)}")
-            continue
-        if args_ident:
-            line = re.sub(rf"\b{re.escape(args_ident)}\.\w+\b", "1", line)
-        out_lines.append(line)
-    return "\n".join(out_lines) + "\n"
-
-
-def emit_metal(faber: str, path: Path, extra_flags: list[str]) -> tuple[str | None, str]:
-    cmd = [faber, "emit", "-t", "metal-text", *extra_flags, str(path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode == 0 and proc.stdout.strip():
-        return proc.stdout, ""
-    return None, (proc.stderr or proc.stdout).strip()
-
-
-def emit_kir_and_ptx(
-    faber: str,
-    cuda_emitter: str | None,
-    path: Path,
-    extra_flags: list[str],
-) -> tuple[str | None, str | None, bool, str]:
-    """Emit NVPTX KIR and PTX; returns (kir_text, ptx_text, used_cli_fallback, err)."""
-    used_fallback = False
-    cmd = [faber, "emit", "-t", "kir", "--kir-target", "nvptx", *extra_flags, str(path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0 and "E1742" in (proc.stderr + proc.stdout):
-        used_fallback = True
-        stripped = strip_cli_surface(path.read_text(encoding="utf-8"))
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".fab", encoding="utf-8", delete=False
-        ) as tf:
-            tf.write(stripped)
-            tmp_path = Path(tf.name)
-        try:
-            cmd = [
-                faber,
-                "emit",
-                "-t",
-                "kir",
-                "--kir-target",
-                "nvptx",
-                *extra_flags,
-                str(tmp_path),
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
-    if proc.returncode != 0:
-        return None, None, used_fallback, (proc.stderr or proc.stdout).strip()
-
-    kir_text = proc.stdout
-    if not cuda_emitter:
-        return kir_text, None, used_fallback, "faber-emit-cuda not found"
-
-    p2 = subprocess.run(
-        [cuda_emitter, "emit", "-"],
-        input=kir_text,
-        capture_output=True,
-        text=True,
-    )
-    if p2.returncode != 0:
-        return kir_text, None, used_fallback, (p2.stderr or p2.stdout).strip()
-    return kir_text, p2.stdout, used_fallback, ""
-
-
-def split_msl_kernels(msl: str) -> list[tuple[str, str]]:
-    """Extract (kernel_name, body_text) pairs from emitted Metal source."""
-    matches = list(re.finditer(r"^kernel\s+void\s+(\w+)\s*\(", msl, re.MULTILINE))
-    kernels: list[tuple[str, str]] = []
-    for i, m in enumerate(matches):
-        start = m.start()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(msl)
-        kernels.append((m.group(1), msl[start:end]))
-    return kernels
-
-
-def analyze_msl_kernel(name: str, body: str) -> dict[str, Any]:
-    lines = body.splitlines()
-    # Extract buffer parameter types for quick identification of which Faber kernel this is
-    sig_end = body.find("{")
-    sig = body[:sig_end] if sig_end != -1 else ""
-    buf_types = re.findall(r"device\s+(?:const\s+)?([\w\s]+?\*)\s+\w+\s+\[\[buffer\(\d+\)\]\]", sig)
-    buf_types = [" ".join(t.split()) for t in buf_types if "atomic_uint" not in t]
-
-    long_decls = len(re.findall(r"\b(?:const\s+)?(?:u?long)\s+v\d+\b", body))
-    int32_decls = len(re.findall(r"\b(?:const\s+)?(?:u?int)\s+v\d+\b", body))
-    f32_decls = len(re.findall(r"\b(?:const\s+)?float\s+v\d+\b", body))
-    f16_decls = len(re.findall(r"\b(?:const\s+)?half\s+v\d+\b", body))
-    fault_calls = len(re.findall(r"\bkir_fault_write\b", body))
-    floor_helpers = len(re.findall(r"\bkir_floor_(?:div|rem)\b", body))
-    for_loops = len(re.findall(r"\bfor\s*\(", body))
-    while_loops = len(re.findall(r"\bwhile\s*\(", body))
-    unrolls = len(re.findall(r"#pragma\s+clang\s+loop\s+unroll", body))
-    simd_ops = len(re.findall(r"\bsimd_(?:sum|max|min|shuffle|broadcast)\b", body))
-    barriers = len(re.findall(r"\bthreadgroup_barrier\b", body))
-    vec_loads = len(re.findall(r"\b(?:packed_)?(?:float|uint|int|uchar|half)[24]\b", body))
-    fma_ops = len(re.findall(r"\bfma\s*\(", body))
-
-    return {
-        "name": name,
-        "lines": len(lines),
-        "buffers": buf_types,
-        "long_locals": long_decls,
-        "i32_locals": int32_decls,
-        "f32_locals": f32_decls,
-        "f16_locals": f16_decls,
-        "fault_sites": fault_calls,
-        "floor_helpers": floor_helpers,
-        "for_loops": for_loops,
-        "while_loops": while_loops,
-        "unrolls": unrolls,
-        "simd_ops": simd_ops,
-        "barriers": barriers,
-        "vec_loads": vec_loads,
-        "fma_ops": fma_ops,
+        if fs.is_regular(cand) then return cand
     }
 
+    return ""
+}
 
-def split_ptx_kernels(ptx: str) -> list[tuple[str, str]]:
-    matches = list(re.finditer(r"^\.visible\s+\.entry\s+(\w+)\s*\(", ptx, re.MULTILINE))
-    kernels: list[tuple[str, str]] = []
-    for i, m in enumerate(matches):
-        start = m.start()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(ptx)
-        kernels.append((m.group(1), ptx[start:end]))
-    return kernels
+@ public
+fn build_extra_flags(string library_home, bool safe, bool deterministic) → list<string> {
+    mut list<string> flags ← empty
 
-
-def analyze_ptx_kernel(name: str, body: str) -> dict[str, Any]:
-    lines = body.splitlines()
-    m_ntid = re.search(r"\.maxntid\s+([^\n]+)", body)
-    maxntid = m_ntid.group(1).strip() if m_ntid else ""
-
-    regs: dict[str, int] = {}
-    for ty, count in re.findall(r"\.reg\s+(\.\w+)\s+%\w+<(\d+)>;", body):
-        regs[ty] = regs.get(ty, 0) + int(count)
-
-    ld_global = Counter(re.findall(r"\bld\.global(?:\.\w+)+", body))
-    st_global = Counter(re.findall(r"\bst\.global(?:\.\w+)+", body))
-    fma_ops = len(re.findall(r"\bfma\.rn\.", body))
-    cvt_ops = len(re.findall(r"\bcvt\.", body))
-    div_rem = len(re.findall(r"\b(?:div|rem)\.(?:s|u|f)", body))
-    shfl_ops = len(re.findall(r"\bshfl\.sync\.", body))
-    bar_ops = len(re.findall(r"\bbar\.sync\b", body))
-    branches = len(re.findall(r"\bbra(?:\.uni)?\b", body))
-    atom_global = len(re.findall(r"\batom\.global\.", body))
-    mad_mul_64 = len(re.findall(r"\b(?:mul|mad)\.(?:lo|hi|wide)\.[su]64\b", body))
-    shift_64 = len(re.findall(r"\b(?:shl|shr)\.[bsu]64\b", body))
-
-    return {
-        "name": name,
-        "lines": len(lines),
-        "maxntid": maxntid,
-        "regs_b64": regs.get(".b64", 0),
-        "regs_b32": regs.get(".b32", 0),
-        "regs_f32": regs.get(".f32", 0),
-        "regs_b16": regs.get(".b16", 0),
-        "regs_pred": regs.get(".pred", 0),
-        "ld_global": dict(sorted(ld_global.items())),
-        "st_global": dict(sorted(st_global.items())),
-        "fma_ops": fma_ops,
-        "cvt_ops": cvt_ops,
-        "div_rem": div_rem,
-        "shfl_ops": shfl_ops,
-        "bar_ops": bar_ops,
-        "branches": branches,
-        "atom_global": atom_global,
-        "mul64": mad_mul_64,
-        "shift64": shift_64,
+    if library_home ≢ "" {
+        flags.append("--library-home")
+        flags.append(library_home)
     }
 
+    if safe {
+        flags.append("--safe")
+    }
 
-def print_table(title: str, headers: list[str], rows: list[list[str]]) -> None:
-    print(f"\n=== {title} ===")
-    if not rows:
-        print("  (none)")
+    if deterministic {
+        flags.append("--deterministic")
+    }
+
+    return flags
+}
+
+# =============================================================================
+# CLI Surface Stripping (E1742 fallback for KIR emit)
+# =============================================================================
+
+fn is_cli_annotation_line(string line) → bool {
+    let string trimmed ← line.trim()
+
+    if ¬ trimmed.starts_with("@") then return false
+
+    let string after_at ← slice_str(trimmed, 1, trimmed.length()).trim()
+    ref list<b8> bs ← after_at.bytes()
+
+    for from ["cli", "operand", "option", "flag"] let kw {
+        let signed klen ← kw.length()
+
+        if match_str_at(bs, 0, kw) and is_word_boundary_right(bs, klen) then return true
+    }
+
+    return false
+}
+
+fn match_main_args_line(string line) → list<string> {
+    ref list<b8> bs ← line.bytes()
+    let signed n ← bs.length()
+    let signed indent_end ← skip_leading_hspace(bs, 0)
+
+    if ¬ match_str_at(bs, indent_end, "main") then return []
+
+    mut signed i ← indent_end + 4
+
+    if i ≽ n or ¬ is_space_byte(byte_at(bs, i)) then return []
+
+    i ← skip_spaces(bs, i)
+
+    if ¬ match_str_at(bs, i, "args") then return []
+
+    i ← i + 4
+
+    if i ≽ n or ¬ is_space_byte(byte_at(bs, i)) then return []
+
+    i ← skip_spaces(bs, i)
+    let signed ident_start ← i
+    let signed ident_end ← skip_word(bs, ident_start)
+
+    if ident_end ≡ ident_start then return []
+
+    let signed brace_pos ← skip_spaces(bs, ident_end)
+
+    if brace_pos ≽ n or byte_at(bs, brace_pos) ≢ 123 then return []
+
+    let string indent ← slice_bytes_str(bs, 0, indent_end)
+    let string ident ← slice_bytes_str(bs, ident_start, ident_end)
+    let string rest ← slice_bytes_str(bs, brace_pos + 1, n)
+    return [indent, ident, rest]
+}
+
+fn replace_args_member(string line, string ident) → string {
+    ref list<b8> bs ← line.bytes()
+    ref list<b8> idb ← ident.bytes()
+    let signed n ← bs.length()
+    let signed ilen ← idb.length()
+    mut list<string> parts ← empty
+    mut signed seg_start ← 0
+    mut signed i ← 0
+
+    for ∞ while i ≺ n {
+        if is_word_boundary_left(bs, i) and match_bytes_at(bs, i, idb) {
+            let signed dot_pos ← i + ilen
+
+            if dot_pos ≺ n and byte_at(bs, dot_pos) ≡ 46 {
+                let signed mem_start ← dot_pos + 1
+                let signed mem_end ← skip_word(bs, mem_start)
+
+                if mem_end ≻ mem_start {
+                    parts.append(slice_bytes_str(bs, seg_start, i))
+                    parts.append("1")
+                    seg_start ← mem_end
+                    i ← mem_end
+                    continue
+                }
+            }
+        }
+
+        i ← i + 1
+    }
+
+    if seg_start ≡ 0 then return line
+
+    parts.append(slice_bytes_str(bs, seg_start, n))
+    return parts.join("")
+}
+
+@ public
+fn strip_cli_surface(string source_text) → string {
+    let list<string> lines ← split_lines(source_text)
+    mut list<string> out ← empty
+    mut string args_ident ← ""
+
+    for from lines let line {
+        if is_cli_annotation_line(line) then continue
+
+        let list<string> main_hit ← match_main_args_line(line)
+
+        if main_hit.length() ≡ 3 {
+            args_ident ← main_hit[1]
+            out.append("§main {§"(main_hit[0], main_hit[2]))
+            continue
+        }
+
+        if args_ident ≢ "" {
+            out.append(replace_args_member(line, args_ident))
+        }
+        else {
+            out.append(line)
+        }
+    }
+
+    return "§\n"(out.join("\n"))
+}
+
+# =============================================================================
+# MSL Splitting & Metric Extraction
+# =============================================================================
+
+fn parse_msl_header_name(string line) → string {
+    ref list<b8> bs ← line.bytes()
+    let signed n ← bs.length()
+
+    if ¬ match_str_at(bs, 0, "kernel") then return ""
+
+    mut signed i ← 6
+
+    if i ≽ n or ¬ is_space_byte(byte_at(bs, i)) then return ""
+
+    i ← skip_spaces(bs, i)
+
+    if ¬ match_str_at(bs, i, "void") then return ""
+
+    i ← i + 4
+
+    if i ≽ n or ¬ is_space_byte(byte_at(bs, i)) then return ""
+
+    i ← skip_spaces(bs, i)
+    let signed name_start ← i
+    let signed name_end ← skip_word(bs, name_start)
+
+    if name_end ≡ name_start then return ""
+
+    let signed paren_pos ← skip_spaces(bs, name_end)
+
+    if paren_pos ≽ n or byte_at(bs, paren_pos) ≢ 40 then return ""
+
+    return slice_bytes_str(bs, name_start, name_end)
+}
+
+@ public
+fn split_msl_kernels(string msl) → list<NamedBody> {
+    let list<string> lines ← split_lines(msl)
+    mut list<signed> starts ← empty
+    mut list<string> names ← empty
+
+    for from lines at [idx] let line {
+        let string kname ← parse_msl_header_name(line)
+
+        if kname ≢ "" {
+            starts.append(idx)
+            names.append(kname)
+        }
+    }
+
+    mut list<NamedBody> out ← empty
+
+    for exclusive starts.length() let i {
+        let signed begin ← starts[i]
+        let signed stop ← when i + 1 ≺ starts.length() then starts[i + 1] else lines.length()
+        mut list<string> chunk ← empty
+
+        for range begin ‥ stop let ln {
+            chunk.append(lines[ln])
+        }
+
+        out.append(NamedBody { name ← names[i], body ← chunk.join("\n") })
+    }
+
+    return out
+}
+
+fn parse_msl_buffer_param(string param) → string {
+    let string norm ← collapse_ws(param)
+
+    if ¬ norm.starts_with("device ") then return ""
+
+    let signed ∪ none attr_pos ← norm.find("[[buffer(")
+
+    if attr_pos ⊨ none then return ""
+
+    let string after_attr ← slice_str(norm, attr_pos + 9, norm.length())
+    ref list<b8> ab ← after_attr.bytes()
+    let signed d_end ← skip_digits(ab, 0)
+
+    if d_end ≡ 0 or ¬ match_str_at(ab, d_end, ")]]") then return ""
+
+    mut string head ← slice_str(norm, 7, attr_pos).trim()
+
+    if head.starts_with("const ") {
+        head ← slice_str(head, 6, head.length()).trim()
+    }
+
+    let signed ∪ none star_pos ← head.find("*")
+
+    if star_pos ⊨ none then return ""
+
+    let string ptr_type ← collapse_ws(slice_str(head, 0, star_pos + 1))
+
+    if ptr_type.contains("atomic_uint") then return ""
+
+    return ptr_type
+}
+
+fn extract_msl_buffers(string body) → list<string> {
+    let signed ∪ none brace_pos ← body.find("{")
+
+    if brace_pos ⊨ none then return []
+
+    let string sig ← slice_str(body, 0, brace_pos)
+    let signed ∪ none open_paren ← sig.find("(")
+
+    if open_paren ⊨ none then return []
+
+    let string params_str ← slice_str(sig, open_paren + 1, sig.length())
+    let list<string> parts ← params_str.split(",")
+    mut list<string> out ← empty
+
+    for from parts let raw_param {
+        let string bt ← parse_msl_buffer_param(raw_param)
+
+        if bt ≢ "" {
+            out.append(bt)
+        }
+    }
+
+    return out
+}
+
+fn match_typed_local_end(ref list<b8> bs, signed pos, ref list<b8> tb) → signed {
+    if ¬ is_word_boundary_left(bs, pos) or ¬ match_bytes_at(bs, pos, tb) then return -1
+
+    let signed after_type ← pos + tb.length()
+    let signed after ← skip_spaces(bs, after_type)
+
+    if after ≼ after_type or after + 1 ≽ bs.length() then return -1
+
+    if byte_at(bs, after) ≢ 118 then return -1
+
+    let signed d_end ← skip_digits(bs, after + 1)
+
+    if d_end ≼ after + 1 or ¬ is_word_boundary_right(bs, d_end) then return -1
+
+    return d_end
+}
+
+fn count_msl_typed_locals(ref list<b8> bs, list<string> type_words) → signed {
+    let signed n ← bs.length()
+    mut signed count ← 0
+
+    for from type_words let tw {
+        ref list<b8> tb ← tw.bytes()
+        mut signed i ← 0
+
+        for ∞ while i + tb.length() ≺ n {
+            let signed end_pos ← match_typed_local_end(bs, i, tb)
+
+            if end_pos ≻ 0 {
+                count ← count + 1
+                i ← end_pos
+            }
+            else {
+                i ← i + 1
+            }
+        }
+    }
+
+    return count
+}
+
+fn count_msl_unrolls(string body) → signed {
+    let list<string> lines ← split_lines(body)
+    mut signed count ← 0
+
+    for from lines let line {
+        let string norm ← collapse_ws(line)
+
+        if norm.contains("#pragma clang loop unroll") {
+            count ← count + 1
+        }
+    }
+
+    return count
+}
+
+fn count_msl_vec_loads(ref list<b8> bs) → signed {
+    let list<string> base_types ← ["float", "uint", "int", "uchar", "half"]
+    mut signed total ← 0
+
+    for from base_types let bt {
+        for from ["2", "4"] let width {
+            total ← total + count_exact_word(bs, "§§"(bt, width))
+            total ← total + count_exact_word(bs, "packed_§§"(bt, width))
+        }
+    }
+
+    return total
+}
+
+@ public
+fn analyze_msl_kernel(string name, string body) → MslKernelInfo {
+    let list<string> lines ← split_lines(body)
+    ref list<b8> bs ← body.bytes()
+    let list<string> buffers ← extract_msl_buffers(body)
+    let signed long_locals ← count_msl_typed_locals(bs, ["long", "ulong"])
+    let signed i32_locals ← count_msl_typed_locals(bs, ["int", "uint"])
+    let signed f32_locals ← count_msl_typed_locals(bs, ["float"])
+    let signed f16_locals ← count_msl_typed_locals(bs, ["half"])
+    let signed fault_sites ← count_exact_word(bs, "kir_fault_write")
+    let signed floor_helpers ← count_any_word(bs, ["kir_floor_div", "kir_floor_rem"])
+    let signed for_loops ← count_word_call(bs, "for")
+    let signed while_loops ← count_word_call(bs, "while")
+    let signed unrolls ← count_msl_unrolls(body)
+    let signed simd_ops ← count_any_word(bs, ["simd_sum", "simd_max", "simd_min", "simd_shuffle", "simd_broadcast"])
+    let signed barriers ← count_exact_word(bs, "threadgroup_barrier")
+    let signed vec_loads ← count_msl_vec_loads(bs)
+    let signed fma_ops ← count_word_call(bs, "fma")
+
+    return MslKernelInfo {
+        name ← name,
+        lines ← lines.length(),
+        buffers ← buffers,
+        long_locals ← long_locals,
+        i32_locals ← i32_locals,
+        f32_locals ← f32_locals,
+        f16_locals ← f16_locals,
+        fault_sites ← fault_sites,
+        floor_helpers ← floor_helpers,
+        for_loops ← for_loops,
+        while_loops ← while_loops,
+        unrolls ← unrolls,
+        simd_ops ← simd_ops,
+        barriers ← barriers,
+        vec_loads ← vec_loads,
+        fma_ops ← fma_ops
+    }
+}
+
+# =============================================================================
+# PTX Splitting & Metric Extraction
+# =============================================================================
+
+fn parse_ptx_header_name(string line) → string {
+    ref list<b8> bs ← line.bytes()
+    let signed n ← bs.length()
+
+    if ¬ match_str_at(bs, 0, ".visible") then return ""
+
+    mut signed i ← 8
+
+    if i ≽ n or ¬ is_space_byte(byte_at(bs, i)) then return ""
+
+    i ← skip_spaces(bs, i)
+
+    if ¬ match_str_at(bs, i, ".entry") then return ""
+
+    i ← i + 6
+
+    if i ≽ n or ¬ is_space_byte(byte_at(bs, i)) then return ""
+
+    i ← skip_spaces(bs, i)
+    let signed name_start ← i
+    let signed name_end ← skip_word(bs, name_start)
+
+    if name_end ≡ name_start then return ""
+
+    let signed paren_pos ← skip_spaces(bs, name_end)
+
+    if paren_pos ≽ n or byte_at(bs, paren_pos) ≢ 40 then return ""
+
+    return slice_bytes_str(bs, name_start, name_end)
+}
+
+@ public
+fn split_ptx_kernels(string ptx) → list<NamedBody> {
+    let list<string> lines ← split_lines(ptx)
+    mut list<signed> starts ← empty
+    mut list<string> names ← empty
+
+    for from lines at [idx] let line {
+        let string kname ← parse_ptx_header_name(line)
+
+        if kname ≢ "" {
+            starts.append(idx)
+            names.append(kname)
+        }
+    }
+
+    mut list<NamedBody> out ← empty
+
+    for exclusive starts.length() let i {
+        let signed begin ← starts[i]
+        let signed stop ← when i + 1 ≺ starts.length() then starts[i + 1] else lines.length()
+        mut list<string> chunk ← empty
+
+        for range begin ‥ stop let ln {
+            chunk.append(lines[ln])
+        }
+
+        out.append(NamedBody { name ← names[i], body ← chunk.join("\n") })
+    }
+
+    return out
+}
+
+fn parse_ptx_maxntid(list<string> lines) → string {
+    for from lines let line {
+        let string trimmed ← line.trim()
+
+        if trimmed.starts_with(".maxntid ") or trimmed.starts_with(".maxntid\t") {
+            return slice_str(trimmed, 8, trimmed.length()).trim()
+        }
+    }
+
+    return ""
+}
+
+fn parse_reg_decl(string line) → list<string> {
+    let string trimmed ← line.trim()
+
+    if ¬ trimmed.starts_with(".reg") then return []
+
+    ref list<b8> bs ← trimmed.bytes()
+    let signed n ← bs.length()
+    mut signed i ← 4
+
+    if i ≽ n or ¬ is_space_byte(byte_at(bs, i)) then return []
+
+    i ← skip_spaces(bs, i)
+
+    if i ≽ n or byte_at(bs, i) ≢ 46 then return []
+
+    let signed ty_start ← i
+    let signed ty_end ← skip_word(bs, i + 1)
+
+    if ty_end ≼ ty_start + 1 then return []
+
+    i ← skip_spaces(bs, ty_end)
+
+    if i ≽ n or byte_at(bs, i) ≢ 37 then return []
+
+    i ← skip_word(bs, i + 1)
+
+    if i ≽ n or byte_at(bs, i) ≢ 60 then return []
+
+    let signed d_start ← i + 1
+    let signed d_end ← skip_digits(bs, d_start)
+
+    if d_end ≡ d_start or d_end + 1 ≽ n then return []
+
+    if byte_at(bs, d_end) ≢ 62 or byte_at(bs, d_end + 1) ≢ 59 then return []
+
+    return [slice_bytes_str(bs, ty_start, ty_end), slice_bytes_str(bs, d_start, d_end)]
+}
+
+fn parse_ptx_regs(list<string> lines) → map<string, signed> {
+    mut map<string, signed> regs ← empty
+
+    for from lines let line {
+        let list<string> hit ← parse_reg_decl(line)
+
+        if hit.length() ≡ 2 {
+            let string ty ← hit[0]
+            let signed count ↤ hit[1] ⊥ 0
+            let signed prev ← regs.get(ty) ⁇ 0
+            regs[ty] ← prev + count
+        }
+    }
+
+    return regs
+}
+
+fn scan_dotted_op_end(ref list<b8> bs, signed pos, ref list<b8> pb) → signed {
+    if ¬ is_word_boundary_left(bs, pos) or ¬ match_bytes_at(bs, pos, pb) then return -1
+
+    mut signed j ← pos + pb.length()
+    mut bool saw_seg ← false
+
+    for ∞ while j ≺ bs.length() and byte_at(bs, j) ≡ 46 {
+        let signed seg_start ← j + 1
+        let signed seg_end ← skip_word(bs, seg_start)
+
+        if seg_end ≡ seg_start then break
+
+        saw_seg ← true
+        j ← seg_end
+    }
+
+    if ¬ saw_seg then return -1
+
+    return j
+}
+
+fn collect_dotted_op_counts(string body, string prefix) → map<string, signed> {
+    ref list<b8> bs ← body.bytes()
+    ref list<b8> pb ← prefix.bytes()
+    mut map<string, signed> counts ← empty
+    mut signed i ← 0
+
+    for ∞ while i + pb.length() ≺ bs.length() {
+        let signed end_pos ← scan_dotted_op_end(bs, i, pb)
+
+        if end_pos ≻ 0 {
+            let string tok ← slice_bytes_str(bs, i, end_pos)
+            counts[tok] ← (counts.get(tok) ⁇ 0) + 1
+            i ← end_pos
+        }
+        else {
+            i ← i + 1
+        }
+    }
+
+    return counts
+}
+
+fn count_ptx_branches(ref list<b8> bs) → signed {
+    let signed n ← bs.length()
+    mut signed count ← 0
+    mut signed i ← 0
+
+    for ∞ while i + 3 ≼ n {
+        if is_word_boundary_left(bs, i) and match_str_at(bs, i, "bra") {
+            let signed after ← i + 3
+
+            if match_str_at(bs, after, ".uni") and is_word_boundary_right(bs, after + 4) {
+                count ← count + 1
+                i ← after + 4
+                continue
+            }
+
+            if is_word_boundary_right(bs, after) and (after ≽ n or byte_at(bs, after) ≢ 46) {
+                count ← count + 1
+                i ← after
+                continue
+            }
+        }
+
+        i ← i + 1
+    }
+
+    return count
+}
+
+fn count_ptx_div_rem(ref list<b8> bs) → signed {
+    let list<string> prefixes ← ["div.s", "div.u", "div.f", "rem.s", "rem.u", "rem.f"]
+    mut signed total ← 0
+
+    for from prefixes let p {
+        total ← total + count_word_prefix(bs, p)
+    }
+
+    return total
+}
+
+fn count_ptx_mul64(ref list<b8> bs) → signed {
+    let list<string> ops ← [
+        "mul.lo.s64", "mul.lo.u64",
+        "mul.hi.s64", "mul.hi.u64",
+        "mul.wide.s64", "mul.wide.u64",
+        "mad.lo.s64", "mad.lo.u64",
+        "mad.hi.s64", "mad.hi.u64",
+        "mad.wide.s64", "mad.wide.u64"
+    ]
+    return count_any_word(bs, ops)
+}
+
+fn count_ptx_shift64(ref list<b8> bs) → signed {
+    let list<string> ops ← [
+        "shl.b64", "shl.s64", "shl.u64",
+        "shr.b64", "shr.s64", "shr.u64"
+    ]
+    return count_any_word(bs, ops)
+}
+
+@ public
+fn analyze_ptx_kernel(string name, string body) → PtxKernelInfo {
+    let list<string> lines ← split_lines(body)
+    ref list<b8> bs ← body.bytes()
+    let string maxntid ← parse_ptx_maxntid(lines)
+    let map<string, signed> regs ← parse_ptx_regs(lines)
+    let map<string, signed> ld_global ← collect_dotted_op_counts(body, "ld.global")
+    let map<string, signed> st_global ← collect_dotted_op_counts(body, "st.global")
+    let signed fma_ops ← count_word_prefix(bs, "fma.rn.")
+    let signed cvt_ops ← count_word_prefix(bs, "cvt.")
+    let signed div_rem ← count_ptx_div_rem(bs)
+    let signed shfl_ops ← count_word_prefix(bs, "shfl.sync.")
+    let signed bar_ops ← count_exact_word(bs, "bar.sync")
+    let signed branches ← count_ptx_branches(bs)
+    let signed atom_global ← count_word_prefix(bs, "atom.global.")
+    let signed mul64 ← count_ptx_mul64(bs)
+    let signed shift64 ← count_ptx_shift64(bs)
+
+    return PtxKernelInfo {
+        name ← name,
+        lines ← lines.length(),
+        maxntid ← maxntid,
+        regs_b64 ← regs.get(".b64") ⁇ 0,
+        regs_b32 ← regs.get(".b32") ⁇ 0,
+        regs_f32 ← regs.get(".f32") ⁇ 0,
+        regs_b16 ← regs.get(".b16") ⁇ 0,
+        regs_pred ← regs.get(".pred") ⁇ 0,
+        ld_global ← ld_global,
+        st_global ← st_global,
+        fma_ops ← fma_ops,
+        cvt_ops ← cvt_ops,
+        div_rem ← div_rem,
+        shfl_ops ← shfl_ops,
+        bar_ops ← bar_ops,
+        branches ← branches,
+        atom_global ← atom_global,
+        mul64 ← mul64,
+        shift64 ← shift64
+    }
+}
+
+# =============================================================================
+# Subprocess Emission Runners
+# =============================================================================
+
+fn read_string_field(value obj, string key) → string ∪ none {
+    let value field ← value.get(obj, key)
+
+    if ¬ value.is_string(field) then return null
+
+    do {
+        return field ↦ string
+    }
+    catch err {
+        return null
+    }
+}
+
+fn read_int_field(value obj, string key) → signed ∪ none {
+    let value field ← value.get(obj, key)
+
+    if ¬ value.is_int(field) then return null
+
+    do {
+        return field ↦ signed
+    }
+    catch err {
+        return null
+    }
+}
+
+fn run_capture(list<string> cmd) → CaptureResult ⇥ string {
+    let value result ← process.capture(cmd) ⊥ null
+
+    if value.is_null(result) then throw "failed to run command: §"(cmd[0])
+
+    let signed status ← read_int_field(result, "status") ⁇ -1
+    let string stdout ← read_string_field(result, "stdout") ⁇ ""
+    let string stderr ← read_string_field(result, "stderr") ⁇ ""
+    return CaptureResult { status ← status, stdout ← stdout, stderr ← stderr }
+}
+
+fn run_capture_with_stdin(list<string> cmd, string stdin_text) → CaptureResult ⇥ string {
+    let process.CaptureOptions opts ← process.CaptureOptions { stdin ← stdin_text }
+    let value result ← process.capture_with(cmd, opts) ⊥ null
+
+    if value.is_null(result) then throw "failed to run command: §"(cmd[0])
+
+    let signed status ← read_int_field(result, "status") ⁇ -1
+    let string stdout ← read_string_field(result, "stdout") ⁇ ""
+    let string stderr ← read_string_field(result, "stderr") ⁇ ""
+    return CaptureResult { status ← status, stdout ← stdout, stderr ← stderr }
+}
+
+fn best_error_text(CaptureResult res) → string {
+    let string err ← res.stderr.trim()
+
+    if err ≢ "" then return err
+
+    return res.stdout.trim()
+}
+
+fn emit_cmd(string faber, list<string> base_args, list<string> extra_flags, string source) → list<string> {
+    mut list<string> cmd ← [faber]
+    cmd.extend(base_args)
+    cmd.extend(extra_flags)
+    cmd.append(source)
+    return cmd
+}
+
+fn emit_metal(string faber, string source, list<string> extra_flags) → EmitOutcome {
+    let list<string> cmd ← emit_cmd(faber, ["emit", "-t", "metal"], extra_flags, source)
+    mut CaptureResult res ← CaptureResult { status ← 1, stdout ← "", stderr ← "" }
+
+    do {
+        res ← run_capture(cmd)
+    }
+    catch err {
+        return EmitOutcome { ok ← false, text ← "", err ← "§"(err) }
+    }
+
+    if res.status ≢ 0 and best_error_text(res).contains("unknown target") {
+        let list<string> legacy ← emit_cmd(faber, ["emit", "-t", "metal-text"], extra_flags, source)
+
+        do {
+            res ← run_capture(legacy)
+        }
+        catch err {
+            return EmitOutcome { ok ← false, text ← "", err ← "§"(err) }
+        }
+    }
+
+    if res.status ≡ 0 and res.stdout.trim() ≢ "" {
+        return EmitOutcome { ok ← true, text ← res.stdout, err ← "" }
+    }
+
+    return EmitOutcome { ok ← false, text ← "", err ← best_error_text(res) }
+}
+
+fn emit_ptx_via_external(string emitter_bin, string kir_text) → EmitOutcome {
+    mut CaptureResult res ← CaptureResult { status ← 1, stdout ← "", stderr ← "" }
+
+    do {
+        res ← run_capture_with_stdin([emitter_bin, "emit", "-"], kir_text)
+    }
+    catch err {
+        return EmitOutcome { ok ← false, text ← "", err ← "§"(err) }
+    }
+
+    if res.status ≡ 0 and res.stdout.trim() ≢ "" {
+        return EmitOutcome { ok ← true, text ← res.stdout, err ← "" }
+    }
+
+    return EmitOutcome { ok ← false, text ← "", err ← best_error_text(res) }
+}
+
+fn emit_ptx_for_path(string faber, string cuda_emitter, string kir_text, string target_path, list<string> extra_flags) → EmitOutcome {
+    if cuda_emitter ≢ "" {
+        return emit_ptx_via_external(cuda_emitter, kir_text)
+    }
+
+    let list<string> cmd ← emit_cmd(faber, ["emit", "-t", "cuda"], extra_flags, target_path)
+    mut CaptureResult res ← CaptureResult { status ← 1, stdout ← "", stderr ← "" }
+
+    do {
+        res ← run_capture(cmd)
+    }
+    catch err {
+        return EmitOutcome { ok ← false, text ← "", err ← "§"(err) }
+    }
+
+    if res.status ≡ 0 and res.stdout.trim() ≢ "" {
+        return EmitOutcome { ok ← true, text ← res.stdout, err ← "" }
+    }
+
+    if best_error_text(res).contains("unknown target") {
+        return emit_ptx_via_external("faber-emit-cuda", kir_text)
+    }
+
+    return EmitOutcome { ok ← false, text ← "", err ← best_error_text(res) }
+}
+
+fn run_kir_emit(string faber, string target_path, list<string> extra_flags) → CaptureResult {
+    let list<string> cmd ← emit_cmd(faber, ["emit", "-t", "kir", "--kir-target", "nvptx"], extra_flags, target_path)
+
+    do {
+        return run_capture(cmd)
+    }
+    catch err {
+        return CaptureResult { status ← 1, stdout ← "", stderr ← "§"(err) }
+    }
+}
+
+fn emit_kir_and_ptx(string faber, string cuda_emitter, string source, list<string> extra_flags) → PtxEmitOutcome {
+    mut bool used_fallback ← false
+    mut string target_path ← source
+    mut string tmp_dir ← ""
+    mut CaptureResult kir_res ← run_kir_emit(faber, source, extra_flags)
+    let string combined ← "§\n§"(kir_res.stderr, kir_res.stdout)
+
+    if kir_res.status ≢ 0 and combined.contains("E1742") {
+        used_fallback ← true
+        let string src_text ← fs.read_file<string>(source) ⊥ ""
+        let string stripped ← strip_cli_surface(src_text)
+        tmp_dir ← fs.create_temp_dir("", "audit-codegen-") ⊥ ""
+
+        if tmp_dir ≢ "" {
+            let string tmp_path ← fs.join([tmp_dir, "stripped.fab"])
+            fs.write_file(tmp_path, stripped) ⊥ pass
+            target_path ← tmp_path
+            kir_res ← run_kir_emit(faber, target_path, extra_flags)
+        }
+    }
+
+    if kir_res.status ≢ 0 {
+        if tmp_dir ≢ "" then fs.remove_tree(tmp_dir) ⊥ pass
+
+        return PtxEmitOutcome {
+            has_kir ← false,
+            has_ptx ← false,
+            kir_text ← "",
+            ptx_text ← "",
+            used_cli_fallback ← used_fallback,
+            err ← best_error_text(kir_res)
+        }
+    }
+
+    let EmitOutcome ptx_out ← emit_ptx_for_path(faber, cuda_emitter, kir_res.stdout, target_path, extra_flags)
+
+    if tmp_dir ≢ "" then fs.remove_tree(tmp_dir) ⊥ pass
+
+    return PtxEmitOutcome {
+        has_kir ← true,
+        has_ptx ← ptx_out.ok,
+        kir_text ← kir_res.stdout,
+        ptx_text ← ptx_out.text,
+        used_cli_fallback ← used_fallback,
+        err ← ptx_out.err
+    }
+}
+
+# =============================================================================
+# Table Formatting & JSON Serialization
+# =============================================================================
+
+fn repeat_str(string unit, signed count) → string {
+    if count ≼ 0 then return ""
+
+    mut list<string> parts ← empty
+
+    for exclusive count let ? {
+        parts.append(unit)
+    }
+
+    return parts.join("")
+}
+
+fn pad_left(string text, signed width) → string {
+    let signed missing ← width - text.length()
+
+    if missing ≼ 0 then return text
+
+    return "§§"(repeat_str(" ", missing), text)
+}
+
+fn pad_right(string text, signed width) → string {
+    let signed missing ← width - text.length()
+
+    if missing ≼ 0 then return text
+
+    return "§§"(text, repeat_str(" ", missing))
+}
+
+fn compute_table_widths(list<string> headers, list<list<string>> rows) → list<signed> {
+    mut list<signed> widths ← empty
+
+    for from headers let h {
+        widths.append(h.length())
+    }
+
+    for from rows let row {
+        for exclusive widths.length() let i {
+            let signed cell_len ← when i ≺ row.length() then row[i].length() else 0
+
+            if cell_len ≻ widths[i] {
+                widths[i] ← cell_len
+            }
+        }
+    }
+
+    return widths
+}
+
+fn format_table_row(list<string> row, list<signed> widths) → string {
+    mut list<string> cells ← empty
+
+    for exclusive widths.length() let i {
+        let string cell ← when i ≺ row.length() then row[i] else ""
+
+        if i ≡ 0 {
+            cells.append(pad_right(cell, widths[i]))
+        }
+        else {
+            cells.append(pad_left(cell, widths[i]))
+        }
+    }
+
+    return "  §"(cells.join("  "))
+}
+
+@ public
+fn format_table(string title, list<string> headers, list<list<string>> rows) → string {
+    mut list<string> lines ← ["", "=== § ==="(title)]
+
+    if rows.length() ≡ 0 {
+        lines.append("  (none)")
+        return lines.join("\n")
+    }
+
+    let list<signed> widths ← compute_table_widths(headers, rows)
+    lines.append(format_table_row(headers, widths))
+    mut list<string> seps ← empty
+
+    for from widths let w {
+        seps.append(repeat_str("-", w))
+    }
+
+    lines.append("  §"(seps.join("  ")))
+
+    for from rows let row {
+        lines.append(format_table_row(row, widths))
+    }
+
+    return lines.join("\n")
+}
+
+fn sorted_map_keys(map<string, signed> m) → list<string> {
+    mut list<string> keys ← empty
+
+    for ref m let k {
+        keys.append(k)
+    }
+
+    return keys.sorted()
+}
+
+fn format_ld_global_summary(map<string, signed> ld_global) → string {
+    let list<string> keys ← sorted_map_keys(ld_global)
+
+    if keys.length() ≡ 0 then return "-"
+
+    mut list<string> parts ← empty
+
+    for from keys let k {
+        let string short_key ← k.replace("ld.global.", "")
+        let signed count ← ld_global.get(k) ⁇ 0
+        parts.append("§:§"(short_key, count))
+    }
+
+    return parts.join(" ")
+}
+
+@ public
+fn render_msl_table(signed total_lines, list<MslKernelInfo> kernels) → string {
+    let list<string> headers ← [
+        "kernel", "lines", "long", "i32", "f32", "f16",
+        "faults", "flr", "for/wh", "vec", "simd", "buffers"
+    ]
+    mut list<list<string>> rows ← empty
+
+    for from kernels let info {
+        rows.append([
+            info.name,
+            "§"(info.lines),
+            "§"(info.long_locals),
+            "§"(info.i32_locals),
+            "§"(info.f32_locals),
+            "§"(info.f16_locals),
+            "§"(info.fault_sites),
+            "§"(info.floor_helpers),
+            "§/§"(info.for_loops, info.while_loops),
+            "§"(info.vec_loads),
+            "§"(info.simd_ops),
+            info.buffers.join(", ")
+        ])
+    }
+
+    return format_table("Metal (MSL) — § lines"(total_lines), headers, rows)
+}
+
+@ public
+fn render_ptx_table(signed total_lines, list<PtxKernelInfo> kernels) → string {
+    let list<string> headers ← [
+        "kernel", "lines", ".b64", ".b32", ".f32", ".pred",
+        "ops64", "fma", "cvt", "div", "bra", "shfl", "ld.global"
+    ]
+    mut list<list<string>> rows ← empty
+
+    for from kernels let info {
+        rows.append([
+            info.name,
+            "§"(info.lines),
+            "§"(info.regs_b64),
+            "§"(info.regs_b32),
+            "§"(info.regs_f32),
+            "§"(info.regs_pred),
+            "§"(info.mul64 + info.shift64),
+            "§"(info.fma_ops),
+            "§"(info.cvt_ops),
+            "§"(info.div_rem),
+            "§"(info.branches),
+            "§"(info.shfl_ops),
+            format_ld_global_summary(info.ld_global)
+        ])
+    }
+
+    return format_table("NVIDIA PTX (sm_80) — § lines"(total_lines), headers, rows)
+}
+
+fn json_escape(string text) → string {
+    mut list<string> out ← empty
+
+    for from text let ch {
+        switch ch {
+            case «\» { out.append(«\\») }
+            case «"» { out.append(«\"») }
+            case "\n" { out.append(«\n») }
+            case "\r" { out.append(«\r») }
+            case "\t" { out.append(«\t») }
+            default { out.append("§"(ch)) }
+        }
+    }
+
+    return out.join("")
+}
+
+fn json_quote(string text) → string {
+    return «"§"»(json_escape(text))
+}
+
+fn json_opt_str(string text) → string {
+    if text ≡ "" then return "null"
+
+    return json_quote(text)
+}
+
+fn json_kv(string key, string val) → string {
+    return "§: §"(json_quote(key), val)
+}
+
+fn json_str_array(list<string> items) → string {
+    mut list<string> out ← empty
+
+    for from items let item {
+        out.append(json_quote(item))
+    }
+
+    return "[§]"(out.join(", "))
+}
+
+fn json_int_map(map<string, signed> m) → string {
+    let list<string> keys ← sorted_map_keys(m)
+    mut list<string> fields ← empty
+
+    for from keys let k {
+        let signed v ← m.get(k) ⁇ 0
+        fields.append(json_kv(k, "§"(v)))
+    }
+
+    return "{§}"(fields.join(", "))
+}
+
+fn msl_info_to_json(MslKernelInfo k) → string {
+    let list<string> fields ← [
+        json_kv("name", json_quote(k.name)),
+        json_kv("lines", "§"(k.lines)),
+        json_kv("buffers", json_str_array(k.buffers)),
+        json_kv("long_locals", "§"(k.long_locals)),
+        json_kv("i32_locals", "§"(k.i32_locals)),
+        json_kv("f32_locals", "§"(k.f32_locals)),
+        json_kv("f16_locals", "§"(k.f16_locals)),
+        json_kv("fault_sites", "§"(k.fault_sites)),
+        json_kv("floor_helpers", "§"(k.floor_helpers)),
+        json_kv("for_loops", "§"(k.for_loops)),
+        json_kv("while_loops", "§"(k.while_loops)),
+        json_kv("unrolls", "§"(k.unrolls)),
+        json_kv("simd_ops", "§"(k.simd_ops)),
+        json_kv("barriers", "§"(k.barriers)),
+        json_kv("vec_loads", "§"(k.vec_loads)),
+        json_kv("fma_ops", "§"(k.fma_ops))
+    ]
+    return "{§}"(fields.join(", "))
+}
+
+fn ptx_info_to_json(PtxKernelInfo k) → string {
+    let list<string> fields ← [
+        json_kv("name", json_quote(k.name)),
+        json_kv("lines", "§"(k.lines)),
+        json_kv("maxntid", json_quote(k.maxntid)),
+        json_kv("regs_b64", "§"(k.regs_b64)),
+        json_kv("regs_b32", "§"(k.regs_b32)),
+        json_kv("regs_f32", "§"(k.regs_f32)),
+        json_kv("regs_b16", "§"(k.regs_b16)),
+        json_kv("regs_pred", "§"(k.regs_pred)),
+        json_kv("ld_global", json_int_map(k.ld_global)),
+        json_kv("st_global", json_int_map(k.st_global)),
+        json_kv("fma_ops", "§"(k.fma_ops)),
+        json_kv("cvt_ops", "§"(k.cvt_ops)),
+        json_kv("div_rem", "§"(k.div_rem)),
+        json_kv("shfl_ops", "§"(k.shfl_ops)),
+        json_kv("bar_ops", "§"(k.bar_ops)),
+        json_kv("branches", "§"(k.branches)),
+        json_kv("atom_global", "§"(k.atom_global)),
+        json_kv("mul64", "§"(k.mul64)),
+        json_kv("shift64", "§"(k.shift64))
+    ]
+    return "{§}"(fields.join(", "))
+}
+
+@ public
+fn report_to_json_text(AuditReport report) → string {
+    mut list<string> msl_docs ← empty
+
+    for from report.msl_kernels let k {
+        msl_docs.append(msl_info_to_json(k))
+    }
+
+    mut list<string> ptx_docs ← empty
+
+    for from report.ptx_kernels let k {
+        ptx_docs.append(ptx_info_to_json(k))
+    }
+
+    let list<string> fields ← [
+        json_kv("source", json_quote(report.source)),
+        json_kv("faber_version", json_quote(report.faber_version)),
+        json_kv("flags", json_str_array(report.flags)),
+        json_kv("cli_fallback_for_kir", "§"(report.cli_fallback_for_kir)),
+        json_kv("msl_error", json_opt_str(report.msl_error)),
+        json_kv("ptx_error", json_opt_str(report.ptx_error)),
+        json_kv("msl_kernels", "[§]"(msl_docs.join(", "))),
+        json_kv("ptx_kernels", "[§]"(ptx_docs.join(", ")))
+    ]
+    let string compact ← "{§}"(fields.join(", "))
+    let json ∪ none parsed ← json.try_parse(compact)
+
+    if parsed ⊨ none then return "§\n"(compact)
+
+    return "§\n"(json.stringify_pretty(parsed, 2))
+}
+
+# =============================================================================
+# File Helpers & Main Driver
+# =============================================================================
+
+fn file_stem(string path) → string {
+    let string base ← fs.file_name(path)
+    let string ext ← fs.extension(base)
+
+    if ext ≡ "" then return base
+
+    return slice_str(base, 0, base.length() - ext.length())
+}
+
+fn ensure_dir(string dir) → void ⇥ string {
+    if dir ≡ "" or fs.is_directory(dir) then return
+
+    let string parent ← fs.parent(dir)
+
+    if parent ≢ "" and parent ≢ dir {
+        ensure_dir(parent)
+    }
+
+    fs.create_dir(dir) ⊥ pass
+}
+
+fn dump_artifacts(string dump_dir, string source, EmitOutcome msl, PtxEmitOutcome ptx) → void {
+    do {
+        ensure_dir(dump_dir)
+    }
+    catch err {
+        emit_err_line("warning: failed to create dump dir: §"(dump_dir))
         return
-    widths = [len(h) for h in headers]
-    for r in rows:
-        for i, cell in enumerate(r):
-            widths[i] = max(widths[i], len(cell))
-    fmt = "  " + "  ".join(f"{{:<{w}}}" if i == 0 else f"{{:>{w}}}" for i, w in enumerate(widths))
-    print(fmt.format(*headers))
-    print("  " + "  ".join("-" * w for w in widths))
-    for r in rows:
-        print(fmt.format(*r))
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Audit emitted MSL and PTX codegen for a Faber file.")
-    ap.add_argument("source", type=Path, help="Path to .fab file")
-    ap.add_argument("--faber", default=None, help="Path to faber binary")
-    ap.add_argument("--library-home", type=Path, default=default_library_home(), help="Provider parent directory (e.g. parent of gradus/src)")
-    ap.add_argument("--cuda-emitter", default=None, help="Path to faber-emit-cuda binary")
-    ap.add_argument("--safe", action="store_true", help="Pass --safe to faber emit")
-    ap.add_argument("--deterministic", action="store_true", help="Pass --deterministic to faber emit")
-    ap.add_argument("--kernel", default=None, help="Filter to kernel names containing substring")
-    ap.add_argument("--dump-dir", type=Path, default=None, help="Save emitted .metal/.kir/.ptx files")
-    ap.add_argument("--json", type=Path, default=None, help="Write structured audit JSON")
-    args = ap.parse_args()
-
-    faber = find_faber(args.faber)
-    cuda_emitter = find_cuda_emitter(args.cuda_emitter)
-    extra_flags: list[str] = []
-    if args.library_home is not None:
-        lib_home = (
-            args.library_home
-            if args.library_home.is_absolute()
-            else (Path.cwd() / args.library_home)
-        ).resolve()
-        extra_flags.extend(["--library-home", str(lib_home)])
-    if args.safe:
-        extra_flags.append("--safe")
-    if args.deterministic:
-        extra_flags.append("--deterministic")
-
-    ver = subprocess.run([faber, "--version"], capture_output=True, text=True).stdout.strip()
-    print(f"source: {args.source}")
-    print(f"faber:  {ver}")
-
-    msl_text, msl_err = emit_metal(faber, args.source, extra_flags)
-    kir_text, ptx_text, used_cli_fallback, ptx_err = emit_kir_and_ptx(
-        faber, cuda_emitter, args.source, extra_flags
-    )
-
-    if args.dump_dir:
-        args.dump_dir.mkdir(parents=True, exist_ok=True)
-        stem = args.source.stem
-        if msl_text:
-            (args.dump_dir / f"{stem}.metal").write_text(msl_text, encoding="utf-8")
-        if kir_text:
-            (args.dump_dir / f"{stem}.kir.sexp").write_text(kir_text, encoding="utf-8")
-        if ptx_text:
-            (args.dump_dir / f"{stem}.ptx").write_text(ptx_text, encoding="utf-8")
-        print(f"dumped artifacts -> {args.dump_dir}")
-
-    report: dict[str, Any] = {
-        "source": str(args.source),
-        "faber_version": ver,
-        "flags": extra_flags,
-        "cli_fallback_for_kir": used_cli_fallback,
-        "msl_error": msl_err or None,
-        "ptx_error": ptx_err or None,
-        "msl_kernels": [],
-        "ptx_kernels": [],
     }
 
-    if msl_text:
-        msl_rows: list[list[str]] = []
-        for kname, kbody in split_msl_kernels(msl_text):
-            if args.kernel and args.kernel not in kname:
-                continue
-            info = analyze_msl_kernel(kname, kbody)
-            report["msl_kernels"].append(info)
-            msl_rows.append(
-                [
-                    info["name"],
-                    str(info["lines"]),
-                    str(info["long_locals"]),
-                    str(info["i32_locals"]),
-                    str(info["f32_locals"]),
-                    str(info["f16_locals"]),
-                    str(info["fault_sites"]),
-                    str(info["floor_helpers"]),
-                    f"{info['for_loops']}/{info['while_loops']}",
-                    str(info["vec_loads"]),
-                    str(info["simd_ops"]),
-                    ", ".join(info["buffers"]),
-                ]
-            )
-        print_table(
-            f"Metal (MSL) — {len(msl_text.splitlines())} lines",
-            [
-                "kernel",
-                "lines",
-                "long",
-                "i32",
-                "f32",
-                "f16",
-                "faults",
-                "flr",
-                "for/wh",
-                "vec",
-                "simd",
-                "buffers",
-            ],
-            msl_rows,
-        )
-    else:
-        print(f"\n[MSL emit failed]\n{msl_err}")
+    let string stem ← file_stem(source)
 
-    if ptx_text:
-        if used_cli_fallback:
-            print("\nnote: KIR emit hit E1742 on @cli surface; used stripped main{} fallback for PTX audit.")
-        ptx_rows: list[list[str]] = []
-        for kname, kbody in split_ptx_kernels(ptx_text):
-            if args.kernel and args.kernel not in kname:
-                continue
-            info = analyze_ptx_kernel(kname, kbody)
-            report["ptx_kernels"].append(info)
-            lds = " ".join(f"{k.replace('ld.global.', '')}:{v}" for k, v in info["ld_global"].items())
-            ptx_rows.append(
-                [
-                    info["name"],
-                    str(info["lines"]),
-                    str(info["regs_b64"]),
-                    str(info["regs_b32"]),
-                    str(info["regs_f32"]),
-                    str(info["regs_pred"]),
-                    str(info["mul64"] + info["shift64"]),
-                    str(info["fma_ops"]),
-                    str(info["cvt_ops"]),
-                    str(info["div_rem"]),
-                    str(info["branches"]),
-                    str(info["shfl_ops"]),
-                    lds or "-",
-                ]
-            )
-        print_table(
-            f"NVIDIA PTX (sm_80) — {len(ptx_text.splitlines())} lines",
-            [
-                "kernel",
-                "lines",
-                ".b64",
-                ".b32",
-                ".f32",
-                ".pred",
-                "ops64",
-                "fma",
-                "cvt",
-                "div",
-                "bra",
-                "shfl",
-                "ld.global",
-            ],
-            ptx_rows,
-        )
-    else:
-        print(f"\n[PTX emit unavailable]\n{ptx_err}")
+    if msl.ok {
+        fs.write_file(fs.join([dump_dir, "§.metal"(stem)]), msl.text) ⊥ pass
+    }
 
-    if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-        print(f"\nwrote JSON audit -> {args.json}")
+    if ptx.has_kir {
+        fs.write_file(fs.join([dump_dir, "§.kir.sexp"(stem)]), ptx.kir_text) ⊥ pass
+    }
 
-    return 0 if (msl_text or ptx_text) else 1
+    if ptx.has_ptx {
+        fs.write_file(fs.join([dump_dir, "§.ptx"(stem)]), ptx.ptx_text) ⊥ pass
+    }
 
+    emit_out("dumped artifacts -> §\n"(dump_dir))
+}
 
-if __name__ == "__main__":
-    sys.exit(main())
+fn collect_msl_metrics(string msl_text, string kernel_filter) → list<MslKernelInfo> {
+    mut list<MslKernelInfo> out ← empty
+
+    for from split_msl_kernels(msl_text) let item {
+        if kernel_filter ≢ "" and ¬ item.name.contains(kernel_filter) then continue
+
+        out.append(analyze_msl_kernel(item.name, item.body))
+    }
+
+    return out
+}
+
+fn collect_ptx_metrics(string ptx_text, string kernel_filter) → list<PtxKernelInfo> {
+    mut list<PtxKernelInfo> out ← empty
+
+    for from split_ptx_kernels(ptx_text) let item {
+        if kernel_filter ≢ "" and ¬ item.name.contains(kernel_filter) then continue
+
+        out.append(analyze_ptx_kernel(item.name, item.body))
+    }
+
+    return out
+}
+
+fn write_json_report(string json_path, AuditReport report) → void {
+    let string parent ← fs.parent(json_path)
+
+    if parent ≢ "" {
+        ensure_dir(parent) ⊥ pass
+    }
+
+    fs.write_file(json_path, report_to_json_text(report)) ⊥ pass
+    emit_out("\nwrote JSON audit -> §\n"(json_path))
+}
+
+fn read_faber_version(string faber_bin) → string ⇥ string {
+    let CaptureResult res ← run_capture([faber_bin, "--version"])
+
+    if res.status ≢ 0 then throw "error: faber binary not found or failed (set --faber or FABER_BIN)"
+
+    return res.stdout.trim()
+}
+
+fn print_audit_outputs(EmitOutcome msl, PtxEmitOutcome ptx, list<MslKernelInfo> msl_kernels, list<PtxKernelInfo> ptx_kernels) → void {
+    if msl.ok {
+        emit_out("§\n"(render_msl_table(split_lines(msl.text).length(), msl_kernels)))
+    }
+    else {
+        emit_out("\n[MSL emit failed]\n§\n"(msl.err))
+    }
+
+    if ptx.has_ptx {
+        if ptx.used_cli_fallback {
+            emit_out("\nnote: KIR emit hit E1742 on @cli surface; used stripped main{} fallback for PTX audit.\n")
+        }
+
+        emit_out("§\n"(render_ptx_table(split_lines(ptx.ptx_text).length(), ptx_kernels)))
+    }
+    else {
+        emit_out("\n[PTX emit unavailable]\n§\n"(ptx.err))
+    }
+}
+
+fn build_audit_report(CliOptions opts, string ver, list<string> extra_flags, EmitOutcome msl, PtxEmitOutcome ptx, list<MslKernelInfo> msl_kernels, list<PtxKernelInfo> ptx_kernels) → AuditReport {
+    return AuditReport {
+        source ← opts.source,
+        faber_version ← ver,
+        flags ← extra_flags,
+        cli_fallback_for_kir ← ptx.used_cli_fallback,
+        msl_error ← when msl.ok then "" else msl.err,
+        ptx_error ← when ptx.has_ptx then "" else ptx.err,
+        msl_kernels ← msl_kernels,
+        ptx_kernels ← ptx_kernels
+    }
+}
+
+fn run_audit(CliOptions opts) → signed {
+    let string root_dir ← repo_root_dir()
+    let string faber_bin ← resolve_faber_bin(opts.faber)
+    let string lib_home ← resolve_library_home(opts.library_home, opts.source, root_dir)
+    let string cuda_emitter ← resolve_cuda_emitter(opts.cuda_emitter, root_dir)
+    let list<string> extra_flags ← build_extra_flags(lib_home, opts.safe, opts.deterministic)
+    mut string ver ← ""
+
+    do {
+        ver ← read_faber_version(faber_bin)
+    }
+    catch err {
+        emit_err_line("§"(err))
+        return 1
+    }
+
+    emit_out("source: §\n"(opts.source))
+    emit_out("faber:  §\n"(ver))
+
+    let EmitOutcome msl ← emit_metal(faber_bin, opts.source, extra_flags)
+    let PtxEmitOutcome ptx ← emit_kir_and_ptx(faber_bin, cuda_emitter, opts.source, extra_flags)
+
+    if opts.dump_dir ≢ "" {
+        dump_artifacts(opts.dump_dir, opts.source, msl, ptx)
+    }
+
+    let list<MslKernelInfo> msl_kernels ← when msl.ok then collect_msl_metrics(msl.text, opts.kernel_filter) else []
+    let list<PtxKernelInfo> ptx_kernels ← when ptx.has_ptx then collect_ptx_metrics(ptx.ptx_text, opts.kernel_filter) else []
+    print_audit_outputs(msl, ptx, msl_kernels, ptx_kernels)
+
+    if opts.json_path ≢ "" {
+        write_json_report(opts.json_path, build_audit_report(opts, ver, extra_flags, msl, ptx, msl_kernels, ptx_kernels))
+    }
+
+    if msl.ok or ptx.has_ptx then return 0
+
+    return 1
+}
+
+main {
+    do {
+        let CliOptions opts ← parse_args(process.argv())
+
+        if opts.show_help {
+            emit_out(usage_text())
+        }
+        else {
+            let signed rc ← run_audit(opts)
+
+            if rc ≢ 0 {
+                process.exit_process(rc)
+            }
+        }
+    }
+    catch err {
+        emit_err_line("§"(err))
+        process.exit_process(64)
+    }
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:json"
+import from "faber:value"
+
+fn sample_msl() → string {
+    return «// Generated from KIR by the Metal printer.
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void kir_k0(
+    device const float* b_b0 [[buffer(0)]],
+    device half* b_b1 [[buffer(1)]],
+    device atomic_uint* kir_fault [[buffer(2)]],
+    uint3 kir_tid [[thread_position_in_threadgroup]])
+{
+    const ulong v0 = 0ul;
+    long v1 = 1l;
+    const uint v2 = 2u;
+    int v3 = 3;
+    float v4 = fma(1.0f, 2.0f, 3.0f);
+    half v5 = (half)v4;
+    #pragma clang loop unroll(4)
+    for (int i = 0; i < 4; i++) {
+        float4 vec = float4(v4);
+        v4 = simd_sum(vec.x);
+    }
+    while (v3 > 0) {
+        v3 = kir_floor_div(v3, 2);
+        kir_fault_write(kir_fault, 1u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    b_b1[v0] = (half)v4;
+}
+
+kernel void kir_k1(
+    device const packed_float4* b_src [[buffer(0)]],
+    device uint* b_dst [[buffer(1)]])
+{
+    const uint v0 = 0u;
+    b_dst[v0] = kir_floor_rem(10, 3);
+}
+»
+}
+
+fn sample_ptx() → string {
+    return «.version 7.8
+.target sm_80
+.address_size 64
+
+.visible .entry kir_k0(
+    .param .u64 p0,
+    .param .u64 p1
+)
+.maxntid 128, 1, 1
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<7>;
+    .reg .f32 %f<3>;
+    .reg .b16 %h<2>;
+    .reg .b64 %rd<10>;
+    .reg .b64 %rx<4>;
+    mul.lo.u64 %rd1, %rd2, %rd3;
+    shl.b64 %rd4, %rd1, 2;
+    ld.global.f32 %f1, [%rd4];
+    ld.global.f32 %f2, [%rd4];
+    ld.global.v4.u32 %r1, [%rd4];
+    fma.rn.f32 %f1, %f1, %f2, %f1;
+    cvt.u64.u32 %rd5, %r1;
+    div.s32 %r2, %r1, %r3;
+    rem.u32 %r4, %r1, %r3;
+    shfl.sync.bfly.b32 %r5, %r4, 16, 31, 0xffffffff;
+    bar.sync 0;
+    bra.uni $L1;
+    bra $L2;
+    atom.global.add.u32 %r6, [%rd4], 1;
+    st.global.f32 [%rd4], %f1;
+    ret;
+}
+
+.visible .entry kir_k1(
+    .param .u64 p0
+)
+.maxntid 64, 1, 1
+{
+    .reg .b32 %r<2>;
+    ret;
+}
+»
+}
+
+describe "parse_args" {
+    test "parses positional source and flags" {
+        do {
+            let CliOptions opts ← parse_args([
+                "inference/demo/main.fab",
+                "--faber", "/bin/faber",
+                "--library-home=/opt/libs",
+                "--cuda-emitter", "/bin/cuda-emit",
+                "--safe",
+                "--deterministic",
+                "--kernel", "kir_k0",
+                "--dump-dir", "/tmp/out",
+                "--json", "/tmp/report.json"
+            ])
+            assert opts.source ≡ "inference/demo/main.fab"
+            assert opts.faber ≡ "/bin/faber"
+            assert opts.library_home ≡ "/opt/libs"
+            assert opts.cuda_emitter ≡ "/bin/cuda-emit"
+            assert opts.safe
+            assert opts.deterministic
+            assert opts.kernel_filter ≡ "kir_k0"
+            assert opts.dump_dir ≡ "/tmp/out"
+            assert opts.json_path ≡ "/tmp/report.json"
+            assert ¬ opts.show_help
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "accepts --help without source" {
+        do {
+            let CliOptions opts ← parse_args(["--help"])
+            assert opts.show_help
+            assert opts.source ≡ ""
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects missing source, missing flag value, and unknown option" {
+        mut bool failed ← false
+
+        do {
+            let CliOptions ? ← parse_args(["--safe"])
+        }
+        catch err {
+            failed ← true
+            assert err.contains("missing required")
+        }
+
+        assert failed
+        failed ← false
+
+        do {
+            let CliOptions ? ← parse_args(["a.fab", "--kernel"])
+        }
+        catch err {
+            failed ← true
+            assert err.contains("missing value")
+        }
+
+        assert failed
+        failed ← false
+
+        do {
+            let CliOptions ? ← parse_args(["a.fab", "--bogus"])
+        }
+        catch err {
+            failed ← true
+            assert err.contains("unknown option")
+        }
+
+        assert failed
+    }
+}
+
+describe "library home detection" {
+    test "detects non-norma import providers and skips built-ins" {
+        let string src ← «import from "faber:console"
+import from "norma:fs"
+import from "acme:quant/ops"
+import from "acme:math/vec"
+import from "./local"
+»
+        let list<string> providers ← detect_import_providers(src)
+        assert providers ≅ ["acme"]
+    }
+
+    test "resolves provider parent directory from temp workspace" {
+        let string tmp_dir ← fs.create_temp_dir("", "audit-codegen-lib-") ⊥ ""
+        assert tmp_dir ≢ ""
+
+        do {
+            let string repo_dir ← fs.join([tmp_dir, "benchrepo"])
+            let string pkg_src ← fs.join([tmp_dir, "acme", "src"])
+            fs.create_dir(repo_dir)
+            fs.create_dir(fs.join([tmp_dir, "acme"]))
+            fs.create_dir(pkg_src)
+            let string src_file ← fs.join([repo_dir, "main.fab"])
+            fs.write_file(src_file, «import from "acme:core/ops"
+main { pass }
+»)
+            let string found ← resolve_library_home("", src_file, repo_dir)
+            assert found ≡ fs.resolve(tmp_dir)
+        }
+        catch err {
+            fs.remove_tree(tmp_dir) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp_dir) ⊥ pass
+    }
+
+    test "builds extra flags in stable order" {
+        let list<string> flags ← build_extra_flags("/opt/libs", true, true)
+        assert flags ≅ ["--library-home", "/opt/libs", "--safe", "--deterministic"]
+        let list<string> empty_flags ← build_extra_flags("", false, false)
+        assert empty_flags.length() ≡ 0
+    }
+}
+
+describe "strip_cli_surface and split_lines" {
+    test "strips cli annotations and rewrites main args" {
+        let string src ← «@ cli
+@ operand count
+main args cfg {
+    let signed n ← cfg.count + cfg.repeat
+    console.out ⇇ "§\n"(n)
+}
+»
+        let string stripped ← strip_cli_surface(src)
+        assert ¬ stripped.contains("@ cli")
+        assert ¬ stripped.contains("@ operand")
+        assert stripped.contains("main {")
+        assert stripped.contains("let signed n ← 1 + 1")
+    }
+
+    test "split_lines matches splitlines semantics" {
+        assert split_lines("").length() ≡ 0
+        assert split_lines("a\nb\n") ≅ ["a", "b"]
+        assert split_lines("a\r\nb") ≅ ["a", "b"]
+    }
+}
+
+describe "MSL analysis" {
+    test "splits kernels and extracts MSL metrics" {
+        let list<NamedBody> kernels ← split_msl_kernels(sample_msl())
+        assert kernels.length() ≡ 2
+        assert kernels[0].name ≡ "kir_k0"
+        assert kernels[1].name ≡ "kir_k1"
+
+        let MslKernelInfo k0 ← analyze_msl_kernel(kernels[0].name, kernels[0].body)
+        assert k0.lines ≡ 24
+        assert k0.buffers ≅ ["float*", "half*"]
+        assert k0.long_locals ≡ 2
+        assert k0.i32_locals ≡ 2
+        assert k0.f32_locals ≡ 1
+        assert k0.f16_locals ≡ 1
+        assert k0.fault_sites ≡ 1
+        assert k0.floor_helpers ≡ 1
+        assert k0.for_loops ≡ 1
+        assert k0.while_loops ≡ 1
+        assert k0.unrolls ≡ 1
+        assert k0.simd_ops ≡ 1
+        assert k0.barriers ≡ 1
+        assert k0.vec_loads ≡ 2
+        assert k0.fma_ops ≡ 1
+
+        let MslKernelInfo k1 ← analyze_msl_kernel(kernels[1].name, kernels[1].body)
+        assert k1.buffers ≅ ["packed_float4*", "uint*"]
+        assert k1.floor_helpers ≡ 1
+        assert k1.fault_sites ≡ 0
+    }
+}
+
+describe "PTX analysis" {
+    test "splits kernels and extracts PTX metrics" {
+        let list<NamedBody> kernels ← split_ptx_kernels(sample_ptx())
+        assert kernels.length() ≡ 2
+        assert kernels[0].name ≡ "kir_k0"
+        assert kernels[1].name ≡ "kir_k1"
+
+        let PtxKernelInfo k0 ← analyze_ptx_kernel(kernels[0].name, kernels[0].body)
+        assert k0.maxntid ≡ "128, 1, 1"
+        assert k0.regs_b64 ≡ 14
+        assert k0.regs_b32 ≡ 7
+        assert k0.regs_f32 ≡ 3
+        assert k0.regs_b16 ≡ 2
+        assert k0.regs_pred ≡ 2
+        assert (k0.ld_global.get("ld.global.f32") ⁇ 0) ≡ 2
+        assert (k0.ld_global.get("ld.global.v4.u32") ⁇ 0) ≡ 1
+        assert (k0.st_global.get("st.global.f32") ⁇ 0) ≡ 1
+        assert k0.fma_ops ≡ 1
+        assert k0.cvt_ops ≡ 1
+        assert k0.div_rem ≡ 2
+        assert k0.shfl_ops ≡ 1
+        assert k0.bar_ops ≡ 1
+        assert k0.branches ≡ 2
+        assert k0.atom_global ≡ 1
+        assert k0.mul64 ≡ 1
+        assert k0.shift64 ≡ 1
+    }
+}
+
+describe "table and JSON rendering" {
+    test "renders MSL/PTX tables and valid JSON matching schema" {
+        let list<NamedBody> msl_ks ← split_msl_kernels(sample_msl())
+        let list<NamedBody> ptx_ks ← split_ptx_kernels(sample_ptx())
+        let MslKernelInfo m0 ← analyze_msl_kernel(msl_ks[0].name, msl_ks[0].body)
+        let PtxKernelInfo p0 ← analyze_ptx_kernel(ptx_ks[0].name, ptx_ks[0].body)
+
+        let string msl_tbl ← render_msl_table(32, [m0])
+        assert msl_tbl.contains("=== Metal (MSL) — 32 lines ===")
+        assert msl_tbl.contains("kir_k0")
+        assert msl_tbl.contains("float*, half*")
+
+        let string ptx_tbl ← render_ptx_table(39, [p0])
+        assert ptx_tbl.contains("=== NVIDIA PTX (sm_80) — 39 lines ===")
+        assert ptx_tbl.contains("f32:2")
+        assert ptx_tbl.contains("v4.u32:1")
+
+        let AuditReport report ← AuditReport {
+            source ← "inference/demo/main.fab",
+            faber_version ← "faber 1.44.0",
+            flags ← ["--safe"],
+            cli_fallback_for_kir ← false,
+            msl_error ← "",
+            ptx_error ← "",
+            msl_kernels ← [m0],
+            ptx_kernels ← [p0]
+        }
+        let string wire ← report_to_json_text(report)
+        let json ∪ none parsed ← json.try_parse(wire)
+        assert parsed ⊭ none
+        let value root ← parsed ↦ value
+        assert (value.get(root, "source") ↦ string ⊥ "") ≡ "inference/demo/main.fab"
+        assert value.is_null(value.get(root, "msl_error"))
+        assert value.is_null(value.get(root, "ptx_error"))
+        assert value.is_list(value.get(root, "msl_kernels"))
+        assert value.is_list(value.get(root, "ptx_kernels"))
+    }
+}
