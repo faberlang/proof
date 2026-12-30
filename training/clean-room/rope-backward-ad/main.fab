@@ -17,11 +17,12 @@ AD twin of \texttt{rope-backward-hand} ($15$ Q / $5$ KV heads of $64$, $T = 256$
 differentiated by \texttt{rope\_q\_backward} and \texttt{rope\_k\_backward} (12 launches per unit, also computing unused $\mathrm{d}P, \mathrm{d}c, \mathrm{d}s$). Shares the identical inputs and host \texttt{f64} oracle with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/rope-backward-ad/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
 import from "norma:kernel" let kernel
 
 const size T = 256
 
-fn theta(int t, int p) → f64 {
+fn theta(signed t, signed p) → f64 {
     return (t ↦ f64) * (-((p ↦ f64) / 32.0) * 11.512925464970229).exp()
 }
 
@@ -94,26 +95,22 @@ kernel widen_sin<size C>(tensor<f32, [256, 32]> sn, mut tensor<f32, [256, C]> sw
     }
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_q_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_q_backward"
 @ public
 kernel rotate_q(tensor<f32, [256, 960]> x, tensor<f32, [960, 960]> p, tensor<f32, [256, 960]> c, tensor<f32, [256, 960]> s) → tensor<f32, [256, 960]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-@ radix { lane = "air" }
-@ radix backward "rope_k_backward"
+@ faber { lane = "air" }
+@ faber backward "rope_k_backward"
 @ public
 kernel rotate_k(tensor<f32, [256, 320]> x, tensor<f32, [320, 320]> p, tensor<f32, [256, 320]> c, tensor<f32, [256, 320]> s) → tensor<f32, [256, 320]> {
     return x ⊙ c + x ⋅ p ⊙ s
 }
 
-fn nil() → void {
-    pass
-}
-
 @ public
-fn outside(f64 got, f64 want) → int {
+fn outside(f64 got, f64 want) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -126,15 +123,15 @@ fn outside(f64 got, f64 want) → int {
     return 0
 }
 
-fn check(list<f32> got, int width, bool is_q) → int {
-    mut int bad ← 0
+fn check(list<f32> got, signed width, bool is_q) → signed {
+    mut signed bad ← 0
 
     for exclusive 256 let t {
         for exclusive width let c {
-            let int j ← c % 64
-            let int p ← j % 32
+            let signed j ← c % 64
+            let signed p ← j % 32
             let f64 a ← theta(t, p)
-            mut int partner ← c + 32
+            mut signed partner ← c + 32
             mut f64 sign ← 1.0
 
             if j ≽ 32 {
@@ -162,9 +159,9 @@ fn check(list<f32> got, int width, bool is_q) → int {
 }
 
 @ cli { name = "rope-backward-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let tensor<f32, [256, 32]> cs ← cos_table()
     let tensor<f32, [256, 32]> sn ← sin_table()
     mut tensor<f32, [960, 960]> perm_q ← tf32[960, 960] {}
@@ -189,20 +186,20 @@ main args args {
     fill_dk(mut dk)
 
     for exclusive n let step {
-        let _ rq ← rope_q_backward(xq, perm_q, cq, sq, nil(), dq)
+        let _ rq ← rope_q_backward(xq, perm_q, cq, sq, null, dq)
         let [aq, ?, ?, ?] ← rq
         gq ← aq
-        let _ rk ← rope_k_backward(xk, perm_k, ck, sk, nil(), dk)
+        let _ rk ← rope_k_backward(xk, perm_k, ck, sk, null, dk)
         let [ak, ?, ?, ?] ← rk
         gk ← ak
     }
 
     let list<f32> q_rows ← gq.flatten()
     let list<f32> k_rows ← gk.flatten()
-    print "unit rope-backward"
-    print "bytes_per_unit 2621440"
-    print "dq_outside_tolerance §"(check(q_rows, 960, true))
-    print "dk_outside_tolerance §"(check(k_rows, 320, false))
+    console.out ⇇ "unit rope-backward\n"
+    console.out ⇇ "bytes_per_unit 2621440\n"
+    console.out ⇇ "dq_outside_tolerance §\n"(check(q_rows, 960, true))
+    console.out ⇇ "dk_outside_tolerance §\n"(check(k_rows, 320, false))
 }
 
 +++ faber test

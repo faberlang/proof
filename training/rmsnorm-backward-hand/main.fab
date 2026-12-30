@@ -20,6 +20,7 @@ Hand-written RMSNorm backward for SmolLM2-360M ($T = 256$, $D = 960$, $\varepsil
 Five launches ($2.96\,\mathrm{MB}$ compulsory traffic): 32-lane strided \texttt{row\_part}, \texttt{row\_fin}, \texttt{dx\_pass}, plus two-stage column reduction \texttt{dg\_part} ($32 \times 960$ blocks unrolling 8 tokens) and \texttt{dg\_fin}. Host \texttt{f64} oracle verifies all $245{,}760$ $\mathrm{d}x$ entries ($2\times 10^{-7} + 10^{-6}|y_{\mathrm{ref}}|$) and all $960$ $\mathrm{d}g$ entries ($5\times 10^{-6} + 5\times 10^{-6}|y_{\mathrm{ref}}|$). Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/rmsnorm-backward-hand/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
 import from "gradus:rmsnorm_bwd" let rn
 
 const size T = 256
@@ -47,20 +48,20 @@ kernel fill_dy(mut tensor<f32, [256, 960]> g) → void {
     }
 }
 
-fn xval(int t, int j) → f64 {
+fn xval(signed t, signed j) → f64 {
     return ((t * 7 + j * 3 + 1) % 13 ↦ f64) * 0.25 - 1.5
 }
 
-fn gval(int j) → f64 {
+fn gval(signed j) → f64 {
     return 1.0 + (((j * 5 + 2) % 7 ↦ f64) - 3.0) * 0.0625
 }
 
-fn dyval(int t, int j) → f64 {
+fn dyval(signed t, signed j) → f64 {
     return ((t * 5 + j * 11 + 3) % 9 ↦ f64) * 0.125 - 0.5
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -74,9 +75,9 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
 }
 
 @ cli { name = "rmsnorm-backward-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 960]> x ← empty
     mut tensor<f32, [960]> g ← empty
     mut tensor<f32, [256, 960]> dy ← empty
@@ -110,8 +111,8 @@ main args args {
 
     let list<f32> grad ← dx.flatten()
     let list<f32> ggrad ← dg.flatten()
-    mut int bad_x ← 0
-    mut int bad_g ← 0
+    mut signed bad_x ← 0
+    mut signed bad_g ← 0
     mut list<f64> want_g ← []
 
     for exclusive 960 let j {
@@ -140,10 +141,10 @@ main args args {
         bad_g ← bad_g + outside(ggrad[j] ↦ f64, want_g[j], 0.000005, 0.000005)
     }
 
-    print "unit rmsnorm-backward"
-    print "bytes_per_unit 2956800"
-    print "dx_outside_tolerance §"(bad_x)
-    print "dgamma_outside_tolerance §"(bad_g)
+    console.out ⇇ "unit rmsnorm-backward\n"
+    console.out ⇇ "bytes_per_unit 2956800\n"
+    console.out ⇇ "dx_outside_tolerance §\n"(bad_x)
+    console.out ⇇ "dgamma_outside_tolerance §\n"(bad_g)
 }
 
 +++ faber test

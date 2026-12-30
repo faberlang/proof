@@ -19,6 +19,8 @@ s &= \sigma(g), &
 Shares the identical closed-form inputs and host \texttt{f64} oracle ($10^{-6} + 10^{-4}|y_{\mathrm{ref}}|$) with \texttt{-hand}. Run with \texttt{faber run --device metal training/clean-room/swiglu-backward-ad/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 const size T = 256
 
 const size F = 2560
@@ -44,19 +46,15 @@ kernel fill_dh(mut tensor<f32, [256, 2560]> dh) → void {
     }
 }
 
-@ radix { lane = "air" }
-@ radix backward "swiglu_backward"
+@ faber { lane = "air" }
+@ faber backward "swiglu_backward"
 @ public
 kernel swiglu(tensor<f32, [256, 2560]> g, tensor<f32, [256, 2560]> u) → tensor<f32, [256, 2560]> {
     return g.silu() ⊙ u
 }
 
-fn nil() → void {
-    pass
-}
-
 @ public
-fn outside(f64 got, f64 want) → int {
+fn outside(f64 got, f64 want) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -70,9 +68,9 @@ fn outside(f64 got, f64 want) → int {
 }
 
 @ cli { name = "swiglu-backward-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 2560]> g ← empty
     mut tensor<f32, [256, 2560]> u ← empty
     mut tensor<f32, [256, 2560]> dh ← empty
@@ -83,7 +81,7 @@ main args args {
     fill_dh(mut dh)
 
     for exclusive n let step {
-        let _ grads ← swiglu_backward(g, u, nil(), dh)
+        let _ grads ← swiglu_backward(g, u, null, dh)
         let [a, b] ← grads
         dg ← a
         du ← b
@@ -91,8 +89,8 @@ main args args {
 
     let list<f32> dg_rows ← dg.flatten()
     let list<f32> du_rows ← du.flatten()
-    mut int bad_dg ← 0
-    mut int bad_du ← 0
+    mut signed bad_dg ← 0
+    mut signed bad_du ← 0
 
     for exclusive 256 let t {
         for exclusive 2560 let c {
@@ -105,10 +103,10 @@ main args args {
         }
     }
 
-    print "unit swiglu-backward"
-    print "bytes_per_unit 13107200"
-    print "dg_outside_tolerance §"(bad_dg)
-    print "du_outside_tolerance §"(bad_du)
+    console.out ⇇ "unit swiglu-backward\n"
+    console.out ⇇ "bytes_per_unit 13107200\n"
+    console.out ⇇ "dg_outside_tolerance §\n"(bad_dg)
+    console.out ⇇ "du_outside_tolerance §\n"(bad_du)
 }
 
 +++ faber test
