@@ -20,12 +20,13 @@ Inverse rotary position embedding on one SmolLM2-360M layer ($15$ query heads, $
 Two launches ($2.62\,\mathrm{MB}$ gradient traffic; precomputed $[T, 32]$ $\cos/\sin$ tables sit in cache). Host \texttt{f64} oracle checks every entry of $\mathrm{d}q$ and $\mathrm{d}k$ against \texttt{ATOL} $+$ \texttt{RTOL}$|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal --library-home "\$LIBRARY\_HOME" training/rope-backward-hand/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
 import from "gradus:rope_bwd" let rope_k
 import from "norma:kernel" let kernel
 
 const size T = 256
 
-fn theta(int t, int p) → f64 {
+fn theta(signed t, signed p) → f64 {
     return (t ↦ f64) * (-((p ↦ f64) / 32.0) * 11.512925464970229).exp()
 }
 
@@ -68,7 +69,7 @@ kernel fill_dk(mut tensor<f32, [256, 320]> d) → void {
 }
 
 @ public
-fn outside(f64 got, f64 want) → int {
+fn outside(f64 got, f64 want) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -81,15 +82,15 @@ fn outside(f64 got, f64 want) → int {
     return 0
 }
 
-fn check(list<f32> got, int width, bool is_q) → int {
-    mut int bad ← 0
+fn check(list<f32> got, signed width, bool is_q) → signed {
+    mut signed bad ← 0
 
     for exclusive 256 let t {
         for exclusive width let c {
-            let int j ← c % 64
-            let int p ← j % 32
+            let signed j ← c % 64
+            let signed p ← j % 32
             let f64 a ← theta(t, p)
-            mut int partner ← c + 32
+            mut signed partner ← c + 32
             mut f64 sign ← 1.0
 
             if j ≽ 32 {
@@ -117,9 +118,9 @@ fn check(list<f32> got, int width, bool is_q) → int {
 }
 
 @ cli { name = "rope-backward-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let tensor<f32, [256, 32]> cs ← cos_table()
     let tensor<f32, [256, 32]> sn ← sin_table()
     mut tensor<f32, [256, 960]> dq ← empty
@@ -141,10 +142,10 @@ main args args {
 
     let list<f32> q_rows ← gq.flatten()
     let list<f32> k_rows ← gk.flatten()
-    print "unit rope-backward"
-    print "bytes_per_unit 2621440"
-    print "dq_outside_tolerance §"(check(q_rows, 960, true))
-    print "dk_outside_tolerance §"(check(k_rows, 320, false))
+    console.out ⇇ "unit rope-backward\n"
+    console.out ⇇ "bytes_per_unit 2621440\n"
+    console.out ⇇ "dq_outside_tolerance §\n"(check(q_rows, 960, true))
+    console.out ⇇ "dk_outside_tolerance §\n"(check(k_rows, 320, false))
 }
 
 +++ faber test
