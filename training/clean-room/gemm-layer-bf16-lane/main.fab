@@ -13,6 +13,8 @@ args = ["1"]
 Fused lane-kernel twin of \texttt{gemm-layer-bf16-expr} over SmolLM2-360M's seven projections ($T = 256$, $9.83\,\mathrm{M}$ weights, $2 T \cdot 9{,}830{,}400\,\mathrm{FLOP}$, $28.34\,\mathrm{MB}$ compulsory \texttt{bf16} traffic). Each lane owns one packed \texttt{u32} output word holding two output rows of one column, loading each packed $W$ word once for both rows and accumulating in \texttt{f32}. Exact multiples of $1/32$ match \texttt{gemm-layer-bf16-expr/reference.py}. Run with \texttt{faber run --device metal training/clean-room/gemm-layer-bf16-lane/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 kernel bf16_bits(f32 x) → b32 {
     let b32 raw ← x ↦ b32
     let u32 hi ← (raw ⇒ 16) ↦ u32
@@ -83,12 +85,12 @@ kernel unpack_rows<size R, size RH, size N>(tensor<u32, [RH, N]> p, mut tensor<f
     }
 }
 
-fn weigh<size T, size N>(tensor<f32, [T, N]> y) → int {
-    mut int total ← 0
+fn weigh<size T, size N>(tensor<f32, [T, N]> y) → signed {
+    mut signed total ← 0
 
     for exclusive T let t {
         for exclusive N let c {
-            total ← total + (y[[t, c]] * 32.0 ↦ int via floor ⊥ 0) * ((t * N + c) % 89 + 1)
+            total ← total + (y[[t, c]] * 32.0 ↦ signed via floor ⊥ 0) * ((t * N + c) % 89 + 1)
         }
     }
 
@@ -100,9 +102,9 @@ const size T = 256
 const size TH = 128
 
 @ cli { name = "gemm-layer-bf16-lane" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<u32, [480, 960]> wq ← empty
     mut tensor<u32, [480, 320]> wk ← empty
     mut tensor<u32, [480, 320]> wv ← empty
@@ -158,16 +160,16 @@ main args args {
     unpack_rows(gate, mut gatef)
     unpack_rows(up, mut upf)
     unpack_rows(down, mut downf)
-    print "unit layer"
-    print "flops_per_unit 5033164800"
-    print "bytes_per_unit 28344320"
-    print "q §"(weigh(qf))
-    print "k §"(weigh(kf))
-    print "v §"(weigh(vf))
-    print "o §"(weigh(ov))
-    print "gate §"(weigh(gatef))
-    print "up §"(weigh(upf))
-    print "down §"(weigh(downf))
+    console.out ⇇ "unit layer\n"
+    console.out ⇇ "flops_per_unit 5033164800\n"
+    console.out ⇇ "bytes_per_unit 28344320\n"
+    console.out ⇇ "q §\n"(weigh(qf))
+    console.out ⇇ "k §\n"(weigh(kf))
+    console.out ⇇ "v §\n"(weigh(vf))
+    console.out ⇇ "o §\n"(weigh(ov))
+    console.out ⇇ "gate §\n"(weigh(gatef))
+    console.out ⇇ "up §\n"(weigh(upf))
+    console.out ⇇ "down §\n"(weigh(downf))
 }
 
 +++ text stdout

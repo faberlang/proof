@@ -13,6 +13,8 @@ args = ["1"]
 Third form of \texttt{gemm-layer}, expressing each inner product as \texttt{reduce via sum from 0 .. K let k \{ ... \}} alongside \texttt{-expr} (\texttt{⋅}) and \texttt{-lane} (explicit accumulator loop). Shares the identical SmolLM2-360M shapes ($T = 256$, $9.83\,\mathrm{M}$ weights, $2 T \cdot 9{,}830{,}400\,\mathrm{FLOP}$), dyadic inputs, and exact integer checksums. Run with \texttt{faber run --device metal training/clean-room/gemm-layer-reduce/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 @ public
 kernel fill_w<size K, size N>(mut tensor<f32, [K, N]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
@@ -30,18 +32,16 @@ kernel fill_x<size T, size K>(mut tensor<f32, [T, K]> x) → void {
 @ public
 kernel gemm<size T, size K, size N>(tensor<f32, [T, K]> x, tensor<f32, [K, N]> w, mut tensor<f32, [T, N]> y) → void {
     for from y at [t, c] thread lane let old {
-        y[[t, c]] ← reduce via sum from 0 ‥ K let k {
-            return x[[t, k]] * w[[k, c]]
-        }
+        y[[t, c]] ← ∑ from 0 ‥ K let k ∴ x[[t, k]] * w[[k, c]]
     }
 }
 
-fn weigh<size T, size N>(tensor<f32, [T, N]> y) → int {
-    mut int total ← 0
+fn weigh<size T, size N>(tensor<f32, [T, N]> y) → signed {
+    mut signed total ← 0
 
     for exclusive T let t {
         for exclusive N let c {
-            total ← total + (y[[t, c]] * 32.0 ↦ int via floor ⊥ 0) * ((t * N + c) % 89 + 1)
+            total ← total + (y[[t, c]] * 32.0 ↦ signed via floor ⊥ 0) * ((t * N + c) % 89 + 1)
         }
     }
 
@@ -51,9 +51,9 @@ fn weigh<size T, size N>(tensor<f32, [T, N]> y) → int {
 const size T = 256
 
 @ cli { name = "gemm-layer-reduce" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [960, 960]> wq ← tensor<f32, [960, 960]> {}
     mut tensor<f32, [960, 320]> wk ← tensor<f32, [960, 320]> {}
     mut tensor<f32, [960, 320]> wv ← tensor<f32, [960, 320]> {}
@@ -95,15 +95,15 @@ main args args {
         panic err
     }
 
-    print "unit layer"
-    print "flops_per_unit 5033164800"
-    print "q §"(weigh(q))
-    print "k §"(weigh(k))
-    print "v §"(weigh(v))
-    print "o §"(weigh(o))
-    print "gate §"(weigh(gate))
-    print "up §"(weigh(up))
-    print "down §"(weigh(down))
+    console.out ⇇ "unit layer\n"
+    console.out ⇇ "flops_per_unit 5033164800\n"
+    console.out ⇇ "q §\n"(weigh(q))
+    console.out ⇇ "k §\n"(weigh(k))
+    console.out ⇇ "v §\n"(weigh(v))
+    console.out ⇇ "o §\n"(weigh(o))
+    console.out ⇇ "gate §\n"(weigh(gate))
+    console.out ⇇ "up §\n"(weigh(up))
+    console.out ⇇ "down §\n"(weigh(down))
 }
 
 +++ text stdout
