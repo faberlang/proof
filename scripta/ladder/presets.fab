@@ -1,0 +1,650 @@
++++ toml
+locale = "en"
+
++++ faber
+# Versioned benchmark plan presets spanning CPU smoke, the four historical
+# host domain groups, selective ramp and device groups, and full inventory.
+# Expensive, accelerator, paid, and optional-dependency execution require
+# explicit opt-in through SelectionPolicy.
+
+import from "./catalog" let cat
+import from "./plan" let p
+
+@ public
+const string PRESETS_SCHEMA = "proof.ladder.presets.v1"
+
+@ public
+const unsigned PRESETS_VERSION = 1
+
+@ public
+enum PresetTier {
+    Smoke = 0,
+    HostDomain = 1,
+    Ramp = 2,
+    Device = 3,
+    Full = 4
+}
+
+@ public
+enum CostClass {
+    LocalFast = 0,
+    LocalModerate = 1,
+    LocalExpensive = 2,
+    Accelerator = 3,
+    Paid = 4
+}
+
+@ public
+union PresetError {
+    @ shared
+    string message
+
+    UnknownPreset,
+    OptInRequired,
+    PlanFailure
+}
+
+@ public
+class PresetFlags {
+    let bool expensive
+    let bool uses_accelerator
+    let bool uses_paid
+    let bool requires_optional_deps
+    let bool includes_expected_failures
+}
+
+@ public
+class SelectionPolicy {
+    let bool allow_expensive
+    let bool allow_accelerator
+    let bool allow_paid
+    let bool allow_optional_deps
+}
+
+@ public
+class PresetOverrides {
+    let list<string> input_shapes
+    let list<string> work_counts
+    let list<string> targets
+    let list<string> devices
+    let list<unsigned> threads
+    let p.PlanMode ∪ none mode
+    let unsigned ∪ none warmups
+    let unsigned ∪ none repetitions
+}
+
+@ public
+class PlanPreset {
+    let string id
+    let unsigned version
+    let string description
+    let PresetTier tier
+    let CostClass cost_class
+    let p.PlanMode default_mode
+    let p.PlanSelector selector
+    let list<string> default_input_shapes
+    let list<string> default_work_counts
+    let list<string> default_targets
+    let list<string> default_devices
+    let list<unsigned> default_threads
+    let unsigned default_warmups
+    let unsigned default_repetitions
+    let PresetFlags flags
+}
+
+@ public
+class HostGroupPartition {
+    let list<string> group_ids
+    let list<string> covered_domains
+    let list<string> duplicate_domains
+    let list<string> missing_domains
+    let unsigned total_cases
+    let list<string> duplicate_case_ids
+    let list<string> missing_case_ids
+    let bool exact
+}
+
+@ public
+class FullReconciliation {
+    let unsigned catalog_total
+    let unsigned planned_unique_ids
+    let unsigned gpu_variant_size_points
+    let unsigned eligible_ramps
+    let unsigned fixed_check_training
+    let unsigned expected_failure_training
+    let unsigned host_cases
+    let unsigned gpu_cases
+    let bool ok
+}
+
+@ public
+fn preset_tier_name(PresetTier tier) → string {
+    match all tier {
+        case PresetTier.Smoke then return "smoke"
+        case PresetTier.HostDomain then return "host_domain"
+        case PresetTier.Ramp then return "ramp"
+        case PresetTier.Device then return "device"
+        case PresetTier.Full then return "full"
+    }
+}
+
+@ public
+fn cost_class_name(CostClass cost) → string {
+    match all cost {
+        case CostClass.LocalFast then return "local_fast"
+        case CostClass.LocalModerate then return "local_moderate"
+        case CostClass.LocalExpensive then return "local_expensive"
+        case CostClass.Accelerator then return "accelerator"
+        case CostClass.Paid then return "paid"
+    }
+}
+
+@ public
+fn preset_error_tag(PresetError err) → string {
+    match all err {
+        case UnknownPreset let ? then return "unknown_preset"
+        case OptInRequired let ? then return "opt_in_required"
+        case PlanFailure let ? then return "plan_failure"
+    }
+}
+
+@ public
+fn default_selection_policy() → SelectionPolicy {
+    return SelectionPolicy { allow_expensive ← false, allow_accelerator ← false, allow_paid ← false, allow_optional_deps ← false }
+}
+
+@ public
+fn opt_in_selection_policy() → SelectionPolicy {
+    return SelectionPolicy { allow_expensive ← true, allow_accelerator ← true, allow_paid ← true, allow_optional_deps ← true }
+}
+
+@ public
+fn empty_overrides() → PresetOverrides {
+    return PresetOverrides { input_shapes ← empty, work_counts ← empty, targets ← empty, devices ← empty, threads ← empty, mode ← null, warmups ← null, repetitions ← null }
+}
+
+fn no_flags() → PresetFlags {
+    return PresetFlags { expensive ← false, uses_accelerator ← false, uses_paid ← false, requires_optional_deps ← false, includes_expected_failures ← false }
+}
+
+fn mode_of(string name) → p.PlanMode {
+    let p.PlanMode ∪ none parsed ← p.parse_plan_mode(name)
+    if parsed ⊨ none {
+        panic "unknown plan mode '§'"(name)
+    }
+    return parsed
+}
+
+fn host_domain_preset(string id, string description, list<string> domains) → PlanPreset {
+    return PlanPreset { id ← id, version ← PRESETS_VERSION, description ← description, tier ← PresetTier.HostDomain, cost_class ← CostClass.LocalModerate, default_mode ← mode_of("production"), selector ← p.PlanSelector { suites ← ["bench"], domains ← domains, case_ids ← empty, variants ← empty }, default_input_shapes ← ["default"], default_work_counts ← ["default"], default_targets ← ["clif-jit"], default_devices ← ["cpu"], default_threads ← [1], default_warmups ← 1, default_repetitions ← 5, flags ← no_flags() }
+}
+
+fn device_gpu_preset(string id, string description, list<string> work_counts, unsigned reps) → PlanPreset {
+    return PlanPreset { id ← id, version ← PRESETS_VERSION, description ← description, tier ← PresetTier.Device, cost_class ← CostClass.Accelerator, default_mode ← mode_of("research"), selector ← p.PlanSelector { suites ← ["bench-gpu"], domains ← empty, case_ids ← empty, variants ← empty }, default_input_shapes ← ["default"], default_work_counts ← work_counts, default_targets ← empty, default_devices ← empty, default_threads ← [1], default_warmups ← 1, default_repetitions ← reps, flags ← PresetFlags { expensive ← true, uses_accelerator ← true, uses_paid ← false, requires_optional_deps ← true, includes_expected_failures ← false } }
+}
+
+@ public
+fn smoke_preset() → PlanPreset {
+    return PlanPreset { id ← "cpu-smoke", version ← PRESETS_VERSION, description ← "Seconds-scale CPU smoke covering one fast unrestricted case from each historical host group", tier ← PresetTier.Smoke, cost_class ← CostClass.LocalFast, default_mode ← mode_of("check"), selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench:integer-loop", "bench:list-sieve", "bench:runtime-startup", "bench:workload-dot"], variants ← empty }, default_input_shapes ← ["default"], default_work_counts ← ["default"], default_targets ← ["clif-jit"], default_devices ← ["cpu"], default_threads ← [1], default_warmups ← 0, default_repetitions ← 1, flags ← no_flags() }
+}
+
+@ public
+fn host_group_presets() → list<PlanPreset> {
+    return [host_domain_preset("host-numerics", "Historical host numerics group (numerics, tensors)", ["numerics", "tensors"]), host_domain_preset("host-collections", "Historical host collections group (collections, text)", ["collections", "text"]), host_domain_preset("host-runtime", "Historical host runtime group (types, control, parallel, runtime)", ["types", "control", "parallel", "runtime"]), host_domain_preset("host-workloads", "Historical host workloads group (workloads)", ["workloads"])]
+}
+
+@ public
+fn ramp_presets() → list<PlanPreset> {
+    let p.PlanMode prod ← mode_of("production")
+    let PlanPreset stencil ← PlanPreset { id ← "ramp-stencil", version ← PRESETS_VERSION, description ← "Stencil throughput ramp suite", tier ← PresetTier.Ramp, cost_class ← CostClass.LocalExpensive, default_mode ← prod, selector ← p.PlanSelector { suites ← ["stencil"], domains ← empty, case_ids ← empty, variants ← empty }, default_input_shapes ← ["default"], default_work_counts ← ["default"], default_targets ← ["clif-jit"], default_devices ← ["cpu"], default_threads ← [1], default_warmups ← 1, default_repetitions ← 3, flags ← PresetFlags { expensive ← true, uses_accelerator ← false, uses_paid ← false, requires_optional_deps ← false, includes_expected_failures ← false } }
+    let PlanPreset inference ← PlanPreset { id ← "ramp-inference", version ← PRESETS_VERSION, description ← "Inference throughput ramp suite (includes optional-dependency cases)", tier ← PresetTier.Ramp, cost_class ← CostClass.LocalExpensive, default_mode ← prod, selector ← p.PlanSelector { suites ← ["inference"], domains ← empty, case_ids ← empty, variants ← empty }, default_input_shapes ← ["default"], default_work_counts ← ["default"], default_targets ← ["clif-jit"], default_devices ← ["cpu"], default_threads ← [1], default_warmups ← 1, default_repetitions ← 3, flags ← PresetFlags { expensive ← true, uses_accelerator ← false, uses_paid ← false, requires_optional_deps ← true, includes_expected_failures ← false } }
+    let PlanPreset training ← PlanPreset { id ← "ramp-training", version ← PRESETS_VERSION, description ← "Training throughput ramp suite plus fixed check and expected-failure diagnostics", tier ← PresetTier.Ramp, cost_class ← CostClass.LocalExpensive, default_mode ← prod, selector ← p.PlanSelector { suites ← ["training"], domains ← empty, case_ids ← empty, variants ← empty }, default_input_shapes ← ["default"], default_work_counts ← ["default"], default_targets ← ["clif-jit"], default_devices ← ["cpu"], default_threads ← [1], default_warmups ← 1, default_repetitions ← 3, flags ← PresetFlags { expensive ← true, uses_accelerator ← false, uses_paid ← false, requires_optional_deps ← true, includes_expected_failures ← true } }
+    return [stencil, inference, training]
+}
+
+@ public
+fn device_presets() → list<PlanPreset> {
+    let unsigned reps_short ← 3
+    let unsigned reps_long ← 5
+    return [device_gpu_preset("device-gpu-small", "External comparison and GPU scenarios at small size", ["small"], reps_short), device_gpu_preset("device-gpu-medium", "External comparison and GPU scenarios at medium size", ["medium"], reps_short), device_gpu_preset("device-gpu-large", "External comparison and GPU scenarios at large size", ["large"], reps_long), device_gpu_preset("device-gpu-matrix", "Full small/medium/large matrix across all bench-gpu variants", ["small", "medium", "large"], reps_short)]
+}
+
+@ public
+fn full_inventory_preset() → PlanPreset {
+    return PlanPreset { id ← "full-inventory", version ← PRESETS_VERSION, description ← "All 181 catalog entries across all five benchmark suites", tier ← PresetTier.Full, cost_class ← CostClass.Accelerator, default_mode ← mode_of("production"), selector ← p.default_selector(), default_input_shapes ← ["default"], default_work_counts ← ["default"], default_targets ← empty, default_devices ← empty, default_threads ← [1], default_warmups ← 1, default_repetitions ← 3, flags ← PresetFlags { expensive ← true, uses_accelerator ← true, uses_paid ← false, requires_optional_deps ← true, includes_expected_failures ← true } }
+}
+
+@ public
+fn all_presets() → list<PlanPreset> {
+    mut list<PlanPreset> out ← [smoke_preset()]
+    out.extend(host_group_presets())
+    out.extend(ramp_presets())
+    out.extend(device_presets())
+    out.append(full_inventory_preset())
+    return out
+}
+
+@ public
+fn find_preset(string preset_id) → PlanPreset ∪ none {
+    for from all_presets() let preset {
+        if preset.id ≡ preset_id then return preset
+    }
+
+    return null
+}
+
+@ public
+fn check_selection_policy(PlanPreset preset, SelectionPolicy policy) → void ⇥ PresetError {
+    let PresetFlags f ← preset.flags
+    reject f.expensive and ¬ policy.allow_expensive throw variant OptInRequired { message ← "preset '§' requires allow_expensive = true"(preset.id) }
+    reject f.uses_accelerator and ¬ policy.allow_accelerator throw variant OptInRequired { message ← "preset '§' requires allow_accelerator = true"(preset.id) }
+    reject f.uses_paid and ¬ policy.allow_paid throw variant OptInRequired { message ← "preset '§' requires allow_paid = true"(preset.id) }
+    reject f.requires_optional_deps and ¬ policy.allow_optional_deps throw variant OptInRequired { message ← "preset '§' requires allow_optional_deps = true"(preset.id) }
+}
+
+@ public
+fn build_plan_spec(PlanPreset preset, PresetOverrides overrides) → p.PlanSpec {
+    let p.PlanMode mode ← overrides.mode ⁇ preset.default_mode
+    let unsigned warmups ← overrides.warmups ⁇ preset.default_warmups
+    let unsigned reps ← overrides.repetitions ⁇ preset.default_repetitions
+    let list<string> shapes ← when overrides.input_shapes.length() ≻ 0 then overrides.input_shapes else preset.default_input_shapes
+    let list<string> works ← when overrides.work_counts.length() ≻ 0 then overrides.work_counts else preset.default_work_counts
+    let list<string> targets ← when overrides.targets.length() ≻ 0 then overrides.targets else preset.default_targets
+    let list<string> devices ← when overrides.devices.length() ≻ 0 then overrides.devices else preset.default_devices
+    let list<unsigned> threads ← when overrides.threads.length() ≻ 0 then overrides.threads else preset.default_threads
+    return p.PlanSpec { name ← preset.id, mode ← mode, selector ← preset.selector, input_shapes ← shapes, work_counts ← works, targets ← targets, devices ← devices, threads ← threads, warmups ← warmups, repetitions ← reps, catalog_digest ← "" }
+}
+
+fn expand_plan_checked(cat.Catalog catalog, p.PlanSpec spec) → p.BenchmarkPlan ⇥ PresetError {
+    do {
+        return p.expand_plan(catalog, spec)
+    }
+    catch err {
+        throw variant PlanFailure { message ← "plan expansion failed: §"(err.message) }
+    }
+}
+
+@ public
+fn expand_preset(cat.Catalog catalog, string preset_id, SelectionPolicy policy, PresetOverrides overrides) → p.BenchmarkPlan ⇥ PresetError {
+    let PlanPreset ∪ none preset ← find_preset(preset_id)
+    if preset ⊨ none then throw variant UnknownPreset { message ← "unknown preset '§'"(preset_id) }
+    check_selection_policy(preset, policy)
+    let p.PlanSpec spec ← build_plan_spec(preset, overrides)
+    return expand_plan_checked(catalog, spec)
+}
+
+@ public
+fn dry_run_all_presets(cat.Catalog catalog, SelectionPolicy policy) → list<p.BenchmarkPlan> ⇥ PresetError {
+    mut list<p.BenchmarkPlan> plans ← empty
+
+    for from all_presets() let preset {
+        check_selection_policy(preset, policy)
+        let p.PlanSpec spec ← build_plan_spec(preset, empty_overrides())
+        plans.append(expand_plan_checked(catalog, spec))
+    }
+
+    return plans
+}
+
+fn unique_sorted_items(list<string> items) → list<string> {
+    if items.length() ≡ 0 then return empty
+    let list<string> ordered ← items.sorted()
+    mut list<string> out ← empty
+
+    for from ordered let item {
+        if out.length() ≡ 0 or out[out.length() - 1] ≢ item {
+            out.append(item)
+        }
+    }
+
+    return out
+}
+
+fn diff_missing(set<string> expected, set<string> actual) → list<string> {
+    mut list<string> missing ← empty
+
+    for from expected let item {
+        if item ∉ actual {
+            missing.append(item)
+        }
+    }
+
+    return missing.sorted()
+}
+
+fn record_seen_item(string item, mut set<string> seen, mut list<string> duplicates) → void {
+    if item ∈ seen {
+        duplicates.append(item)
+        return
+    }
+
+    seen.add(item)
+}
+
+fn collect_host_catalog_sets(cat.Catalog catalog, mut set<string> domains, mut set<string> case_ids) → void {
+    for from catalog.entries let entry {
+        if entry.suite ≢ "bench" then continue
+        domains.add(entry.domain)
+        case_ids.add(entry.id)
+    }
+}
+
+fn collect_plan_case_ids(p.BenchmarkPlan plan) → list<string> {
+    mut list<string> ids ← empty
+
+    for from plan.points let pt {
+        ids.append(pt.case_id)
+    }
+
+    for from plan.coverage.unsupported let u {
+        ids.append(u.case_id)
+    }
+
+    return unique_sorted_items(ids)
+}
+
+@ public
+fn verify_host_group_partition(cat.Catalog catalog) → HostGroupPartition ⇥ PresetError {
+    mut set<string> expected_domains ← empty
+    mut set<string> expected_cases ← empty
+    collect_host_catalog_sets(catalog, mut expected_domains, mut expected_cases)
+
+    mut set<string> seen_domains ← empty
+    mut list<string> dup_domains ← empty
+    mut set<string> seen_cases ← empty
+    mut list<string> dup_cases ← empty
+    mut list<string> group_ids ← empty
+    mut unsigned total_cases ← 0
+    let SelectionPolicy policy ← default_selection_policy()
+
+    for from host_group_presets() let preset {
+        group_ids.append(preset.id)
+
+        for from preset.selector.domains let dom {
+            record_seen_item(dom, mut seen_domains, mut dup_domains)
+        }
+
+        let p.BenchmarkPlan plan ← expand_preset(catalog, preset.id, policy, empty_overrides())
+        let list<string> plan_ids ← collect_plan_case_ids(plan)
+        total_cases ← total_cases + plan_ids.length()
+
+        for from plan_ids let cid {
+            record_seen_item(cid, mut seen_cases, mut dup_cases)
+        }
+    }
+
+    let list<string> missing_domains ← diff_missing(expected_domains, seen_domains)
+    let list<string> missing_cases ← diff_missing(expected_cases, seen_cases)
+    let bool exact ← dup_domains.length() ≡ 0 and missing_domains.length() ≡ 0 and dup_cases.length() ≡ 0 and missing_cases.length() ≡ 0
+    return HostGroupPartition { group_ids ← group_ids, covered_domains ← diff_missing(seen_domains, empty), duplicate_domains ← unique_sorted_items(dup_domains), missing_domains ← missing_domains, total_cases ← total_cases, duplicate_case_ids ← unique_sorted_items(dup_cases), missing_case_ids ← missing_cases, exact ← exact }
+}
+
+fn count_training_kinds(cat.Catalog catalog, mut unsigned ramps, mut unsigned fixed_checks, mut unsigned expected_failures) → void {
+    for from catalog.entries let entry {
+        if entry.suite ≢ "training" then continue
+
+        switch cat.entry_kind_name(entry.kind) {
+            case "ramp" then ramps ↑
+            case "fixed_check" then fixed_checks ↑
+            case "expected_failure" then expected_failures ↑
+            default {}
+        }
+    }
+}
+
+fn count_ramp_suite_cases(cat.Catalog catalog, string suite_name) → unsigned {
+    mut unsigned count ← 0
+
+    for from catalog.entries let entry {
+        if entry.suite ≡ suite_name and cat.entry_kind_name(entry.kind) ≡ "ramp" {
+            count ↑
+        }
+    }
+
+    return count
+}
+
+fn entry_uses_accelerator(cat.CatalogEntry entry) → bool {
+    for from entry.target_restrictions let target {
+        if target ∈ ["amd", "cuda", "gpu", "metal"] then return true
+    }
+
+    for from entry.variants let v {
+        if v.device ∈ ["amd", "cuda", "gpu", "metal"] then return true
+    }
+
+    return false
+}
+
+@ public
+fn plan_uses_accelerator(cat.Catalog catalog, p.BenchmarkPlan plan) → bool {
+    for from plan.points let pt {
+        if pt.device ∈ ["amd", "cuda", "gpu", "metal"] then return true
+
+        let cat.CatalogEntry ∪ none entry ← cat.find_entry(catalog, pt.case_id)
+        if entry ⊭ none and entry_uses_accelerator(entry) {
+            return true
+        }
+    }
+
+    return false
+}
+
+@ public
+fn plan_requires_optional_deps(cat.Catalog catalog, p.BenchmarkPlan plan) → bool {
+    for from plan.points let pt {
+        let cat.CatalogEntry ∪ none entry ← cat.find_entry(catalog, pt.case_id)
+        if entry ⊭ none and entry.optional_deps.length() ≻ 0 {
+            return true
+        }
+    }
+
+    return false
+}
+
+@ public
+fn reconcile_full_inventory(cat.Catalog catalog) → FullReconciliation ⇥ PresetError {
+    let SelectionPolicy policy ← opt_in_selection_policy()
+    let p.BenchmarkPlan full_plan ← expand_preset(catalog, "full-inventory", policy, empty_overrides())
+    let p.BenchmarkPlan gpu_matrix ← expand_preset(catalog, "device-gpu-matrix", policy, empty_overrides())
+    let list<string> full_ids ← collect_plan_case_ids(full_plan)
+
+    mut unsigned training_ramps ← 0
+    mut unsigned training_checks ← 0
+    mut unsigned training_failures ← 0
+    count_training_kinds(catalog, mut training_ramps, mut training_checks, mut training_failures)
+
+    let unsigned inf_ramps ← count_ramp_suite_cases(catalog, "inference")
+    let unsigned stencil_ramps ← count_ramp_suite_cases(catalog, "stencil")
+    let unsigned total_ramps ← inf_ramps + training_ramps + stencil_ramps
+    let cat.CatalogSummary summary ← cat.catalog_summary(catalog)
+    let bool ok ← full_ids.length() ≡ summary.total and gpu_matrix.coverage.planned_points ≡ 96 and total_ramps ≡ 93 and training_checks + training_failures ≡ 3
+    return FullReconciliation { catalog_total ← summary.total, planned_unique_ids ← full_ids.length(), gpu_variant_size_points ← gpu_matrix.coverage.planned_points, eligible_ramps ← total_ramps, fixed_check_training ← training_checks, expected_failure_training ← training_failures, host_cases ← summary.bench, gpu_cases ← summary.bench_gpu, ok ← ok }
+}
+
++++ faber test
+import from "faber:fs"
+import from "./catalog" let cat
+import from "./plan" let p
+import from "./presets" let pr
+
+fn fixture_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+
+    panic "unable to locate repository root for preset tests"
+}
+
+fn must_catalog() → cat.Catalog {
+    do {
+        return cat.load_catalog(fixture_root())
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_expand_preset(cat.Catalog catalog, string preset_id, pr.SelectionPolicy policy, pr.PresetOverrides overrides) → p.BenchmarkPlan {
+    do {
+        return pr.expand_preset(catalog, preset_id, policy, overrides)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn expect_preset_error(cat.Catalog catalog, string preset_id, pr.SelectionPolicy policy, string expected_tag) → bool {
+    do {
+        let p.BenchmarkPlan ? ← pr.expand_preset(catalog, preset_id, policy, pr.empty_overrides())
+        return false
+    }
+    catch err {
+        return pr.preset_error_tag(err) ≡ expected_tag
+    }
+}
+
+describe "presets catalog and smoke" {
+    test "dry-runs every preset with opt-in policy" {
+        let cat.Catalog catalog ← must_catalog()
+        let list<pr.PlanPreset> presets ← pr.all_presets()
+        assert presets.length() ≡ 13
+
+        do {
+            let list<p.BenchmarkPlan> plans ← pr.dry_run_all_presets(catalog, pr.opt_in_selection_policy())
+            assert plans.length() ≡ presets.length()
+
+            for exclusive plans.length() let i {
+                assert plans[i].name ≡ presets[i].id
+                assert plans[i].plan_digest.length() ≡ 64
+                assert plans[i].coverage.selected_cases ≻ 0
+            }
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "cpu-smoke selects zero paid, accelerator, or optional-dependency work" {
+        let cat.Catalog catalog ← must_catalog()
+        let pr.PlanPreset ∪ none maybe ← pr.find_preset("cpu-smoke")
+        assert maybe ⊭ none
+        assert maybe.flags.expensive ≡ false
+        assert maybe.flags.uses_accelerator ≡ false
+        assert maybe.flags.uses_paid ≡ false
+        assert maybe.flags.requires_optional_deps ≡ false
+
+        let p.BenchmarkPlan smoke ← must_expand_preset(catalog, "cpu-smoke", pr.default_selection_policy(), pr.empty_overrides())
+        assert smoke.coverage.selected_cases ≡ 4
+        assert smoke.coverage.planned_points ≡ 4
+        assert smoke.coverage.planned_attempts ≡ 4
+        assert smoke.coverage.unsupported_points ≡ 0
+        assert smoke.coverage.devices.length() ≡ 1
+        assert smoke.coverage.devices[0] ≡ "cpu"
+        assert smoke.coverage.targets.length() ≡ 1
+        assert smoke.coverage.targets[0] ≡ "clif-jit"
+        assert ¬ pr.plan_uses_accelerator(catalog, smoke)
+        assert ¬ pr.plan_requires_optional_deps(catalog, smoke)
+    }
+
+    test "blocks expensive, accelerator, and optional-dependency presets without opt-in" {
+        let cat.Catalog catalog ← must_catalog()
+        let pr.SelectionPolicy locked ← pr.default_selection_policy()
+        assert expect_preset_error(catalog, "ramp-stencil", locked, "opt_in_required")
+        assert expect_preset_error(catalog, "ramp-inference", locked, "opt_in_required")
+        assert expect_preset_error(catalog, "ramp-training", locked, "opt_in_required")
+        assert expect_preset_error(catalog, "device-gpu-small", locked, "opt_in_required")
+        assert expect_preset_error(catalog, "device-gpu-matrix", locked, "opt_in_required")
+        assert expect_preset_error(catalog, "full-inventory", locked, "opt_in_required")
+        assert expect_preset_error(catalog, "does-not-exist", locked, "unknown_preset")
+
+        let pr.SelectionPolicy exp_only ← pr.SelectionPolicy { allow_expensive ← true, allow_accelerator ← false, allow_paid ← false, allow_optional_deps ← false }
+        let p.BenchmarkPlan stencil ← must_expand_preset(catalog, "ramp-stencil", exp_only, pr.empty_overrides())
+        assert stencil.coverage.selected_cases ≡ 13
+        assert expect_preset_error(catalog, "ramp-inference", exp_only, "opt_in_required")
+        assert expect_preset_error(catalog, "device-gpu-small", exp_only, "opt_in_required")
+    }
+}
+
+describe "historical host groups and reconciliation" {
+    test "four host groups partition all 9 domains and 62 host IDs exactly once" {
+        let cat.Catalog catalog ← must_catalog()
+
+        do {
+            let pr.HostGroupPartition part ← pr.verify_host_group_partition(catalog)
+            assert part.exact
+            assert part.group_ids.length() ≡ 4
+            assert part.covered_domains.length() ≡ 9
+            assert part.duplicate_domains.length() ≡ 0
+            assert part.missing_domains.length() ≡ 0
+            assert part.total_cases ≡ 62
+            assert part.duplicate_case_ids.length() ≡ 0
+            assert part.missing_case_ids.length() ≡ 0
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "host group counts match workflow definitions" {
+        let cat.Catalog catalog ← must_catalog()
+        let pr.SelectionPolicy policy ← pr.default_selection_policy()
+        let p.BenchmarkPlan num ← must_expand_preset(catalog, "host-numerics", policy, pr.empty_overrides())
+        let p.BenchmarkPlan col ← must_expand_preset(catalog, "host-collections", policy, pr.empty_overrides())
+        let p.BenchmarkPlan rt ← must_expand_preset(catalog, "host-runtime", policy, pr.empty_overrides())
+        let p.BenchmarkPlan wl ← must_expand_preset(catalog, "host-workloads", policy, pr.empty_overrides())
+        assert num.coverage.selected_cases ≡ 24
+        assert col.coverage.selected_cases ≡ 14
+        assert rt.coverage.selected_cases ≡ 16
+        assert wl.coverage.selected_cases ≡ 8
+        assert num.coverage.unsupported_points ≡ 0
+        assert col.coverage.unsupported_points ≡ 0
+        assert rt.coverage.unsupported_points ≡ 0
+        assert wl.coverage.unsupported_points ≡ 0
+    }
+
+    test "reconciles full inventory with 181 IDs, 96 gpu points, 93 ramps, and 3 training non-ramps" {
+        let cat.Catalog catalog ← must_catalog()
+
+        do {
+            let pr.FullReconciliation rec ← pr.reconcile_full_inventory(catalog)
+            assert rec.ok
+            assert rec.catalog_total ≡ 181
+            assert rec.planned_unique_ids ≡ 181
+            assert rec.gpu_variant_size_points ≡ 96
+            assert rec.eligible_ramps ≡ 93
+            assert rec.fixed_check_training ≡ 2
+            assert rec.expected_failure_training ≡ 1
+            assert rec.host_cases ≡ 62
+            assert rec.gpu_cases ≡ 23
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "keeps shape expansion, work count, and repetitions independent" {
+        let cat.Catalog catalog ← must_catalog()
+        let pr.SelectionPolicy policy ← pr.default_selection_policy()
+        let pr.PresetOverrides base ← pr.PresetOverrides { input_shapes ← ["square", "wide"], work_counts ← ["100", "200"], targets ← empty, devices ← empty, threads ← empty, mode ← p.PlanMode.Production, warmups ← 0, repetitions ← 1 }
+        let pr.PresetOverrides more_reps ← pr.PresetOverrides { input_shapes ← ["square", "wide"], work_counts ← ["100", "200"], targets ← empty, devices ← empty, threads ← empty, mode ← p.PlanMode.Production, warmups ← 0, repetitions ← 3 }
+        let p.BenchmarkPlan p1 ← must_expand_preset(catalog, "cpu-smoke", policy, base)
+        let p.BenchmarkPlan p3 ← must_expand_preset(catalog, "cpu-smoke", policy, more_reps)
+        assert p1.coverage.planned_points ≡ 16
+        assert p1.coverage.planned_attempts ≡ 16
+        assert p3.coverage.planned_points ≡ 16
+        assert p3.coverage.planned_attempts ≡ 48
+        assert p1.points[0].point_key ≡ p3.points[0].point_key
+    }
+
+    test "formats preset metadata names cleanly" {
+        assert pr.preset_tier_name(pr.PresetTier.Smoke) ≡ "smoke"
+        assert pr.preset_tier_name(pr.PresetTier.HostDomain) ≡ "host_domain"
+        assert pr.preset_tier_name(pr.PresetTier.Ramp) ≡ "ramp"
+        assert pr.preset_tier_name(pr.PresetTier.Device) ≡ "device"
+        assert pr.preset_tier_name(pr.PresetTier.Full) ≡ "full"
+        assert pr.cost_class_name(pr.CostClass.LocalFast) ≡ "local_fast"
+        assert pr.cost_class_name(pr.CostClass.Accelerator) ≡ "accelerator"
+        assert pr.cost_class_name(pr.CostClass.Paid) ≡ "paid"
+    }
+}
