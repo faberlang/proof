@@ -1,0 +1,1066 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pure, deterministic adaptive work-doubling progression for benchmark ramps.
+# Evaluates completed observations across n = start_n * 2^k without spawning
+# processes. Preserves first-to-last slope, final-doubling slope, 20% straight-
+# line check, and fixed operand selection. Tracks input shapes separately from
+# work-unit count N, bounds repetitions/doublings/overflow/wall budget, and
+# never counts timeouts, failures, refusals, warmups, or interruptions as throughput.
+
+import from "./plan" let p
+import from "./receipt" let rc
+
+@ public
+const string RAMP_SCHEMA = "proof.ladder.ramp.v1"
+
+@ public
+const unsigned DEFAULT_START_N = 1
+
+@ public
+const f64 DEFAULT_LIMIT_S = 5.0
+
+@ public
+const f64 DEFAULT_RUN_TIMEOUT_S = 120.0
+
+@ public
+const unsigned DEFAULT_REPEAT = 1
+
+@ public
+const unsigned DEFAULT_MAX_REPETITIONS = 25
+
+@ public
+const unsigned DEFAULT_MAX_DOUBLINGS = 40
+
+@ public
+const f64 DEFAULT_WALL_BUDGET_S = 600.0
+
+@ public
+const f64 NONLINEARITY_TOLERANCE = 0.2
+
+@ public
+const unsigned DEFAULT_MAX_N = 4611686018427387904
+
+@ public
+enum ObservationStatus {
+    Passed = 0,
+    Failed = 1,
+    Refused = 2,
+    Interrupted = 3,
+    TimedOut = 4
+}
+
+@ public
+enum RampOutcome {
+    InProgress = 0,
+    Completed = 1,
+    Stopped = 2,
+    Unknown = 3
+}
+
+@ public
+enum StopReason {
+    Continue = 0,
+    LimitReached = 1,
+    MaxDoublings = 2,
+    Overflow = 3,
+    WallBudgetExceeded = 4,
+    Timeout = 5,
+    CorrectnessFailed = 6,
+    RunFailed = 7,
+    DeviceRefused = 8
+}
+
+@ public
+enum SlopeStatus {
+    Unknown = 0,
+    Linear = 1,
+    Nonlinear = 2,
+    NonPositive = 3
+}
+
+@ public
+union RampError {
+    @ shared
+    string message
+
+    InvalidConfig,
+    InvalidObservation,
+    ShapeMismatch,
+    DuplicateObservation
+}
+
+@ public
+class UnitFacts {
+    let string unit
+    let unsigned ∪ none bytes_per_unit
+    let unsigned ∪ none flops_per_unit
+}
+
+@ public
+class RampConfig {
+    let string case_id
+    let string input_shape
+    let list<string> fixed_args
+    let unsigned start_n
+    let f64 limit_s
+    let f64 run_timeout_s
+    let unsigned repeat
+    let unsigned max_repetitions
+    let unsigned max_doublings
+    let unsigned max_n
+    let f64 wall_budget_s
+    let f64 nonlinearity_tolerance
+    let UnitFacts facts
+}
+
+@ public
+class RampObservation {
+    let string attempt_id
+    let string input_shape
+    let unsigned n
+    let bool is_warmup
+    let ObservationStatus status
+    let bool correctness_passed
+    let f64 duration_s
+    let string reason
+}
+
+@ public
+class RampPoint {
+    let unsigned n
+    let f64 wall_s
+    let unsigned sample_count
+}
+
+@ public
+class RampSummary {
+    let SlopeStatus slope_status
+    let list<RampPoint> points
+    let unsigned ∪ none last_n
+    let f64 ∪ none unit_s
+    let f64 ∪ none marginal_s
+    let f64 ∪ none unit_ms
+    let f64 ∪ none marginal_unit_ms
+    let f64 ∪ none units_per_s
+    let f64 ∪ none setup_s
+    let bool straight
+    let string unit
+    let f64 ∪ none gb_per_s
+    let f64 ∪ none gflop_per_s
+    let string reason
+}
+
+@ public
+class RampDecision {
+    let string schema
+    let string case_id
+    let string input_shape
+    let list<string> fixed_args
+    let RampOutcome outcome
+    let StopReason stop_reason
+    let unsigned ∪ none next_n
+    let unsigned ∪ none failed_n
+    let unsigned doublings_completed
+    let f64 elapsed_wall_s
+    let unsigned excluded_count
+    let unsigned timeout_count
+    let unsigned interrupted_count
+    let unsigned failure_count
+    let unsigned refused_count
+    let unsigned warmup_count
+    let RampSummary summary
+    let string reason
+}
+
+class Tallies {
+    mut f64 elapsed_wall_s
+    mut unsigned excluded_count
+    mut unsigned timeout_count
+    mut unsigned interrupted_count
+    mut unsigned failure_count
+    mut unsigned refused_count
+    mut unsigned warmup_count
+}
+
+class LevelEval {
+    let StopReason ∪ none terminal_stop
+    let string terminal_reason
+    let list<f64> sample_durations
+}
+
+fn err_config(string msg) → RampError {
+    return variant InvalidConfig { message ← msg }
+}
+
+fn err_obs(string msg) → RampError {
+    return variant InvalidObservation { message ← msg }
+}
+
+fn err_shape(string msg) → RampError {
+    return variant ShapeMismatch { message ← msg }
+}
+
+fn err_dup(string msg) → RampError {
+    return variant DuplicateObservation { message ← msg }
+}
+
+@ public
+fn observation_status_name(ObservationStatus status) → string {
+    match all status {
+        case ObservationStatus.Passed then return "passed"
+        case ObservationStatus.Failed then return "failed"
+        case ObservationStatus.Refused then return "refused"
+        case ObservationStatus.Interrupted then return "interrupted"
+        case ObservationStatus.TimedOut then return "timed_out"
+    }
+}
+
+@ public
+fn ramp_outcome_name(RampOutcome outcome) → string {
+    match all outcome {
+        case RampOutcome.InProgress then return "in_progress"
+        case RampOutcome.Completed then return "completed"
+        case RampOutcome.Stopped then return "stopped"
+        case RampOutcome.Unknown then return "unknown"
+    }
+}
+
+@ public
+fn stop_reason_name(StopReason reason) → string {
+    match all reason {
+        case StopReason.Continue then return "continue"
+        case StopReason.LimitReached then return "limit_reached"
+        case StopReason.MaxDoublings then return "max_doublings"
+        case StopReason.Overflow then return "overflow"
+        case StopReason.WallBudgetExceeded then return "wall_budget_exceeded"
+        case StopReason.Timeout then return "timeout"
+        case StopReason.CorrectnessFailed then return "correctness_failed"
+        case StopReason.RunFailed then return "run_failed"
+        case StopReason.DeviceRefused then return "device_refused"
+    }
+}
+
+@ public
+fn slope_status_name(SlopeStatus status) → string {
+    match all status {
+        case SlopeStatus.Unknown then return "unknown"
+        case SlopeStatus.Linear then return "linear"
+        case SlopeStatus.Nonlinear then return "nonlinear"
+        case SlopeStatus.NonPositive then return "non_positive"
+    }
+}
+
+@ public
+fn ramp_error_tag(RampError err) → string {
+    match all err {
+        case InvalidConfig let ? then return "invalid_config"
+        case InvalidObservation let ? then return "invalid_observation"
+        case ShapeMismatch let ? then return "shape_mismatch"
+        case DuplicateObservation let ? then return "duplicate_observation"
+    }
+}
+
+@ public
+fn empty_unit_facts() → UnitFacts {
+    return UnitFacts { unit ← "", bytes_per_unit ← null, flops_per_unit ← null }
+}
+
+@ public
+fn default_config(string case_id, string input_shape, list<string> fixed_args) → RampConfig {
+    let list<string> cloned_args ← copy fixed_args
+    return RampConfig { case_id ← case_id, input_shape ← input_shape, fixed_args ← cloned_args, start_n ← DEFAULT_START_N, limit_s ← DEFAULT_LIMIT_S, run_timeout_s ← DEFAULT_RUN_TIMEOUT_S, repeat ← DEFAULT_REPEAT, max_repetitions ← DEFAULT_MAX_REPETITIONS, max_doublings ← DEFAULT_MAX_DOUBLINGS, max_n ← DEFAULT_MAX_N, wall_budget_s ← DEFAULT_WALL_BUDGET_S, nonlinearity_tolerance ← NONLINEARITY_TOLERANCE, facts ← empty_unit_facts() }
+}
+
+@ public
+fn config_from_planned_point(p.PlannedPoint point, list<string> fixed_args, f64 limit_s coalesce DEFAULT_LIMIT_S, unsigned start_n coalesce DEFAULT_START_N) → RampConfig {
+    let unsigned rep_count ← when point.repetitions ≻ 0 then point.repetitions else DEFAULT_REPEAT
+    let unsigned max_reps ← when rep_count ≻ DEFAULT_MAX_REPETITIONS then rep_count else DEFAULT_MAX_REPETITIONS
+    let list<string> cloned_args ← copy fixed_args
+    return RampConfig { case_id ← point.case_id, input_shape ← point.input_shape, fixed_args ← cloned_args, start_n ← start_n, limit_s ← limit_s, run_timeout_s ← DEFAULT_RUN_TIMEOUT_S, repeat ← rep_count, max_repetitions ← max_reps, max_doublings ← DEFAULT_MAX_DOUBLINGS, max_n ← DEFAULT_MAX_N, wall_budget_s ← DEFAULT_WALL_BUDGET_S, nonlinearity_tolerance ← NONLINEARITY_TOLERANCE, facts ← empty_unit_facts() }
+}
+
+@ public
+fn select_fixed_args(list<string> header_args, list<string> ∪ none extra_args) → list<string> {
+    if extra_args ⊭ none {
+        let list<string> cloned ← copy extra_args
+        return cloned
+    }
+
+    if header_args.length() ≼ 1 then return empty
+
+    return header_args.slice(1, header_args.length()) ⊥ empty
+}
+
+@ public
+fn build_case_argv(unsigned n, list<string> fixed_args) → list<string> {
+    mut list<string> argv ← ["§"(n)]
+    argv.extend(fixed_args)
+    return argv
+}
+
+@ public
+fn can_double_n(unsigned n, unsigned max_n) → bool {
+    if n ≡ 0 or max_n ≺ 2 {
+        return false
+    }
+
+    return n ≼ max_n / 2
+}
+
+@ public
+fn next_doubled_n(unsigned n, unsigned max_n) → unsigned ∪ none {
+    if ¬ can_double_n(n, max_n) then return null
+
+    return n * 2
+}
+
+@ public
+fn is_qualifying_observation(RampObservation obs) → bool {
+    if obs.is_warmup then return false
+    if obs.status ≢ ObservationStatus.Passed then return false
+    if ¬ obs.correctness_passed then return false
+    if ¬ obs.duration_s.finite() then return false
+
+    return obs.duration_s ≻ 0.0
+}
+
+@ public
+fn median_f64(list<f64> values) → f64 ∪ none {
+    if values.length() ≡ 0 then return null
+
+    let list<f64> ordered ← sort via asc from values let v {
+        return v
+    }
+    let signed len ↤ (ordered.length()) ⊥ 0
+    let signed mid ← len / 2
+    if len % 2 ≡ 1 then return ordered[mid]
+
+    return (ordered[mid - 1] + ordered[mid]) ÷ 2.0
+}
+
+fn parse_observation_status(string raw) → ObservationStatus ⇥ RampError {
+    switch raw {
+        case "passed" then return ObservationStatus.Passed
+        case "failed" then return ObservationStatus.Failed
+        case "refused" then return ObservationStatus.Refused
+        case "interrupted" then return ObservationStatus.Interrupted
+        case "timed_out" then return ObservationStatus.TimedOut
+        default then throw err_obs("unknown attempt status: §"(raw))
+    }
+}
+
+@ public
+fn observation_from_receipt(rc.AttemptReceipt rec, string input_shape, unsigned n) → RampObservation ⇥ RampError {
+    require input_shape.trim().length() ≻ 0 throw err_obs("input_shape must not be empty")
+    require n ≻ 0 throw err_obs("work count n must be positive")
+    let f64 dur_s ← rc.duration_to_seconds(rec.duration)
+    require dur_s.finite() and dur_s ≽ 0.0 throw err_obs("receipt duration must be finite and non-negative")
+    let ObservationStatus st ← parse_observation_status(rc.attempt_status_name(rec.status))
+    let bool is_warm ← rc.attempt_kind_name(rec.kind) ≡ "warmup"
+    let bool ok_check ← rc.correctness_name(rec.correctness) ≡ "passed"
+    return RampObservation { attempt_id ← rec.attempt_id, input_shape ← input_shape, n ← n, is_warmup ← is_warm, status ← st, correctness_passed ← ok_check, duration_s ← dur_s, reason ← rec.reason }
+}
+
+@ public
+fn validate_config(RampConfig cfg) → void ⇥ RampError {
+    require cfg.case_id.trim().length() ≻ 0 throw err_config("case_id must not be empty")
+    require cfg.input_shape.trim().length() ≻ 0 throw err_config("input_shape must not be empty")
+    require cfg.start_n ≻ 0 throw err_config("start_n must be positive")
+    require cfg.max_n ≽ cfg.start_n throw err_config("max_n must be >= start_n")
+    require cfg.limit_s.finite() and cfg.limit_s ≻ 0.0 throw err_config("limit_s must be finite and positive")
+    require cfg.run_timeout_s.finite() and cfg.run_timeout_s ≻ 0.0 throw err_config("run_timeout_s must be finite and positive")
+    require cfg.max_repetitions ≻ 0 throw err_config("max_repetitions must be positive")
+    require cfg.repeat ≻ 0 and cfg.repeat ≼ cfg.max_repetitions throw err_config("repeat must be in 1..=max_repetitions")
+    require cfg.max_doublings ≻ 0 throw err_config("max_doublings must be positive")
+    require cfg.wall_budget_s.finite() and cfg.wall_budget_s ≻ 0.0 throw err_config("wall_budget_s must be finite and positive")
+    require cfg.nonlinearity_tolerance.finite() and cfg.nonlinearity_tolerance ≽ 0.0 throw err_config("nonlinearity_tolerance must be finite and non-negative")
+}
+
+fn is_valid_step_n(unsigned n, unsigned start_n, unsigned max_doublings, unsigned max_n) → bool {
+    if n ≺ start_n or n ≻ max_n {
+        return false
+    }
+
+    mut unsigned cur ← start_n
+
+    for exclusive max_doublings {
+        if cur ≡ n then return true
+        if cur ≻ n then return false
+
+        let unsigned ∪ none nxt ← next_doubled_n(cur, max_n)
+        if nxt ⊨ none then return false
+
+        cur ← nxt
+    }
+
+    return false
+}
+
+fn validate_and_sort_observations(RampConfig cfg, list<RampObservation> observations) → list<RampObservation> ⇥ RampError {
+    mut set<string> seen_ids ← empty
+
+    for from observations let obs {
+        let string aid ← obs.attempt_id.trim()
+        require aid.length() ≻ 0 throw err_obs("observation attempt_id must not be empty")
+        reject aid ∈ seen_ids throw err_dup("duplicate observation attempt_id: §"(aid))
+        seen_ids.add(aid)
+        if obs.input_shape ≢ cfg.input_shape then throw err_shape("observation shape '§' does not match config shape '§'"(obs.input_shape, cfg.input_shape))
+
+        require obs.duration_s.finite() and obs.duration_s ≽ 0.0 throw err_obs("observation duration must be finite and non-negative")
+        require is_valid_step_n(obs.n, cfg.start_n, cfg.max_doublings, cfg.max_n) throw err_obs("observation n=§ is not on the doubling progression from start_n=§"(obs.n, cfg.start_n))
+    }
+
+    return sort via asc from observations let obs {
+        return obs.attempt_id.trim()
+    }
+}
+
+fn tally_observations(list<RampObservation> ordered) → Tallies {
+    mut Tallies t ← Tallies { elapsed_wall_s ← 0.0, excluded_count ← 0, timeout_count ← 0, interrupted_count ← 0, failure_count ← 0, refused_count ← 0, warmup_count ← 0 }
+
+    for from ordered let obs {
+        t.elapsed_wall_s ← t.elapsed_wall_s + obs.duration_s
+        record_tally(obs, mut t)
+    }
+
+    return t
+}
+
+fn record_tally(RampObservation obs, mut Tallies t) → void {
+    if obs.is_warmup {
+        t.warmup_count ↑
+        t.excluded_count ↑
+        return
+    }
+    if is_qualifying_observation(obs) then return
+
+    t.excluded_count ↑
+    match all obs.status {
+        case ObservationStatus.TimedOut then t.timeout_count ↑
+        case ObservationStatus.Interrupted then t.interrupted_count ↑
+        case ObservationStatus.Refused then t.refused_count ↑
+        case ObservationStatus.Failed then t.failure_count ↑
+        case ObservationStatus.Passed then t.failure_count ↑
+    }
+}
+
+fn terminal_priority(StopReason reason) → unsigned {
+    match all reason {
+        case StopReason.CorrectnessFailed then return 4
+        case StopReason.RunFailed then return 3
+        case StopReason.DeviceRefused then return 2
+        case StopReason.Timeout then return 1
+        case StopReason.Continue then return 0
+        case StopReason.LimitReached then return 0
+        case StopReason.MaxDoublings then return 0
+        case StopReason.Overflow then return 0
+        case StopReason.WallBudgetExceeded then return 0
+    }
+}
+
+fn classify_terminal_failure(RampObservation obs) → StopReason ∪ none {
+    if obs.is_warmup then return null
+    if obs.status ≡ ObservationStatus.TimedOut then return StopReason.Timeout
+    if obs.status ≡ ObservationStatus.Refused then return StopReason.DeviceRefused
+    if obs.status ≡ ObservationStatus.Interrupted then return null
+    if ¬ obs.correctness_passed then return StopReason.CorrectnessFailed
+    if obs.status ≡ ObservationStatus.Failed then return StopReason.RunFailed
+
+    return null
+}
+
+fn evaluate_level(list<RampObservation> ordered, unsigned level_n, unsigned repeat) → LevelEval {
+    mut list<f64> samples ← empty
+    mut StopReason ∪ none stop ← null
+    mut string stop_msg ← ""
+    mut unsigned stop_prio ← 0
+
+    for from ordered let obs {
+        if obs.n ≢ level_n then continue
+
+        let StopReason ∪ none term ← classify_terminal_failure(obs)
+        if term ⊭ none {
+            let unsigned prio ← terminal_priority(term)
+            if prio ≻ stop_prio {
+                stop_prio ← prio
+                stop ← term
+                stop_msg ← obs.reason
+            }
+            continue
+        }
+        if is_qualifying_observation(obs) and samples.length() ≺ repeat {
+            samples.append(obs.duration_s)
+        }
+    }
+
+    return LevelEval { terminal_stop ← stop, terminal_reason ← stop_msg, sample_durations ← samples }
+}
+
+fn unknown_summary(list<RampPoint> points, UnitFacts facts, string reason) → RampSummary {
+    let unsigned ∪ none last_n_val ← when points.length() ≻ 0 then points[points.length() - 1].n else null
+    let list<RampPoint> cloned_points ← copy points
+    return RampSummary { slope_status ← SlopeStatus.Unknown, points ← cloned_points, last_n ← last_n_val, unit_s ← null, marginal_s ← null, unit_ms ← null, marginal_unit_ms ← null, units_per_s ← null, setup_s ← null, straight ← false, unit ← facts.unit, gb_per_s ← null, gflop_per_s ← null, reason ← reason }
+}
+
+fn finite_rate(unsigned ∪ none per_unit, f64 unit_s) → f64 ∪ none {
+    if per_unit ⊨ none then return null
+
+    let f64 rate ← (per_unit ↦ f64) ÷ unit_s ÷ 1.0e9
+    if ¬ rate.finite() then return null
+
+    return rate
+}
+
+@ public
+fn summarize_points(list<RampPoint> points, UnitFacts facts, f64 nonlinearity_tolerance coalesce NONLINEARITY_TOLERANCE) → RampSummary {
+    if points.length() ≺ 2 then return unknown_summary(points, facts, "fewer than 2 valid completed points")
+
+    let RampPoint first ← points[0]
+    let RampPoint prev ← points[points.length() - 2]
+    let RampPoint last ← points[points.length() - 1]
+    if last.n ≼ first.n or last.n ≼ prev.n {
+        return unknown_summary(points, facts, "work counts must strictly increase")
+    }
+
+    let f64 dn_total ↤ last.n - first.n
+    let f64 dn_last ↤ last.n - prev.n
+    let f64 unit_s ← (last.wall_s - first.wall_s) ÷ dn_total
+    let f64 marginal_s ← (last.wall_s - prev.wall_s) ÷ dn_last
+    if ¬ unit_s.finite() or ¬ marginal_s.finite() {
+        return unknown_summary(points, facts, "non-finite slope")
+    }
+
+    let list<RampPoint> cloned_points ← copy points
+    let f64 setup_s ← first.wall_s - unit_s * (first.n ↦ f64)
+    if unit_s ≼ 0.0 then return RampSummary { slope_status ← SlopeStatus.NonPositive, points ← cloned_points, last_n ← last.n, unit_s ← unit_s, marginal_s ← marginal_s, unit_ms ← unit_s * 1000.0, marginal_unit_ms ← marginal_s * 1000.0, units_per_s ← null, setup_s ← setup_s, straight ← false, unit ← facts.unit, gb_per_s ← null, gflop_per_s ← null, reason ← "first-to-last slope is non-positive" }
+
+    let f64 diff ← abs(marginal_s - unit_s)
+    let bool is_straight ← diff ≼ nonlinearity_tolerance * unit_s
+    let SlopeStatus status ← when is_straight then SlopeStatus.Linear else SlopeStatus.Nonlinear
+    let string note ← when is_straight then "straight within tolerance" else "last doubling diverges from ramp average"
+    return RampSummary { slope_status ← status, points ← cloned_points, last_n ← last.n, unit_s ← unit_s, marginal_s ← marginal_s, unit_ms ← unit_s * 1000.0, marginal_unit_ms ← marginal_s * 1000.0, units_per_s ← 1.0 ÷ unit_s, setup_s ← setup_s, straight ← is_straight, unit ← facts.unit, gb_per_s ← finite_rate(facts.bytes_per_unit, unit_s), gflop_per_s ← finite_rate(facts.flops_per_unit, unit_s), reason ← note }
+}
+
+fn outcome_for_stop(StopReason stop, RampSummary summary) → RampOutcome {
+    if stop ≡ StopReason.Continue then return RampOutcome.InProgress
+    if stop ≡ StopReason.LimitReached then return RampOutcome.Completed
+    if summary.slope_status ≡ SlopeStatus.Unknown then return RampOutcome.Unknown
+
+    return RampOutcome.Stopped
+}
+
+fn make_decision(RampConfig cfg, StopReason stop, unsigned ∪ none next_n, unsigned ∪ none failed_n, list<RampPoint> points, Tallies tallies, string reason) → RampDecision {
+    let RampSummary summary ← summarize_points(points, cfg.facts, cfg.nonlinearity_tolerance)
+    let RampOutcome outcome ← outcome_for_stop(stop, summary)
+    let unsigned doublings ← when points.length() ≻ 1 then points.length() - 1 else 0
+    let list<string> cloned_args ← copy cfg.fixed_args
+    return RampDecision { schema ← RAMP_SCHEMA, case_id ← cfg.case_id, input_shape ← cfg.input_shape, fixed_args ← cloned_args, outcome ← outcome, stop_reason ← stop, next_n ← next_n, failed_n ← failed_n, doublings_completed ← doublings, elapsed_wall_s ← tallies.elapsed_wall_s, excluded_count ← tallies.excluded_count, timeout_count ← tallies.timeout_count, interrupted_count ← tallies.interrupted_count, failure_count ← tallies.failure_count, refused_count ← tallies.refused_count, warmup_count ← tallies.warmup_count, summary ← summary, reason ← reason }
+}
+
+fn default_terminal_reason(StopReason stop, unsigned n, string obs_reason) → string {
+    let string trimmed ← obs_reason.trim()
+    if trimmed.length() ≻ 0 then return trimmed
+
+    return "§ at n=§"(stop_reason_name(stop), n)
+}
+
+@ public
+fn decide_ramp(RampConfig cfg, list<RampObservation> observations) → RampDecision ⇥ RampError {
+    validate_config(cfg)
+    let list<RampObservation> ordered ← validate_and_sort_observations(cfg, observations)
+    let Tallies tallies ← tally_observations(ordered)
+    mut list<RampPoint> points ← empty
+    mut unsigned n ← cfg.start_n
+
+    for exclusive cfg.max_doublings let step {
+        let LevelEval ev ← evaluate_level(ordered, n, cfg.repeat)
+        if ev.terminal_stop ⊭ none {
+            let StopReason stop ← ev.terminal_stop
+            return make_decision(cfg, stop, null, n, points, tallies, default_terminal_reason(stop, n, ev.terminal_reason))
+        }
+        if ev.sample_durations.length() ≺ cfg.repeat {
+            if tallies.elapsed_wall_s ≽ cfg.wall_budget_s then return make_decision(cfg, StopReason.WallBudgetExceeded, null, null, points, tallies, "wall budget reached before next level")
+
+            return make_decision(cfg, StopReason.Continue, n, null, points, tallies, "awaiting qualifying samples at n=§"(n))
+        }
+
+        let f64 wall_s ← median_f64(ev.sample_durations) ⁇ 0.0
+        points.append(RampPoint { n ← n, wall_s ← wall_s, sample_count ← ev.sample_durations.length() })
+        if wall_s ≻ cfg.limit_s and points.length() ≽ 2 {
+            return make_decision(cfg, StopReason.LimitReached, null, null, points, tallies, "limit reached at n=§"(n))
+        }
+        if step + 1 ≽ cfg.max_doublings then return make_decision(cfg, StopReason.MaxDoublings, null, null, points, tallies, "max doublings reached")
+
+        let unsigned ∪ none nxt ← next_doubled_n(n, cfg.max_n)
+        if nxt ⊨ none then return make_decision(cfg, StopReason.Overflow, null, null, points, tallies, "2 * n exceeds max_n")
+
+        n ← nxt
+    }
+
+    return make_decision(cfg, StopReason.MaxDoublings, null, null, points, tallies, "max doublings reached")
+}
+
+@ public
+fn decide_ramp_with_budget(RampConfig cfg, list<RampObservation> observations, f64 remaining_budget_s) → RampDecision ⇥ RampError {
+    require remaining_budget_s.finite() and remaining_budget_s ≽ 0.0 throw err_config("remaining_budget_s must be finite and non-negative")
+    let f64 effective_budget ← cfg.wall_budget_s ⊓ remaining_budget_s
+    if effective_budget ≼ 0.0 {
+        validate_config(cfg)
+        let list<RampObservation> ordered ← validate_and_sort_observations(cfg, observations)
+        let Tallies tallies ← tally_observations(ordered)
+        return make_decision(cfg, StopReason.WallBudgetExceeded, null, null, empty, tallies, "total wall budget exhausted")
+    }
+
+    let RampConfig bounded ← RampConfig { wall_budget_s ← effective_budget } from cfg
+    return decide_ramp(bounded, observations)
+}
+
+fn opt_u_text(unsigned ∪ none val) → string {
+    if val ⊨ none then return "none"
+
+    return "§"(val)
+}
+
+fn opt_f_text(f64 ∪ none val) → string {
+    if val ⊨ none then return "none"
+
+    return "§"(val)
+}
+
+@ public
+fn decision_fingerprint(RampDecision d) → string {
+    mut list<string> point_parts ← empty
+
+    for from d.summary.points let pt {
+        point_parts.append("§:§:§"(pt.n, pt.wall_s, pt.sample_count))
+    }
+
+    let list<string> parts ← [d.schema, d.case_id, d.input_shape, d.fixed_args.join(","), ramp_outcome_name(d.outcome), stop_reason_name(d.stop_reason), opt_u_text(d.next_n), opt_u_text(d.failed_n), "§"(d.doublings_completed), slope_status_name(d.summary.slope_status), opt_f_text(d.summary.unit_s), opt_f_text(d.summary.marginal_s), opt_f_text(d.summary.setup_s), "§"(d.summary.straight), "§"(d.excluded_count), "§"(d.timeout_count), "§"(d.interrupted_count), "§"(d.failure_count), "§"(d.refused_count), "§"(d.warmup_count), point_parts.join(";")]
+    return parts.join("|")
+}
+
++++ faber test
+import from "./manifest" let m
+import from "./plan" let p
+import from "./ramp" let rm
+import from "./receipt" let rc
+
+fn make_obs(string id, string shape, unsigned n, rm.ObservationStatus st, bool ok, f64 dur_s, string reason coalesce "") → rm.RampObservation {
+    return rm.RampObservation {
+        attempt_id ← id,
+        input_shape ← shape,
+        n ← n,
+        is_warmup ← false,
+        status ← st,
+        correctness_passed ← ok,
+        duration_s ← dur_s,
+        reason ← reason
+    }
+}
+
+fn pass_obs(string id, unsigned n, f64 dur_s, string shape coalesce "default") → rm.RampObservation {
+    return make_obs(id, shape, n, rm.ObservationStatus.Passed, true, dur_s)
+}
+
+fn must_decide(rm.RampConfig cfg, list<rm.RampObservation> obs) → rm.RampDecision {
+    do {
+        return rm.decide_ramp(cfg, obs)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn reverse_obs(list<rm.RampObservation> xs) → list<rm.RampObservation> {
+    mut list<rm.RampObservation> out ← empty
+
+    for reverse 0 ‥ xs.length() let i {
+        out.append(xs[i])
+    }
+
+    return out
+}
+
+fn assert_opt_u(unsigned ∪ none actual, unsigned expected) → void {
+    assert actual ⊭ none
+    let unsigned v ← actual
+    assert v ≡ expected
+}
+
+fn assert_opt_f(f64 ∪ none actual, f64 expected) → void {
+    assert actual ⊭ none
+    let f64 v ← actual
+    assert v ≈ expected
+}
+
+fn expect_error_tag(rm.RampConfig cfg, list<rm.RampObservation> obs, string expected) → bool {
+    do {
+        let rm.RampDecision ? ← rm.decide_ramp(cfg, obs)
+        return false
+    }
+    catch err {
+        return rm.ramp_error_tag(err) ≡ expected
+    }
+}
+
+describe "adaptive ramp progression" {
+    test "replays clean linear scaling and computes slopes and rates" {
+        let rm.RampConfig base ← rm.default_config("inference:gemv-head", "ctx=2048", ["2048"])
+        let rm.RampConfig cfg ← rm.RampConfig {
+            facts ← rm.UnitFacts { unit ← "token", bytes_per_unit ← 1000000000, flops_per_unit ← 2000000000 }
+        } from base
+        let list<rm.RampObservation> obs ← [
+            pass_obs("a-1", 1, 1.5, "ctx=2048"),
+            pass_obs("a-2", 2, 2.0, "ctx=2048"),
+            pass_obs("a-3", 4, 3.0, "ctx=2048"),
+            pass_obs("a-4", 8, 5.0, "ctx=2048"),
+            pass_obs("a-5", 16, 9.0, "ctx=2048")
+        ]
+        let rm.RampDecision d ← must_decide(cfg, obs)
+        assert d.outcome ≡ rm.RampOutcome.Completed
+        assert d.stop_reason ≡ rm.StopReason.LimitReached
+        assert d.next_n ⊨ none
+        assert d.doublings_completed ≡ 4
+        assert_opt_u(d.summary.last_n, 16)
+        assert d.summary.slope_status ≡ rm.SlopeStatus.Linear
+        assert d.summary.straight
+        assert_opt_f(d.summary.unit_s, 0.5)
+        assert_opt_f(d.summary.marginal_s, 0.5)
+        assert_opt_f(d.summary.unit_ms, 500.0)
+        assert_opt_f(d.summary.marginal_unit_ms, 500.0)
+        assert_opt_f(d.summary.units_per_s, 2.0)
+        assert_opt_f(d.summary.setup_s, 1.0)
+        assert_opt_f(d.summary.gb_per_s, 2.0)
+        assert_opt_f(d.summary.gflop_per_s, 4.0)
+        assert d.excluded_count ≡ 0
+        assert rm.decision_fingerprint(d) ≡ rm.decision_fingerprint(must_decide(cfg, reverse_obs(obs)))
+    }
+
+    test "replays flat startup-dominated scaling" {
+        let rm.RampConfig cfg ← rm.RampConfig { limit_s ← 2.0 } from rm.default_config("bench:startup-heavy", "default", empty)
+        let list<rm.RampObservation> obs ← [
+            pass_obs("f-1", 1, 1.01),
+            pass_obs("f-2", 2, 1.02),
+            pass_obs("f-3", 4, 1.04),
+            pass_obs("f-4", 8, 1.08),
+            pass_obs("f-5", 16, 1.16),
+            pass_obs("f-6", 32, 1.32),
+            pass_obs("f-7", 64, 1.64),
+            pass_obs("f-8", 128, 2.28)
+        ]
+        let rm.RampDecision d ← must_decide(cfg, obs)
+        assert d.outcome ≡ rm.RampOutcome.Completed
+        assert d.stop_reason ≡ rm.StopReason.LimitReached
+        assert_opt_u(d.summary.last_n, 128)
+        assert d.summary.slope_status ≡ rm.SlopeStatus.Linear
+        assert d.summary.straight
+        assert_opt_f(d.summary.unit_s, 0.01)
+        assert_opt_f(d.summary.marginal_s, 0.01)
+        assert_opt_f(d.summary.setup_s, 1.0)
+    }
+
+    test "detects noisy nonlinear scaling past 20% divergence" {
+        let rm.RampConfig cfg ← rm.default_config("inference:thermal-drop", "ctx=4096", ["4096"])
+        let list<rm.RampObservation> obs ← [
+            pass_obs("n-1", 1, 1.0, "ctx=4096"),
+            pass_obs("n-2", 2, 1.5, "ctx=4096"),
+            pass_obs("n-3", 4, 2.5, "ctx=4096"),
+            pass_obs("n-4", 8, 6.5, "ctx=4096")
+        ]
+        let rm.RampDecision d ← must_decide(cfg, obs)
+        assert d.outcome ≡ rm.RampOutcome.Completed
+        assert d.stop_reason ≡ rm.StopReason.LimitReached
+        assert d.summary.slope_status ≡ rm.SlopeStatus.Nonlinear
+        assert ¬ d.summary.straight
+        assert_opt_f(d.summary.unit_s, 5.5 ÷ 7.0)
+        assert_opt_f(d.summary.marginal_s, 1.0)
+    }
+
+    test "reports non-positive slope without emitting throughput" {
+        let rm.RampConfig base ← rm.default_config("bench:nonpos", "default", empty)
+        let rm.RampConfig cfg ← rm.RampConfig {
+            max_doublings ← 3,
+            facts ← rm.UnitFacts { unit ← "iter", bytes_per_unit ← 1024, flops_per_unit ← 2048 }
+        } from base
+        let list<rm.RampObservation> obs ← [
+            pass_obs("p-1", 1, 1.0),
+            pass_obs("p-2", 2, 0.9),
+            pass_obs("p-3", 4, 0.8)
+        ]
+        let rm.RampDecision d ← must_decide(cfg, obs)
+        assert d.outcome ≡ rm.RampOutcome.Stopped
+        assert d.stop_reason ≡ rm.StopReason.MaxDoublings
+        assert d.summary.slope_status ≡ rm.SlopeStatus.NonPositive
+        assert ¬ d.summary.straight
+        assert d.summary.units_per_s ⊨ none
+        assert d.summary.gb_per_s ⊨ none
+        assert d.summary.gflop_per_s ⊨ none
+        let f64 ∪ none u_opt ← d.summary.unit_s
+        assert u_opt ⊭ none
+        let f64 u ← u_opt
+        assert u ≺ 0.0
+    }
+
+    test "stops cleanly on timeout, run failure, or device refusal without counting as throughput" {
+        let rm.RampConfig cfg ← rm.default_config("inference:long-ramp", "ctx=8192", ["8192"])
+        let list<rm.RampObservation> obs ← [
+            pass_obs("t-1", 1, 0.6, "ctx=8192"),
+            pass_obs("t-2", 2, 0.9, "ctx=8192"),
+            pass_obs("t-3", 4, 1.5, "ctx=8192"),
+            pass_obs("t-4", 8, 2.7, "ctx=8192"),
+            make_obs("t-5", "ctx=8192", 16, rm.ObservationStatus.TimedOut, false, 120.0, "deadline exceeded")
+        ]
+        let rm.RampDecision d ← must_decide(cfg, obs)
+        assert d.outcome ≡ rm.RampOutcome.Stopped
+        assert d.stop_reason ≡ rm.StopReason.Timeout
+        assert d.next_n ⊨ none
+        assert_opt_u(d.failed_n, 16)
+        assert_opt_u(d.summary.last_n, 8)
+        assert d.summary.points.length() ≡ 4
+        assert d.timeout_count ≡ 1
+        assert d.excluded_count ≡ 1
+        assert_opt_f(d.summary.unit_s, 0.3)
+        assert_opt_f(d.summary.marginal_s, 0.3)
+        assert d.summary.straight
+        assert d.elapsed_wall_s ≈ 125.7
+
+        let rm.RampDecision rf ← must_decide(cfg, [
+            pass_obs("rf-1", 1, 0.5, "ctx=8192"),
+            pass_obs("rf-2", 2, 0.8, "ctx=8192"),
+            make_obs("rf-3", "ctx=8192", 4, rm.ObservationStatus.Refused, false, 0.0, "device unsupported")
+        ])
+        assert rf.outcome ≡ rm.RampOutcome.Stopped
+        assert rf.stop_reason ≡ rm.StopReason.DeviceRefused
+        assert rf.refused_count ≡ 1
+        assert rf.summary.points.length() ≡ 2
+
+        let rm.RampDecision fl ← must_decide(cfg, [
+            pass_obs("fl-1", 1, 0.5, "ctx=8192"),
+            pass_obs("fl-2", 2, 0.8, "ctx=8192"),
+            make_obs("fl-3", "ctx=8192", 4, rm.ObservationStatus.Failed, true, 0.2, "runtime abort")
+        ])
+        assert fl.outcome ≡ rm.RampOutcome.Stopped
+        assert fl.stop_reason ≡ rm.StopReason.RunFailed
+        assert fl.failure_count ≡ 1
+        assert fl.summary.points.length() ≡ 2
+    }
+}
+
+describe "resume determinism and guards" {
+    test "matches uninterrupted replay when interrupted and resumed after every level" {
+        let rm.RampConfig cfg ← rm.default_config("inference:resume-test", "ctx=2048", ["2048"])
+        let list<rm.RampObservation> full_obs ← [
+            pass_obs("r-1", 1, 1.5, "ctx=2048"),
+            pass_obs("r-2", 2, 2.0, "ctx=2048"),
+            pass_obs("r-3", 4, 3.0, "ctx=2048"),
+            pass_obs("r-4", 8, 5.0, "ctx=2048"),
+            pass_obs("r-5", 16, 9.0, "ctx=2048")
+        ]
+        let rm.RampDecision uninterrupted ← must_decide(cfg, full_obs)
+        mut list<rm.RampObservation> persisted ← empty
+        let list<unsigned> expected_next ← [1, 2, 4, 8, 16]
+
+        for exclusive full_obs.length() let i {
+            let rm.RampDecision before ← must_decide(cfg, persisted)
+            assert before.outcome ≡ rm.RampOutcome.InProgress
+            assert before.stop_reason ≡ rm.StopReason.Continue
+            assert_opt_u(before.next_n, expected_next[i])
+            let list<rm.RampObservation> with_intr ← [
+                make_obs("intr-§"(i), "ctx=2048", expected_next[i], rm.ObservationStatus.Interrupted, false, 0.0, "sigint")
+            ]
+            mut list<rm.RampObservation> combined ← copy persisted
+            combined.extend(with_intr)
+            let rm.RampDecision after_intr ← must_decide(cfg, combined)
+            assert after_intr.stop_reason ≡ rm.StopReason.Continue
+            assert after_intr.next_n ≡ before.next_n
+            assert after_intr.interrupted_count ≡ 1
+            persisted.append(full_obs[i])
+        }
+
+        let rm.RampDecision resumed ← must_decide(cfg, persisted)
+        assert rm.decision_fingerprint(resumed) ≡ rm.decision_fingerprint(uninterrupted)
+        assert resumed.next_n ≡ uninterrupted.next_n
+        assert resumed.stop_reason ≡ uninterrupted.stop_reason
+        let f64 ∪ none u_exp ← uninterrupted.summary.unit_s
+        let f64 ∪ none m_exp ← uninterrupted.summary.marginal_s
+        let f64 ∪ none s_exp ← uninterrupted.summary.setup_s
+        assert u_exp ⊭ none
+        assert m_exp ⊭ none
+        assert s_exp ⊭ none
+        assert_opt_f(resumed.summary.unit_s, u_exp)
+        assert_opt_f(resumed.summary.marginal_s, m_exp)
+        assert_opt_f(resumed.summary.setup_s, s_exp)
+    }
+
+    test "aggregates bounded repetitions by median and ignores warmups" {
+        let rm.RampConfig cfg ← rm.RampConfig { repeat ← 3, limit_s ← 2.0 } from rm.default_config("bench:median", "default", empty)
+        let list<rm.RampObservation> obs ← [
+            rm.RampObservation {
+                attempt_id ← "w-1",
+                input_shape ← "default",
+                n ← 1,
+                is_warmup ← true,
+                status ← rm.ObservationStatus.Passed,
+                correctness_passed ← true,
+                duration_s ← 5.0,
+                reason ← ""
+            },
+            pass_obs("m-1a", 1, 10.0),
+            pass_obs("m-1b", 1, 1.0),
+            pass_obs("m-1c", 1, 1.2),
+            pass_obs("m-2a", 2, 2.2),
+            pass_obs("m-2b", 2, 2.4),
+            pass_obs("m-2c", 2, 9.0)
+        ]
+        let rm.RampDecision d ← must_decide(cfg, obs)
+        assert d.outcome ≡ rm.RampOutcome.Completed
+        assert d.warmup_count ≡ 1
+        assert d.excluded_count ≡ 1
+        assert d.summary.points[0].wall_s ≈ 1.2
+        assert d.summary.points[1].wall_s ≈ 2.4
+        assert_opt_f(d.summary.unit_s, 1.2)
+    }
+
+    test "guards integer overflow, max doublings, and wall budget" {
+        let rm.RampConfig ovf_cfg ← rm.RampConfig {
+            start_n ← 4,
+            max_n ← 10,
+            limit_s ← 50.0
+        } from rm.default_config("bench:ovf", "default", empty)
+        assert ¬ rm.can_double_n(8, 10)
+        assert rm.next_doubled_n(8, 10) ⊨ none
+        assert_opt_u(rm.next_doubled_n(4, 10), 8)
+        let rm.RampDecision ovf_d ← must_decide(ovf_cfg, [pass_obs("o-1", 4, 1.0), pass_obs("o-2", 8, 2.0)])
+        assert ovf_d.outcome ≡ rm.RampOutcome.Stopped
+        assert ovf_d.stop_reason ≡ rm.StopReason.Overflow
+        assert ovf_d.next_n ⊨ none
+
+        let rm.RampConfig maxd_cfg ← rm.RampConfig {
+            max_doublings ← 2,
+            limit_s ← 50.0
+        } from rm.default_config("bench:maxd", "default", empty)
+        let rm.RampDecision maxd_d ← must_decide(maxd_cfg, [pass_obs("d-1", 1, 1.0), pass_obs("d-2", 2, 2.0)])
+        assert maxd_d.outcome ≡ rm.RampOutcome.Stopped
+        assert maxd_d.stop_reason ≡ rm.StopReason.MaxDoublings
+
+        let rm.RampConfig bud_cfg ← rm.RampConfig {
+            wall_budget_s ← 5.0,
+            limit_s ← 20.0
+        } from rm.default_config("bench:budget", "default", empty)
+        let rm.RampDecision bud_d ← must_decide(bud_cfg, [pass_obs("b-1", 1, 2.0), pass_obs("b-2", 2, 3.5)])
+        assert bud_d.outcome ≡ rm.RampOutcome.Stopped
+        assert bud_d.stop_reason ≡ rm.StopReason.WallBudgetExceeded
+        assert bud_d.next_n ⊨ none
+
+        do {
+            let rm.RampDecision camp_d ← rm.decide_ramp_with_budget(bud_cfg, [pass_obs("b-1", 1, 2.0)], 1.0)
+            assert camp_d.outcome ≡ rm.RampOutcome.Unknown
+            assert camp_d.stop_reason ≡ rm.StopReason.WallBudgetExceeded
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "returns Unknown when fewer than 2 valid positive points exist" {
+        let rm.RampConfig cfg ← rm.default_config("bench:unknown", "default", empty)
+        let rm.RampDecision d0 ← must_decide(cfg, empty)
+        assert d0.summary.slope_status ≡ rm.SlopeStatus.Unknown
+        assert d0.summary.unit_s ⊨ none
+        assert_opt_u(d0.next_n, 1)
+
+        let rm.RampDecision d1 ← must_decide(cfg, [pass_obs("u-1", 1, 1.0)])
+        assert d1.summary.slope_status ≡ rm.SlopeStatus.Unknown
+        assert d1.summary.unit_s ⊨ none
+        assert_opt_u(d1.next_n, 2)
+
+        let rm.RampDecision fail1 ← must_decide(cfg, [
+            pass_obs("u-1", 1, 1.0),
+            make_obs("u-2", "default", 2, rm.ObservationStatus.TimedOut, false, 120.0, "timeout")
+        ])
+        assert fail1.outcome ≡ rm.RampOutcome.Unknown
+        assert fail1.stop_reason ≡ rm.StopReason.Timeout
+        assert fail1.summary.slope_status ≡ rm.SlopeStatus.Unknown
+        assert fail1.summary.unit_s ⊨ none
+
+        let rm.RampDecision corr ← must_decide(cfg, [
+            pass_obs("u-1", 1, 1.0),
+            make_obs("u-2", "default", 2, rm.ObservationStatus.Passed, false, 2.0, "oracle mismatch")
+        ])
+        assert corr.outcome ≡ rm.RampOutcome.Unknown
+        assert corr.stop_reason ≡ rm.StopReason.CorrectnessFailed
+        assert_opt_u(corr.failed_n, 2)
+        assert corr.summary.slope_status ≡ rm.SlopeStatus.Unknown
+    }
+
+    test "tracks fixed operands separately and rejects mismatched shapes or duplicates" {
+        assert rm.select_fixed_args(["1", "2048", "fp16"], null) ≅ ["2048", "fp16"]
+        assert rm.select_fixed_args(["1", "2048"], ["4096"]) ≅ ["4096"]
+        assert rm.build_case_argv(8, ["2048", "fp16"]) ≅ ["8", "2048", "fp16"]
+
+        let rm.RampConfig cfg ← rm.default_config("bench:shape", "ctx=2048", ["2048"])
+        assert expect_error_tag(cfg, [pass_obs("s-1", 1, 1.0, "ctx=4096")], "shape_mismatch")
+        assert expect_error_tag(cfg, [pass_obs("dup", 1, 1.0, "ctx=2048"), pass_obs("dup", 2, 2.0, "ctx=2048")], "duplicate_observation")
+        assert expect_error_tag(cfg, [pass_obs("bad-n", 3, 1.0, "ctx=2048")], "invalid_observation")
+
+        let rm.RampConfig bad_rep ← rm.RampConfig { repeat ← 30, max_repetitions ← 25 } from cfg
+        assert expect_error_tag(bad_rep, empty, "invalid_config")
+    }
+
+    test "converts AttemptReceipt and PlannedPoint cleanly" {
+        let string digest ← m.sha256_text("ramp-test") ⊥ ""
+        let p.PlannedPoint pt ← p.PlannedPoint {
+            point_key ← "pk-1",
+            case_id ← "inference:gemv",
+            suite ← "inference",
+            domain ← "inference",
+            category ← "gemv",
+            source_path ← "inference/gemv/main.fab",
+            variant ← "default",
+            input_shape ← "ctx=2048",
+            work_count ← "ramp",
+            target ← "clif-jit",
+            device ← "metal",
+            threads ← 1,
+            mode ← p.PlanMode.Production,
+            warmups ← 1,
+            repetitions ← 3
+        }
+        let rm.RampConfig from_pt ← rm.config_from_planned_point(pt, ["2048"])
+        assert from_pt.case_id ≡ "inference:gemv"
+        assert from_pt.input_shape ≡ "ctx=2048"
+        assert from_pt.repeat ≡ 3
+
+        let rc.AttemptReceipt rec ← rc.AttemptReceipt {
+            schema ← rc.RECEIPT_SCHEMA,
+            identity ← rc.ReceiptIdentity {
+                logical_key ← "k1",
+                plan_digest ← digest,
+                env_id ← "cpu-arm64",
+                manifest_digest ← digest,
+                resume_key ← digest,
+                comparison_key ← digest
+            },
+            attempt_id ← "rc-1",
+            kind ← rc.AttemptKind.Measured,
+            status ← rc.AttemptStatus.Passed,
+            correctness ← rc.CorrectnessVerdict.Passed,
+            duration ← rc.Duration { value ← 250.0, unit ← rc.TimeUnit.Ms },
+            work_counters ← empty,
+            exit_status ← 0,
+            reason ← "",
+            artifact_digests ← empty,
+            record_sha256 ← ""
+        }
+        do {
+            let rm.RampObservation obs ← rm.observation_from_receipt(rec, "ctx=2048", 1)
+            assert rm.is_qualifying_observation(obs)
+            assert obs.duration_s ≈ 0.25
+        }
+        catch err {
+            panic err.message
+        }
+    }
+}
