@@ -821,6 +821,7 @@ fn parse_corpus_summary_row(value row, unsigned line_no, unsigned expected_count
 }
 
 fn parse_corpus_jsonl_line(string line, unsigned line_no, set<string> expected, unsigned expected_count, string expected_target, mut CorpusParseState state) → void ⇥ HostAdapterError {
+    check_json_duplicate_keys(line)
     let json ∪ none parsed ← json.try_parse(line)
     if parsed ⊨ none then throw err_invalid("invalid JSONL row at line §"(line_no))
 
@@ -1374,10 +1375,35 @@ fn batch_exit_code(string final_status) → signed {
     return q.EXIT_TIMED_OUT
 }
 
+fn require_corpus_default_worker(HostCellSpec cell, string context) → void ⇥ HostAdapterError {
+    require worker_mode_name(cell.worker.mode) ≡ "default" throw err_config("§ only supports default-worker cells (got '§' for '§'); use faber perf for fixed thread counts"(context, cell.worker.variant_tag, cell.case_id))
+}
+
+fn validate_corpus_batch_cells(list<HostCellSpec> cells) → void ⇥ HostAdapterError {
+    require cells.length() ≻ 0 throw err_config("at least one host cell is required")
+    let string target ← cells[0].target
+    let string device ← cells[0].device
+    mut map<string, string> point_by_case ← empty
+
+    for from cells let cell {
+        require_corpus_default_worker(cell, "run_corpus_batch")
+        require cell.repetitions ≡ 1 throw err_config("run_corpus_batch requires repetitions = 1 (got § for '§')"(cell.repetitions, cell.case_id))
+        require cell.target ≡ target throw err_config("all cells in a corpus batch must share target")
+        require cell.device ≡ device throw err_config("all cells in a corpus batch must share device")
+        let string ∪ none prev_point ← point_by_case.get(cell.case_id)
+        if prev_point ⊭ none {
+            require prev_point ≡ cell.point_key throw err_config("duplicate case_id '§' with differing point_key in corpus batch"(cell.case_id))
+        }
+        else {
+            point_by_case[cell.case_id] ← cell.point_key
+        }
+    }
+}
+
 @ public
 fn run_corpus_batch(HostAdapterConfig cfg, list<HostCellSpec> cells, string plan_digest, m.RunManifest manifest, r.ReceiptStore store, string attempt_id_prefix coalesce "host") → BatchPublishReport ⇥ HostAdapterError {
     validate_host_config(cfg)
-    require cells.length() ≻ 0 throw err_config("at least one host cell is required")
+    validate_corpus_batch_cells(cells)
     let string target ← cells[0].target
     let string device ← cells[0].device
     let m.RunManifest canon ← m.canonical_manifest(manifest)
@@ -1391,8 +1417,6 @@ fn run_corpus_batch(HostAdapterConfig cfg, list<HostCellSpec> cells, string plan
     mut list<string> pending_ids ← empty
 
     for from pending let cell {
-        require cell.target ≡ target throw err_config("all cells in a corpus batch must share target")
-        require cell.device ≡ device throw err_config("all cells in a corpus batch must share device")
         pending_ids.append(cell.case_id)
     }
 
@@ -1433,7 +1457,8 @@ class HostQueueAdapter implements WorkloadAdapter {
 
     fn prepare(p.PlannedAttempt attempt, string ?) → void ⇥ q.QueueError {
         do {
-            let HostCellSpec ? ← host_cell_from_planned_attempt(attempt)
+            let HostCellSpec cell ← host_cell_from_planned_attempt(attempt)
+            require_corpus_default_worker(cell, "HostQueueAdapter.prepare")
             validate_host_config(self.config)
         }
         catch err {
@@ -1444,6 +1469,7 @@ class HostQueueAdapter implements WorkloadAdapter {
     fn build_command(p.PlannedAttempt attempt, string ?) → q.WorkloadCommand ⇥ q.QueueError {
         do {
             let HostCellSpec cell ← host_cell_from_planned_attempt(attempt)
+            require_corpus_default_worker(cell, "HostQueueAdapter.build_command")
             let HostBatchInvocation inv ← build_corpus_command(self.config, [cell.case_id], cell.target, cell.device)
             let map<string, string> env ← empty
             return q.WorkloadCommand { argv ← inv.argv, cwd ← ".", env ← env, env_remove ← empty }
@@ -1456,6 +1482,7 @@ class HostQueueAdapter implements WorkloadAdapter {
     fn interpret(p.PlannedAttempt attempt, q.ChildExecution exec, string ?) → q.WorkloadResult ⇥ q.QueueError {
         do {
             let HostCellSpec cell ← host_cell_from_planned_attempt(attempt)
+            require_corpus_default_worker(cell, "HostQueueAdapter.interpret")
             let CorpusBatchReceipt receipt ← validate_corpus_receipt(exec.stdout_text, [cell.case_id], cell.target, exec.exit_code)
             let CorpusCaseRow row ← receipt.rows[0]
             let f64 ms ← when row.run_ms ≻ 0.0 then row.run_ms else (exec.wall_ms ⊔ 0.001)
@@ -1595,9 +1622,9 @@ fn must_fixed(unsigned n) → WorkerBinding {
     }
 }
 
-fn must_cell(string case_id, WorkerBinding worker) → HostCellSpec {
+fn must_cell(string case_id, WorkerBinding worker, unsigned reps coalesce 2) → HostCellSpec {
     do {
-        return build_host_cell(case_id, "clif-jit", "cpu", worker, 1, 2)
+        return build_host_cell(case_id, "clif-jit", "cpu", worker, 1, reps)
     }
     catch err {
         panic err.message
@@ -1725,6 +1752,15 @@ describe "corpus receipt validation" {
         let list<string> no_summary ← [corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 12.5)]
         assert expect_corpus_err_tag(no_summary.join("\n"), cases, "clif-jit", 0, "truncated_summary")
     }
+
+    test "rejects duplicate status key inside a corpus JSONL line" {
+        let list<string> cases ← ["integer-loop/main.fab"]
+        let list<string> dup_key_lines ← [
+            «{"case":"integer-loop/main.fab","command":{"argv":["faber","run"],"cwd":"."},"exit":0,"fingerprint":"abcd","reason":null,"schema":1,"status":"fail","status":"pass","target":"clif-jit","timing_ms":{"compare":0.01,"read":0.02,"run":12.5,"total":12.55},"type":"case"}»,
+            corpus_summary_line(1, 1, 0, "pass", "clif-jit")
+        ]
+        assert expect_corpus_err_tag(dup_key_lines.join("\n"), cases, "clif-jit", 0, "duplicate_row")
+    }
 }
 
 describe "perf receipt validation and warmup separation" {
@@ -1836,8 +1872,8 @@ describe "interruption and resume survival" {
             let string cancel_path ← path.join([tmp, "cancel.flag"])
             fs.write_file(cancel_path, "stop\n")
             let HostAdapterConfig cfg ← HostAdapterConfig { cancel_file ← cancel_path } from default_host_config("faber", "bench", "")
-            let HostCellSpec done_cell ← must_cell("runtime-startup/main.fab", default_worker())
-            let HostCellSpec int_cell ← must_cell("integer-loop/main.fab", default_worker())
+            let HostCellSpec done_cell ← must_cell("runtime-startup/main.fab", default_worker(), 1)
+            let HostCellSpec int_cell ← must_cell("integer-loop/main.fab", default_worker(), 1)
             let p.BenchmarkPlan plan ← make_single_point_plan("host-cancel-batch", [done_cell, int_cell])
             let CorpusCaseRow done_row ← CorpusCaseRow { case_id ← "runtime-startup/main.fab", target ← "clif-jit", status ← "pass", exit_code ← 0, reason ← "", fingerprint ← "ok", command_argv ← empty, command_cwd ← ".", run_ms ← 8.0, total_ms ← 8.2, read_ms ← 0.1, compare_ms ← 0.1, startup_inclusive ← true }
             let r.AttemptReceipt ? ← r.publish_receipt(store, corpus_row_to_receipt(done_row, done_cell, plan.plan_digest, man, "done-0", 0))
@@ -1858,11 +1894,55 @@ describe "interruption and resume survival" {
         fs.remove_tree(tmp) ⊥ pass
     }
 
-    test "queue adapter interprets pass rows and rejects zero-exit failures" {
+    test "corpus batch rejects mixed default and fixed-worker cells without publishing" {
+        let string tmp ← fs.create_temp_dir("", "proof-host-mixed-") ⊥ ""
+        assert tmp.length() ≻ 0
+        do {
+            let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"]))
+            let m.RunManifest man ← make_manifest()
+            let HostAdapterConfig cfg ← default_host_config("faber", "bench", "")
+            let HostCellSpec def_cell ← must_cell("integer-loop/main.fab", default_worker(), 1)
+            let HostCellSpec t8_cell ← must_cell("integer-loop/main.fab", must_fixed(8), 1)
+            let string digest ← "4444444444444444444444444444444444444444444444444444444444444444"
+            mut string err_tag ← ""
+            do {
+                let BatchPublishReport ? ← run_corpus_batch(cfg, [def_cell, t8_cell], digest, man, store, "mixed")
+            }
+            catch err {
+                err_tag ← host_adapter_error_tag(err)
+            }
+
+            assert err_tag ≡ "invalid_config"
+            let list<r.AttemptReceipt> def_recs ← r.list_attempts(store, host_logical_key(def_cell, 0))
+            let list<r.AttemptReceipt> t8_recs ← r.list_attempts(store, host_logical_key(t8_cell, 0))
+            assert def_recs.length() ≡ 0
+            assert t8_recs.length() ≡ 0
+            mut string rep_tag ← ""
+            let HostCellSpec rep2_cell ← must_cell("integer-loop/main.fab", default_worker(), 2)
+            do {
+                let BatchPublishReport ? ← run_corpus_batch(cfg, [rep2_cell], digest, man, store, "rep2")
+            }
+            catch err {
+                rep_tag ← host_adapter_error_tag(err)
+            }
+
+            assert rep_tag ≡ "invalid_config"
+        }
+        catch err {
+            fs.remove_tree(tmp) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "queue adapter interprets default pass rows, rejects zero-exit failures, and refuses fixed workers" {
         let HostAdapterConfig cfg ← default_host_config("faber", "bench", "")
         let HostQueueAdapter adapter ← default_host_queue_adapter(cfg)
-        let HostCellSpec cell ← must_cell("integer-loop/main.fab", must_fixed(8))
-        let p.PlannedAttempt att ← p.PlannedAttempt { logical_key ← host_logical_key(cell, 0), point_key ← cell.point_key, case_id ← cell.catalog_id, suite ← "bench", domain ← "numerics", variant ← cell.worker.variant_tag, input_shape ← cell.input_shape, work_count ← cell.work_count, target ← cell.target, device ← cell.device, threads ← cell.worker.count, mode ← cell.plan_mode, warmups ← cell.warmups, repetition_index ← 0, repetition_count ← 1 }
+        let HostCellSpec def_cell ← must_cell("integer-loop/main.fab", default_worker(), 1)
+        let HostCellSpec t8_cell ← must_cell("integer-loop/main.fab", must_fixed(8), 1)
+        let p.PlannedAttempt def_att ← p.PlannedAttempt { logical_key ← host_logical_key(def_cell, 0), point_key ← def_cell.point_key, case_id ← def_cell.catalog_id, suite ← "bench", domain ← "numerics", variant ← def_cell.worker.variant_tag, input_shape ← def_cell.input_shape, work_count ← def_cell.work_count, target ← def_cell.target, device ← def_cell.device, threads ← def_cell.worker.count, mode ← def_cell.plan_mode, warmups ← def_cell.warmups, repetition_index ← 0, repetition_count ← 1 }
+        let p.PlannedAttempt t8_att ← p.PlannedAttempt { logical_key ← host_logical_key(t8_cell, 0), point_key ← t8_cell.point_key, case_id ← t8_cell.catalog_id, suite ← "bench", domain ← "numerics", variant ← t8_cell.worker.variant_tag, input_shape ← t8_cell.input_shape, work_count ← t8_cell.work_count, target ← t8_cell.target, device ← t8_cell.device, threads ← t8_cell.worker.count, mode ← t8_cell.plan_mode, warmups ← t8_cell.warmups, repetition_index ← 0, repetition_count ← 1 }
         let list<string> ok_lines ← [
             corpus_case_line("integer-loop/main.fab", "clif-jit", "pass", 0, 9.5),
             corpus_summary_line(1, 1, 0, "pass", "clif-jit")
@@ -1876,16 +1956,38 @@ describe "interruption and resume survival" {
         let q.ChildExecution ok_exec ← q.ChildExecution { outcome ← q.ChildOutcome.Exited, exit_code ← 0, pid ← 1, wall_ms ← 10.0, setup_ms ← 0.1, stdout_text ← ok_jsonl, stderr_text ← "", detail ← "" }
         let q.ChildExecution bad_exec ← q.ChildExecution { outcome ← q.ChildOutcome.Exited, exit_code ← 0, pid ← 2, wall_ms ← 10.0, setup_ms ← 0.1, stdout_text ← bad_jsonl, stderr_text ← "", detail ← "" }
         do {
-            let q.WorkloadResult ok_res ← adapter.interpret(att, ok_exec, ".")
+            let q.WorkloadResult ok_res ← adapter.interpret(def_att, ok_exec, ".")
             assert r.attempt_status_name(ok_res.status) ≡ "passed"
             assert ok_res.duration.value ≈ 9.5
-            let q.WorkloadResult bad_res ← adapter.interpret(att, bad_exec, ".")
+            let q.WorkloadResult bad_res ← adapter.interpret(def_att, bad_exec, ".")
             assert r.attempt_status_name(bad_res.status) ≡ "failed"
             assert bad_res.reason.contains("integer-loop/main.fab")
+            let q.WorkloadResult t8_res ← adapter.interpret(t8_att, ok_exec, ".")
+            assert r.attempt_status_name(t8_res.status) ≢ "passed"
+            assert r.attempt_status_name(t8_res.status) ≡ "failed"
         }
         catch err {
             assert false
         }
+
+        mut string prep_tag ← ""
+        do {
+            adapter.prepare(t8_att, ".")
+        }
+        catch err {
+            prep_tag ← q.queue_error_tag(err)
+        }
+
+        assert prep_tag ≡ "setup_failed"
+        mut string cmd_tag ← ""
+        do {
+            let q.WorkloadCommand ? ← adapter.build_command(t8_att, ".")
+        }
+        catch err {
+            cmd_tag ← q.queue_error_tag(err)
+        }
+
+        assert cmd_tag ≡ "setup_failed"
     }
 }
 
@@ -1894,9 +1996,9 @@ describe "live CPU corpus smoke" {
         let string root ← fixture_root()
         let HostAdapterConfig cfg ← default_host_config(faber_bin(), path.join([root, "bench"]), "")
         let list<HostCellSpec> cells ← [
-            must_cell("runtime-startup/main.fab", default_worker()),
-            must_cell("integer-loop/main.fab", default_worker()),
-            must_cell("lanes-memory/main.fab", default_worker())
+            must_cell("runtime-startup/main.fab", default_worker(), 1),
+            must_cell("integer-loop/main.fab", default_worker(), 1),
+            must_cell("lanes-memory/main.fab", default_worker(), 1)
         ]
         let string tmp ← fs.create_temp_dir("", "proof-host-live-") ⊥ ""
         assert tmp.length() ≻ 0
