@@ -32,13 +32,13 @@ kernel initialize_uniform<size N>(
 fn run_case(
     case_data.Case input_case,
     string case_content,
-    int segment_steps,
+    signed segment_steps,
     string resume_path
 ) → void ⇥ string {
-    let int cells ← selected_cells(input_case)
+    let signed cells ← selected_cells(input_case)
     let q1d_geometry.Geometry source_geometry ← q1d_geometry.build_geometry(input_case, cells)
     let q1d_case.NormalizedCase normalized ← q1d_case.normalize_case(input_case, source_geometry)
-    let int faces ← normalized.geometry.cells + 1
+    let signed faces ← normalized.geometry.cells + 1
     let size N ← normalized.geometry.cells
     let size F ← faces
 
@@ -114,7 +114,7 @@ fn run_case(
             + normalized.source_geometry.cell_volume[cell] / normalized.scales.volume_m3
     }
 
-    mut int effective_segment_steps ← segment_steps
+    mut signed effective_segment_steps ← segment_steps
 
     if effective_segment_steps ≼ 0 {
         effective_segment_steps ← input_case.numerics.max_steps
@@ -138,8 +138,8 @@ fn run_case(
     }
 
     let f64 start_time ← seed.time
-    let int start_accepted_steps ← seed.accepted_steps
-    let int start_rejected_attempts ← seed.rejected_attempts
+    let signed start_accepted_steps ← seed.accepted_steps
+    let signed start_rejected_attempts ← seed.rejected_attempts
     let report.StockTotals start_stock ← report.stock_totals(
         start_density, start_momentum_x, start_total_energy,
         normalized.geometry.cell_volume_over_rt3,
@@ -214,7 +214,7 @@ fn run_case(
     return
 }
 
-fn selected_cells(case_data.Case input_case) → int ⇥ string {
+fn selected_cells(case_data.Case input_case) → signed ⇥ string {
     for from input_case.mesh.levels let level {
         if level.id ≡ input_case.mesh.selected_level {
             return level.internal_axial_cells
@@ -236,7 +236,7 @@ fn reconstruction_order(case_data.Case input_case) → i32 ⇥ string {
     throw "q1d.unsupported_reconstruction"
 }
 
-fn emit_trace_header(case_data.Case input_case, q1d_case.NormalizedCase normalized, int cells) → void {
+fn emit_trace_header(case_data.Case input_case, q1d_case.NormalizedCase normalized, signed cells) → void {
     print "q1d_trace,version,1"
     print "scope,q1d_verification,not_result_v1"
     print "case,id,§,schema_version,§"(input_case.case_id, input_case.schema_version)
@@ -257,12 +257,12 @@ fn emit_trace_header(case_data.Case input_case, q1d_case.NormalizedCase normaliz
 fn emit_run_summary(
         device_step.CaseBatchResult result,
     f64 start_time,
-    int start_rejected_attempts,
+    signed start_rejected_attempts,
     q1d_case.NormalizedCase normalized
 ) → void {
     let f64 time_s ← result.reached_time * normalized.scales.time_s
-    let int segment_steps ← result.accepted_dt.length()
-    let int segment_retries ← result.rejected_attempts - start_rejected_attempts
+    let signed segment_steps ← result.accepted_dt.length()
+    let signed segment_retries ← result.rejected_attempts - start_rejected_attempts
     print "run,termination,§,classification,§,issue,§,complete,§,accepted_steps,§,segment_accepted_steps,§,rejected_attempts,§,segment_rejected_attempts,§,start_time_s,§,time_s,§,start_time_over_t0,§,time_over_t0,§"(
         result.termination,
         result.classification,
@@ -300,7 +300,7 @@ fn emit_convergence(device_step.CaseBatchResult result, q1d_case.NormalizedCase 
 fn emit_time_history(
         device_step.CaseBatchResult result,
     f64 start_time,
-    int start_accepted_steps,
+    signed start_accepted_steps,
     q1d_case.NormalizedCase normalized,
     float cfl
 ) → void {
@@ -359,8 +359,8 @@ fn emit_snapshot_budgets(
     case_data.Case input_case
 ) → void ⇥ string {
     print "budget,interval_index,interval_start_s,interval_end_s,accepted_steps,mass_storage_kg,mass_boundary_stage0_kg,mass_boundary_stage1_kg,mass_source_stage0_kg,mass_source_stage1_kg,mass_defect_kg,mass_absolute_boundary_stage0_kg,mass_absolute_boundary_stage1_kg,mass_absolute_boundary_flux_kg,mass_normalization_floor_kg,mass_normalized_abs_defect,axial_momentum_storage_kg_m_s,axial_momentum_boundary_stage0_kg_m_s,axial_momentum_boundary_stage1_kg_m_s,axial_momentum_source_stage0_kg_m_s,axial_momentum_source_stage1_kg_m_s,axial_momentum_defect_kg_m_s,total_energy_storage_J,total_energy_boundary_stage0_J,total_energy_boundary_stage1_J,total_energy_source_stage0_J,total_energy_source_stage1_J,total_energy_defect_J,total_energy_absolute_boundary_stage0_J,total_energy_absolute_boundary_stage1_J,total_energy_absolute_boundary_flux_J,total_energy_normalization_floor_J,total_energy_normalized_abs_defect,valid,issue"
-    let int cells ← normalized.geometry.cells
-    let int snapshot_count ← result.snapshot_times.length()
+    let signed cells ← normalized.geometry.cells
+    let signed snapshot_count ← result.snapshot_times.length()
 
     if result.snapshot_density.length() ≢ snapshot_count * cells
         or result.snapshot_momentum_x.length() ≢ snapshot_count * cells
@@ -384,7 +384,7 @@ fn emit_snapshot_budgets(
         * (input_case.model.Rgas_J_kg_K ↦ f64)
         * normalized.scales.temperature_K
 
-    mut int step_cursor ← 0
+    mut signed step_cursor ← 0
 
     for exclusive snapshot_count - 1 let interval {
         let f64 interval_start ← result.snapshot_times[interval]
@@ -393,10 +393,10 @@ fn emit_snapshot_budgets(
         mut list<f32> interval_dt ← empty
         mut list<f32> interval_diagnostics ← empty
 
-        while step_cursor ≺ result.accepted_dt.length() and interval_clock ≺ interval_end {
+        for ∞ while step_cursor ≺ result.accepted_dt.length() and interval_clock ≺ interval_end {
             let f32 accepted_dt ← result.accepted_dt[step_cursor]
             interval_dt.append(accepted_dt)
-            let int diagnostic_offset ← step_cursor * 14
+            let signed diagnostic_offset ← step_cursor * 14
 
             for exclusive 14 let slot {
                 interval_diagnostics.append(result.boundary_diagnostics[diagnostic_offset + slot])
@@ -453,11 +453,11 @@ fn emit_snapshot_budgets(
 
 fn stock_at_snapshot(
     device_step.CaseBatchResult result,
-    int snapshot,
+    signed snapshot,
     q1d_case.NormalizedCase normalized
 ) → report.StockTotals {
-    let int cells ← normalized.geometry.cells
-    let int offset ← snapshot * cells
+    let signed cells ← normalized.geometry.cells
+    let signed offset ← snapshot * cells
     mut list<f32> density ← empty
     mut list<f32> momentum_x ← empty
     mut list<f32> total_energy ← empty
@@ -477,7 +477,7 @@ fn stock_at_snapshot(
     )
 }
 
-fn emit_budget_record(int interval_index, report.BudgetInterval budget) → void {
+fn emit_budget_record(signed interval_index, report.BudgetInterval budget) → void {
     print "budget,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§,§"(
         interval_index,
         budget.interval_start_s,
@@ -542,7 +542,7 @@ fn emit_endpoint_stock(
     return
 }
 
-fn emit_geometry(q1d_case.NormalizedCase normalized, int cells) → void {
+fn emit_geometry(q1d_case.NormalizedCase normalized, signed cells) → void {
     print "geometry,cell,x_host_m,cell_volume_host_m3,x_runtime_m,cell_volume_runtime_m3"
 
     for exclusive cells let cell {
@@ -558,7 +558,7 @@ fn emit_geometry(q1d_case.NormalizedCase normalized, int cells) → void {
     return
 }
 
-fn emit_faces(q1d_case.NormalizedCase normalized, int cells) → void {
+fn emit_faces(q1d_case.NormalizedCase normalized, signed cells) → void {
     print "face,face_index,x_host_m,area_host_m2,x_runtime_m,area_runtime_m2"
 
     for exclusive cells + 1 let face {
@@ -601,7 +601,7 @@ fn emit_profile(
     q1d_case.NormalizedCase normalized,
     case_data.Case input_case
 ) → void ⇥ string {
-    let int cells ← normalized.geometry.cells
+    let signed cells ← normalized.geometry.cells
     let f64 gamma ← input_case.model.gamma ↦ f64
     let f64 gas_constant ← input_case.model.Rgas_J_kg_K ↦ f64
 
@@ -656,14 +656,14 @@ fn emit_scheduled_snapshots(
 }
 
 fn emit_flat_snapshot_profile(
-    int snapshot,
+    signed snapshot,
     f64 time,
     device_step.CaseBatchResult result,
     q1d_case.NormalizedCase normalized,
     case_data.Case input_case
 ) → void ⇥ string {
-    let int cells ← normalized.geometry.cells
-    let int offset ← snapshot * cells
+    let signed cells ← normalized.geometry.cells
+    let signed offset ← snapshot * cells
     let f64 gamma ← input_case.model.gamma ↦ f64
     let f64 gas_constant ← input_case.model.Rgas_J_kg_K ↦ f64
 

@@ -27,15 +27,15 @@ class HostProblem {
     let f64 observable_change_max
     let f64 window_flow_times
     let f64 endpoint_average_flow_times
-    let int max_steps
-    let int max_retries
-    let int reconstruction_order
+    let signed max_steps
+    let signed max_retries
+    let signed reconstruction_order
 }
 
 @ public
 class HostBudget {
     mut list<f64> dt
-    mut list<int> retry_count
+    mut list<signed> retry_count
     mut list<f64> time_start
     mut list<f64> time_end
     mut list<f64> mass_storage
@@ -103,8 +103,8 @@ class HostStepResult {
     let string issue
     let f64 dt
     let f64 time_advance_s
-    let int retries
-    let int rejected_attempts
+    let signed retries
+    let signed rejected_attempts
     let list<f64> rho
     let list<f64> momentum_x
     let list<f64> total_energy
@@ -121,8 +121,8 @@ class HostSolution {
     mut string termination
     mut string classification
     mut f64 time_s
-    mut int accepted_steps
-    mut int rejected_attempts
+    mut signed accepted_steps
+    mut signed rejected_attempts
     mut f64 flow_through_time_s
     mut f64 residual_initial
     mut f64 residual_final
@@ -213,7 +213,7 @@ fn invalid_solution(string issue, string termination) → HostSolution {
 }
 
 fn validate_problem(HostProblem problem) → void ⇥ string {
-    let int cells ← problem.cell_volume.length()
+    let signed cells ← problem.cell_volume.length()
 
     require cells ≻ 0 throw "q1d_host.empty_mesh"
 
@@ -390,7 +390,7 @@ fn choked_mass_flow(HostProblem problem, f64 throat_area) → f64 {
 }
 
 fn interpolated_value(list<f64> times, list<f64> values, f64 target) → f64 {
-    let int last ← times.length() - 1
+    let signed last ← times.length() - 1
 
     if target ≼ times[0] then return values[0]
 
@@ -409,7 +409,7 @@ fn interpolated_value(list<f64> times, list<f64> values, f64 target) → f64 {
 
 fn weighted_mean(list<f64> times, list<f64> values, f64 start, f64 end) → f64 {
     mut f64 integral ← 0.0
-    let int segments ← times.length() - 1
+    let signed segments ← times.length() - 1
 
     for exclusive segments let index {
         let f64 left ← maximum_f64(start, times[index])
@@ -430,7 +430,7 @@ fn unavailable_assessment(string status) → SteadyAssessment {
 }
 
 fn valid_steady_samples(list<f64> times, list<f64> residuals, list<f64> mass_flow, list<f64> thrust, f64 time) → bool {
-    let int count ← times.length()
+    let signed count ← times.length()
 
     if count ≺ 2 or residuals.length() ≢ count or mass_flow.length() ≢ count or thrust.length() ≢ count or ¬ finite_f64(time) then return false
 
@@ -528,7 +528,7 @@ fn empty_step_budget() → HostStepBudget {
     return HostStepBudget { dt = 0.0, mass_storage = 0.0, mass_boundary_stage0 = 0.0, mass_boundary_stage1 = 0.0, mass_defect = 0.0, mass_absolute_boundary_stage0 = 0.0, mass_absolute_boundary_stage1 = 0.0, mass_normalization_floor = 0.0, mass_normalized_abs_defect = 0.0, momentum_storage = 0.0, momentum_boundary_stage0 = 0.0, momentum_boundary_stage1 = 0.0, momentum_source_stage0 = 0.0, momentum_source_stage1 = 0.0, momentum_defect = 0.0, energy_storage = 0.0, energy_boundary_stage0 = 0.0, energy_boundary_stage1 = 0.0, energy_defect = 0.0, energy_absolute_boundary_stage0 = 0.0, energy_absolute_boundary_stage1 = 0.0, energy_normalization_floor = 0.0, energy_normalized_abs_defect = 0.0 }
 }
 
-fn failed_step(string issue, list<f64> rho, list<f64> momentum, list<f64> energy, q1d_fields.HostResidual rhs0, int retries, int rejected_attempts) → HostStepResult {
+fn failed_step(string issue, list<f64> rho, list<f64> momentum, list<f64> energy, q1d_fields.HostResidual rhs0, signed retries, signed rejected_attempts) → HostStepResult {
     let q1d_fields.HostResidual empty_rhs ← empty_residual(issue)
     return HostStepResult { accepted = false, issue = issue, dt = 0.0, time_advance_s = 0.0, retries = retries, rejected_attempts = rejected_attempts, rho = rho, momentum_x = momentum, total_energy = energy, rhs_stage0 = rhs0, rhs_stage1 = empty_rhs, rhs_endpoint = empty_rhs, budget = empty_step_budget() }
 }
@@ -547,8 +547,8 @@ fn advance_step(HostProblem problem, list<f64> rho, list<f64> momentum, list<f64
     if problem.max_retries ≺ 0 or problem.max_retries ≻ 8 then return failed_step("q1d_host.max_retries_out_of_range", rho, momentum, energy, rhs0, 0, 0)
 
     mut f64 dt ← proposed_dt
-    mut int retries ← 0
-    mut int rejected ← 0
+    mut signed retries ← 0
+    mut signed rejected ← 0
     mut bool accepted ← false
     mut string last_issue ← ""
     mut StepTrial accepted_trial ← failed_trial("", empty_residual(""))
@@ -573,7 +573,7 @@ fn advance_step(HostProblem problem, list<f64> rho, list<f64> momentum, list<f64
     mut f64 energy_normalized_abs_defect ← 0.0
     mut bool exhausted ← false
 
-    while ¬ accepted and ¬ exhausted {
+    for ∞ while ¬ accepted and ¬ exhausted {
         let StepTrial trial ← trial_step(problem, rho, momentum, energy, rhs0, dt)
 
         if trial.valid {
@@ -635,7 +635,7 @@ fn advance_step(HostProblem problem, list<f64> rho, list<f64> momentum, list<f64
 
 fn run_solver(HostProblem problem) → HostSolution ⇥ string {
     validate_problem(problem)
-    let int cells ← problem.cell_volume.length()
+    let signed cells ← problem.cell_volume.length()
     let f64 rho0 ← problem.stagnation_pressure / (problem.gas_constant * problem.stagnation_temperature)
     let f64 velocity_scale ← (problem.gas_constant * problem.stagnation_temperature).sqrt()
     require_positive_f64(rho0, "q1d_host.nonfinite_rho0", "q1d_host.nonpositive_rho0")
@@ -732,7 +732,7 @@ fn run_solver(HostProblem problem) → HostSolution ⇥ string {
     mut string failure_issue ← ""
     mut string termination ← ""
 
-    while result.accepted_steps ≺ problem.max_steps and time ≺ problem.horizon_s and ¬ finished and ¬ failed {
+    for ∞ while result.accepted_steps ≺ problem.max_steps and time ≺ problem.horizon_s and ¬ finished and ¬ failed {
         if next_diagnostic_time ≼ time {
             failed ← true
             failure_issue ← "q1d_host.diagnostic_clock_did_not_advance"

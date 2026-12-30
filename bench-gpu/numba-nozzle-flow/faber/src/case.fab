@@ -31,17 +31,17 @@ class Contour {
     let string family
     let string interpolation
     let list<ContourNode> nodes
-    let int throat_node_index
+    let signed throat_node_index
     let float exit_area_ratio
 }
 
 @ public
 class MeshLevel {
     let string id
-    let int internal_axial_cells
-    let int internal_radial_cells
-    let int plume_axial_cells
-    let int plume_ambient_radial_cells
+    let signed internal_axial_cells
+    let signed internal_radial_cells
+    let signed plume_axial_cells
+    let signed plume_ambient_radial_cells
 }
 
 @ public
@@ -82,8 +82,8 @@ class Numerics {
     let string reconstruction
     let string time_integrator
     let float cfl
-    let int max_retries_per_step
-    let int max_steps
+    let signed max_retries_per_step
+    let signed max_steps
 }
 
 @ public
@@ -106,7 +106,7 @@ class TimeControl {
 @ public
 class Case {
     let string schema
-    let int schema_version
+    let signed schema_version
     let string case_id
     let string intended_regime
     let CaseModel model
@@ -197,10 +197,10 @@ fn text_field(map<string, value> fields, string key, string path) → string ⇥
     return raw ↦ string ⊥ ""
 }
 
-fn integer_field(map<string, value> fields, string key, string path) → int ⇥ string {
+fn integer_field(map<string, value> fields, string key, string path) → signed ⇥ string {
     let value raw ← required(fields, key, path)
 
-    if raw ⊨ int then return raw ↦ int ⊥ 0
+    if raw ⊨ signed then return raw ↦ signed ⊥ 0
 
     if raw ⊨ inf {
         throw "CASE001 number_out_of_range: " + path + "." + key
@@ -214,7 +214,7 @@ fn finite_float(float number) → bool {
 }
 
 fn numeric_value(value raw, string path) → float ⇥ string {
-    if raw ⊨ int {
+    if raw ⊨ signed {
         let float integer_as_float ← raw ↦ float ⊥ 0.0
 
         if ¬ finite_float(integer_as_float) {
@@ -303,7 +303,7 @@ fn parse_contour(value raw) → Contour ⇥ string {
     let string interpolation ← text_field(fields, "interpolation", "contour")
     require_equal(interpolation, "cubic_hermite", "contour.interpolation")
     let value raw_nodes ← required(fields, "nodes", "contour")
-    let int throat_index ← integer_field(fields, "throat_node_index", "contour")
+    let signed throat_index ← integer_field(fields, "throat_node_index", "contour")
     let float declared_area_ratio ← number_field(fields, "exit_area_ratio", "contour")
 
     if declared_area_ratio ≺ 1.0 or declared_area_ratio ≻ 20.0 {
@@ -327,7 +327,7 @@ fn parse_contour_nodes(value raw_nodes) → list<ContourNode> ⇥ string {
     }
 
     mut list<ContourNode> nodes ← empty
-    mut int node_index ← 0
+    mut signed node_index ← 0
     mut float previous_x ← 0.0
 
     for from node_values let raw_node {
@@ -350,10 +350,10 @@ fn parse_contour_nodes(value raw_nodes) → list<ContourNode> ⇥ string {
     return nodes
 }
 
-fn validate_contour_shape(list<ContourNode> nodes, int throat_index, float declared_area_ratio) → void ⇥ string {
+fn validate_contour_shape(list<ContourNode> nodes, signed throat_index, float declared_area_ratio) → void ⇥ string {
     mut float throat_radius ← 0.0
-    mut int computed_throat_index ← -1
-    mut int throat_count ← 0
+    mut signed computed_throat_index ← -1
+    mut signed throat_count ← 0
 
     for exclusive nodes.length() let node_index {
         let ContourNode node ← nodes[node_index]
@@ -376,7 +376,7 @@ fn validate_contour_shape(list<ContourNode> nodes, int throat_index, float decla
         throw "CASE001 throat_index_out_of_range"
     }
 
-    let int last_index ← nodes.length() - 1
+    let signed last_index ← nodes.length() - 1
     let ContourNode exit_node ← nodes[last_index]
     let float radius_ratio ← exit_node.radius_m / throat_radius
     let float actual_area_ratio ← radius_ratio * radius_ratio
@@ -406,7 +406,7 @@ fn parse_mesh(value raw, Contour contour) → Mesh ⇥ string {
     require_positive(plume_length, "nonpositive_plume_length", "mesh.plume_length_m")
     let float outer_radius ← number_field(fields, "outer_radius_m", "mesh")
     require_positive(outer_radius, "nonpositive_outer_radius", "mesh.outer_radius_m")
-    let int exit_index ← contour.nodes.length() - 1
+    let signed exit_index ← contour.nodes.length() - 1
     let ContourNode exit_node ← contour.nodes[exit_index]
 
     if outer_radius ≼ exit_node.radius_m {
@@ -443,13 +443,13 @@ fn parse_mesh_levels(value raw_levels) → list<MeshLevel> ⇥ string {
     return levels
 }
 
-fn parse_mesh_level(value raw_level, int index) → MeshLevel ⇥ string {
+fn parse_mesh_level(value raw_level, signed index) → MeshLevel ⇥ string {
     let map<string, value> level ← as_map(raw_level, "mesh.levels")
     check_keys(level, ["id", "internal_axial_cells", "internal_radial_cells", "plume_axial_cells", "plume_ambient_radial_cells"], "mesh.levels")
     let string id ← text_field(level, "id", "mesh.levels")
     mut string expected_id ← "coarse"
-    mut int expected_axial ← 64
-    mut int expected_radial ← 24
+    mut signed expected_axial ← 64
+    mut signed expected_radial ← 24
 
     if index ≡ 1 {
         expected_id ← "medium"
@@ -463,10 +463,10 @@ fn parse_mesh_level(value raw_level, int index) → MeshLevel ⇥ string {
     }
 
     require_equal(id, expected_id, "mesh.levels.id")
-    let int axial ← integer_field(level, "internal_axial_cells", "mesh.levels")
-    let int radial ← integer_field(level, "internal_radial_cells", "mesh.levels")
-    let int plume_axial ← integer_field(level, "plume_axial_cells", "mesh.levels")
-    let int plume_ambient ← integer_field(level, "plume_ambient_radial_cells", "mesh.levels")
+    let signed axial ← integer_field(level, "internal_axial_cells", "mesh.levels")
+    let signed radial ← integer_field(level, "internal_radial_cells", "mesh.levels")
+    let signed plume_axial ← integer_field(level, "plume_axial_cells", "mesh.levels")
+    let signed plume_ambient ← integer_field(level, "plume_ambient_radial_cells", "mesh.levels")
 
     if axial ≢ expected_axial or radial ≢ expected_radial or plume_axial ≢ expected_axial or plume_ambient ≢ expected_radial {
         throw "CASE001 invalid_mesh_level_dimensions: mesh.levels." + id
@@ -559,13 +559,13 @@ fn parse_numerics(value raw) → Numerics ⇥ string {
         throw "CASE001 cfl_out_of_range"
     }
 
-    let int retries ← integer_field(fields, "max_retries_per_step", "numerics")
+    let signed retries ← integer_field(fields, "max_retries_per_step", "numerics")
 
     if retries ≺ 0 or retries ≻ 8 {
         throw "CASE001 retry_limit_out_of_range"
     }
 
-    let int max_steps ← integer_field(fields, "max_steps", "numerics")
+    let signed max_steps ← integer_field(fields, "max_steps", "numerics")
 
     if max_steps ≼ 0 {
         throw "CASE001 nonpositive_max_steps"
@@ -602,7 +602,7 @@ fn validate_transient_average(value raw) → void ⇥ string {
     require_positive(window, "nonpositive_transient_average_window", "transient_average.window_s")
     let float sample_interval ← number_field(fields, "sample_interval_s", "transient_average")
     require_positive(sample_interval, "nonpositive_transient_sample_interval", "transient_average.sample_interval_s")
-    let int consecutive ← integer_field(fields, "consecutive_windows", "transient_average")
+    let signed consecutive ← integer_field(fields, "consecutive_windows", "transient_average")
 
     if consecutive ≺ 2 {
         throw "CASE001 too_few_transient_windows"
@@ -697,7 +697,7 @@ fn parse_time_control(value raw, string intended_regime, value raw_transient) �
 
 fn parse_case(value document) → Case ⇥ string {
     let map<string, value> fields ← as_map(document, "case")
-    let int version ← integer_field(fields, "schema_version", "case")
+    let signed version ← integer_field(fields, "schema_version", "case")
 
     if version ≢ 1 {
         throw "CASE001 unsupported_schema_version"
