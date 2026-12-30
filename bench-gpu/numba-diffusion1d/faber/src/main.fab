@@ -32,6 +32,7 @@ argument (\texttt{samples}) prints per-sample wall-clock timings before the
 outputs.
 
 +++ faber
+import from "faber:console"
 import from "norma:time"
 
 fn initialize<size n>(mut tensor<i32, [n]> field) → void {
@@ -46,8 +47,8 @@ fn initialize<size n>(mut tensor<i32, [n]> field) → void {
 }
 
 fn advance<size n>(tensor<i32, [n]> source, mut tensor<i32, [n]> destination) → void {
-    let tensor<i32, [n]> west ← source.shift([-1]).edge<clamp>()
-    let tensor<i32, [n]> east ← source.shift([1]).edge<clamp>()
+    let tensor<i32, [n]> west ← source.shift([-1]).edge<via clamp>()
+    let tensor<i32, [n]> east ← source.shift([1]).edge<via clamp>()
 
     for from source at [i] thread lane let center {
         if i ≡ 0 or i ≡ n - 1 {
@@ -59,14 +60,13 @@ fn advance<size n>(tensor<i32, [n]> source, mut tensor<i32, [n]> destination) �
     }
 }
 
-fn solve(int cells, int steps, mut list<i64> output) → void {
-    let int length ← cells
+fn solve(signed cells, signed steps, mut list<i64> output) → void {
+    let signed length ← cells
     mut tensor<i32, [size length]> a ← ti32[size length] {}
     mut tensor<i32, [size length]> b ← ti32[size length] {}
     initialize(mut a)
-    mut int step ← 0
 
-    while step ≺ steps {
+    for exclusive steps let step {
         if step % 2 ≡ 0 {
             advance(a, mut b)
             output.append(b.sum() ↦ i64)
@@ -75,8 +75,6 @@ fn solve(int cells, int steps, mut list<i64> output) → void {
             advance(b, mut a)
             output.append(a.sum() ↦ i64)
         }
-
-        step ← step + 1
     }
 
     if steps % 2 ≡ 0 {
@@ -100,9 +98,9 @@ main args argv {
         panic "too many arguments"
     }
 
-    let int cells ← argv[0] ↦ int ⊥ 0
-    let int steps ← argv[1] ↦ int ⊥ (-1)
-    let int samples ← argv.get(2) coalesce "0" ↦ int ⊥ (-1)
+    let signed cells ↤ argv[0] ⊥ 0
+    let signed steps ↤ argv[1] ⊥ (-1)
+    let signed samples ↤ argv.get(2) coalesce "0" ⊥ (-1)
 
     if cells ≺ 3 {
         panic "cells must be at least 3"
@@ -125,23 +123,20 @@ main args argv {
         solve(cells, steps, mut output)
 
         for from output let value {
-            print value
+            console.out ⇇ "§\n"(value)
         }
     }
     else {
         # Sample zero is the cold first call, excluded from warm ratios.
-        mut int sample ← 0
-
-        while sample ≼ samples {
-            let int started ← time.monotonic()
+        for inclusive samples let sample {
+            let signed started ← time.monotonic()
             mut list<i64> output ← []
             solve(cells, steps, mut output)
-            let int elapsed ← time.monotonic() - started
-            sample ← sample + 1
-            print elapsed
+            let signed elapsed ← time.monotonic() - started
+            console.out ⇇ "§\n"(elapsed)
 
             for from output let value {
-                print value
+                console.out ⇇ "§\n"(value)
             }
         }
     }

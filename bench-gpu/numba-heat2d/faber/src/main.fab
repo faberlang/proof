@@ -22,12 +22,13 @@ Passing a fourth argument (\texttt{samples}) prints per-sample wall-clock
 timings before the outputs.
 
 +++ faber
+import from "faber:console"
 import from "norma:time"
 
 @ public
-fn solve(int rows, int cols, int steps, mut list<int> output) → void {
-    let int height ← rows
-    let int width ← cols
+fn solve(signed rows, signed cols, signed steps, mut list<signed> output) → void {
+    let signed height ← rows
+    let signed width ← cols
     mut ti32[size height, size width] a ← empty
     mut ti32[size height, size width] b ← empty
 
@@ -37,14 +38,12 @@ fn solve(int rows, int cols, int steps, mut list<int> output) → void {
         }
     }
 
-    mut int step ← 0
-
-    while step ≺ steps {
-        mut int total ← 0
+    for exclusive steps let step {
+        mut signed total ← 0
 
         for range 1 ‥ rows - 1 let r {
             for range 1 ‥ cols - 1 let c {
-                let int value ← a[[r - 1, c]] + a[[r + 1, c]] + a[[r, c - 1]] + a[[r, c + 1]]
+                let signed value ← a[[r - 1, c]] + a[[r + 1, c]] + a[[r, c - 1]] + a[[r, c + 1]]
                 let i32 cell ← value / 4
                 b[[r, c]] ← cell
                 total ← total + cell
@@ -55,12 +54,11 @@ fn solve(int rows, int cols, int steps, mut list<int> output) → void {
         mut ti32[size height, size width] old ← a
         a ← b
         b ← old
-        step ← step + 1
     }
 
     for exclusive rows let r {
         for exclusive cols let c {
-            output.append(a[[r, c]] ↦ int)
+            output.append(a[[r, c]] ↦ signed)
         }
     }
 }
@@ -74,10 +72,10 @@ main args argv {
         panic "too many arguments"
     }
 
-    let int rows ← argv[0] ↦ int ⊥ 0
-    let int cols ← argv[1] ↦ int ⊥ 0
-    let int steps ← argv[2] ↦ int ⊥ (-1)
-    let int samples ← argv.get(3) coalesce "0" ↦ int ⊥ (-1)
+    let signed rows ↤ argv[0] ⊥ 0
+    let signed cols ↤ argv[1] ⊥ 0
+    let signed steps ↤ argv[2] ⊥ (-1)
+    let signed samples ↤ argv.get(3) coalesce "0" ⊥ (-1)
 
     if rows ≺ 3 {
         panic "rows must be at least 3"
@@ -100,27 +98,24 @@ main args argv {
     }
 
     if samples ≡ 0 {
-        mut list<int> output ← []
+        mut list<signed> output ← []
         solve(rows, cols, steps, mut output)
 
         for from output let value {
-            print value
+            console.out ⇇ "§\n"(value)
         }
     }
     else {
         # Sample zero is the cold first call, excluded from warm ratios.
-        mut int sample ← 0
-
-        while sample ≼ samples {
-            let int started ← time.monotonic()
-            mut list<int> output ← []
+        for inclusive samples let sample {
+            let signed started ← time.monotonic()
+            mut list<signed> output ← []
             solve(rows, cols, steps, mut output)
-            let int elapsed ← time.monotonic() - started
-            sample ← sample + 1
-            print elapsed
+            let signed elapsed ← time.monotonic() - started
+            console.out ⇇ "§\n"(elapsed)
 
             for from output let value {
-                print value
+                console.out ⇇ "§\n"(value)
             }
         }
     }
@@ -128,7 +123,7 @@ main args argv {
 
 +++ faber test
 test "8x8x4 reference: 4 step totals then 64 cells, first 3951, final 2608" {
-    mut list<int> out ← []
+    mut list<signed> out ← []
     solve(8, 8, 4, mut out)
     assert out.length() ≡ 68
     assert out[0] ≡ 3951
@@ -136,7 +131,7 @@ test "8x8x4 reference: 4 step totals then 64 cells, first 3951, final 2608" {
 }
 
 test "3x3 zero-interior: the single interior cell settles to zero" {
-    mut list<int> out ← []
+    mut list<signed> out ← []
     solve(3, 3, 4, mut out)
     assert out.length() ≡ 4 + 9
     assert out[4 + 1 * 3 + 1] ≡ 0
