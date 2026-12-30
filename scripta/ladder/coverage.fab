@@ -1,0 +1,683 @@
++++ toml
+locale = "en"
+
++++ faber
+# Maps Proof benchmark coverage to compiler features, execution targets, and
+# prioritized coverage gaps for Faber 1.44.0.
+#
+# Primary host mappings cover every `bench:*` catalog entry exactly once.
+# Target entries explicitly distinguish executable, buildable-executable, and
+# emit-only targets so compile/emit checks are never confused with runtime runs.
+import from "./catalog" let cat
+
+const unsigned COVERAGE_VERSION = 1
+
+@ public
+const string FABER_SERIES = "1.44.0"
+
+@ public
+enum CoverageStatus {
+    Measured = 0,
+    CorrectnessOnly = 1,
+    Partial = 2,
+    Missing = 3
+}
+
+@ public
+enum TargetExecution {
+    Executable = 0,
+    BuildableExecutable = 1,
+    EmitOnly = 2
+}
+
+@ public
+enum TargetAvailability {
+    Available = 0,
+    Unavailable = 1,
+    OptIn = 2
+}
+
+@ public
+enum GapPriority {
+    P0 = 0,
+    P1 = 1,
+    P2 = 2
+}
+
+@ public
+enum FeatureAxis {
+    HostDomain = 0,
+    CompilerPhase = 1,
+    ExecutionRuntime = 2,
+    DeviceAndSpace = 3,
+    ConcurrencyAndScale = 4
+}
+
+@ public
+union CoverageError {
+    @ shared
+    string message
+
+    ValidationFailed,
+    CatalogFailure
+}
+
+@ public
+class FeatureArea {
+    let string id
+    let string label
+    let FeatureAxis axis
+    let CoverageStatus status
+    let list<string> benchmark_ids
+    let list<string> correctness_refs
+    let string notes
+}
+
+@ public
+class HostPrimaryMapping {
+    let string benchmark_id
+    let string domain
+    let string category
+    let string primary_feature_id
+    let string feature_focus
+    let list<string> secondary_axes
+}
+
+@ public
+class TargetCoverage {
+    let string name
+    let TargetExecution execution
+    let TargetAvailability availability
+    let string input_tier
+    let bool check_supported
+    let bool build_supported
+    let bool run_supported
+    let bool package_supported
+    let list<string> benchmark_ids
+    let string notes
+}
+
+@ public
+class CoverageGap {
+    let string id
+    let GapPriority priority
+    let string feature_area_id
+    let string title
+    let string rationale
+    let string proposed_work_units
+    let list<string> target_scope
+}
+
+@ public
+class CoverageValidationReport {
+    let bool ok
+    let unsigned host_catalog_count
+    let unsigned host_mapped_count
+    let list<string> missing_host_ids
+    let list<string> duplicate_host_ids
+    let list<string> unknown_host_ids
+    let list<string> unknown_catalog_refs
+    let list<string> domain_mismatches
+    let list<string> invalid_gaps
+    let list<string> invalid_targets
+}
+
+@ public
+class CoverageMap {
+    let unsigned version
+    let string faber_series
+    let list<string> host_domains
+    let list<HostPrimaryMapping> host_primary
+    let list<FeatureArea> feature_areas
+    let list<TargetCoverage> targets
+    let list<CoverageGap> gaps
+}
+
+@ public
+fn coverage_status_name(CoverageStatus status) → string {
+    match all status {
+        case CoverageStatus.Measured then return "measured"
+        case CoverageStatus.CorrectnessOnly then return "correctness_only"
+        case CoverageStatus.Partial then return "partial"
+        case CoverageStatus.Missing then return "missing"
+    }
+}
+
+@ public
+fn target_execution_name(TargetExecution exec) → string {
+    match all exec {
+        case TargetExecution.Executable then return "executable"
+        case TargetExecution.BuildableExecutable then return "buildable_executable"
+        case TargetExecution.EmitOnly then return "emit_only"
+    }
+}
+
+@ public
+fn target_availability_name(TargetAvailability avail) → string {
+    match all avail {
+        case TargetAvailability.Available then return "available"
+        case TargetAvailability.Unavailable then return "unavailable"
+        case TargetAvailability.OptIn then return "opt_in"
+    }
+}
+
+@ public
+fn gap_priority_name(GapPriority priority) → string {
+    match all priority {
+        case GapPriority.P0 then return "P0"
+        case GapPriority.P1 then return "P1"
+        case GapPriority.P2 then return "P2"
+    }
+}
+
+@ public
+fn feature_axis_name(FeatureAxis axis) → string {
+    match all axis {
+        case FeatureAxis.HostDomain then return "host_domain"
+        case FeatureAxis.CompilerPhase then return "compiler_phase"
+        case FeatureAxis.ExecutionRuntime then return "execution_runtime"
+        case FeatureAxis.DeviceAndSpace then return "device_and_space"
+        case FeatureAxis.ConcurrencyAndScale then return "concurrency_and_scale"
+    }
+}
+
+@ public
+fn host_domain_names() → list<string> {
+    return ["numerics", "tensors", "text", "collections", "types", "control", "parallel", "runtime", "workloads"]
+}
+
+fn hm(string id, string domain, string category, string feature_id, string focus, list<string> axes) → HostPrimaryMapping {
+    return HostPrimaryMapping { benchmark_id ← id, domain ← domain, category ← category, primary_feature_id ← feature_id, feature_focus ← focus, secondary_axes ← axes }
+}
+
+fn host_numerics_mappings() → list<HostPrimaryMapping> {
+    return [hm("bench:bits-xorshift", "numerics", "bits", "domain:numerics", "64-bit bitwise xorshift and shifts", ["codegen"]), hm("bench:decimal-ledger", "numerics", "decimal", "domain:numerics", "fixed-scale d64 multiply and compare ledger", ["codegen", "runtime"]), hm("bench:float-accum", "numerics", "float", "domain:numerics", "f64 sequential floating-point accumulation", ["codegen"]), hm("bench:float-mandelbrot", "numerics", "float", "domain:numerics", "f64 multiply-add escape-time loop", ["codegen"]), hm("bench:float-nbody", "numerics", "float", "domain:numerics", "f64 pairwise forces with sqrt over lists", ["codegen", "collections"]), hm("bench:int-depth-0", "numerics", "integer", "compiler:static-cost-elision", "zero-chain integer store baseline", ["codegen", "widening"]), hm("bench:int-depth-1", "numerics", "integer", "compiler:static-cost-elision", "single chained signed addition", ["codegen", "widening"]), hm("bench:int-depth-2", "numerics", "integer", "compiler:static-cost-elision", "two chained signed additions", ["codegen", "widening"]), hm("bench:int-depth-3", "numerics", "integer", "compiler:static-cost-elision", "three chained signed additions (widening boundary)", ["codegen", "widening"]), hm("bench:int-depth-4", "numerics", "integer", "compiler:static-cost-elision", "four chained signed additions (wide-limb probe)", ["codegen", "widening"]), hm("bench:int-operand-const", "numerics", "integer", "compiler:static-cost-elision", "integer update with literal constant operand", ["codegen", "bounds-elision"]), hm("bench:int-operand-counter", "numerics", "integer", "compiler:static-cost-elision", "integer update with loop counter operand", ["codegen", "bounds-elision"]), hm("bench:int-operand-mod", "numerics", "integer", "compiler:static-cost-elision", "remainder-only operand ladder control", ["codegen", "bounds-elision"]), hm("bench:int-operand-times", "numerics", "integer", "compiler:static-cost-elision", "integer multiplication by literal constant", ["codegen", "bounds-elision"]), hm("bench:int-operand-u64", "numerics", "integer", "compiler:static-cost-elision", "integer update with converted u64 operand", ["codegen", "widening"]), hm("bench:int-operand-var", "numerics", "integer", "compiler:static-cost-elision", "integer update with variable operand", ["codegen", "bounds-elision"]), hm("bench:integer-collatz", "numerics", "integer", "domain:numerics", "integer floor division, modulo, and branches", ["codegen"]), hm("bench:integer-inf", "numerics", "integer", "domain:numerics", "arbitrary-precision inf arithmetic and factorial", ["runtime", "allocation"]), hm("bench:integer-loop", "numerics", "integer", "domain:numerics", "counted integer arithmetic loop", ["codegen"]), hm("bench:policy-saturating-blend", "numerics", "policy", "compiler:static-cost-elision", "saturating<u8> clamped pixel stores", ["codegen", "policies"]), hm("bench:policy-trapping-narrow", "numerics", "policy", "compiler:static-cost-elision", "trapping range-checked narrow integer stores", ["codegen", "policies"]), hm("bench:policy-wrapping-hash", "numerics", "policy", "compiler:static-cost-elision", "wrapping<u32> modular hash reduction", ["codegen", "policies"])]
+}
+
+fn host_data_and_type_mappings() → list<HostPrimaryMapping> {
+    return [hm("bench:tensor-elementwise", "tensors", "tensor", "domain:tensors", "host tf64 elementwise ops, lift, and sum", ["codegen", "runtime"]), hm("bench:tensor-matmul", "tensors", "tensor", "domain:tensors", "host tf64 64x64 matrix product", ["codegen", "runtime"]), hm("bench:json-roundtrip", "text", "json", "domain:text", "JSON parse, decode, encode, and stringify", ["runtime", "allocation"]), hm("bench:regex-record-scan", "text", "regex", "domain:text", "regex find_all and capture extraction", ["runtime", "allocation"]), hm("bench:text-char-scan", "text", "text", "domain:text", "UTF-8 scalar iteration over string", ["runtime"]), hm("bench:text-concat-format", "text", "text", "domain:text", "string concat and template formatting", ["runtime", "allocation"]), hm("bench:text-split-wordcount", "text", "text", "domain:text", "string split with word frequency map", ["runtime", "collections"]), hm("bench:list-copy-share", "collections", "list", "domain:collections", "explicit list copy vs shared alias writes", ["runtime", "ownership"]), hm("bench:list-sieve", "collections", "list", "domain:collections", "indexed list<bool> sieve mutations", ["codegen", "bounds-elision"]), hm("bench:list-sort", "collections", "sort", "domain:collections", "list append and in-place sorting", ["runtime", "allocation"]), hm("bench:lista-fold", "collections", "list", "domain:collections", "list element traversal and fold", ["codegen"]), hm("bench:map-histogram", "collections", "map", "domain:collections", "hash map lookup and update histogram", ["runtime", "allocation"]), hm("bench:queue-fifo", "collections", "queue", "domain:collections", "FIFO queue append and front removal", ["runtime", "allocation"]), hm("bench:queue-priority", "collections", "queue", "domain:collections", "binary min-heap over pre-sized list", ["codegen", "bounds-elision"]), hm("bench:set-membership", "collections", "set", "domain:collections", "hash set inserts and membership queries", ["runtime", "allocation"]), hm("bench:sort-keyed-records", "collections", "sort", "domain:collections", "stable keyed record sort ascending/descending", ["runtime", "allocation"]), hm("bench:genus-particles", "types", "genus", "domain:types", "class objects, mut fields, and method calls", ["runtime", "allocation"]), hm("bench:optional-lookup", "types", "optional", "domain:types", "T ∪ none lookups, coalesce, and narrowing", ["codegen"]), hm("bench:union-shapes", "types", "union", "domain:types", "tagged union match dispatch", ["codegen"])]
+}
+
+fn host_exec_and_workload_mappings() → list<HostPrimaryMapping> {
+    return [hm("bench:async-await-chain", "control", "async", "concurrency:async-and-streams", "async posture promise creation and await chains", ["runtime"]), hm("bench:call-chain", "control", "call", "domain:control", "nested function call dispatch chain", ["codegen"]), hm("bench:call-fibonacci", "control", "call", "domain:control", "recursive function call overhead", ["codegen"]), hm("bench:closure-pipeline", "control", "closure", "domain:control", "closure values and map/filter/reduce passes", ["runtime", "allocation"]), hm("bench:closure-variable-callback", "control", "closure", "domain:control", "closure variable callback dispatch", ["runtime"]), hm("bench:error-channel", "control", "error", "domain:control", "typed error channel throw, catch, and fallback", ["codegen", "runtime"]), hm("bench:recursion-tree", "control", "recursion", "domain:control", "recursive tree allocation and traversal", ["runtime", "allocation"]), hm("bench:lanes-compute", "parallel", "lanes", "device:cpu-kernels", "compute-bound CPU device lane kernel", ["codegen"]), hm("bench:lanes-memory", "parallel", "lanes", "device:cpu-kernels", "memory-bound CPU device lane kernel", ["runtime"]), hm("bench:lanes-small", "parallel", "lanes", "device:cpu-kernels", "small lane-kernel launch overhead", ["runtime"]), hm("bench:loop-host-map", "parallel", "thread", "concurrency:host-threads-and-ordered-scans", "sequential host loop baseline for thread map", ["codegen"]), hm("bench:thread-host-map", "parallel", "thread", "concurrency:host-threads-and-ordered-scans", "host for-thread independent lane map", ["runtime"]), hm("bench:runtime-startup", "runtime", "startup", "runtime:startup-and-arena", "process startup baseline with single output", ["codegen"]), hm("bench:workload-bfs", "workloads", "workload", "domain:workloads", "breadth-first maze shortest path", ["collections", "runtime"]), hm("bench:workload-bytecode", "workloads", "workload", "domain:workloads", "stack-machine interpreter switch dispatch", ["codegen"]), hm("bench:workload-dot", "workloads", "workload", "domain:workloads", "integer and f64 dot products", ["codegen", "numerics"]), hm("bench:workload-heat2d", "workloads", "workload", "domain:workloads", "five-point 2D heat stencil on flat list", ["codegen", "numerics"]), hm("bench:workload-life", "workloads", "workload", "domain:workloads", "Game of Life wrapped grid simulation", ["codegen", "collections"]), hm("bench:workload-nqueens", "workloads", "workload", "domain:workloads", "recursive N-queens backtracking", ["control"]), hm("bench:workload-raytrace", "workloads", "workload", "domain:workloads", "sphere ray tracer with classes, f64, and sqrt", ["types", "numerics"]), hm("bench:workload-smith-waterman", "workloads", "workload", "domain:workloads", "affine-gap local sequence alignment DP", ["collections", "numerics"])]
+}
+
+fn build_host_primary_mappings() → list<HostPrimaryMapping> {
+    mut list<HostPrimaryMapping> out ← empty
+    out.extend(host_numerics_mappings())
+    out.extend(host_data_and_type_mappings())
+    out.extend(host_exec_and_workload_mappings())
+    return out
+}
+
+fn build_host_feature_areas() → list<FeatureArea> {
+    return [FeatureArea { id ← "domain:numerics", label ← "Host domain: numerics", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Measured, benchmark_ids ← ["bench:bits-xorshift", "bench:decimal-ledger", "bench:float-accum", "bench:float-mandelbrot", "bench:float-nbody", "bench:integer-collatz", "bench:integer-inf", "bench:integer-loop"], correctness_refs ← ["corpus/reference/type/inf", "corpus/reference/type/param-int", "corpus/reference/type/param-decimal", "corpus/reference/type/complex"], notes ← "Covers integer, f64, d64, b64, and inf; complex<T>, rational, and OCP float[S,E,M] lack host benchmarks." }, FeatureArea { id ← "domain:tensors", label ← "Host domain: tensors", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:tensor-elementwise", "bench:tensor-matmul"], correctness_refs ← ["corpus/reference/type/tensor", "corpus/reference/tensor", "corpus/reference/type/sparse"], notes ← "Only tf64 elementwise and 64x64 matmul are timed on host; f32/f16/bf16, views, shifts, and sparse tensors lack host cases." }, FeatureArea { id ← "domain:text", label ← "Host domain: text", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Measured, benchmark_ids ← ["bench:json-roundtrip", "bench:regex-record-scan", "bench:text-char-scan", "bench:text-concat-format", "bench:text-split-wordcount"], correctness_refs ← ["corpus/reference/type/textus", "corpus/reference/type/ascii", "corpus/reference/type/json"], notes ← "Covers string formatting, UTF-8 scan, word split, JSON, and regex; zero-copy .bytes(), ascii[N], and .join() lack isolated cases." }, FeatureArea { id ← "domain:collections", label ← "Host domain: collections", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Measured, benchmark_ids ← ["bench:list-copy-share", "bench:list-sieve", "bench:list-sort", "bench:lista-fold", "bench:map-histogram", "bench:queue-fifo", "bench:queue-priority", "bench:set-membership", "bench:sort-keyed-records"], correctness_refs ← ["corpus/reference/type/lista", "corpus/reference/type/map", "corpus/reference/type/heap", "corpus/reference/type/bounded-capacity"], notes ← "Covers list, map, set, queue, heap, and sort; bounded-capacity lists, deque, and SortedMap lack dedicated benchmarks." }, FeatureArea { id ← "domain:types", label ← "Host domain: types", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:genus-particles", "bench:optional-lookup", "bench:union-shapes"], correctness_refs ← ["corpus/reference/type/union-hole", "corpus/reference/feature/discerne-multi-subject", "corpus/reference/keyword/genus"], notes ← "Covers classes, unions, and optionals; interface dispatch, structural records, and generic monomorphization cost lack cases." }, FeatureArea { id ← "domain:control", label ← "Host domain: control", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Measured, benchmark_ids ← ["bench:call-chain", "bench:call-fibonacci", "bench:closure-pipeline", "bench:closure-variable-callback", "bench:error-channel", "bench:recursion-tree"], correctness_refs ← ["corpus/reference/feature/functio", "corpus/reference/keyword/requirit", "corpus/reference/annotation/commune"], notes ← "Covers calls, recursion, closures, and error channels; error-conversion seams and carried-state reductions lack host cases." }, FeatureArea { id ← "domain:parallel", label ← "Host domain: parallel", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:lanes-compute", "bench:lanes-memory", "bench:lanes-small", "bench:loop-host-map", "bench:thread-host-map"], correctness_refs ← ["corpus/behavior/thread-loop", "corpus/behavior/thread-ordered", "corpus/behavior/reduction-thread"], notes ← "Covers CPU lane kernels and sequential vs host thread-map; multi-core scaling slopes are not yet captured in host ladder runs." }, FeatureArea { id ← "domain:runtime", label ← "Host domain: runtime", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:runtime-startup"], correctness_refs ← ["corpus/norma", "corpus/reference/modifier/arena"], notes ← "Only minimal process startup is timed under runtime; scoped arena resets, GC triggers, and I/O leaves are unmeasured." }, FeatureArea { id ← "domain:workloads", label ← "Host domain: workloads", axis ← FeatureAxis.HostDomain, status ← CoverageStatus.Measured, benchmark_ids ← ["bench:workload-bfs", "bench:workload-bytecode", "bench:workload-dot", "bench:workload-heat2d", "bench:workload-life", "bench:workload-nqueens", "bench:workload-raytrace", "bench:workload-smith-waterman"], correctness_refs ← ["corpus/product"], notes ← "Covers eight representative composite host workloads spanning DP, stencil, search, VM dispatch, ray tracing, and dot products." }]
+}
+
+fn build_compiler_and_runtime_areas() → list<FeatureArea> {
+    return [FeatureArea { id ← "compiler:frontend-lowering", label ← "Frontend, typecheck, and IR lowering costs", axis ← FeatureAxis.CompilerPhase, status ← CoverageStatus.Missing, benchmark_ids ← empty, correctness_refs ← ["corpus/reference", "corpus/behavior", "corpus/product"], notes ← "No Proof ladder entry records lex/parse/typecheck/HIR/AIR/MIR/KIR/LIR phase wall times or peak RSS across package sizes." }, FeatureArea { id ← "compiler:cold-vs-warm", label ← "Cold vs warm IR cache compilation", axis ← FeatureAxis.CompilerPhase, status ← CoverageStatus.Missing, benchmark_ids ← empty, correctness_refs ← ["corpus/product"], notes ← "No Proof benchmark pairs --no-ir-cache cold builds against warm v2 IR cache hits on small, medium, and multi-module packages." }, FeatureArea { id ← "compiler:codegen", label ← "Code generation and binary/artifact efficiency", axis ← FeatureAxis.CompilerPhase, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:runtime-startup", "bench:int-depth-0", "bench:tensor-matmul"], correctness_refs ← ["corpus/reference/lir", "corpus/behavior/cli-emit"], notes ← "Runtime speed is measured across executable targets, but emit time, compile RSS, binary size, and target code-inspection deltas are not tracked." }, FeatureArea { id ← "compiler:static-cost-elision", label ← "Integer widening, policies, and flow-range elision", axis ← FeatureAxis.CompilerPhase, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:int-depth-0", "bench:int-depth-1", "bench:int-depth-2", "bench:int-depth-3", "bench:int-depth-4", "bench:int-operand-const", "bench:int-operand-counter", "bench:int-operand-mod", "bench:int-operand-times", "bench:int-operand-u64", "bench:int-operand-var", "bench:policy-saturating-blend", "bench:policy-trapping-narrow", "bench:policy-wrapping-hash"], correctness_refs ← ["corpus/narrow-integer-widening", "corpus/bounded", "corpus/reference/type/trapping"], notes ← "Depth and operand ladders probe integer widening and policy stores; device loop-fault/vectorization advisories (I0011/I0012) are not yet benchmarked." }, FeatureArea { id ← "runtime:startup-and-arena", label ← "Runtime startup, arena pooling, and tensor GC", axis ← FeatureAxis.ExecutionRuntime, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:runtime-startup", "bench-gpu:list-append", "bench-gpu:list-fill"], correctness_refs ← ["corpus/reference/modifier/arena"], notes ← "Startup and list growth are covered; pooled child arena promotion, RegionAllocator reuse, and TensorRegistry 256 MiB GC pauses are missing." }, FeatureArea { id ← "runtime:io-and-transport", label ← "Runtime I/O, codecs, HTTP, DB, and crypto", axis ← FeatureAxis.ExecutionRuntime, status ← CoverageStatus.CorrectnessOnly, benchmark_ids ← empty, correctness_refs ← ["corpus/norma", "corpus/norma-integration"], notes ← "Covered by Norma correctness suites; zero Proof throughput or idle-wakeup benchmarks exist for fs, via le/be bulk codecs, HTTP/SSE, or SQLite." }]
+}
+
+fn build_device_space_concurrency_areas() → list<FeatureArea> {
+    return [FeatureArea { id ← "device:cpu-kernels", label ← "Device execution: CPU worker kernels", axis ← FeatureAxis.DeviceAndSpace, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:lanes-compute", "bench:lanes-memory", "bench:lanes-small", "bench-gpu:numba-heat2d", "bench-gpu:numba-integer-dot"], correctness_refs ← ["corpus/device", "corpus/behavior/device-programs"], notes ← "CPU device lane kernels run in bench and bench-gpu; thread-count scaling ramps need standardized hardware-ceiling tracking." }, FeatureArea { id ← "device:metal-gpu", label ← "Device execution: Apple Metal GPU", axis ← FeatureAxis.DeviceAndSpace, status ← CoverageStatus.Measured, benchmark_ids ← ["bench-gpu:01-saxpy", "bench-gpu:02-grid-reduce", "bench-gpu:03-scan", "bench-gpu:04-gemm", "bench-gpu:05-gemv", "bench-gpu:06-rows", "bench-gpu:07-a2-microsim", "bench-gpu:10-lora-sft", "bench-gpu:metal-counted-lane-loops", "inference:clean-room/launch-chain", "inference:clean-room/launch-cost", "stencil:copy-state", "stencil:stencil-views", "stencil:stencil-guards", "stencil:solver-advance"], correctness_refs ← ["corpus/device"], notes ← "Broad coverage of launch latency, SAXPY, reductions, scans, GEMM/GEMV, row ops, stencils, and micro-simulations on Metal." }, FeatureArea { id ← "device:cuda-amd-gpu", label ← "Device execution: CUDA and AMD GPU emitters", axis ← FeatureAxis.DeviceAndSpace, status ← CoverageStatus.Missing, benchmark_ids ← empty, correctness_refs ← ["corpus/device"], notes ← "Faber 1.44.0 ships emit-only KIR printers for cuda (PTX sm_80) and amd (gfx942); no Proof execution receipts qualify runtime speed on those GPUs." }, FeatureArea { id ← "device:quantized-and-low-precision", label ← "Low-precision and quantized inference kernels", axis ← FeatureAxis.DeviceAndSpace, status ← CoverageStatus.Measured, benchmark_ids ← ["inference:attention-decode", "inference:decode-layer", "inference:decode-token", "inference:prefill-layer", "inference:exl3-trellis", "inference:exl3-trellis-slab", "inference:iq4-nl-linear", "inference:mxfp8-mxfp4-linear", "inference:nvfp4-linear", "inference:ternary-tq-linear", "training:bf16-native-adamw"], correctness_refs ← ["corpus/behavior/device-f16", "corpus/behavior/device-d64", "corpus/behavior/device-i16"], notes ← "Strong ramp coverage across decode/prefill and packed quantization formats; end-to-end load vs prefill vs decode separation still needs unified grading." }, FeatureArea { id ← "device:autodiff-training", label ← "Autodiff companions and training step ramps", axis ← FeatureAxis.DeviceAndSpace, status ← CoverageStatus.Measured, benchmark_ids ← ["training:adamw-layer-lane", "training:attention-backward-hand", "training:cross-entropy-hand", "training:embedding-backward-hand", "training:grad-clip-lane", "training:lora-train-step-ad", "training:lora-train-step-hand", "training:moe-routed-backward-hand", "training:muon-layer-lane", "training:qat-ste-linear-hand", "training:train-layer-ad", "training:train-layer-hand", "training:train-step-ad", "training:train-step-hand"], correctness_refs ← ["corpus/training", "corpus/device"], notes ← "Covers AD vs hand backward parity and optimizer ramps; training:clean-room/record-gradient-sparse-ad pins expected diagnostic rejection." }, FeatureArea { id ← "space:domains-and-reductions", label ← "Computational spaces, points, and space reductions", axis ← FeatureAxis.DeviceAndSpace, status ← CoverageStatus.CorrectnessOnly, benchmark_ids ← empty, correctness_refs ← ["corpus/behavior/space-composed-host", "corpus/behavior/space-conformance-apps", "corpus/behavior/space-conformance-large", "corpus/behavior/space-conformance-oracle", "corpus/behavior/space-size-witness-image"], notes ← "Space domains, with/without predicates, ordinal mapping, and grouped/ungrouped space reductions are verified for correctness only; zero Proof benchmarks exist." }, FeatureArea { id ← "concurrency:async-and-streams", label ← "Async tasks, generators, streams, and route channels", axis ← FeatureAxis.ConcurrencyAndScale, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:async-await-chain"], correctness_refs ← ["corpus/behavior/async-await", "corpus/behavior/cursor-stream", "corpus/behavior/sermo-half-stream"], notes ← "Only promise await-chain overhead is measured; generator/stream throughput, open/call route channels, and parked reactor idle wakeups lack benchmarks." }, FeatureArea { id ← "concurrency:host-threads-and-ordered-scans", label ← "Host thread lanes and ordered prefix scans", axis ← FeatureAxis.ConcurrencyAndScale, status ← CoverageStatus.Partial, benchmark_ids ← ["bench:loop-host-map", "bench:thread-host-map", "bench-gpu:03-scan"], correctness_refs ← ["corpus/behavior/thread-loop", "corpus/behavior/thread-ordered", "corpus/behavior/reduction-thread"], notes ← "Baseline and thread-map cases exist plus GPU scan; multi-thread ordered scan and reduction scaling curves on host are missing." }, FeatureArea { id ← "multidevice:partitions-and-collectives", label ← "Multi-device partitions, meshes, and collectives", axis ← FeatureAxis.ConcurrencyAndScale, status ← CoverageStatus.Partial, benchmark_ids ← ["bench-gpu:09-placement"], correctness_refs ← ["corpus/device"], notes ← "Placement microbench covers initial placement; multi-device spanned execution, binomial broadcast, and mesh-ring AllGather collectives lack Proof benchmarks." }]
+}
+
+fn build_feature_areas() → list<FeatureArea> {
+    mut list<FeatureArea> out ← empty
+    out.extend(build_host_feature_areas())
+    out.extend(build_compiler_and_runtime_areas())
+    out.extend(build_device_space_concurrency_areas())
+    return out
+}
+
+fn build_targets() → list<TargetCoverage> {
+    return [TargetCoverage { name ← "clif-jit", execution ← TargetExecution.Executable, availability ← TargetAvailability.Available, input_tier ← "mir", check_supported ← true, build_supported ← false, run_supported ← true, package_supported ← true, benchmark_ids ← ["bench:runtime-startup", "bench:int-depth-0", "bench:closure-pipeline", "bench:async-await-chain"], notes ← "In-memory Cranelift JIT used by `faber run`, `faber test`, and `fsh`." }, TargetCoverage { name ← "clif", execution ← TargetExecution.BuildableExecutable, availability ← TargetAvailability.Available, input_tier ← "mir", check_supported ← true, build_supported ← true, run_supported ← false, package_supported ← true, benchmark_ids ← ["bench:runtime-startup", "bench:integer-loop", "bench:tensor-matmul"], notes ← "Default native executable builder; `faber run` executes via `clif-jit` instead of loading the written binary." }, TargetCoverage { name ← "cpu", execution ← TargetExecution.Executable, availability ← TargetAvailability.Available, input_tier ← "kir", check_supported ← true, build_supported ← true, run_supported ← true, package_supported ← true, benchmark_ids ← ["bench:lanes-compute", "bench:lanes-memory", "bench:lanes-small"], notes ← "Default `--device cpu` worker-pool runtime for kernel execution." }, TargetCoverage { name ← "metal", execution ← TargetExecution.Executable, availability ← TargetAvailability.Available, input_tier ← "kir", check_supported ← true, build_supported ← true, run_supported ← true, package_supported ← true, benchmark_ids ← ["bench-gpu:01-saxpy", "bench-gpu:04-gemm", "bench-gpu:05-gemv", "inference:decode-layer", "stencil:stencil-views", "training:train-step-ad"], notes ← "Metal shader emission and in-process Apple GPU execution via `--device metal`." }, TargetCoverage { name ← "go", execution ← TargetExecution.Executable, availability ← TargetAvailability.Available, input_tier ← "hir", check_supported ← false, build_supported ← true, run_supported ← true, package_supported ← true, benchmark_ids ← ["bench:integer-loop", "bench:list-sort", "bench:map-histogram"], notes ← "In-process HIR Go emitter/builder supporting direct `faber run`." }, TargetCoverage { name ← "swift", execution ← TargetExecution.Executable, availability ← TargetAvailability.Available, input_tier ← "hir", check_supported ← false, build_supported ← true, run_supported ← true, package_supported ← true, benchmark_ids ← ["bench:integer-loop", "bench:float-mandelbrot", "bench:text-concat-format"], notes ← "In-process HIR Swift emitter/builder supporting direct `faber run`." }, TargetCoverage { name ← "python", execution ← TargetExecution.Executable, availability ← TargetAvailability.Available, input_tier ← "hir", check_supported ← false, build_supported ← true, run_supported ← true, package_supported ← true, benchmark_ids ← ["bench:integer-loop", "bench:float-mandelbrot", "bench:call-fibonacci"], notes ← "In-process HIR Python emitter/builder supporting direct `faber run`." }, TargetCoverage { name ← "isa", execution ← TargetExecution.Executable, availability ← TargetAvailability.Available, input_tier ← "lir", check_supported ← false, build_supported ← true, run_supported ← true, package_supported ← true, benchmark_ids ← ["bench:runtime-startup", "bench:int-depth-0", "bench:integer-loop"], notes ← "Pure-Faber direct-ISA native emitter over LIR (AArch64 Mach-O and x86-64 ELF64)." }, TargetCoverage { name ← "c", execution ← TargetExecution.BuildableExecutable, availability ← TargetAvailability.Available, input_tier ← "hir", check_supported ← false, build_supported ← true, run_supported ← false, package_supported ← true, benchmark_ids ← ["bench:integer-loop", "bench:float-mandelbrot", "bench:workload-dot"], notes ← "In-process HIR C emitter and native builder; execute the built binary directly." }, TargetCoverage { name ← "rust", execution ← TargetExecution.BuildableExecutable, availability ← TargetAvailability.Available, input_tier ← "hir", check_supported ← false, build_supported ← true, run_supported ← false, package_supported ← true, benchmark_ids ← ["bench:integer-loop", "bench:tensor-matmul", "bench-gpu:numba-heat2d"], notes ← "In-process HIR Rust emitter and Cargo/rustc builder; execute the built binary directly." }, TargetCoverage { name ← "ts", execution ← TargetExecution.BuildableExecutable, availability ← TargetAvailability.Available, input_tier ← "hir", check_supported ← false, build_supported ← true, run_supported ← false, package_supported ← true, benchmark_ids ← ["bench:integer-loop", "bench:json-roundtrip"], notes ← "In-process HIR TypeScript emitter and Node builder; execute the built module with Node." }, TargetCoverage { name ← "llvm", execution ← TargetExecution.BuildableExecutable, availability ← TargetAvailability.OptIn, input_tier ← "lir", check_supported ← false, build_supported ← true, run_supported ← false, package_supported ← true, benchmark_ids ← ["bench:float-accum", "bench:integer-loop"], notes ← "Opt-in LLVM native backend (`faber build -t llvm`); not registered in default 1.44.0 `faber targets` output." }, TargetCoverage { name ← "faber", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Available, input_tier ← "hir", check_supported ← true, build_supported ← true, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only canonical Faber re-emission for compiler inspection; single-file only." }, TargetCoverage { name ← "fhir", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Available, input_tier ← "fhir", check_supported ← true, build_supported ← true, run_supported ← false, package_supported ← true, benchmark_ids ← empty, notes ← "Emit-only portable FHIR package envelope; `faber run` does not load it." }, TargetCoverage { name ← "cuda", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Available, input_tier ← "kir", check_supported ← false, build_supported ← false, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only CUDA PTX 7.8 (sm_80) direct KIR printer in 1.44.0 `faber targets`; runtime GPU execution requires separate CUDA host hardware." }, TargetCoverage { name ← "amd", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Available, input_tier ← "kir", check_supported ← false, build_supported ← false, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only AMD gfx942 LLVM IR KIR printer in 1.44.0 `faber targets`; runtime GPU execution requires separate ROCm/HIP hardware." }, TargetCoverage { name ← "fortran", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Unavailable, input_tier ← "hir", check_supported ← false, build_supported ← false, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only HIR plugin unavailable on 1.44.0 (schema drift: plugin 169 vs host 171)." }, TargetCoverage { name ← "haskell", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Unavailable, input_tier ← "hir", check_supported ← false, build_supported ← false, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only HIR plugin unavailable on 1.44.0 (schema drift: plugin 169 vs host 171)." }, TargetCoverage { name ← "wasm", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Unavailable, input_tier ← "hir", check_supported ← false, build_supported ← false, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only HIR plugin unavailable on 1.44.0 (schema drift: plugin 169 vs host 171)." }, TargetCoverage { name ← "wgsl", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Unavailable, input_tier ← "hir", check_supported ← false, build_supported ← false, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only HIR plugin unavailable on 1.44.0 (schema drift: plugin 169 vs host 171)." }, TargetCoverage { name ← "odin", execution ← TargetExecution.EmitOnly, availability ← TargetAvailability.Unavailable, input_tier ← "hir", check_supported ← false, build_supported ← false, run_supported ← false, package_supported ← false, benchmark_ids ← empty, notes ← "Emit-only external HIR plugin unavailable on 1.44.0 (schema drift: plugin 159 vs host 171)." }]
+}
+
+fn build_gaps() → list<CoverageGap> {
+    return [CoverageGap { id ← "gap:cold-vs-warm-compile", priority ← GapPriority.P0, feature_area_id ← "compiler:cold-vs-warm", title ← "Cold vs warm IR cache compile benchmark", rationale ← "Compile-time regressions and v2 IR cache hit-rate drops are invisible without paired cold (--no-ir-cache) vs warm runs across package sizes.", proposed_work_units ← "ms per compile, source lines/sec, bytes cached, and peak build RSS on 1-file, 36-module, and 80-module packages", target_scope ← ["clif", "isa", "llvm", "fhir"] }, CoverageGap { id ← "gap:frontend-lowering-phases", priority ← GapPriority.P0, feature_area_id ← "compiler:frontend-lowering", title ← "Frontend and lowering phase cost breakdown", rationale ← "End-to-end compile wall time conflates lex/parse, semantic checking, AIR/MIR/KIR/LIR lowering, and target emission.", proposed_work_units ← "ms and MiB peak RSS per compiler phase (parse, check, mir, kir, lir, emit) per 1,000 AST/IR nodes", target_scope ← ["clif", "isa", "faber", "fhir"] }, CoverageGap { id ← "gap:cuda-amd-execution", priority ← GapPriority.P0, feature_area_id ← "device:cuda-amd-gpu", title ← "Executable CUDA and AMD GPU ladder coverage", rationale ← "In 1.44.0, cuda and amd appear only as emit-only KIR printers; Metal results alone cannot qualify cross-vendor GPU efficiency.", proposed_work_units ← "useful GB/s, TFLOP/s, and launch latency (us) matched against device-specific theoretical ceilings", target_scope ← ["cuda", "amd"] }, CoverageGap { id ← "gap:spaces-benchmarks", priority ← GapPriority.P1, feature_area_id ← "space:domains-and-reductions", title ← "Computational space and grouped reduction benchmarks", rationale ← "Spaces, with/without predicates, ordinal mapping, and grouped space reductions exist only as correctness tests despite lowering to host MIR and device KIR.", proposed_work_units ← "points visited/sec, effective bytes/sec for compact ordinals, and grouped reduction throughput across bucket counts", target_scope ← ["clif", "cpu", "metal"] }, CoverageGap { id ← "gap:arena-and-gc", priority ← GapPriority.P1, feature_area_id ← "runtime:startup-and-arena", title ← "Scoped arena pooling and tensor GC pressure", rationale ← "Loop-called scratch builders and staging-tensor allocation churn are major real-world cliffs not covered by runtime-startup.", proposed_work_units ← "allocations avoided/sec, promoted bytes/call, and p50/p99 iteration latency under 256 MiB GC floor crossing", target_scope ← ["clif-jit", "clif", "isa", "llvm"] }, CoverageGap { id ← "gap:multidevice-collectives", priority ← GapPriority.P1, feature_area_id ← "multidevice:partitions-and-collectives", title ← "Multi-device partition scaling and collectives", rationale ← "Single-device placement alone does not measure cross-partition bandwidth, binomial broadcast, or mesh-ring AllGather overhead.", proposed_work_units ← "aggregate useful payload GB/s over common wall interval, collective barrier latency (us), and strong/weak scaling efficiency", target_scope ← ["cpu", "metal", "cuda", "amd"] }, CoverageGap { id ← "gap:async-streams-channels", priority ← GapPriority.P1, feature_area_id ← "concurrency:async-and-streams", title ← "Generators, streams, route channels, and reactor idle cost", rationale ← "Only promise await chains are benchmarked; streaming backpressure, open/call channel latency, and parked reactor wakeups are unmeasured.", proposed_work_units ← "messages/sec, verified payload GB/s vs link capacity, p99 round-trip latency (us), and idle CPU time per second", target_scope ← ["clif-jit", "clif", "go", "rust"] }, CoverageGap { id ← "gap:io-codecs-norma", priority ← GapPriority.P2, feature_area_id ← "runtime:io-and-transport", title ← "Bulk byte codecs, HTTP/SSE, and SQLite throughput", rationale ← "Binary tensor I/O (via le/be), HTTP framing, and DB prepared writes are correctness-only despite dominating end-to-end service latency.", proposed_work_units ← "verified payload MB/s against link or storage ceiling, decode bytes/sec, and transactions/sec", target_scope ← ["clif", "rust", "c", "go"] }, CoverageGap { id ← "gap:text-zero-copy-host-tensors", priority ← GapPriority.P2, feature_area_id ← "domain:text", title ← "Zero-copy text, ascii[N], and packed host tensor formats", rationale ← "Modern idioms (.bytes(), .join(), ascii[N], f16/bf16 host tensors) lack isolated microbenchmarks to prevent silent regressions.", proposed_work_units ← "UTF-8 bytes scanned/sec, joined bytes/sec, and elementwise/matmul GB/s or GFLOP/s per precision", target_scope ← ["clif", "isa", "llvm", "rust"] }, CoverageGap { id ← "gap:codegen-size-rss", priority ← GapPriority.P2, feature_area_id ← "compiler:codegen", title ← "Binary size, emit latency, and peak exec RSS tracking", rationale ← "Runtime timings alone hide backend bloat, link overhead, and memory regressions across clif, isa, llvm, c, and rust.", proposed_work_units ← "emitted bytes, stripped executable MiB, emit ms/1,000 IR ops, and peak exec RSS (MiB)", target_scope ← ["clif", "isa", "llvm", "c", "rust", "go", "swift", "ts"] }]
+}
+
+@ public
+fn build_coverage_map() → CoverageMap {
+    return CoverageMap { version ← COVERAGE_VERSION, faber_series ← FABER_SERIES, host_domains ← host_domain_names(), host_primary ← build_host_primary_mappings(), feature_areas ← build_feature_areas(), targets ← build_targets(), gaps ← build_gaps() }
+}
+
+fn find_catalog_map(cat.Catalog catalog) → map<string, cat.CatalogEntry> {
+    mut map<string, cat.CatalogEntry> by_id ← empty
+
+    for from catalog.entries let entry {
+        by_id[entry.id] ← entry
+    }
+
+    return by_id
+}
+
+fn feature_id_set(CoverageMap cmap) → set<string> {
+    mut set<string> ids ← empty
+
+    for from cmap.feature_areas let area {
+        ids.add(area.id)
+    }
+
+    return ids
+}
+
+fn check_one_host_mapping(HostPrimaryMapping m, map<string, cat.CatalogEntry> by_id, set<string> fids, mut list<string> unknowns, mut list<string> mismatches) → void {
+    let _ entry ← by_id.get(m.benchmark_id)
+    if entry ⊨ none or entry.suite ≢ "bench" {
+        unknowns.append(m.benchmark_id)
+        return
+    }
+    if m.domain ≢ entry.domain or m.category ≢ entry.category {
+        mismatches.append("§: expected §/§, got §/§"(m.benchmark_id, entry.domain, entry.category, m.domain, m.category))
+    }
+    if m.primary_feature_id ∉ fids {
+        mismatches.append("§: unknown feature_id §"(m.benchmark_id, m.primary_feature_id))
+    }
+}
+
+fn validate_host_mappings(CoverageMap cmap, map<string, cat.CatalogEntry> by_id, set<string> fids, mut list<string> missing, mut list<string> duplicates, mut list<string> unknowns, mut list<string> mismatches) → void {
+    mut set<string> seen ← empty
+    mut set<string> dup_seen ← empty
+
+    for from cmap.host_primary let m {
+        if m.benchmark_id ∈ seen and m.benchmark_id ∉ dup_seen {
+            duplicates.append(m.benchmark_id)
+            dup_seen.add(m.benchmark_id)
+        }
+        seen.add(m.benchmark_id)
+        check_one_host_mapping(m, by_id, fids, mut unknowns, mut mismatches)
+    }
+
+    for from by_id.keys().sorted() let id {
+        let _ entry ← by_id.get(id)
+        if entry ⊭ none and entry.suite ≡ "bench" and id ∉ seen {
+            missing.append(id)
+        }
+    }
+}
+
+fn validate_catalog_refs(CoverageMap cmap, map<string, cat.CatalogEntry> by_id) → list<string> {
+    mut list<string> bad ← empty
+
+    for from cmap.feature_areas let area {
+        for from area.benchmark_ids let id {
+            if by_id.get(id) ⊨ none {
+                bad.append("feature §: unknown id §"(area.id, id))
+            }
+        }
+    }
+
+    for from cmap.targets let t {
+        for from t.benchmark_ids let id {
+            if by_id.get(id) ⊨ none {
+                bad.append("target §: unknown id §"(t.name, id))
+            }
+        }
+    }
+
+    return bad
+}
+
+fn target_flags_consistent(TargetCoverage t) → bool {
+    match all t.execution {
+        case TargetExecution.Executable then return t.run_supported
+        case TargetExecution.BuildableExecutable then return t.build_supported and ¬ t.run_supported
+        case TargetExecution.EmitOnly then return ¬ t.run_supported
+    }
+}
+
+fn validate_targets(list<TargetCoverage> targets) → list<string> {
+    mut set<string> seen_targets ← empty
+    mut list<string> bad_targets ← empty
+
+    for from targets let t {
+        if t.name.length() ≡ 0 or t.name ∈ seen_targets {
+            bad_targets.append("duplicate or empty target: §"(t.name))
+        }
+        seen_targets.add(t.name)
+        if ¬ target_flags_consistent(t) {
+            bad_targets.append("inconsistent execution flags: §"(t.name))
+        }
+    }
+
+    return bad_targets
+}
+
+fn gap_metadata_complete(CoverageGap g) → bool {
+    if g.title.trim().length() ≡ 0 then return false
+    if g.rationale.trim().length() ≡ 0 then return false
+    if g.proposed_work_units.trim().length() ≡ 0 then return false
+    return g.target_scope.length() ≻ 0
+}
+
+fn validate_gaps(list<CoverageGap> gaps, set<string> fids) → list<string> {
+    mut set<string> seen_gaps ← empty
+    mut list<string> bad_gaps ← empty
+
+    for from gaps let g {
+        if g.id.length() ≡ 0 or g.id ∈ seen_gaps {
+            bad_gaps.append("duplicate or empty gap: §"(g.id))
+        }
+        seen_gaps.add(g.id)
+        if g.feature_area_id ∉ fids {
+            bad_gaps.append("§: unknown feature_area_id §"(g.id, g.feature_area_id))
+        }
+        if ¬ gap_metadata_complete(g) {
+            bad_gaps.append("§: incomplete gap metadata"(g.id))
+        }
+    }
+
+    return bad_gaps
+}
+
+@ public
+fn validate_coverage_map(CoverageMap cmap, cat.Catalog catalog) → CoverageValidationReport {
+    let map<string, cat.CatalogEntry> by_id ← find_catalog_map(catalog)
+    let set<string> fids ← feature_id_set(cmap)
+    mut list<string> missing ← empty
+    mut list<string> duplicates ← empty
+    mut list<string> unknowns ← empty
+    mut list<string> mismatches ← empty
+    validate_host_mappings(cmap, by_id, fids, mut missing, mut duplicates, mut unknowns, mut mismatches)
+
+    let list<string> bad_refs ← validate_catalog_refs(cmap, by_id)
+    let list<string> bad_targets ← validate_targets(cmap.targets)
+    let list<string> bad_gaps ← validate_gaps(cmap.gaps, fids)
+
+    let unsigned host_catalog ← cat.entries_in_suite(catalog, "bench").length()
+    let bool ok ← missing.length() ≡ 0 and duplicates.length() ≡ 0 and unknowns.length() ≡ 0 and bad_refs.length() ≡ 0 and mismatches.length() ≡ 0 and bad_targets.length() ≡ 0 and bad_gaps.length() ≡ 0
+    return CoverageValidationReport { ok ← ok, host_catalog_count ← host_catalog, host_mapped_count ← cmap.host_primary.length(), missing_host_ids ← missing, duplicate_host_ids ← duplicates, unknown_host_ids ← unknowns, unknown_catalog_refs ← bad_refs, domain_mismatches ← mismatches, invalid_gaps ← bad_gaps, invalid_targets ← bad_targets }
+}
+
+@ public
+fn require_valid_coverage(CoverageMap cmap, cat.Catalog catalog) → void ⇥ CoverageError {
+    let CoverageValidationReport r ← validate_coverage_map(cmap, catalog)
+    if r.ok then return
+    let string msg ← "coverage validation failed: missing=§ dup=§ unknown=§ refs=§ mismatch=§ targets=§ gaps=§"(r.missing_host_ids.length(), r.duplicate_host_ids.length(), r.unknown_host_ids.length(), r.unknown_catalog_refs.length(), r.domain_mismatches.length(), r.invalid_targets.length(), r.invalid_gaps.length())
+    throw variant ValidationFailed { message ← msg }
+}
+
+@ public
+fn host_mappings_in_domain(CoverageMap cmap, string domain) → list<HostPrimaryMapping> {
+    mut list<HostPrimaryMapping> out ← empty
+
+    for from cmap.host_primary let m {
+        if m.domain ≡ domain {
+            out.append(m)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn feature_areas_by_axis(CoverageMap cmap, FeatureAxis axis) → list<FeatureArea> {
+    mut list<FeatureArea> out ← empty
+
+    for from cmap.feature_areas let area {
+        if area.axis ≡ axis {
+            out.append(area)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn feature_areas_by_status(CoverageMap cmap, CoverageStatus status) → list<FeatureArea> {
+    mut list<FeatureArea> out ← empty
+
+    for from cmap.feature_areas let area {
+        if area.status ≡ status {
+            out.append(area)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn find_feature_area(CoverageMap cmap, string id) → FeatureArea ∪ none {
+    for from cmap.feature_areas let area {
+        if area.id ≡ id then return area
+    }
+
+    return null
+}
+
+@ public
+fn targets_by_execution(CoverageMap cmap, TargetExecution exec) → list<TargetCoverage> {
+    mut list<TargetCoverage> out ← empty
+
+    for from cmap.targets let t {
+        if t.execution ≡ exec {
+            out.append(t)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn emit_only_targets(CoverageMap cmap) → list<TargetCoverage> {
+    return targets_by_execution(cmap, TargetExecution.EmitOnly)
+}
+
+@ public
+fn executable_targets(CoverageMap cmap) → list<TargetCoverage> {
+    mut list<TargetCoverage> out ← empty
+
+    for from cmap.targets let t {
+        if t.execution ≡ TargetExecution.Executable or t.execution ≡ TargetExecution.BuildableExecutable {
+            out.append(t)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn gaps_by_priority(CoverageMap cmap, GapPriority priority) → list<CoverageGap> {
+    mut list<CoverageGap> out ← empty
+
+    for from cmap.gaps let g {
+        if g.priority ≡ priority {
+            out.append(g)
+        }
+    }
+
+    return out
+}
+
+fn render_id_list(list<string> ids) → string {
+    if ids.length() ≡ 0 then return "none"
+    return ids.join(", ")
+}
+
+@ public
+fn render_coverage_markdown(CoverageMap cmap) → string {
+    mut list<string> lines ← ["# Benchmark Coverage Map (Faber §)"(cmap.faber_series), "", "Primary host mappings: § entries across § domains."(cmap.host_primary.length(), cmap.host_domains.length()), "", "## Targets", "", "| Target | Execution | Availability | Tier | Representative IDs |", "| --- | --- | --- | --- | --- |"]
+
+    for from cmap.targets let t {
+        lines.append("| `§` | `§` | `§` | `§` | § |"(t.name, target_execution_name(t.execution), target_availability_name(t.availability), t.input_tier, render_id_list(t.benchmark_ids)))
+    }
+
+    lines.append("")
+    lines.append("## Feature Areas")
+    lines.append("")
+    lines.append("| Area | Axis | Status | Measured IDs |")
+    lines.append("| --- | --- | --- | --- |")
+
+    for from cmap.feature_areas let area {
+        lines.append("| `§` | `§` | `§` | § |"(area.id, feature_axis_name(area.axis), coverage_status_name(area.status), render_id_list(area.benchmark_ids)))
+    }
+
+    lines.append("")
+    lines.append("## Prioritized Gaps")
+    lines.append("")
+    lines.append("| Priority | Gap ID | Title | Feature Area | Proposed Useful Work Units | Target Scope |")
+    lines.append("| --- | --- | --- | --- | --- | --- |")
+
+    for from cmap.gaps let g {
+        lines.append("| `§` | `§` | § | `§` | § | § |"(gap_priority_name(g.priority), g.id, g.title, g.feature_area_id, g.proposed_work_units, render_id_list(g.target_scope)))
+    }
+
+    return lines.join("\n")
+}
+
++++ faber test
+import from "./catalog" let cat
+import from "./coverage" let cov
+import from "faber:fs"
+
+fn repo_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+    panic "unable to locate repository root for coverage tests"
+}
+
+fn must_catalog() → cat.Catalog {
+    do {
+        return cat.load_catalog(repo_root())
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+describe "coverage map integrity" {
+    test "maps all 62 host bench IDs exactly once against live catalog" {
+        let cat.Catalog catalog ← must_catalog()
+        let cov.CoverageMap cmap ← cov.build_coverage_map()
+        let cov.CoverageValidationReport report ← cov.validate_coverage_map(cmap, catalog)
+
+        assert report.host_catalog_count ≡ 62
+        assert report.host_mapped_count ≡ 62
+        assert report.missing_host_ids.length() ≡ 0
+        assert report.duplicate_host_ids.length() ≡ 0
+        assert report.unknown_host_ids.length() ≡ 0
+        assert report.unknown_catalog_refs.length() ≡ 0
+        assert report.domain_mismatches.length() ≡ 0
+        assert report.invalid_targets.length() ≡ 0
+        assert report.invalid_gaps.length() ≡ 0
+        assert report.ok
+    }
+
+    test "require_valid_coverage succeeds on canonical map" {
+        let cat.Catalog catalog ← must_catalog()
+        let cov.CoverageMap cmap ← cov.build_coverage_map()
+        mut bool failed ← false
+
+        do {
+            cov.require_valid_coverage(cmap, catalog)
+        }
+        catch err {
+            failed ← true
+        }
+
+        assert ¬ failed
+    }
+
+    test "covers all nine host domains" {
+        let cov.CoverageMap cmap ← cov.build_coverage_map()
+        let list<string> domains ← cov.host_domain_names()
+        assert domains.length() ≡ 9
+
+        mut unsigned sum ← 0
+        for from domains let dom {
+            let list<cov.HostPrimaryMapping> entries ← cov.host_mappings_in_domain(cmap, dom)
+            assert entries.length() ≻ 0
+            sum ← sum + entries.length()
+        }
+
+        assert sum ≡ 62
+    }
+
+    test "covers compiler, runtime, device, space, concurrency, and multi-device areas" {
+        let cov.CoverageMap cmap ← cov.build_coverage_map()
+        assert cov.find_feature_area(cmap, "compiler:frontend-lowering") ⊭ none
+        assert cov.find_feature_area(cmap, "compiler:cold-vs-warm") ⊭ none
+        assert cov.find_feature_area(cmap, "compiler:codegen") ⊭ none
+        assert cov.find_feature_area(cmap, "compiler:static-cost-elision") ⊭ none
+        assert cov.find_feature_area(cmap, "runtime:startup-and-arena") ⊭ none
+        assert cov.find_feature_area(cmap, "runtime:io-and-transport") ⊭ none
+        assert cov.find_feature_area(cmap, "device:cpu-kernels") ⊭ none
+        assert cov.find_feature_area(cmap, "device:metal-gpu") ⊭ none
+        assert cov.find_feature_area(cmap, "device:cuda-amd-gpu") ⊭ none
+        assert cov.find_feature_area(cmap, "space:domains-and-reductions") ⊭ none
+        assert cov.find_feature_area(cmap, "concurrency:async-and-streams") ⊭ none
+        assert cov.find_feature_area(cmap, "concurrency:host-threads-and-ordered-scans") ⊭ none
+        assert cov.find_feature_area(cmap, "multidevice:partitions-and-collectives") ⊭ none
+        assert cov.feature_areas_by_status(cmap, cov.CoverageStatus.CorrectnessOnly).length() ≽ 2
+        assert cov.feature_areas_by_axis(cmap, cov.FeatureAxis.CompilerPhase).length() ≡ 4
+    }
+}
+
+describe "target classification and gap list" {
+    test "explicitly separates emit-only from executable targets" {
+        let cov.CoverageMap cmap ← cov.build_coverage_map()
+        let list<cov.TargetCoverage> emit_only ← cov.emit_only_targets(cmap)
+        let list<cov.TargetCoverage> exec_list ← cov.executable_targets(cmap)
+
+        assert emit_only.length() ≻ 0
+        assert exec_list.length() ≻ 0
+        assert emit_only.length() + exec_list.length() ≡ cmap.targets.length()
+
+        for from emit_only let t {
+            assert t.execution ≡ cov.TargetExecution.EmitOnly
+            assert ¬ t.run_supported
+            assert t.benchmark_ids.length() ≡ 0
+        }
+
+        for from exec_list let t {
+            assert t.execution ≢ cov.TargetExecution.EmitOnly
+            assert t.run_supported or t.build_supported
+        }
+    }
+
+    test "prioritized gap list carries rationale, work units, and target scope" {
+        let cov.CoverageMap cmap ← cov.build_coverage_map()
+        assert cmap.gaps.length() ≽ 6
+        assert cov.gaps_by_priority(cmap, cov.GapPriority.P0).length() ≽ 2
+        assert cov.gaps_by_priority(cmap, cov.GapPriority.P1).length() ≽ 2
+        assert cov.gaps_by_priority(cmap, cov.GapPriority.P2).length() ≽ 1
+
+        for from cmap.gaps let g {
+            assert g.rationale.trim().length() ≻ 0
+            assert g.proposed_work_units.trim().length() ≻ 0
+            assert g.target_scope.length() ≻ 0
+            assert cov.find_feature_area(cmap, g.feature_area_id) ⊭ none
+        }
+    }
+
+    test "detects duplicate, missing, and unknown host IDs" {
+        let cat.Catalog catalog ← must_catalog()
+        let cov.CoverageMap base ← cov.build_coverage_map()
+        mut list<cov.HostPrimaryMapping> broken ← empty
+        for exclusive base.host_primary.length() - 1 let i {
+            broken.append(base.host_primary[i])
+        }
+        broken.append(base.host_primary[0])
+        broken.append(cov.HostPrimaryMapping { benchmark_id ← "bench:does-not-exist", domain ← "numerics", category ← "integer", primary_feature_id ← "domain:numerics", feature_focus ← "synthetic bad entry", secondary_axes ← empty })
+
+        let cov.CoverageMap mutant ← cov.CoverageMap { host_primary ← broken } from base
+        let cov.CoverageValidationReport report ← cov.validate_coverage_map(mutant, catalog)
+
+        assert ¬ report.ok
+        assert report.missing_host_ids.length() ≡ 1
+        assert report.duplicate_host_ids.length() ≡ 1
+        assert report.unknown_host_ids.length() ≡ 1
+    }
+
+    test "renders non-empty markdown report" {
+        let cov.CoverageMap cmap ← cov.build_coverage_map()
+        let string md ← cov.render_coverage_markdown(cmap)
+        assert md.starts_with("# Benchmark Coverage Map")
+        assert md.find("`emit_only`") ⊭ none
+        assert md.find("`executable`") ⊭ none
+        assert md.find("space:domains-and-reductions") ⊭ none
+        assert md.find("gap:cold-vs-warm-compile") ⊭ none
+    }
+}
