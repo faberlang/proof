@@ -674,11 +674,11 @@ fn build_comparison_plan(ComparisonScenario scenario, list<string> size_names, p
         let SizeSpec spec ← resolved
         if spec.name ∉ shapes {
             shapes.append(spec.name)
-        }
-        if spec.work_count ∉ works {
             works.append(spec.work_count)
         }
     }
+
+    require shapes.length() ≡ 1 throw err_manifest("build_comparison_plan expects exactly one distinct size per plan (got §)"(shapes.length()))
 
     let unsigned warmups ← when p.plan_mode_name(mode) ≡ "check" then 0 else scenario.warmups
     let cat.Catalog synthetic ← cat.Catalog { version ← 1, repo_root ← ".", entries ← [scenario_to_catalog_entry(scenario)] }
@@ -1144,7 +1144,9 @@ fn ingest_baseline_if_timed(value root, ImportContext ctx, RowMeta meta, unsigne
     let list<list<f64>> b_windows ← read_nested_f64_lists(value.get(root, "baseline_windows_seconds"))
     if b_samples.length() ≡ 0 and b_windows.length() ≡ 0 then return
 
-    ingest_participant_series(ctx, meta, ParticipantKind.Baseline, "baseline", root, b_samples, b_windows, meta.is_pass, line_no, mut acc)
+    let map<string, value> empty_obj ← empty
+    let value baseline_obj ← empty_obj ↦ value
+    ingest_participant_series(ctx, meta, ParticipantKind.Baseline, "baseline", baseline_obj, b_samples, b_windows, meta.is_pass, line_no, mut acc)
 }
 
 fn ingest_measured_row(value root, ImportContext ctx, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
@@ -1313,7 +1315,8 @@ fn find_new_attempt_ids(rc.ReceiptStore store, ImportReport report) → list<str
 fn continue_offline(p.BenchmarkPlan plan, rc.ReceiptStore store, m.RunManifest manifest, string jsonl_text, ComparisonScenario ∪ none scenario coalesce null, res.ResumeOptions ∪ none options_opt coalesce null, list<m.ProviderIdentity> providers coalesce []) → ContinuationReport ⇥ ComparisonError {
     let res.ResumeOptions options ← when options_opt ⊭ none then options_opt else res.default_resume_options()
     let ImportReport imported ← import_jsonl_into_store(store, jsonl_text, plan.plan_digest, manifest, scenario, plan.mode, "", 1, providers)
-    let res.ResumeReport resumed ← res.plan_resume(plan, store, manifest, options)
+    let res.ResumeOptions resume_opts ← res.ResumeOptions { strict_unexpected_keys ← false } from options
+    let res.ResumeReport resumed ← res.plan_resume(plan, store, manifest, resume_opts)
     let list<string> new_ids ← find_new_attempt_ids(store, imported)
     return ContinuationReport { import_report ← imported, resume_report ← resumed, newly_published_ids ← new_ids, preserved_completed_keys ← resumed.skipped_completed_keys }
 }
@@ -1531,6 +1534,15 @@ describe "comparison adapter manifests and keys" {
             assert plan.attempts[2].point_key ≡ expected_pk
             assert plan.attempts[2].logical_key ≡ make_comparison_logical_key(expected_pk, 0)
             assert plan.attempts[3].logical_key ≡ make_comparison_logical_key(expected_pk, 1)
+            mut bool rejected_multi ← false
+            do {
+                let p.BenchmarkPlan ? ← build_comparison_plan(scen, ["smoke", "medium"], p.PlanMode.Production)
+            }
+            catch err {
+                rejected_multi ← true
+            }
+
+            assert rejected_multi
         }
         catch err {
             assert false
@@ -1566,6 +1578,20 @@ describe "comparison adapter phase separation and protocols" {
                 assert rc.duration_to_seconds(s.receipt.duration) ≈ 0.091
                 let list<rc.WorkCounter> counters ← phase_work_counters(s.phases)
                 assert counters.length() ≡ 10
+            }
+            let ImportedSample ∪ none base0 ← find_sample(rep.samples, "baseline", 0)
+            assert base0 ⊭ none
+            if base0 ⊭ none {
+                let ImportedSample bs ← base0
+                assert bs.phases.compile_s ⊨ none
+                assert bs.phases.setup_s ⊨ none
+                assert bs.phases.validation_s ⊨ none
+                assert bs.phases.first_rep_s ⊨ none
+                assert bs.phases.whole_process_s ⊨ none
+                let f64 ∪ none bkw_opt ← bs.phases.kernel_window_s
+                assert bkw_opt ⊭ none
+                let f64 bkw ← bkw_opt coalesce (0.0 ∷ f64)
+                assert bkw ≈ 0.12
             }
             let ImportedSample ∪ none twin0 ← find_sample(rep.samples, "mlx_compiled", 0)
             assert twin0 ⊭ none
@@ -1712,6 +1738,27 @@ describe "comparison adapter edge cases and refusals" {
             assert c2.preserved_completed_keys.length() ≡ 2
             let string serialized ← import_report_to_string(c2.import_report)
             assert serialized.contains("proof.ladder.comparison_adapter.v1")
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "offline continuation tolerates twin and baseline buckets in store" {
+        let string base ← fs.create_temp_dir("", "proof-cmp-twins-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let rc.ReceiptStore store ← rc.open_store(base)
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_windowed_toml())
+            let p.BenchmarkPlan plan ← build_comparison_plan(scen, ["medium"], p.PlanMode.Production)
+            let m.RunManifest manifest ← fixture_manifest()
+            let ContinuationReport cont ← continue_offline(plan, store, manifest, fixture_windowed_jsonl(), scen)
+            assert cont.import_report.summary.imported_count ≡ 8
+            assert cont.resume_report.counts.completed ≡ 4
+            assert cont.resume_report.counts.pending ≡ 0
         }
         catch err {
             fs.remove_tree(base) ⊥ pass
