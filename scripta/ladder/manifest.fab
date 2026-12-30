@@ -419,7 +419,7 @@ fn collect_tree_paths(string root, string current, mut list<string> out) → voi
 fn digest_tree(string root) → list<DigestEntry> ⇥ ManifestError {
     do {
         let list<string> names ← fs.list_dir(root)
-        reject names.length() ≺ 0 throw err_io("invalid directory listing")
+        reject names.length() ≡ 0 throw err_io("empty directory listing")
     }
     catch err {
         match err {
@@ -465,6 +465,7 @@ fn validate_public_safe(RunManifest m, list<string> forbidden_tokens coalesce []
     check_safe_field("compiler.release_channel", m.compiler.release_channel, forbidden_tokens)
     check_safe_field("compiler.release_tag", m.compiler.release_tag, forbidden_tokens)
     check_safe_field("compiler.version", m.compiler.version, forbidden_tokens)
+    check_safe_field("compiler.source_commit", m.compiler.source_commit, forbidden_tokens)
     check_safe_field("target_provider", m.target_provider, forbidden_tokens)
     check_safe_field("repo.revision", m.repo.revision, forbidden_tokens)
     check_safe_field("env.device_variant", m.env.device_variant, forbidden_tokens)
@@ -1245,5 +1246,60 @@ describe "manifest fingerprinting" {
         }
 
         fs.remove_tree(base) ⊥ pass
+    }
+
+    test "rejects empty directory in digest_tree" {
+        let string base ← fs.create_temp_dir("", "proof-manifest-empty-") ⊥ ""
+        assert base.length() ≻ 0
+        mut bool rejected ← false
+        do {
+            let list<m.DigestEntry> ? ← m.digest_tree(base)
+        }
+        catch err {
+            rejected ← true
+        }
+
+        fs.remove_tree(base) ⊥ pass
+        assert rejected
+    }
+
+    test "rejects absolute path in compiler.source_commit" {
+        let string sha_a ← m.sha256_text("bin") ⊥ ""
+        let string oracle ← "2222222222222222222222222222222222222222222222222222222222222222"
+        let m.RunManifest bad ← m.RunManifest {
+            schema ← m.MANIFEST_SCHEMA,
+            compiler ← m.CompilerIdentity {
+                release_channel ← "local",
+                release_tag ← "",
+                version ← "1.44.0",
+                sha256 ← sha_a,
+                source_commit ← "/opt/private/checkout",
+                archive_sha256 ← ""
+            },
+            target_provider ← "clif",
+            providers ← [],
+            workload_digests ← [],
+            oracle_digests ← [m.DigestEntry { rel_path ← "oracle.json", sha256 ← oracle }],
+            effective_flags ← [],
+            repo ← m.RepoState { revision ← "rev", dirty ← false, dirty_digest ← "" },
+            env ← m.EnvironmentProfile {
+                device_variant ← "cpu",
+                os_name ← "linux",
+                os_version ← "6.8",
+                arch ← "x86_64",
+                allocation ← "dedicated",
+                thread_budget ← 2,
+                limits ← empty
+            }
+        }
+        mut bool rejected ← false
+        do {
+            let string ? ← m.resume_key(bad)
+        }
+        catch err {
+            rejected ← true
+        }
+
+        assert rejected
     }
 }
