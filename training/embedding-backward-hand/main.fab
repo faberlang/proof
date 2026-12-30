@@ -45,11 +45,11 @@ kernel fill_upstream(mut tensor<f32, [256, 960]> de) → void {
     }
 }
 
-fn token(int t) → int {
+fn token(signed t) → signed {
     return (t * t + t / 4) % 97 * 499 + 7
 }
 
-fn first_seen(int t) → bool {
+fn first_seen(signed t) → bool {
     for exclusive t let u {
         if token(u) ≡ token(t) then return false
     }
@@ -57,7 +57,7 @@ fn first_seen(int t) → bool {
     return true
 }
 
-fn is_touched(int r) → bool {
+fn is_touched(signed r) → bool {
     for exclusive 256 let t {
         if token(t) ≡ r then return true
     }
@@ -66,9 +66,9 @@ fn is_touched(int r) → bool {
 }
 
 @ cli { name = "embedding-backward-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<i32, [256]> tok ← empty
     mut tensor<f32, [256, 960]> de ← empty
     mut tensor<i32, [49152]> hits ← empty
@@ -89,7 +89,7 @@ main args args {
 
     emb.embedding_row_abs(g, mut ra)
     let list<f32> row_sums ← ra.flatten()
-    mut int stray ← 0
+    mut signed stray ← 0
 
     for exclusive 49152 let r {
         if row_sums[r] ≻ 0.0 {
@@ -99,16 +99,16 @@ main args args {
         }
     }
 
-    mut int touched ← 0
-    mut int repeated ← 0
-    mut int checksum ← 0
-    mut int abs_sum ← 0
+    mut signed touched ← 0
+    mut signed repeated ← 0
+    mut signed checksum ← 0
+    mut signed abs_sum ← 0
 
     for exclusive 256 let t {
         if first_seen(t) {
             touched ← touched + 1
-            let int r ← token(t)
-            mut int count ← 0
+            let signed r ← token(t)
+            mut signed count ← 0
 
             for exclusive 256 let u {
                 if token(u) ≡ r {
@@ -121,7 +121,7 @@ main args args {
             }
 
             for exclusive 960 let c {
-                let int v ← g[[r, c]] * 8.0 ↦ int via floor ⊥ 0
+                let signed v ← g[[r, c]] * 8.0 ↦ signed via floor ⊥ 0
                 checksum ← checksum + v * ((r * 960 + c) % 89 + 1)
 
                 if v ≺ 0 {

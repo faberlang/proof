@@ -22,15 +22,11 @@ const size T = 256
 
 const size V = 49152
 
-@ radix { lane = "air" }
-@ radix backward "loss_backward"
+@ faber { lane = "air" }
+@ faber backward "loss_backward"
 @ public
 kernel loss(tensor<f32, [256, 49152]> logits, tensor<f32, [256, 49152]> onehot) → f32 {
     return logits.cross_entropy(onehot)
-}
-
-fn nil() → void {
-    pass
 }
 
 @ public
@@ -52,12 +48,12 @@ kernel fill_onehot(mut tensor<f32, [256, 49152]> oh) → void {
     }
 }
 
-fn logit(int t, int v) → f64 {
+fn logit(signed t, signed v) → f64 {
     return ((t * 7 + v * 3) % 11 ↦ f64) * 0.25 - 1.25
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor) → int {
+fn outside(f64 got, f64 want, f64 floor) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -71,9 +67,9 @@ fn outside(f64 got, f64 want, f64 floor) → int {
 }
 
 @ cli { name = "cross-entropy-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 49152]> lg ← empty
     mut tensor<f32, [256, 49152]> oh ← empty
     fill_logits(mut lg)
@@ -84,14 +80,14 @@ main args args {
 
     for exclusive n let step {
         got_loss ← loss(lg, oh)
-        let _ grads ← loss_backward(lg, oh, nil(), 1.0)
+        let _ grads ← loss_backward(lg, oh, null, 1.0)
         let [g, ?] ← grads
         dl ← g
     }
 
     let list<f32> grad ← dl.flatten()
     mut f64 want_loss ← 0.0
-    mut int bad ← 0
+    mut signed bad ← 0
 
     for exclusive 256 let t {
         mut f64 m ← logit(t, 0)
@@ -109,7 +105,7 @@ main args args {
         }
 
         let f64 row ← m + total.ln()
-        let int target ← (t * 977 + 13) % 49152
+        let signed target ← (t * 977 + 13) % 49152
         want_loss ← want_loss + (row - logit(t, target))
 
         for exclusive 49152 let v {
@@ -127,7 +123,7 @@ main args args {
     let f64 mean_want ← want_loss / 256.0
     print "unit cross-entropy"
     print "bytes_per_unit 100663296"
-    print "loss_e3 §"(mean_got * 1000.0 ↦ int via half_even ⊥ 0)
+    print "loss_e3 §"(mean_got * 1000.0 ↦ signed via half_even ⊥ 0)
     print "loss_outside_tolerance §"(outside(mean_got, mean_want, 0.0001))
     print "gradient_outside_tolerance §"(bad)
 }
