@@ -56,7 +56,7 @@ const unsigned DEPTH_4 = 4
 const unsigned ONE = 1
 const unsigned TWO = 2
 const unsigned ELEM_OPS_PER_ELEM = 6
-const unsigned HEAT2D_FLOPS_PER_CELL = 8
+const unsigned HEAT2D_FLOPS_PER_CELL = 7
 
 @ public
 enum HostWorkloadClass {
@@ -722,7 +722,7 @@ fn build_modeled_workload_specs() → list<HostWorkloadSpec> {
         "bench:workload-heat2d",
         "workload-heat2d",
         [
-            m.compute_demand("five_point_stencil_f64", "fp64", "fp64", "scalar", false, heat_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1,200 sweeps x 62 x 62 interior cells x 8 f64 FLOPs"),
+            m.compute_demand("five_point_stencil_f64", "fp64", "fp64", "scalar", false, heat_flops ↦ f64, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1,200 sweeps x 62 x 62 interior cells x 7 f64 FLOPs (5 lap + 2 dst)"),
             m.memory_demand("grid_ping_pong", "cache", heat_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "2 x 64 x 64 x 8 B per sweep (64 KiB working set fits in cache)")
         ],
         m.EvidenceQuality.DerivedExact,
@@ -744,7 +744,7 @@ fn build_modeled_workload_specs() → list<HostWorkloadSpec> {
             "workload-heat2d",
             HostWorkloadClass.MixedNumeric,
             heat_model,
-            "1,200 * (64 - 2)^2 * 8 f64 FLOPs; 1,200 * 2 * 64^2 * 8 B",
+            "1,200 * (64 - 2)^2 * 7 f64 FLOPs; 1,200 * 2 * 64^2 * 8 B",
             "five-point stencil over flat f64 lists with two alternating 64x64 buffers"
         )
     ]
@@ -1451,18 +1451,31 @@ describe "independently derived useful-work counts" {
     }
 
     test "heat2d and dot formulas match independent derivation" {
-        # 1,200 sweeps * 62 * 62 * 8 = 36,902,400 FLOPs
+        # 1,200 sweeps * 62 * 62 * 7 = 32,289,600 FLOPs (5 lap + 2 dst)
         let unsigned sweeps ← 1200
         let unsigned side ← 64
-        let unsigned flops_per_cell ← 8
+        let unsigned flops_per_cell ← 7
         let unsigned elem_bytes ← 8
         let unsigned repeats ← 6800
         let unsigned vec_len ← 1000
-        assert host.heat2d_interior_flops(sweeps, side, flops_per_cell) ≡ 36902400
+        assert host.heat2d_interior_flops(sweeps, side, flops_per_cell) ≡ 32289600
         # 1,200 * 2 * 64 * 64 * 8 = 78,643,200 B
         assert host.heat2d_grid_bytes(sweeps, side, elem_bytes) ≡ 78643200
         # 6,800 * 1,000 * 2 = 13,600,000 ops per dot kind
         assert host.dot_pair_ops(repeats, vec_len) ≡ 13600000
+
+        let host.HostWorkloadSpec ∪ none heat ← host.find_host_spec("bench:workload-heat2d")
+        assert heat ⊭ none
+        if heat ⊭ none {
+            let m.WorkModel ∪ none model ← heat.work_model
+            assert model ⊭ none
+            if model ⊭ none {
+                let m.WorkDemand flop_d ← model.phases[0].demands[0]
+                let m.WorkDemand mem_d ← model.phases[0].demands[1]
+                assert flop_d.quantity_nominal ≡ 32289600.0
+                assert mem_d.quantity_nominal ≡ 78643200.0
+            }
+        }
     }
 }
 
