@@ -1,0 +1,1646 @@
++++ toml
+locale = "en"
+
++++ faber
+# Work-count classification for the 32 gradient, routing, adapter, record,
+# and composed training entries in the training suite.
+# Separates expected rejection, fixed correctness checks, and timed ramps;
+# compares backward vs forward accounting and state reuse; prevents double
+# counting for fused work; and keeps missing/inapplicable ceilings Unrated.
+
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+const signed F32_BYTES = 4
+
+@ public
+enum TrainingGradGroup {
+    AttentionSoftmax = 0,
+    NormRopeSwiglu = 1,
+    RoutingAdapterQat = 2,
+    RecordControls = 3,
+    ComposedSteps = 4
+}
+
+@ public
+enum TrainingGradRole {
+    TimedRamp = 0,
+    FixedCheck = 1,
+    ExpectedReject = 2
+}
+
+@ public
+enum TrainingGradVariant {
+    Hand = 0,
+    Ad = 1,
+    Lane = 2,
+    Expr = 3
+}
+
+@ public
+enum FusionMode {
+    Unfused = 0,
+    FusedKernel = 1,
+    ModularAd = 2,
+    FullAd = 3,
+    HybridAd = 4,
+    NotApplicable = 5
+}
+
+@ public
+enum CeilingStatus {
+    ModelReady = 0,
+    PartialEvidence = 1,
+    Inapplicable = 2
+}
+
+@ public
+class TrainingGradCounts {
+    let f64 useful_bytes
+    let f64 useful_flops
+    let f64 forward_flops
+    let f64 backward_flops
+    let f64 wasted_bytes
+    let f64 wasted_flops
+    let f64 published_bytes
+    let f64 published_flops
+    let bool reuses_forward_state
+    let bool fused_accounting
+    let signed launches_per_unit
+}
+
+@ public
+class TrainingGradEntry {
+    let string id
+    let string pair_id
+    let TrainingGradGroup group
+    let TrainingGradRole role
+    let TrainingGradVariant impl_variant
+    let FusionMode fusion
+    let CeilingStatus ceiling_status
+    let string expected_diagnostic
+    let string primary_floor
+    let string precision
+    let string shapes
+    let string state_reuse_note
+    let string fusion_note
+    let list<string> evidence_gaps
+    let TrainingGradCounts counts
+}
+
+@ public
+class ForwardBackwardComparison {
+    let string pair_id
+    let string forward_id
+    let string backward_id
+    let f64 forward_flops
+    let f64 backward_flops
+    let f64 backward_to_forward_flop_ratio
+    let f64 forward_bytes
+    let f64 backward_bytes
+    let f64 backward_to_forward_byte_ratio
+    let bool backward_reuses_forward_state
+    let string note
+}
+
+@ public
+class PairWorkCheck {
+    let string pair_id
+    let string primary_id
+    let string twin_id
+    let bool useful_bytes_match
+    let bool useful_flops_match
+    let f64 wasted_flop_delta
+    let f64 wasted_byte_delta
+}
+
+@ public
+class ReconciliationReport {
+    let unsigned assigned_count
+    let unsigned core_count
+    let unsigned overlap_count
+    let unsigned union_count
+    let unsigned catalog_training_count
+    let list<string> missing_from_catalog
+    let list<string> missing_from_partition
+    let list<string> overlapping_ids
+    let bool exact_match
+}
+
+@ public
+class TrainingGradSummary {
+    let unsigned total
+    let unsigned timed_ramps
+    let unsigned fixed_checks
+    let unsigned expected_rejects
+    let unsigned attention_softmax
+    let unsigned norm_rope_swiglu
+    let unsigned routing_adapter_qat
+    let unsigned record_controls
+    let unsigned composed_steps
+    let unsigned partial_evidence
+    let unsigned inapplicable
+    let unsigned with_evidence_gaps
+}
+
+@ public
+fn group_label(TrainingGradGroup group) → string {
+    match all group {
+        case TrainingGradGroup.AttentionSoftmax then return "attention_softmax"
+        case TrainingGradGroup.NormRopeSwiglu then return "norm_rope_swiglu"
+        case TrainingGradGroup.RoutingAdapterQat then return "routing_adapter_qat"
+        case TrainingGradGroup.RecordControls then return "record_controls"
+        case TrainingGradGroup.ComposedSteps then return "composed_steps"
+    }
+}
+
+@ public
+fn role_label(TrainingGradRole role) → string {
+    match all role {
+        case TrainingGradRole.TimedRamp then return "timed_ramp"
+        case TrainingGradRole.FixedCheck then return "fixed_check"
+        case TrainingGradRole.ExpectedReject then return "expected_reject"
+    }
+}
+
+@ public
+fn variant_label(TrainingGradVariant impl_variant) → string {
+    match all impl_variant {
+        case TrainingGradVariant.Hand then return "hand"
+        case TrainingGradVariant.Ad then return "ad"
+        case TrainingGradVariant.Lane then return "lane"
+        case TrainingGradVariant.Expr then return "expr"
+    }
+}
+
+@ public
+fn fusion_mode_label(FusionMode mode) → string {
+    match all mode {
+        case FusionMode.Unfused then return "unfused"
+        case FusionMode.FusedKernel then return "fused_kernel"
+        case FusionMode.ModularAd then return "modular_ad"
+        case FusionMode.FullAd then return "full_ad"
+        case FusionMode.HybridAd then return "hybrid_ad"
+        case FusionMode.NotApplicable then return "not_applicable"
+    }
+}
+
+@ public
+fn ceiling_status_label(CeilingStatus status) → string {
+    match all status {
+        case CeilingStatus.ModelReady then return "model_ready"
+        case CeilingStatus.PartialEvidence then return "partial_evidence"
+        case CeilingStatus.Inapplicable then return "inapplicable"
+    }
+}
+
+@ public
+fn is_timed_ramp(TrainingGradRole role) → bool {
+    match role {
+        case TrainingGradRole.TimedRamp then return true
+        default then return false
+    }
+}
+
+@ public
+fn is_fixed_check(TrainingGradRole role) → bool {
+    match role {
+        case TrainingGradRole.FixedCheck then return true
+        default then return false
+    }
+}
+
+@ public
+fn is_expected_reject(TrainingGradRole role) → bool {
+    match role {
+        case TrainingGradRole.ExpectedReject then return true
+        default then return false
+    }
+}
+
+@ public
+fn is_unrated_band(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Unrated then return true
+        default then return false
+    }
+}
+
+@ public
+fn is_disqualified_band(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Disqualified then return true
+        default then return false
+    }
+}
+
+@ public
+fn causal_pairs(signed t) → signed {
+    return t * (t + 1) / 2
+}
+
+@ public
+fn attention_forward_flops(signed heads, signed t, signed d, bool causal) → f64 {
+    let f64 pairs ← (when causal then causal_pairs(t) else t * t) ↦ f64
+    return (heads ↦ f64) * 4.0 * pairs * (d ↦ f64)
+}
+
+@ public
+fn attention_backward_flops(signed heads, signed t, signed d) → f64 {
+    # 5 causal products: QK^T, PV, dOV^T, dSK, dSQ+dO (2 FLOPs per MAC each).
+    return (heads ↦ f64) * 10.0 * (causal_pairs(t) ↦ f64) * (d ↦ f64)
+}
+
+@ public
+fn attention_forward_bytes(signed q_heads, signed kv_heads, signed t, signed d, signed elem_bytes coalesce F32_BYTES) → f64 {
+    let f64 heads_term ← 2.0 * (q_heads ↦ f64) + 2.0 * (kv_heads ↦ f64)
+    return heads_term * (t ↦ f64) * (d ↦ f64) * (elem_bytes ↦ f64)
+}
+
+@ public
+fn attention_backward_bytes(signed q_heads, signed kv_heads, signed t, signed d, signed elem_bytes coalesce F32_BYTES) → f64 {
+    let f64 heads_term ← 3.0 * (q_heads ↦ f64) + 4.0 * (kv_heads ↦ f64)
+    return heads_term * (t ↦ f64) * (d ↦ f64) * (elem_bytes ↦ f64)
+}
+
+@ public
+fn softmax_backward_bytes(signed rows, signed cols, signed elem_bytes coalesce F32_BYTES) → f64 {
+    return 3.0 * (rows ↦ f64) * (cols ↦ f64) * (elem_bytes ↦ f64)
+}
+
+@ public
+fn rmsnorm_backward_bytes(signed t, signed d, signed elem_bytes coalesce F32_BYTES) → f64 {
+    # Reads x, dy, gamma; writes dx, dgamma.
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    return (3.0 * tf * df + 2.0 * df) * (elem_bytes ↦ f64)
+}
+
+@ public
+fn rmsnorm_backward_flops_fused(signed t, signed d) → f64 {
+    # Single-pass accounting: x*x (2), dy*g*x (3), dy*g*r - x*r^3*dot/D (7), dg += dy*x*r (3)
+    # = 15 FLOPs/elem without double-counting shared r or dy*x*r intermediates.
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    return tf * df * 15.0 + tf * 4.0
+}
+
+@ public
+fn rope_backward_bytes(signed t, signed q_dim, signed k_dim, signed elem_bytes coalesce F32_BYTES) → f64 {
+    # Reads dq_in, dk_in; writes dq_out, dk_out (cos/sin tables stay cache-resident).
+    let f64 dims ← (q_dim ↦ f64) + (k_dim ↦ f64)
+    return 2.0 * (t ↦ f64) * dims * (elem_bytes ↦ f64)
+}
+
+@ public
+fn swiglu_backward_bytes(signed t, signed f, signed elem_bytes coalesce F32_BYTES) → f64 {
+    # Reads g, u, dh; writes dg, du.
+    return 5.0 * (t ↦ f64) * (f ↦ f64) * (elem_bytes ↦ f64)
+}
+
+@ public
+fn swiglu_backward_flops_fused(signed t, signed f) → f64 {
+    # Shared sigmoid s = 1 / (1 + exp(-g)) counted ONCE (4 ops):
+    # dg = dh*u*s*(1 + g*(1 - s)) (6 ops), du = dh*g*s (2 ops) => 12 FLOPs/elem.
+    return (t ↦ f64) * (f ↦ f64) * 12.0
+}
+
+@ public
+fn swiglu_backward_flops_unfused(signed t, signed f) → f64 {
+    # Naive separate dg and du kernels recompute s = 1/(1+exp(-g)) twice => 16 FLOPs/elem.
+    return (t ↦ f64) * (f ↦ f64) * 16.0
+}
+
+@ public
+fn lora_frozen_base_flops(signed t, signed k, signed n, signed r) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 kf ← k ↦ f64
+    let f64 nf ← n ↦ f64
+    let f64 rf ← r ↦ f64
+    let f64 matmuls ← 2.0 * tf * (kf * nf + 3.0 * kf * rf + 2.0 * nf * rf)
+    let f64 elemwise ← tf * kf + 2.0 * tf * rf
+    return matmuls + elemwise
+}
+
+@ public
+fn lora_frozen_base_dw_base_flops(signed t, signed k, signed n) → f64 {
+    return 2.0 * (t ↦ f64) * (k ↦ f64) * (n ↦ f64)
+}
+
+@ public
+fn lora_frozen_base_bytes_compulsory(signed t, signed k, signed n, signed r, signed elem_bytes coalesce F32_BYTES) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 kf ← k ↦ f64
+    let f64 nf ← n ↦ f64
+    let f64 rf ← r ↦ f64
+    let f64 elems ← 2.0 * tf * kf + kf * nf + tf * nf + 2.0 * (kf * rf + rf * nf)
+    return elems * (elem_bytes ↦ f64)
+}
+
+@ public
+fn lora_train_step_trainable_params(signed layers, signed d, signed f, signed r) → signed {
+    let signed per_proj ← d * r + r * f
+    return layers * 3 * per_proj
+}
+
+@ public
+fn lora_train_step_flops(signed mb, signed t, signed d, signed f, signed r, signed v) → f64 {
+    # Frozen embedding skips dX on layer 0 gate/up (both base W and LoRA A).
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    let f64 ff ← f ↦ f64
+    let f64 rf ← r ↦ f64
+    let f64 vf ← v ↦ f64
+    let f64 lm_head ← 4.0 * tf * df * vf
+    let f64 layer1_base ← 12.0 * tf * df * ff
+    let f64 layer1_lora ← 18.0 * tf * rf * (df + ff)
+    let f64 layer0_base ← 8.0 * tf * df * ff
+    let f64 layer0_lora ← 2.0 * tf * rf * (7.0 * df + 9.0 * ff)
+    return (mb ↦ f64) * (lm_head + layer1_base + layer1_lora + layer0_base + layer0_lora)
+}
+
+@ public
+fn mhc_residual_backward_bytes(signed t, signed s, signed d, signed elem_bytes coalesce F32_BYTES) → f64 {
+    let f64 sf ← s ↦ f64
+    let f64 elems ← 3.0 * (t ↦ f64) * sf * (d ↦ f64) + 2.0 * (sf + sf + sf * sf)
+    return elems * (elem_bytes ↦ f64)
+}
+
+@ public
+fn moe_routed_backward_flops(signed t, signed d, signed e, signed top_k, signed f) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    let f64 router ← 6.0 * tf * df * (e ↦ f64)
+    let f64 experts ← tf * (top_k ↦ f64) * 18.0 * df * (f ↦ f64)
+    return router + experts
+}
+
+@ public
+fn moe_routed_bytes(signed t, signed d, signed e, signed f, signed expert_count, signed elem_bytes coalesce F32_BYTES) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    let f64 ef ← e ↦ f64
+    let f64 ff ← f ↦ f64
+    let f64 elems ← (expert_count ↦ f64) * 3.0 * df * ff * 2.0 + 3.0 * tf * df + 2.0 * df * ef + 2.0 * ef
+    return elems * (elem_bytes ↦ f64)
+}
+
+@ public
+fn qat_ste_linear_flops(signed t, signed k, signed n) → f64 {
+    let f64 kf ← k ↦ f64
+    let f64 nf ← n ↦ f64
+    return 4.0 * (t ↦ f64) * kf * nf + kf * nf
+}
+
+@ public
+fn qat_ste_linear_bytes(signed t, signed k, signed n, signed elem_bytes coalesce F32_BYTES) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 kf ← k ↦ f64
+    let f64 nf ← n ↦ f64
+    let f64 elems ← 2.0 * tf * kf + 2.0 * kf * nf + tf * nf
+    return elems * (elem_bytes ↦ f64)
+}
+
+@ public
+fn record_step_device_matmul_flops(signed t, signed d, signed h) → f64 {
+    # 2 forward matmuls (X*W1, h*W2) + 3 backward matmuls (h^T*dy, dy*W2^T, X^T*dz1).
+    return 10.0 * (t ↦ f64) * (d ↦ f64) * (h ↦ f64)
+}
+
+@ public
+fn record_step_device_adamw_bytes(signed d, signed h, signed elem_bytes coalesce F32_BYTES) → f64 {
+    # Reads w1, m1, v1, w2, m2, v2, dw1, dw2; writes updated w1, m1, v1, w2, m2, v2.
+    return 14.0 * (d ↦ f64) * (h ↦ f64) * (elem_bytes ↦ f64)
+}
+
+@ public
+fn looped_layer_backward_flops(signed passes, signed t, signed d, signed h, signed depth_states) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    let f64 mlp ← 12.0 * tf * df * (h ↦ f64)
+    let f64 ctrl ← 12.0 * tf * df * df
+    let f64 attn_res ← 18.0 * tf * df * (depth_states ↦ f64)
+    return (passes ↦ f64) * (mlp + ctrl + attn_res)
+}
+
+@ public
+fn train_layer_flops(signed t, signed d, signed kv, signed f, signed q_heads, signed head_dim) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    let f64 proj ← 6.0 * tf * (2.0 * df * df + 2.0 * df * (kv ↦ f64) + 3.0 * df * (f ↦ f64))
+    let f64 attn ← (q_heads ↦ f64) * 14.0 * (causal_pairs(t) ↦ f64) * (head_dim ↦ f64)
+    return proj + attn
+}
+
+@ public
+fn train_step_flops(signed layers, signed t, signed v, signed d, signed kv, signed f, signed q_heads, signed head_dim) → f64 {
+    let f64 tf ← t ↦ f64
+    let f64 df ← d ↦ f64
+    let f64 lf ← layers ↦ f64
+    let f64 per_layer ← 2.0 * df * df + 2.0 * df * (kv ↦ f64) + 3.0 * df * (f ↦ f64)
+    let f64 proj_head ← 6.0 * tf * ((v ↦ f64) * df + lf * per_layer)
+    let f64 attn ← lf * (q_heads ↦ f64) * 14.0 * (causal_pairs(t) ↦ f64) * (head_dim ↦ f64)
+    return proj_head + attn
+}
+
+@ public
+fn core_training_ids() → list<string> {
+    # The 28 GEMM, optimizer, loss, embedding, and fixed-primal entries
+    # owned by the separate core training model.
+    return [
+        "training:adamw-layer-lane",
+        "training:bf16-native-adamw",
+        "training:chunked-ce-distill-hand",
+        "training:clean-room/adamw-layer-expr",
+        "training:clean-room/adamw-layer-mixed-expr",
+        "training:clean-room/adamw-layer-mixed-lane",
+        "training:clean-room/bf16-native-gemm",
+        "training:clean-room/chunked-ce-distill-ad",
+        "training:clean-room/cross-entropy-ad",
+        "training:clean-room/embedding-backward-ad",
+        "training:clean-room/gelu-loss-primal",
+        "training:clean-room/gemm-layer-backward-ad",
+        "training:clean-room/gemm-layer-backward-hand",
+        "training:clean-room/gemm-layer-bf16-expr",
+        "training:clean-room/gemm-layer-bf16-lane",
+        "training:clean-room/gemm-layer-expr",
+        "training:clean-room/gemm-layer-lane",
+        "training:clean-room/gemm-layer-reduce",
+        "training:clean-room/grad-clip-expr",
+        "training:clean-room/muon-layer-expr",
+        "training:clean-room/sgd-layer-expr",
+        "training:clean-room/softmax-wide-expr",
+        "training:clean-room/softmax-wide-lane",
+        "training:cross-entropy-hand",
+        "training:embedding-backward-hand",
+        "training:grad-clip-lane",
+        "training:muon-layer-lane",
+        "training:sgd-layer-lane"
+    ]
+}
+
+fn make_counts(f64 u_bytes, f64 u_flops, f64 fwd_flops, f64 bwd_flops, f64 w_bytes, f64 w_flops, f64 pub_bytes, f64 pub_flops, bool reuses, bool fused, signed launches) → TrainingGradCounts {
+    return TrainingGradCounts {
+        useful_bytes ← u_bytes,
+        useful_flops ← u_flops,
+        forward_flops ← fwd_flops,
+        backward_flops ← bwd_flops,
+        wasted_bytes ← w_bytes,
+        wasted_flops ← w_flops,
+        published_bytes ← pub_bytes,
+        published_flops ← pub_flops,
+        reuses_forward_state ← reuses,
+        fused_accounting ← fused,
+        launches_per_unit ← launches
+    }
+}
+
+fn make_entry(string id, string pair_id, TrainingGradGroup group, TrainingGradRole role, TrainingGradVariant impl_variant, FusionMode fusion, CeilingStatus status, string diag, string floor, string shapes, string state_note, string fusion_note, list<string> gaps, TrainingGradCounts counts) → TrainingGradEntry {
+    return TrainingGradEntry {
+        id ← id,
+        pair_id ← pair_id,
+        group ← group,
+        role ← role,
+        impl_variant ← impl_variant,
+        fusion ← fusion,
+        ceiling_status ← status,
+        expected_diagnostic ← diag,
+        primary_floor ← floor,
+        precision ← "f32",
+        shapes ← shapes,
+        state_reuse_note ← state_note,
+        fusion_note ← fusion_note,
+        evidence_gaps ← gaps,
+        counts ← counts
+    }
+}
+
+fn attention_softmax_entries() → list<TrainingGradEntry> {
+    let f64 af_flops ← attention_forward_flops(15, 256, 64, true)
+    let f64 af_dense ← attention_forward_flops(15, 256, 64, false)
+    let f64 af_bytes ← attention_forward_bytes(15, 5, 256, 64)
+    let f64 ab_flops ← attention_backward_flops(15, 256, 64)
+    let f64 ab_bytes ← attention_backward_bytes(15, 5, 256, 64)
+    let f64 sm_bytes ← softmax_backward_bytes(3840, 256)
+    let f64 sm_flops ← (3840 * 256 * 5) ↦ f64
+
+    return [
+        make_entry(
+            "training:attention-forward-lane",
+            "attention-forward",
+            TrainingGradGroup.AttentionSoftmax,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Lane,
+            FusionMode.FusedKernel,
+            CeilingStatus.ModelReady,
+            "",
+            "compute_and_bandwidth",
+            "G=5 KV groups x H=3 Q heads, T=256, D=64, causal",
+            "forward pass only; no saved backward buffer required",
+            "mask-free causal bounds skip masked upper triangle; QK^T/softmax/PV counted once",
+            ["no published hardware compute peak bound in repo; remains Unrated without profile peak"],
+            make_counts(af_bytes, af_flops, af_flops, 0.0, 0.0, 0.0, af_bytes, af_flops, false, true, 5)
+        ),
+        make_entry(
+            "training:clean-room/attention-forward-expr",
+            "attention-forward",
+            TrainingGradGroup.AttentionSoftmax,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Expr,
+            FusionMode.Unfused,
+            CeilingStatus.ModelReady,
+            "",
+            "compute_and_bandwidth",
+            "5 x [768, 64] stacked Q, K/V [256, 64], causal mask [768, 256]",
+            "forward pass materializes dense scores and probabilities per KV group",
+            "counts causal useful FLOPs only; dense masked triangle work recorded as wasted",
+            ["25 separate launches include explicit transpose_k and mask materialization", "no published hardware peak in repo"],
+            make_counts(af_bytes, af_flops, af_flops, 0.0, 0.0, af_dense - af_flops, af_bytes, af_flops, false, false, 25)
+        ),
+        make_entry(
+            "training:attention-backward-hand",
+            "attention-backward",
+            TrainingGradGroup.AttentionSoftmax,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.ModelReady,
+            "",
+            "compute_and_bandwidth",
+            "G=5 KV groups x H=3 Q heads, T=256, D=64, causal",
+            "recomputes scores and probabilities inside unit; no cross-step forward state reuse",
+            "5 causal products counted once (2 forward replay + 3 backward); 2.5x forward FLOPs",
+            ["no published hardware compute/bandwidth peak in repo", "softmax/scale elementwise FLOPs omitted from published matmul count"],
+            make_counts(ab_bytes, ab_flops, af_flops, ab_flops - af_flops, 0.0, 0.0, ab_bytes, ab_flops, false, false, 9)
+        ),
+        make_entry(
+            "training:clean-room/attention-backward-ad",
+            "attention-backward",
+            TrainingGradGroup.AttentionSoftmax,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.FullAd,
+            CeilingStatus.ModelReady,
+            "",
+            "compute_and_bandwidth",
+            "5 x [768, 64] stacked Q, external K^T [64, 256], mask [768, 256]",
+            "recomputes forward inside generated backward companion with external K^T",
+            "useful work matches hand causal 5-product count; dense mask overhead not added to useful work",
+            ["external K^T avoids inline transpose limit; launch count and dense replay overhead not published"],
+            make_counts(ab_bytes, ab_flops, af_flops, ab_flops - af_flops, 0.0, af_dense - af_flops, ab_bytes, ab_flops, false, false, 0)
+        ),
+        make_entry(
+            "training:softmax-backward-hand",
+            "softmax-backward",
+            TrainingGradGroup.AttentionSoftmax,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "15 heads flattened to [3840, 256]",
+            "takes precomputed y probabilities and dy directly; skips forward softmax recompute",
+            "3-launch dot_part/finish/dx reads y and dy once and writes dx once",
+            ["stdout omits flops_per_unit", "cache-resident working set at T=256 makes DRAM peak misleading without L2 peak"],
+            make_counts(sm_bytes, sm_flops, 0.0, sm_flops, 0.0, 0.0, sm_bytes, -1.0, true, false, 3)
+        ),
+        make_entry(
+            "training:clean-room/softmax-backward-ad",
+            "softmax-backward",
+            TrainingGradGroup.AttentionSoftmax,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.FullAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "15 heads flattened to [3840, 256]",
+            "generated companion recomputes softmax probabilities y from masked scores inside unit",
+            "compulsory bytes match hand twin (11,796,480 B) without double-counting y",
+            ["stdout omits flops_per_unit and launch count", "recomputed forward softmax exp/sum cost not published separately"],
+            make_counts(sm_bytes, sm_flops, 0.0, sm_flops, 0.0, 0.0, sm_bytes, -1.0, false, false, 0)
+        )
+    ]
+}
+
+fn norm_rope_swiglu_entries() → list<TrainingGradEntry> {
+    let f64 rn_bytes ← rmsnorm_backward_bytes(256, 960)
+    let f64 rn_flops ← rmsnorm_backward_flops_fused(256, 960)
+    let f64 rp_bytes ← rope_backward_bytes(256, 960, 320)
+    let f64 rp_flops ← (256 * (960 + 320) * 3) ↦ f64
+    let f64 sw_bytes ← swiglu_backward_bytes(256, 2560)
+    let f64 sw_flops ← swiglu_backward_flops_fused(256, 2560)
+    let f64 rp_perm_wasted ← (2 * 256 * (960 * 960 + 320 * 320)) ↦ f64
+
+    return [
+        make_entry(
+            "training:rmsnorm-backward-hand",
+            "rmsnorm-backward",
+            TrainingGradGroup.NormRopeSwiglu,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "x, dy, dx [256, 960]; gamma, dgamma [960]",
+            "recomputes row inverse-RMS inside unit; shares rinv between dx and dg_part",
+            "dx and dg share rinv and x/dy reads once in compulsory byte model (2,956,800 B)",
+            ["stdout omits flops_per_unit", "5 launches create launch-latency share not separated from bandwidth ceiling"],
+            make_counts(rn_bytes, rn_flops, 0.0, rn_flops, 0.0, 0.0, rn_bytes, -1.0, false, true, 5)
+        ),
+        make_entry(
+            "training:clean-room/rmsnorm-backward-ad",
+            "rmsnorm-backward",
+            TrainingGradGroup.NormRopeSwiglu,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.FullAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "x, dy, dx [256, 960]; gamma, dgamma [960]",
+            "generated backward companion of x.rms_norm recomputes row statistics internally",
+            "matches hand compulsory bytes (2,956,800 B) with shared row/column accounting",
+            ["stdout omits flops_per_unit and launch count", "internal forward replay launches not separately instrumented"],
+            make_counts(rn_bytes, rn_flops, 0.0, rn_flops, 0.0, 0.0, rn_bytes, -1.0, false, false, 0)
+        ),
+        make_entry(
+            "training:rope-backward-hand",
+            "rope-backward",
+            TrainingGradGroup.NormRopeSwiglu,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.FusedKernel,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "dq [256, 960] (15x64), dk [256, 320] (5x64), cached cos/sin [256, 32]",
+            "reuses precomputed [256, 32] cos/sin tables outside unit",
+            "one inverse-rotation kernel per tensor reads/writes dq and dk once (2,621,440 B)",
+            ["stdout omits flops_per_unit", "cache-resident working set can exceed DRAM bandwidth without L2 peak"],
+            make_counts(rp_bytes, rp_flops, 0.0, rp_flops, 0.0, 0.0, rp_bytes, -1.0, true, true, 2)
+        ),
+        make_entry(
+            "training:clean-room/rope-backward-ad",
+            "rope-backward",
+            TrainingGradGroup.NormRopeSwiglu,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.FullAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "dq [256, 960], dk [256, 320], block-diagonal permutation [C, C]",
+            "differentiates permutation-matrix rotation and computes unused dP, dc, ds",
+            "useful bytes match hand (2,621,440 B); permutation matmul FLOPs isolated as wasted",
+            ["stdout omits flops_per_unit", "AD computes unused dP, dc, ds gradients due to missing reshape/slice lowering"],
+            make_counts(rp_bytes, rp_flops, 0.0, rp_flops, 0.0, rp_perm_wasted, rp_bytes, -1.0, false, false, 12)
+        ),
+        make_entry(
+            "training:swiglu-backward-hand",
+            "swiglu-backward",
+            TrainingGradGroup.NormRopeSwiglu,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.FusedKernel,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "g, u, dh, dg, du [256, 2560]",
+            "recomputes sigmoid s(g) once per lane inside fused dual-output kernel",
+            "single fused kernel reads g/u/dh once and writes dg/du once; sigmoid counted once (12 FLOP/elem)",
+            ["stdout omits flops_per_unit", "dual-output kernel sits near cache residency at T=256"],
+            make_counts(sw_bytes, sw_flops, 0.0, sw_flops, 0.0, 0.0, sw_bytes, -1.0, false, true, 1)
+        ),
+        make_entry(
+            "training:clean-room/swiglu-backward-ad",
+            "swiglu-backward",
+            TrainingGradGroup.NormRopeSwiglu,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.FullAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "g, u, dh, dg, du [256, 2560]",
+            "generated backward companion of g.silu() * u recomputes sigmoid internally",
+            "compulsory bytes match hand (13,107,200 B); single-pass useful FLOPs shared for parity",
+            ["stdout omits flops_per_unit and launch count", "unfused AD recomputation of silu/sigmoid not separately instrumented"],
+            make_counts(sw_bytes, sw_flops, 0.0, sw_flops, 0.0, 0.0, sw_bytes, -1.0, false, false, 0)
+        )
+    ]
+}
+
+fn routing_adapter_qat_entries() → list<TrainingGradEntry> {
+    let f64 lora_flops ← lora_frozen_base_flops(256, 960, 2560, 16)
+    let f64 lora_dw_base ← lora_frozen_base_dw_base_flops(256, 960, 2560)
+    let f64 lora_bytes_pub ← 14870528.0
+    let f64 lora_bytes_cmp ← lora_frozen_base_bytes_compulsory(256, 960, 2560, 16)
+    let f64 lora_dead_dw_bytes ← (960 * 2560 * F32_BYTES) ↦ f64
+    let f64 lora_ad_wasted_flops ← 3861000000.0 - lora_flops
+    let f64 mhc_bytes ← mhc_residual_backward_bytes(256, 4, 512)
+    let f64 moe_flops ← moe_routed_backward_flops(128, 256, 16, 2, 256)
+    let f64 moe_bytes_all16 ← moe_routed_bytes(128, 256, 16, 256, 16)
+    let f64 moe_bytes_act14 ← moe_routed_bytes(128, 256, 16, 256, 14)
+    let f64 qat_flops ← qat_ste_linear_flops(256, 960, 2560)
+    let f64 qat_bytes ← qat_ste_linear_bytes(256, 960, 2560)
+
+    return [
+        make_entry(
+            "training:lora-frozen-base-hand",
+            "lora-frozen-base",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.FusedKernel,
+            CeilingStatus.ModelReady,
+            "",
+            "compute",
+            "X [256, 960], W_base [960, 2560] frozen, A [960, 16], B [16, 2560]",
+            "recomputes H = X*A and H_s = 0.25*H; never allocates or computes dW_base",
+            "dX combines base and adapter paths once without duplicating X/dY compulsory reads",
+            ["published bytes_per_unit (14,870,528) exceeds formula (14,868,480) by 2,048 B"],
+            make_counts(lora_bytes_cmp, lora_flops, 0.0, lora_flops, 0.0, 0.0, lora_bytes_pub, lora_flops, false, true, 0)
+        ),
+        make_entry(
+            "training:clean-room/lora-frozen-base-ad",
+            "lora-frozen-base",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.FullAd,
+            CeilingStatus.ModelReady,
+            "",
+            "compute",
+            "X [256, 960], W_base [960, 2560] frozen, A [960, 16], B [16, 2560]",
+            "lacks selected-parameter AD; computes and discards dead dW_base",
+            "reports hand useful FLOPs for parity; dead dW_base FLOPs/bytes isolated as wasted",
+            ["AD executes ~3.861 GFLOP (2.92x useful) and allocates 9.83 MB dead dW_base buffer", "published bytes_per_unit exceeds compulsory formula by 2,048 B"],
+            make_counts(lora_bytes_cmp, lora_flops, 0.0, lora_flops, lora_dead_dw_bytes, lora_ad_wasted_flops, lora_bytes_pub, lora_flops, false, false, 0)
+        ),
+        make_entry(
+            "training:mhc-residual-backward-hand",
+            "mhc-residual-backward",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "H [256, 4, 512], 8 unrolled Sinkhorn-Knopp iterations on 4x4 matrix",
+            "reverses all 8 Sinkhorn normalization steps from saved per-step factors",
+            "compulsory bytes count H, dH_out, dH and small stream vectors once (6,291,648 B)",
+            ["stdout omits flops_per_unit", "launch count for 8 unrolled Sinkhorn steps not published"],
+            make_counts(mhc_bytes, 0.0, 0.0, 0.0, 0.0, 0.0, mhc_bytes, -1.0, false, false, 0)
+        ),
+        make_entry(
+            "training:clean-room/mhc-residual-backward-ad",
+            "mhc-residual-backward",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.FullAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "bandwidth",
+            "H [4, 131072], 4x4 all-ones normalization matrix, 8 Sinkhorn steps",
+            "differentiates flattened rank-2 Sinkhorn graph inside one backward companion",
+            "matches hand compulsory bytes (6,291,648 B); diagonal lifting overhead not added",
+            ["stdout omits flops_per_unit and launch count", "rank-2 diagonal matmul lifting introduces extra FLOPs not published"],
+            make_counts(mhc_bytes, 0.0, 0.0, 0.0, 0.0, 0.0, mhc_bytes, -1.0, false, false, 0)
+        ),
+        make_entry(
+            "training:moe-routed-backward-hand",
+            "moe-routed-backward",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute_and_bandwidth",
+            "T=128, D=256, E=16 (14 active, 2 unselected), top-2, SwiGLU F=256",
+            "differentiates only selected unbiased sigmoid weights and 14 active experts",
+            "useful FLOPs count router (3.15 M) + 256 routed token-expert SwiGLU slots (301.99 M)",
+            ["published bytes_per_unit (25,591,936 B) counts all 16 experts including 2 unselected (3,145,728 B delta)"],
+            make_counts(moe_bytes_act14, moe_flops, 0.0, moe_flops, moe_bytes_all16 - moe_bytes_act14, 0.0, moe_bytes_all16, moe_flops, false, false, 0)
+        ),
+        make_entry(
+            "training:clean-room/moe-routed-backward-ad",
+            "moe-routed-backward",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.HybridAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute_and_bandwidth",
+            "T=128, D=256, E=16 (full-width loop), top-2, SwiGLU F=256",
+            "detached binary routing mask from lane kernel; AD loops all 16 experts at full T",
+            "useful FLOPs match routed hand count (305.14 M); unselected dense slots are wasted",
+            ["AD runs all 16 experts at full width T=128 (7x extra expert FLOPs) due to missing scatter-add/slicing", "published bytes include 2 unselected experts (3,145,728 B)"],
+            make_counts(moe_bytes_act14, moe_flops, 0.0, moe_flops, moe_bytes_all16 - moe_bytes_act14, moe_flops * 7.0, moe_bytes_all16, moe_flops, false, false, 0)
+        ),
+        make_entry(
+            "training:qat-ste-linear-hand",
+            "qat-ste-linear",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.ModelReady,
+            "",
+            "compute",
+            "X [256, 960], W_master [960, 2560], group-16 symmetric int4, clip=0.875",
+            "recomputes per-group scale/Wq/mask once; zero redundant forward GEMM replay",
+            "4*T*K*N (dX + dWq) + K*N (STE mask) counted once (2,519,040,000 FLOP)",
+            ["no published hardware compute peak in repo"],
+            make_counts(qat_bytes, qat_flops, 0.0, qat_flops, 0.0, 0.0, qat_bytes, qat_flops, false, false, 5)
+        ),
+        make_entry(
+            "training:clean-room/qat-ste-linear-ad",
+            "qat-ste-linear",
+            TrainingGradGroup.RoutingAdapterQat,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.HybridAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute",
+            "X [256, 960], W_master [960, 2560], group-16 symmetric int4, clip=0.875",
+            "lane kernels quantize W_q and apply STE mask; AD differentiates X*W_q",
+            "useful FLOPs/bytes match hand (2.519 GFLOP, 24.25 MB); no double counting",
+            ["AD backward replay of forward X*W_q may add unmeasured FLOPs vs zero-replay hand twin", "launch count not published"],
+            make_counts(qat_bytes, qat_flops, 0.0, qat_flops, 0.0, lora_dw_base * 0.0, qat_bytes, qat_flops, false, false, 0)
+        )
+    ]
+}
+
+fn record_controls_entries() → list<TrainingGradEntry> {
+    let f64 rs_matmul ← record_step_device_matmul_flops(16, 32, 64)
+    let f64 rs_fwd ← (2 * 16 * 32 * 64 * 2 + 16 * 64 + 16 * 32 * 3) ↦ f64
+    let f64 rs_bwd ← (3 * 2 * 16 * 32 * 64 + 16 * 32 * 2 + 16 * 64 * 2) ↦ f64
+    let f64 rs_opt_bytes ← record_step_device_adamw_bytes(32, 64)
+
+    return [
+        make_entry(
+            "training:clean-room/record-gradient-ad",
+            "record-gradient",
+            TrainingGradGroup.RecordControls,
+            TrainingGradRole.FixedCheck,
+            TrainingGradVariant.Ad,
+            FusionMode.NotApplicable,
+            CeilingStatus.Inapplicable,
+            "",
+            "none",
+            "record<enc: record<w: [2,2]>, x: [2,2], step: signed>",
+            "fixed host correctness check (args = []); verifies integer step forwarding",
+            "not a timed benchmark; excluded from throughput grading",
+            ["fixed correctness-only check with no ramp argument or hardware ceiling"],
+            make_counts(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, false, false, 0)
+        ),
+        make_entry(
+            "training:clean-room/record-gradient-sparse-ad",
+            "record-gradient-sparse",
+            TrainingGradGroup.RecordControls,
+            TrainingGradRole.ExpectedReject,
+            TrainingGradVariant.Ad,
+            FusionMode.NotApplicable,
+            CeilingStatus.Inapplicable,
+            "PKG001:record_gradient_sparse_unsettled",
+            "none",
+            "tensor<f32, [2]>, record<g: sparse<f32, [2]>>",
+            "expected compiler rejection; never executes or produces timings",
+            "no work model exists for a rejected diagnostic fixture",
+            ["expected reject (PKG001:record_gradient_sparse_unsettled); inapplicable to grading"],
+            make_counts(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, -1.0, false, false, 0)
+        ),
+        make_entry(
+            "training:clean-room/record-step-device-hand",
+            "record-step-device",
+            TrainingGradGroup.RecordControls,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "launch_latency",
+            "2-layer MLP [16, 32] -> [16, 64] -> [16, 32] with class state bundles",
+            "saves z1, h, y, sq_err, dy across forward/backward within one unit",
+            "2 forward matmuls + 3 backward matmuls + serialized AdamW state update counted separately",
+            ["stdout omits both bytes_per_unit and flops_per_unit", "tiny 328 KFLOP / 115 KB unit is launch-latency bound, not peak-compute bound"],
+            make_counts(rs_opt_bytes, rs_matmul, rs_fwd, rs_bwd, 0.0, 0.0, -1.0, -1.0, true, false, 7)
+        ),
+        make_entry(
+            "training:clean-room/record-step-device-ad",
+            "record-step-device",
+            TrainingGradGroup.RecordControls,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.HybridAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "launch_latency",
+            "2-layer MLP [16, 32] -> [16, 64] -> [16, 32], host AD + device AdamW",
+            "nested-record AD runs on host route; AdamW dispatches on device via class bundles",
+            "same semantic matmul (327,680 FLOP) and AdamW state bytes (114,688 B) as hand twin",
+            ["stdout omits both bytes_per_unit and flops_per_unit", "host-side AD + device AdamW split crosses memory spaces without device-resident record ABI"],
+            make_counts(rs_opt_bytes, rs_matmul, rs_fwd, rs_bwd, 0.0, 0.0, -1.0, -1.0, false, false, 0)
+        )
+    ]
+}
+
+fn composed_steps_entries() → list<TrainingGradEntry> {
+    let f64 lp_flops ← looped_layer_backward_flops(3, 16, 32, 64, 3)
+    let f64 lts_flops ← lora_train_step_flops(2, 16, 64, 160, 8, 128)
+    let f64 tl_flops ← train_layer_flops(16, 96, 32, 256, 6, 16)
+    let f64 ts_flops ← train_step_flops(2, 16, 128, 48, 16, 128, 3, 16)
+
+    return [
+        make_entry(
+            "training:looped-layer-backward-hand",
+            "looped-layer-backward",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.FusedKernel,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute_and_launch_latency",
+            "3 passes, T=16, D=32, H=64, 6,272 shared params, AttnRes depth=3",
+            "saves forward inv_rms, alpha, z1, fz, gz per pass; zero forward recomputation",
+            "accumulates shared dW = dW2 + dW1 + dW0 across 3 passes without double-counting weights",
+            ["stdout omits bytes_per_unit", "native fused AttnRes launch count not published"],
+            make_counts(0.0, lp_flops, lp_flops ÷ 3.0, (lp_flops * 2.0) ÷ 3.0, 0.0, 0.0, -1.0, lp_flops, true, true, 0)
+        ),
+        make_entry(
+            "training:clean-room/looped-layer-backward-ad",
+            "looped-layer-backward",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.ModularAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute_and_launch_latency",
+            "3 passes, T=16, D=32, H=64, 6,272 shared params, PassCache per visit",
+            "per-visit PassCache bundles with modular backward companions; tanh lowered via exp",
+            "same semantic matmul count (1,852,416 FLOP) as hand BPTT twin",
+            ["stdout omits bytes_per_unit and launch count", "exp-based tanh and 0-z workarounds add unmeasured elementwise FLOPs"],
+            make_counts(0.0, lp_flops, lp_flops ÷ 3.0, (lp_flops * 2.0) ÷ 3.0, 0.0, 0.0, -1.0, lp_flops, true, false, 0)
+        ),
+        make_entry(
+            "training:lora-train-step-hand",
+            "lora-train-step",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute",
+            "2 microbatches x T=16, L=2, D=64, F=160, R=8, V=128, 10,752 trainable params",
+            "frozen embedding skips layer-0 dX on gate/up (base + LoRA A); saves 1,376,256 FLOPs",
+            "base + adapter + lm_head counted once across 2 microbatches (9,601,024 FLOP exact)",
+            ["stdout omits bytes_per_unit", "tiny scaled shape sits well below large-GEMM compute saturation"],
+            make_counts(0.0, lts_flops, 0.0, lts_flops, 0.0, 0.0, -1.0, lts_flops, false, false, 0)
+        ),
+        make_entry(
+            "training:lora-train-step-ad",
+            "lora-train-step",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.ModularAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute",
+            "2 microbatches x T=16, L=2, D=64, F=160, R=8, V=128, 10,752 trainable params",
+            "modular backward companions compute discarded frozen-base gradients",
+            "stdout reports 9,601,024 FLOP matching hand twin; dead frozen-base work unquantified",
+            ["stdout omits bytes_per_unit", "latex prose cites 9.44 MFLOP while stdout and exact formula give 9,601,024 FLOP", "discarded frozen-base gradient FLOPs not published"],
+            make_counts(0.0, lts_flops, 0.0, lts_flops, 0.0, 0.0, -1.0, lts_flops, false, false, 0)
+        ),
+        make_entry(
+            "training:train-layer-hand",
+            "train-layer",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute",
+            "T=16, D=96, 6 Q / 2 KV heads of 16, F=256, 98,496 params, AdamW",
+            "saves layer activations for backward; AdamW updates 9 tensors out-of-place",
+            "proj (9,437,184) + causal attn (182,784) = 9,619,968 FLOP exact",
+            ["stdout omits bytes_per_unit", "RMSNorm/RoPE/SwiGLU/AdamW elementwise and launch overhead omitted from published FLOPs"],
+            make_counts(0.0, tl_flops, tl_flops ÷ 3.0, (tl_flops * 2.0) ÷ 3.0, 0.0, 0.0, -1.0, tl_flops, true, false, 0)
+        ),
+        make_entry(
+            "training:train-layer-ad",
+            "train-layer",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.ModularAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute",
+            "T=16, D=96, 6 Q / 2 KV heads of 16, F=256, 98,496 params, AdamW",
+            "chains modular backward companions with lane kernels for residuals/GQA/AdamW",
+            "useful FLOPs match hand twin (9,619,968 FLOP exact)",
+            ["stdout omits bytes_per_unit and launch count", "modular companion replay vs hand activation reuse not separately measured"],
+            make_counts(0.0, tl_flops, tl_flops ÷ 3.0, (tl_flops * 2.0) ÷ 3.0, 0.0, 0.0, -1.0, tl_flops, false, false, 0)
+        ),
+        make_entry(
+            "training:train-step-hand",
+            "train-step",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Hand,
+            FusionMode.Unfused,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute",
+            "L=2, T=16 (14 active), V=128, D=48, 3 Q / 1 KV of 16, F=128, 55,536 params",
+            "tied embedding accumulates dE = dE_unembed + dE_embed before clip and AdamW",
+            "proj+head (5,308,416) + causal attn (182,784) = 5,491,200 FLOP exact",
+            ["stdout omits bytes_per_unit", "masked CE, clipping, and AdamW traffic omitted from published FLOPs"],
+            make_counts(0.0, ts_flops, ts_flops ÷ 3.0, (ts_flops * 2.0) ÷ 3.0, 0.0, 0.0, -1.0, ts_flops, true, false, 0)
+        ),
+        make_entry(
+            "training:train-step-ad",
+            "train-step",
+            TrainingGradGroup.ComposedSteps,
+            TrainingGradRole.TimedRamp,
+            TrainingGradVariant.Ad,
+            FusionMode.ModularAd,
+            CeilingStatus.PartialEvidence,
+            "",
+            "compute",
+            "L=2, T=16 (14 active), V=128, D=48, 3 Q / 1 KV of 16, F=128, 55,536 params",
+            "uses one-hot*E for embedding AD and lane kernels for masked CE; sums tied dE",
+            "useful FLOPs match hand twin (5,491,200 FLOP exact)",
+            ["stdout omits bytes_per_unit and launch count", "one-hot embedding matmul overhead vs scatter-add not separately published"],
+            make_counts(0.0, ts_flops, ts_flops ÷ 3.0, (ts_flops * 2.0) ÷ 3.0, 0.0, 0.0, -1.0, ts_flops, false, false, 0)
+        )
+    ]
+}
+
+@ public
+fn training_grad_entries() → list<TrainingGradEntry> {
+    mut list<TrainingGradEntry> all ← []
+    all.extend(attention_softmax_entries())
+    all.extend(norm_rope_swiglu_entries())
+    all.extend(routing_adapter_qat_entries())
+    all.extend(record_controls_entries())
+    all.extend(composed_steps_entries())
+    return sort via asc from all let e ∴ e.id
+}
+
+@ public
+fn training_grad_ids() → list<string> {
+    return training_grad_entries().map(fn (TrainingGradEntry e) ∴ e.id)
+}
+
+@ public
+fn find_training_grad_entry(string id) → TrainingGradEntry ∪ none {
+    for from training_grad_entries() let entry {
+        if entry.id ≡ id then return entry
+    }
+
+    return null
+}
+
+@ public
+fn entries_in_group(TrainingGradGroup group) → list<TrainingGradEntry> {
+    let string want ← group_label(group)
+    mut list<TrainingGradEntry> out ← []
+
+    for from training_grad_entries() let entry {
+        if group_label(entry.group) ≡ want {
+            out.append(entry)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn entries_with_role(TrainingGradRole role) → list<TrainingGradEntry> {
+    let string want ← role_label(role)
+    mut list<TrainingGradEntry> out ← []
+
+    for from training_grad_entries() let entry {
+        if role_label(entry.role) ≡ want {
+            out.append(entry)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn summarize_training_grad() → TrainingGradSummary {
+    mut unsigned timed_ramps ← 0
+    mut unsigned fixed_checks ← 0
+    mut unsigned expected_rejects ← 0
+    mut unsigned attention_softmax ← 0
+    mut unsigned norm_rope_swiglu ← 0
+    mut unsigned routing_adapter_qat ← 0
+    mut unsigned record_controls ← 0
+    mut unsigned composed_steps ← 0
+    mut unsigned partial_evidence ← 0
+    mut unsigned inapplicable ← 0
+    mut unsigned with_gaps ← 0
+
+    for from training_grad_entries() let entry {
+        match all entry.role {
+            case TrainingGradRole.TimedRamp then timed_ramps ↑
+            case TrainingGradRole.FixedCheck then fixed_checks ↑
+            case TrainingGradRole.ExpectedReject then expected_rejects ↑
+        }
+        match all entry.group {
+            case TrainingGradGroup.AttentionSoftmax then attention_softmax ↑
+            case TrainingGradGroup.NormRopeSwiglu then norm_rope_swiglu ↑
+            case TrainingGradGroup.RoutingAdapterQat then routing_adapter_qat ↑
+            case TrainingGradGroup.RecordControls then record_controls ↑
+            case TrainingGradGroup.ComposedSteps then composed_steps ↑
+        }
+        match all entry.ceiling_status {
+            case CeilingStatus.PartialEvidence then partial_evidence ↑
+            case CeilingStatus.Inapplicable then inapplicable ↑
+            case CeilingStatus.ModelReady then pass
+        }
+        if entry.evidence_gaps.length() ≻ 0 then with_gaps ↑
+    }
+
+    return TrainingGradSummary {
+        total ← training_grad_entries().length(),
+        timed_ramps ← timed_ramps,
+        fixed_checks ← fixed_checks,
+        expected_rejects ← expected_rejects,
+        attention_softmax ← attention_softmax,
+        norm_rope_swiglu ← norm_rope_swiglu,
+        routing_adapter_qat ← routing_adapter_qat,
+        record_controls ← record_controls,
+        composed_steps ← composed_steps,
+        partial_evidence ← partial_evidence,
+        inapplicable ← inapplicable,
+        with_evidence_gaps ← with_gaps
+    }
+}
+
+fn missing_ids(list<string> items, set<string> target) → list<string> {
+    mut list<string> out ← []
+
+    for from items let id {
+        if id ∉ target then out.append(id)
+    }
+
+    return out
+}
+
+fn find_overlap(list<string> a, set<string> b_set) → list<string> {
+    mut list<string> out ← []
+
+    for from a let id {
+        if id ∈ b_set then out.append(id)
+    }
+
+    return out
+}
+
+fn build_union_list(list<string> a, list<string> b) → list<string> {
+    mut list<string> out ← []
+    mut set<string> seen ← empty
+
+    for from a let id {
+        if id ∉ seen {
+            seen.add(id)
+            out.append(id)
+        }
+    }
+
+    for from b let id {
+        if id ∉ seen {
+            seen.add(id)
+            out.append(id)
+        }
+    }
+
+    return out.sorted()
+}
+
+fn id_set(list<string> items) → set<string> {
+    mut set<string> out ← empty
+
+    for from items let id {
+        out.add(id)
+    }
+
+    return out
+}
+
+@ public
+fn reconcile_with_catalog(cat.Catalog catalog) → ReconciliationReport {
+    let list<string> assigned ← training_grad_ids()
+    let list<string> core ← core_training_ids()
+    let list<string> cat_ids ← cat.entries_in_suite(catalog, "training").map(fn (cat.CatalogEntry e) ∴ e.id)
+    let set<string> core_set ← id_set(core)
+    let set<string> cat_set ← id_set(cat_ids)
+    let list<string> union_ids ← build_union_list(assigned, core)
+    let set<string> union_set ← id_set(union_ids)
+    let list<string> overlap ← find_overlap(assigned, core_set)
+    let list<string> missing_cat ← missing_ids(union_ids, cat_set)
+    let list<string> missing_part ← missing_ids(cat_ids, union_set)
+    let bool ok ← overlap.length() ≡ 0 and missing_cat.length() ≡ 0 and missing_part.length() ≡ 0
+    return ReconciliationReport {
+        assigned_count ← assigned.length(),
+        core_count ← core.length(),
+        overlap_count ← overlap.length(),
+        union_count ← union_ids.length(),
+        catalog_training_count ← cat_ids.length(),
+        missing_from_catalog ← missing_cat,
+        missing_from_partition ← missing_part,
+        overlapping_ids ← overlap,
+        exact_match ← ok
+    }
+}
+
+@ public
+fn compare_pair_work(string pair_id) → PairWorkCheck ∪ none {
+    mut list<TrainingGradEntry> matches ← []
+
+    for from training_grad_entries() let entry {
+        if entry.pair_id ≡ pair_id then matches.append(entry)
+    }
+
+    if matches.length() ≢ 2 then return null
+
+    let TrainingGradEntry a ← matches[0]
+    let TrainingGradEntry b ← matches[1]
+    return PairWorkCheck {
+        pair_id ← pair_id,
+        primary_id ← a.id,
+        twin_id ← b.id,
+        useful_bytes_match ← a.counts.useful_bytes ≡ b.counts.useful_bytes,
+        useful_flops_match ← a.counts.useful_flops ≡ b.counts.useful_flops,
+        wasted_flop_delta ← abs (a.counts.wasted_flops - b.counts.wasted_flops),
+        wasted_byte_delta ← abs (a.counts.wasted_bytes - b.counts.wasted_bytes)
+    }
+}
+
+@ public
+fn attention_forward_backward_comparison() → ForwardBackwardComparison {
+    let f64 fwd_flops ← attention_forward_flops(15, 256, 64, true)
+    let f64 bwd_flops ← attention_backward_flops(15, 256, 64)
+    let f64 fwd_bytes ← attention_forward_bytes(15, 5, 256, 64)
+    let f64 bwd_bytes ← attention_backward_bytes(15, 5, 256, 64)
+    return ForwardBackwardComparison {
+        pair_id ← "attention-fwd-vs-bwd",
+        forward_id ← "training:attention-forward-lane",
+        backward_id ← "training:attention-backward-hand",
+        forward_flops ← fwd_flops,
+        backward_flops ← bwd_flops,
+        backward_to_forward_flop_ratio ← bwd_flops ÷ fwd_flops,
+        forward_bytes ← fwd_bytes,
+        backward_bytes ← bwd_bytes,
+        backward_to_forward_byte_ratio ← bwd_bytes ÷ fwd_bytes,
+        backward_reuses_forward_state ← false,
+        note ← "backward runs 5 causal products (2.5x forward FLOPs, 1.625x compulsory bytes) because it recomputes QK^T and PV instead of reusing saved forward probabilities"
+    }
+}
+
+fn entry_evidence_quality(TrainingGradEntry entry) → m.EvidenceQuality {
+    match all entry.ceiling_status {
+        case CeilingStatus.ModelReady then return m.EvidenceQuality.DerivedExact
+        case CeilingStatus.PartialEvidence then return m.EvidenceQuality.AnalyticBound
+        case CeilingStatus.Inapplicable then return m.EvidenceQuality.Placeholder
+    }
+}
+
+fn build_demands(TrainingGradEntry entry) → list<m.WorkDemand> {
+    mut list<m.WorkDemand> demands ← []
+    let m.EvidenceQuality ev ← entry_evidence_quality(entry)
+    let TrainingGradCounts c ← entry.counts
+
+    if c.useful_bytes ≻ 0.0 {
+        demands.append(m.memory_demand("compulsory_dram", "dram", c.useful_bytes, m.QuantityUnit.Bytes, ev, entry.state_reuse_note))
+    }
+
+    if c.useful_flops ≻ 0.0 {
+        demands.append(m.compute_demand("useful_f32", "fp32", "fp32", "simd", false, c.useful_flops, m.QuantityUnit.Flops, ev, entry.fusion_note))
+    }
+
+    if c.wasted_bytes ≻ 0.0 {
+        demands.append(m.wasted_memory_demand("unselected_or_dead_bytes", "dram", c.wasted_bytes, m.QuantityUnit.Bytes, "excluded from useful bytes"))
+    }
+
+    if c.wasted_flops ≻ 0.0 {
+        demands.append(m.wasted_compute_demand("unselected_or_dead_flops", "fp32", "fp32", "simd", false, c.wasted_flops, m.QuantityUnit.Flops, "excluded from useful flops"))
+    }
+
+    return demands
+}
+
+fn build_record_step_model(TrainingGradEntry entry) → m.WorkModel {
+    let f64 fwd_bwd_flops ← record_step_device_matmul_flops(16, 32, 64)
+    let f64 opt_bytes ← record_step_device_adamw_bytes(32, 64)
+    let m.WorkPhase p1 ← m.WorkPhase {
+        name ← "forward_backward",
+        demands ← [m.compute_demand("mlp_5_matmuls", "fp32", "fp32", "simd", false, fwd_bwd_flops, m.QuantityUnit.Flops, m.EvidenceQuality.AnalyticBound, "2 forward + 3 backward matmuls")],
+        required_serial ← true,
+        dependency_reason ← "initial phase",
+        evidence ← m.EvidenceQuality.AnalyticBound,
+        assumptions ← [entry.state_reuse_note]
+    }
+    let m.WorkPhase p2 ← m.WorkPhase {
+        name ← "adamw_update",
+        demands ← [m.memory_demand("adamw_state_io", "dram", opt_bytes, m.QuantityUnit.Bytes, m.EvidenceQuality.AnalyticBound, "reads w/m/v/g and writes w/m/v")],
+        required_serial ← true,
+        dependency_reason ← "AdamW requires completed gradients from forward_backward",
+        evidence ← m.EvidenceQuality.AnalyticBound,
+        assumptions ← entry.evidence_gaps
+    }
+    return m.WorkModel {
+        name ← entry.pair_id,
+        workload_id ← entry.id,
+        phases ← [p1, p2],
+        evidence ← m.EvidenceQuality.AnalyticBound,
+        assumptions ← entry.evidence_gaps,
+        uncertainty_note ← "launch-latency bound; published stdout omits bytes_per_unit and flops_per_unit"
+    }
+}
+
+@ public
+fn build_work_model(TrainingGradEntry entry) → m.WorkModel ∪ none {
+    if ¬ is_timed_ramp(entry.role) then return null
+
+    if entry.pair_id ≡ "record-step-device" then return build_record_step_model(entry)
+
+    let list<m.WorkDemand> demands ← build_demands(entry)
+    if demands.length() ≡ 0 then return null
+
+    let m.EvidenceQuality ev ← entry_evidence_quality(entry)
+    let m.WorkPhase phase ← m.WorkPhase {
+        name ← "unit",
+        demands ← demands,
+        required_serial ← true,
+        dependency_reason ← "",
+        evidence ← ev,
+        assumptions ← [entry.state_reuse_note, entry.fusion_note]
+    }
+    return m.WorkModel {
+        name ← entry.pair_id,
+        workload_id ← entry.id,
+        phases ← [phase],
+        evidence ← ev,
+        assumptions ← entry.evidence_gaps,
+        uncertainty_note ← entry.evidence_gaps.join("; ")
+    }
+}
+
+@ public
+fn evaluate_entry(TrainingGradEntry entry, hw.HardwareProfile profile, f64 ∪ none elapsed_seconds, g.GradeMode mode, bool correct coalesce true) → m.ModelEvaluation ∪ none ⇥ m.ModelError {
+    let m.WorkModel ∪ none model ← build_work_model(entry)
+    if model ⊨ none then return null
+
+    return m.evaluate_model(model, profile, elapsed_seconds, mode, correct)
+}
+
++++ faber test
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+import from "./model_training_grad" let tg
+
+fn empty_peak_profile() → hw.HardwareProfile {
+    return hw.HardwareProfile {
+        schema ← hw.HARDWARE_PROFILE_SCHEMA,
+        profile_id ← "no-peaks-fixture",
+        key ← hw.ProfileKey {
+            device_variant ← "synthetic-no-peaks",
+            allocation ← "local",
+            numeric_mode ← hw.NumericMode.Default
+        },
+        vendor ← "synthetic",
+        architecture ← "test",
+        theoretical ← hw.TheoreticalPeaks {
+            memory ← [],
+            compute ← [],
+            missing ← ["dram", "fp32_simd"]
+        },
+        empirical ← hw.EmpiricalControls {
+            os_quotas ← [],
+            sustained_copy_rates ← [
+                hw.EmpiricalControl {
+                    name ← "fastest_impl_control",
+                    kind ← hw.EmpiricalKind.PriorImpl,
+                    value ← 500.0,
+                    unit ← "GB/s",
+                    boundary ← "dram",
+                    source ← "synthetic",
+                    note ← "must never substitute for missing theoretical peak"
+                }
+            ],
+            vendor_libraries ← [],
+            prior_implementations ← []
+        },
+        notes ← "empty theoretical peaks to prove Unrated behavior"
+    }
+}
+
+describe "catalog reconciliation (32 assigned + 28 core = 60)" {
+    test "reconciles all 32 IDs against live catalog with zero overlap" {
+        do {
+            let cat.Catalog catalog ← cat.load_catalog(".")
+            let tg.ReconciliationReport rep ← tg.reconcile_with_catalog(catalog)
+            assert rep.assigned_count ≡ 32
+            assert rep.core_count ≡ 28
+            assert rep.overlap_count ≡ 0
+            assert rep.union_count ≡ 60
+            assert rep.catalog_training_count ≡ 60
+            assert rep.missing_from_catalog.length() ≡ 0
+            assert rep.missing_from_partition.length() ≡ 0
+            assert rep.exact_match
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "group counts and role separation match specification" {
+        let tg.TrainingGradSummary s ← tg.summarize_training_grad()
+        assert s.total ≡ 32
+        assert s.attention_softmax ≡ 6
+        assert s.norm_rope_swiglu ≡ 6
+        assert s.routing_adapter_qat ≡ 8
+        assert s.record_controls ≡ 4
+        assert s.composed_steps ≡ 8
+        assert s.timed_ramps ≡ 30
+        assert s.fixed_checks ≡ 1
+        assert s.expected_rejects ≡ 1
+        assert s.inapplicable ≡ 2
+        assert s.with_evidence_gaps ≡ 32
+
+        let tg.TrainingGradEntry ∪ none sparse ← tg.find_training_grad_entry("training:clean-room/record-gradient-sparse-ad")
+        assert sparse ⊭ none
+        if sparse ⊭ none {
+            assert tg.is_expected_reject(sparse.role)
+            assert sparse.expected_diagnostic ≡ "PKG001:record_gradient_sparse_unsettled"
+            assert tg.build_work_model(sparse) ⊨ none
+        }
+
+        let tg.TrainingGradEntry ∪ none fixed ← tg.find_training_grad_entry("training:clean-room/record-gradient-ad")
+        assert fixed ⊭ none
+        if fixed ⊭ none {
+            assert tg.is_fixed_check(fixed.role)
+            assert tg.build_work_model(fixed) ⊨ none
+        }
+    }
+}
+
+describe "independent hand-checks of paired derivatives and composed steps" {
+    test "rmsnorm-backward and swiglu-backward bytes and fusion avoid double counting" {
+        # Independent RMSNorm check: T=256, D=960, f32=4 B -> (3*256*960 + 2*960)*4 = 2,956,800 B
+        assert tg.rmsnorm_backward_bytes(256, 960) ≡ 2956800.0
+        let tg.PairWorkCheck ∪ none rn_pair ← tg.compare_pair_work("rmsnorm-backward")
+        assert rn_pair ⊭ none
+        if rn_pair ⊭ none {
+            assert rn_pair.useful_bytes_match
+            assert rn_pair.useful_flops_match
+        }
+
+        # Independent SwiGLU check: T=256, F=2560, f32=4 B -> 5*256*2560*4 = 13,107,200 B
+        assert tg.swiglu_backward_bytes(256, 2560) ≡ 13107200.0
+        let f64 fused_sw ← tg.swiglu_backward_flops_fused(256, 2560)
+        let f64 unfused_sw ← tg.swiglu_backward_flops_unfused(256, 2560)
+        assert fused_sw ≡ 7864320.0
+        assert unfused_sw ≡ 10485760.0
+        assert fused_sw ≺ unfused_sw
+
+        let tg.TrainingGradEntry ∪ none sw_hand ← tg.find_training_grad_entry("training:swiglu-backward-hand")
+        assert sw_hand ⊭ none
+        if sw_hand ⊭ none {
+            assert sw_hand.counts.fused_accounting
+            assert sw_hand.counts.useful_flops ≡ fused_sw
+        }
+    }
+
+    test "lora-train-step and record-step-device match independent counts" {
+        # lora-train-step: M=2, L=2, T=16, D=64, F=160, R=8, V=128
+        assert tg.lora_train_step_trainable_params(2, 64, 160, 8) ≡ 10752
+        assert tg.lora_train_step_flops(2, 16, 64, 160, 8, 128) ≡ 9601024.0
+        let tg.TrainingGradEntry ∪ none lts_hand ← tg.find_training_grad_entry("training:lora-train-step-hand")
+        let tg.TrainingGradEntry ∪ none lts_ad ← tg.find_training_grad_entry("training:lora-train-step-ad")
+        assert lts_hand ⊭ none and lts_ad ⊭ none
+        if lts_hand ⊭ none and lts_ad ⊭ none {
+            assert lts_hand.counts.useful_flops ≡ 9601024.0
+            assert lts_ad.counts.published_flops ≡ 9601024.0
+        }
+
+        # record-step-device: [16, 32] -> [16, 64] -> [16, 32]
+        assert tg.record_step_device_matmul_flops(16, 32, 64) ≡ 327680.0
+        assert tg.record_step_device_adamw_bytes(32, 64) ≡ 114688.0
+        let tg.TrainingGradEntry ∪ none rs_hand ← tg.find_training_grad_entry("training:clean-room/record-step-device-hand")
+        assert rs_hand ⊭ none
+        if rs_hand ⊭ none {
+            let m.WorkModel ∪ none model ← tg.build_work_model(rs_hand)
+            assert model ⊭ none
+            if model ⊭ none {
+                assert model.phases.length() ≡ 2
+                assert model.phases[1].required_serial
+            }
+        }
+    }
+
+    test "attention forward vs backward ratio and moe/lora wasted isolation" {
+        let tg.ForwardBackwardComparison cmp ← tg.attention_forward_backward_comparison()
+        assert cmp.forward_flops ≡ 126320640.0
+        assert cmp.backward_flops ≡ 315801600.0
+        assert cmp.backward_to_forward_flop_ratio ≈ 2.5
+        assert cmp.backward_to_forward_byte_ratio ≈ 1.625
+        assert ¬ cmp.backward_reuses_forward_state
+
+        # MoE: published bytes count 16 experts; 2 unselected (3,145,728 B) isolated as wasted.
+        let f64 all16 ← tg.moe_routed_bytes(128, 256, 16, 256, 16)
+        let f64 act14 ← tg.moe_routed_bytes(128, 256, 16, 256, 14)
+        assert all16 ≡ 25591936.0
+        assert all16 - act14 ≡ 3145728.0
+        assert tg.moe_routed_backward_flops(128, 256, 16, 2, 256) ≡ 305135616.0
+
+        # LoRA frozen base: AD wasted FLOPs never inflate useful work.
+        let tg.PairWorkCheck ∪ none lora_pair ← tg.compare_pair_work("lora-frozen-base")
+        assert lora_pair ⊭ none
+        if lora_pair ⊭ none {
+            assert lora_pair.useful_bytes_match
+            assert lora_pair.useful_flops_match
+            assert lora_pair.wasted_flop_delta ≻ 2.5e9
+            assert lora_pair.wasted_byte_delta ≡ 9830400.0
+        }
+
+        # QAT, looped layer, train-layer, and train-step exact formula checks.
+        assert tg.qat_ste_linear_flops(256, 960, 2560) ≡ 2519040000.0
+        assert tg.qat_ste_linear_bytes(256, 960, 2560) ≡ 24248320.0
+        assert tg.looped_layer_backward_flops(3, 16, 32, 64, 3) ≡ 1852416.0
+        assert tg.train_layer_flops(16, 96, 32, 256, 6, 16) ≡ 9619968.0
+        assert tg.train_step_flops(2, 16, 128, 48, 16, 128, 3, 16) ≡ 5491200.0
+    }
+}
+
+describe "missing/inapplicable ceilings remain Unrated and wasted work stays excluded" {
+    test "missing theoretical peaks yield Unrated despite fastest-impl empirical control" {
+        do {
+            let hw.HardwareProfile no_peaks ← empty_peak_profile()
+            let tg.TrainingGradEntry ∪ none attn ← tg.find_training_grad_entry("training:attention-backward-hand")
+            assert attn ⊭ none
+            if attn ⊭ none {
+                let m.ModelEvaluation ∪ none eval ← tg.evaluate_entry(attn, no_peaks, 0.001, g.GradeMode.Production)
+                assert eval ⊭ none
+                if eval ⊭ none {
+                    assert tg.is_unrated_band(eval.band)
+                    assert ¬ eval.qualifies
+                    assert eval.grade_withheld
+                    assert ¬ eval.bound.complete
+                }
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "wasted AD FLOPs and unselected expert bytes never increase useful totals or shrink t_min" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let tg.TrainingGradEntry ∪ none lora_h ← tg.find_training_grad_entry("training:lora-frozen-base-hand")
+            let tg.TrainingGradEntry ∪ none lora_a ← tg.find_training_grad_entry("training:clean-room/lora-frozen-base-ad")
+            assert lora_h ⊭ none and lora_a ⊭ none
+            if lora_h ⊭ none and lora_a ⊭ none {
+                let m.ModelEvaluation ∪ none eh ← tg.evaluate_entry(lora_h, synth, 0.001, g.GradeMode.Research)
+                let m.ModelEvaluation ∪ none ea ← tg.evaluate_entry(lora_a, synth, 0.001, g.GradeMode.Research)
+                assert eh ⊭ none and ea ⊭ none
+                if eh ⊭ none and ea ⊭ none {
+                    assert eh.bound.useful_bytes_nominal ≡ ea.bound.useful_bytes_nominal
+                    assert eh.bound.useful_ops_nominal ≡ ea.bound.useful_ops_nominal
+                    assert (eh.bound.t_min_nominal ⁇ -1.0) ≡ (ea.bound.t_min_nominal ⁇ -2.0)
+                    assert eh.bound.wasted_bytes ≡ 0.0
+                    assert eh.bound.wasted_ops ≡ 0.0
+                    assert ea.bound.wasted_bytes ≡ 9830400.0
+                    assert ea.bound.wasted_ops ≻ 2.5e9
+                }
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+}
