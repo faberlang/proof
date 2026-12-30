@@ -10,9 +10,9 @@ prefix sum an integer below $2^{24}$ so the \texttt{f32} scan is exact under any
 association order.
 
 +++ faber
-import from "norma:fs"
-
-import from "norma:time"
+import from "faber:console"
+import from "faber:fs"
+import from "faber:time"
 
 @ public
 kernel fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
@@ -50,26 +50,26 @@ kernel probe<size N>(tensor<f32, [N]> y, mut tensor<f32, [1]> r) → void {
 
 @ cli { name = "gpu-perf-scan" }
 @ operand { type = string, binding = out }
-@ operand { type = int, binding = reps }
-@ operand { type = int, binding = windows }
-@ operand { type = int, binding = warmup }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = reps }
+@ operand { type = signed, binding = windows }
+@ operand { type = signed, binding = warmup }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let size N ← n
     let tensor<f32, [size N]> dom ← tf32[size N] {}
     mut tensor<f32, [size N]> x ← tf32[size N] {}
     mut tensor<f32, [1]> r ← tf32[1] {}
     fill(dom, mut x)
 
-    let int first_start ← time.monotonic()
+    let signed first_start ← time.monotonic()
     mut tensor<f32, [size N]> y ← prefix(x)
     probe(y, mut r)
     mut f32 sentinel ← r[0]
-    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+    console.out ⇇ "gpu-perf: first_rep_ns §\n"(time.monotonic() - first_start)
 
-    let int warmup ← args.warmup
-    let int reps ← args.reps
+    let signed warmup ← args.warmup
+    let signed reps ← args.reps
 
     do device {
         for exclusive warmup let q {
@@ -79,13 +79,13 @@ main args args {
         probe(y, mut r)
     }
     catch err {
-        print "gpu-perf: kernel failure during warmup"
+        console.out ⇇ "gpu-perf: kernel failure during warmup\n"
     }
 
     sentinel ← sentinel + r[0]
 
     for exclusive args.windows let q {
-        let int start ← time.monotonic()
+        let signed start ← time.monotonic()
 
         do device {
             for exclusive reps let t {
@@ -95,14 +95,14 @@ main args args {
             probe(y, mut r)
         }
         catch err {
-            print "gpu-perf: kernel failure during a window"
+            console.out ⇇ "gpu-perf: kernel failure during a window\n"
         }
 
         sentinel ← sentinel + r[0]
-        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+        console.out ⇇ "gpu-perf: window_ns §\n"(time.monotonic() - start)
     }
 
-    print "scan: sentinel " + (sentinel ↦ string)
+    console.out ⇇ "scan: sentinel §\n"(sentinel)
 
     if args.out ≢ "-" {
         let list<f32> flat ← y.flatten()

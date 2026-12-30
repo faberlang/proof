@@ -2,9 +2,9 @@
 locale = "en"
 
 +++ faber
-import from "norma:fs"
-
-import from "norma:time"
+import from "faber:console"
+import from "faber:fs"
+import from "faber:time"
 
 @ public
 kernel fill_x<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> x) → void {
@@ -36,12 +36,12 @@ kernel probe<size N>(tensor<f32, [N]> o, mut tensor<f32, [1]> r) → void {
 
 @ cli { name = "gpu-perf-saxpy" }
 @ operand { type = string, binding = out }
-@ operand { type = int, binding = reps }
-@ operand { type = int, binding = windows }
-@ operand { type = int, binding = warmup }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = reps }
+@ operand { type = signed, binding = windows }
+@ operand { type = signed, binding = warmup }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let size N ← n
     mut tensor<f32, [size N]> x ← tf32[size N] {}
     mut tensor<f32, [size N]> y ← tf32[size N] {}
@@ -51,14 +51,14 @@ main args args {
     fill_x(dom, mut x)
     fill_y(dom, mut y)
 
-    let int first_start ← time.monotonic()
+    let signed first_start ← time.monotonic()
     saxpy(x, y, mut o)
     probe(o, mut r)
     mut f32 sentinel ← r[0]
-    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+    console.out ⇇ "gpu-perf: first_rep_ns §\n"(time.monotonic() - first_start)
 
-    let int warmup ← args.warmup
-    let int reps ← args.reps
+    let signed warmup ← args.warmup
+    let signed reps ← args.reps
 
     do device {
         for exclusive warmup let w {
@@ -68,13 +68,13 @@ main args args {
         probe(o, mut r)
     }
     catch err {
-        print "gpu-perf: kernel failure during warmup"
+        console.out ⇇ "gpu-perf: kernel failure during warmup\n"
     }
 
     sentinel ← sentinel + r[0]
 
     for exclusive args.windows let w {
-        let int start ← time.monotonic()
+        let signed start ← time.monotonic()
 
         do device {
             for exclusive reps let k {
@@ -84,14 +84,14 @@ main args args {
             probe(o, mut r)
         }
         catch err {
-            print "gpu-perf: kernel failure during a window"
+            console.out ⇇ "gpu-perf: kernel failure during a window\n"
         }
 
         sentinel ← sentinel + r[0]
-        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+        console.out ⇇ "gpu-perf: window_ns §\n"(time.monotonic() - start)
     }
 
-    print "saxpy: sentinel " + (sentinel ↦ string)
+    console.out ⇇ "saxpy: sentinel §\n"(sentinel)
 
     if args.out ≢ "-" {
         let list<f32> flat ← o.flatten()
