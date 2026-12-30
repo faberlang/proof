@@ -1,0 +1,1333 @@
++++ toml
+locale = "en"
+
++++ faber
+# Work models for the six packed-linear and trellis quantization entries
+# under inference/. Computes packed payload, metadata/scale bytes, and
+# shape-dependent ops directly from layout parameters; separates math work
+# from transform/decode traffic; distinguishes kernel-only vs complete slab
+# execution; preserves declared fixture component figures separately; and
+# never uses unpacked-equivalent bytes as a hardware-grade numerator.
+
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+const unsigned EXL3_TRELLIS_ROWS = 4096
+const unsigned EXL3_TRELLIS_COLS = 4096
+const unsigned EXL3_SLAB_DEFAULT_ROWS = 4096
+const unsigned EXL3_SLAB_DEFAULT_LAYERS = 2
+const unsigned EXL3_SLAB_COLS = 16384
+const unsigned EXL3_SLAB_MIN_ROWS = 256
+const unsigned EXL3_SLAB_MAX_ROWS = 1048320
+const unsigned EXL3_SLAB_ROW_ALIGN = 256
+const unsigned EXL3_SLAB_MAX_LAYERS = 256
+const unsigned EXL3_FWHT_BLOCK = 128
+const unsigned EXL3_FWHT_LOG2 = 7
+const unsigned QUANT_DEFAULT_DIM = 4096
+const unsigned SPLIT_K_PARTS = 16
+const unsigned F32_BYTES = 4
+const unsigned F16_BYTES = 2
+
+const unsigned DECLARED_EXL3_TRELLIS_BYTES = 8421376
+const unsigned DECLARED_EXL3_TRELLIS_FLOPS = 33554432
+const unsigned DECLARED_EXL3_SLAB_DEFAULT_BYTES = 67207168
+const unsigned DECLARED_EXL3_SLAB_DEFAULT_FLOPS = 268435456
+const unsigned DECLARED_IQ4_NL_BYTES = 9469952
+const unsigned DECLARED_IQ4_NL_FLOPS = 33554432
+const unsigned DECLARED_MXFP_BYTES = 8945664
+const unsigned DECLARED_MXFP_FLOPS = 33554432
+const unsigned DECLARED_NVFP4_BYTES = 9469952
+const unsigned DECLARED_NVFP4_FLOPS = 33554432
+const unsigned DECLARED_TQ2_BYTES = 4358144
+const unsigned DECLARED_TQ1_BYTES = 3571712
+const unsigned DECLARED_TQ_FLOPS = 33554432
+
+@ public
+enum PackedFormat {
+    Exl3TrellisK4 = 0,
+    Iq4Nl = 1,
+    Mxfp4G32 = 2,
+    Mxfp8G32 = 3,
+    Mxfp8Block2d128 = 4,
+    Nvfp4G16 = 5,
+    TernaryTq2 = 6,
+    TernaryTq1 = 7
+}
+
+@ public
+enum ExecutionScope {
+    KernelOnly = 0,
+    SingleProjection = 1,
+    CompleteSlab = 2
+}
+
+@ public
+union PackedModelError {
+    @ shared
+    string message
+
+    UnknownWorkload,
+    InvalidForm,
+    InvalidShape,
+    InvalidLayout,
+    CatalogMismatch,
+    ModelFailure,
+    UnpackedPeakForbidden
+}
+
+@ public
+class LayoutParams {
+    let PackedFormat format
+    let unsigned rows
+    let unsigned cols
+    let unsigned layers
+    let unsigned block_rows
+    let unsigned block_cols
+    let unsigned block_payload_bytes
+    let unsigned block_scale_bytes
+    let unsigned global_scale_bytes
+    let unsigned codebook_table_bytes
+    let unsigned activation_elem_bytes
+    let unsigned sign_vector_elem_bytes
+    let bool has_pre_fwht
+    let bool has_post_fwht
+    let unsigned fwht_block_size
+    let unsigned split_k_parts
+}
+
+@ public
+class ByteBreakdown {
+    let unsigned block_count_per_layer
+    let unsigned payload_bytes
+    let unsigned scale_bytes
+    let unsigned global_scale_bytes
+    let unsigned codebook_table_bytes
+    let unsigned sign_vector_bytes
+    let unsigned input_activation_bytes
+    let unsigned output_activation_bytes
+    let unsigned physical_weight_and_meta_bytes
+    let unsigned physical_total_bytes
+    let unsigned transform_intermediate_bytes
+    let unsigned split_k_partial_traffic_bytes
+    let unsigned unpacked_equiv_bytes
+    let f64 effective_bits_per_weight
+    let f64 unpacked_ratio
+}
+
+@ public
+class OpBreakdown {
+    let unsigned weight_count
+    let unsigned math_gemv_flops
+    let unsigned ternary_add_sub_ops
+    let unsigned scale_apply_ops
+    let unsigned decode_weight_ops
+    let unsigned fwht_butterfly_ops
+    let unsigned fwht_scale_ops
+    let unsigned split_k_combine_ops
+    let unsigned total_transform_and_decode_ops
+}
+
+@ public
+class DeclaredComponentWork {
+    let bool has_declared_bytes
+    let unsigned declared_bytes_per_unit
+    let bool has_declared_flops
+    let unsigned declared_flops_per_unit
+    let bool describes_only_component
+    let bool matches_default_form_only
+    let signed byte_delta_vs_layout
+    let string note
+}
+
+@ public
+class PackedWorkloadModel {
+    let string workload_id
+    let signed form
+    let string form_label
+    let ExecutionScope scope
+    let bool includes_fwht_in_timed_region
+    let bool includes_output_fwht
+    let bool uses_slab_layout
+    let bool checked_runtime_shape
+    let LayoutParams layout
+    let ByteBreakdown bytes
+    let OpBreakdown ops
+    let DeclaredComponentWork declared
+    let m.WorkModel work_model
+    let list<string> assumptions
+    let string uncertainty_note
+}
+
+@ public
+class InformationalMetrics {
+    let unsigned physical_bytes
+    let unsigned unpacked_equiv_bytes
+    let f64 unpacked_multiplier
+    let f64 physical_rate_gbps
+    let f64 unpacked_equiv_rate_gbps
+    let string disclaimer
+}
+
+@ public
+class PackedEvaluation {
+    let PackedWorkloadModel spec
+    let m.ModelEvaluation physical_evaluation
+    let InformationalMetrics informational
+}
+
+@ public
+class CatalogReconciliation {
+    let list<string> expected_ids
+    let list<string> matched_ids
+    let list<string> missing_ids
+    let bool all_present
+}
+
+fn err_unknown(string msg) → PackedModelError {
+    return variant UnknownWorkload { message ← msg }
+}
+
+fn err_form(string msg) → PackedModelError {
+    return variant InvalidForm { message ← msg }
+}
+
+fn err_shape(string msg) → PackedModelError {
+    return variant InvalidShape { message ← msg }
+}
+
+fn err_layout(string msg) → PackedModelError {
+    return variant InvalidLayout { message ← msg }
+}
+
+fn err_model(string msg) → PackedModelError {
+    return variant ModelFailure { message ← msg }
+}
+
+fn err_unpacked(string msg) → PackedModelError {
+    return variant UnpackedPeakForbidden { message ← msg }
+}
+
+@ public
+fn packed_workload_ids() → list<string> {
+    return [
+        "inference:exl3-trellis",
+        "inference:exl3-trellis-slab",
+        "inference:iq4-nl-linear",
+        "inference:mxfp8-mxfp4-linear",
+        "inference:nvfp4-linear",
+        "inference:ternary-tq-linear"
+    ]
+}
+
+@ public
+fn packed_format_name(PackedFormat fmt) → string {
+    match all fmt {
+        case PackedFormat.Exl3TrellisK4 then return "exl3_trellis_k4"
+        case PackedFormat.Iq4Nl then return "iq4_nl"
+        case PackedFormat.Mxfp4G32 then return "mxfp4_g32"
+        case PackedFormat.Mxfp8G32 then return "mxfp8_g32"
+        case PackedFormat.Mxfp8Block2d128 then return "mxfp8_2d_128x128"
+        case PackedFormat.Nvfp4G16 then return "nvfp4_g16"
+        case PackedFormat.TernaryTq2 then return "tq2_0"
+        case PackedFormat.TernaryTq1 then return "tq1_0"
+    }
+}
+
+@ public
+fn execution_scope_name(ExecutionScope scope) → string {
+    match all scope {
+        case ExecutionScope.KernelOnly then return "kernel_only"
+        case ExecutionScope.SingleProjection then return "single_projection"
+        case ExecutionScope.CompleteSlab then return "complete_slab"
+    }
+}
+
+fn is_ternary_format(PackedFormat fmt) → bool {
+    match fmt {
+        case PackedFormat.TernaryTq2 then return true
+        case PackedFormat.TernaryTq1 then return true
+        default then return false
+    }
+}
+
+fn to_f64(unsigned n) → f64 {
+    return n ↦ f64
+}
+
+fn validate_layout(LayoutParams lp) → void ⇥ PackedModelError {
+    require lp.rows ≻ 0 and lp.cols ≻ 0 and lp.layers ≻ 0 throw err_shape("rows, cols, and layers must be positive")
+    require lp.block_rows ≻ 0 and lp.block_cols ≻ 0 throw err_layout("block dimensions must be positive")
+    require lp.rows % lp.block_rows ≡ 0 throw err_shape("rows (§) must be divisible by block_rows (§)"(lp.rows, lp.block_rows))
+    require lp.cols % lp.block_cols ≡ 0 throw err_shape("cols (§) must be divisible by block_cols (§)"(lp.cols, lp.block_cols))
+    require lp.block_payload_bytes ≻ 0 throw err_layout("block_payload_bytes must be positive")
+    require lp.activation_elem_bytes ≻ 0 throw err_layout("activation_elem_bytes must be positive")
+    require lp.split_k_parts ≻ 0 throw err_layout("split_k_parts must be positive")
+
+    if lp.has_pre_fwht or lp.has_post_fwht {
+        require lp.fwht_block_size ≡ EXL3_FWHT_BLOCK throw err_layout("FWHT requires block size 128")
+        require lp.cols % lp.fwht_block_size ≡ 0 throw err_shape("cols must be divisible by FWHT block size 128")
+        if lp.has_post_fwht {
+            require lp.rows % lp.fwht_block_size ≡ 0 throw err_shape("rows must be divisible by FWHT block size 128")
+        }
+    }
+}
+
+fn compute_sign_vector_bytes(LayoutParams lp) → unsigned {
+    mut unsigned sign_bytes ← 0
+    if lp.has_pre_fwht {
+        sign_bytes ← sign_bytes + lp.cols * lp.sign_vector_elem_bytes
+    }
+    if lp.has_post_fwht {
+        sign_bytes ← sign_bytes + lp.layers * lp.rows * lp.sign_vector_elem_bytes
+    }
+    return sign_bytes
+}
+
+fn compute_transform_intermediate_bytes(LayoutParams lp) → unsigned {
+    # Each two-pass FWHT materializes tmp (W+R) and output (W+R) = 4x vector bytes.
+    mut unsigned xfer ← 0
+    if lp.has_pre_fwht {
+        xfer ← xfer + 4 * lp.cols * lp.activation_elem_bytes
+    }
+    if lp.has_post_fwht {
+        xfer ← xfer + 4 * lp.layers * lp.rows * lp.activation_elem_bytes
+    }
+    return xfer
+}
+
+fn compute_split_k_traffic(LayoutParams lp) → unsigned {
+    if lp.split_k_parts ≼ 1 then return 0
+    return 2 * lp.layers * lp.rows * lp.split_k_parts * lp.activation_elem_bytes
+}
+
+@ public
+fn compute_layout_bytes(LayoutParams lp) → ByteBreakdown ⇥ PackedModelError {
+    validate_layout(lp)
+    let unsigned blocks_r ← lp.rows / lp.block_rows
+    let unsigned blocks_c ← lp.cols / lp.block_cols
+    let unsigned block_count ← blocks_r * blocks_c
+    let unsigned payload_bytes ← lp.layers * block_count * lp.block_payload_bytes
+    let unsigned scale_bytes ← lp.layers * block_count * lp.block_scale_bytes
+    let unsigned global_bytes ← lp.layers * lp.global_scale_bytes
+    let unsigned input_bytes ← lp.cols * lp.activation_elem_bytes
+    let unsigned output_bytes ← lp.layers * lp.rows * lp.activation_elem_bytes
+    let unsigned sign_bytes ← compute_sign_vector_bytes(lp)
+    let unsigned weight_meta ← payload_bytes + scale_bytes + global_bytes
+    let unsigned physical_total ← weight_meta + input_bytes + output_bytes + sign_bytes
+    let unsigned weights ← lp.layers * lp.rows * lp.cols
+    let unsigned unpacked_bytes ← weights * F16_BYTES
+    let f64 eff_bpw ← (to_f64(weight_meta) * 8.0) ÷ to_f64(weights)
+    let f64 ratio ← to_f64(unpacked_bytes) ÷ to_f64(payload_bytes)
+
+    return ByteBreakdown {
+        block_count_per_layer ← block_count,
+        payload_bytes ← payload_bytes,
+        scale_bytes ← scale_bytes,
+        global_scale_bytes ← global_bytes,
+        codebook_table_bytes ← lp.codebook_table_bytes,
+        sign_vector_bytes ← sign_bytes,
+        input_activation_bytes ← input_bytes,
+        output_activation_bytes ← output_bytes,
+        physical_weight_and_meta_bytes ← weight_meta,
+        physical_total_bytes ← physical_total,
+        transform_intermediate_bytes ← compute_transform_intermediate_bytes(lp),
+        split_k_partial_traffic_bytes ← compute_split_k_traffic(lp),
+        unpacked_equiv_bytes ← unpacked_bytes,
+        effective_bits_per_weight ← eff_bpw,
+        unpacked_ratio ← ratio
+    }
+}
+
+fn compute_scale_apply_ops(LayoutParams lp, unsigned block_count) → unsigned {
+    if lp.block_scale_bytes ≡ 0 and lp.global_scale_bytes ≡ 0 then return 0
+    mut unsigned ops ← 0
+    if lp.block_scale_bytes ≻ 0 {
+        ops ← ops + lp.layers * block_count
+    }
+    if lp.global_scale_bytes ≻ 0 {
+        ops ← ops + lp.layers * lp.rows
+    }
+    return ops
+}
+
+fn compute_fwht_butterfly_ops(LayoutParams lp) → unsigned {
+    mut unsigned ops ← 0
+    if lp.has_pre_fwht {
+        ops ← ops + lp.cols * EXL3_FWHT_LOG2
+    }
+    if lp.has_post_fwht {
+        ops ← ops + lp.layers * lp.rows * EXL3_FWHT_LOG2
+    }
+    return ops
+}
+
+fn compute_fwht_scale_ops(LayoutParams lp) → unsigned {
+    # Each FWHT applies norm (1/sqrt(128)) and a sign vector (suh or svh).
+    mut unsigned ops ← 0
+    if lp.has_pre_fwht {
+        ops ← ops + 2 * lp.cols
+    }
+    if lp.has_post_fwht {
+        ops ← ops + 2 * lp.layers * lp.rows
+    }
+    return ops
+}
+
+@ public
+fn compute_layout_ops(LayoutParams lp) → OpBreakdown ⇥ PackedModelError {
+    validate_layout(lp)
+    let unsigned blocks_r ← lp.rows / lp.block_rows
+    let unsigned blocks_c ← lp.cols / lp.block_cols
+    let unsigned block_count ← blocks_r * blocks_c
+    let unsigned weights ← lp.layers * lp.rows * lp.cols
+    let unsigned gemv_flops ← 2 * weights
+    let unsigned ternary_ops ← when is_ternary_format(lp.format) then weights else 0
+    let unsigned scale_ops ← compute_scale_apply_ops(lp, block_count)
+    let unsigned fwht_bfly ← compute_fwht_butterfly_ops(lp)
+    let unsigned fwht_scale ← compute_fwht_scale_ops(lp)
+    let unsigned combine_ops ← when lp.split_k_parts ≻ 1 then lp.layers * lp.rows * (lp.split_k_parts - 1) else 0
+    let unsigned transform_total ← weights + fwht_bfly + fwht_scale + combine_ops + scale_ops
+
+    return OpBreakdown {
+        weight_count ← weights,
+        math_gemv_flops ← gemv_flops,
+        ternary_add_sub_ops ← ternary_ops,
+        scale_apply_ops ← scale_ops,
+        decode_weight_ops ← weights,
+        fwht_butterfly_ops ← fwht_bfly,
+        fwht_scale_ops ← fwht_scale,
+        split_k_combine_ops ← combine_ops,
+        total_transform_and_decode_ops ← transform_total
+    }
+}
+
+@ public
+fn format_layout(PackedFormat fmt, unsigned rows, unsigned cols, unsigned layers coalesce 1, bool pre_fwht coalesce false, bool post_fwht coalesce false, unsigned split_k_parts coalesce 1) → LayoutParams ⇥ PackedModelError {
+    let unsigned sign_b ← when pre_fwht or post_fwht then F32_BYTES else 0
+    let unsigned fwht_blk ← when pre_fwht or post_fwht then EXL3_FWHT_BLOCK else 0
+
+    match all fmt {
+        case PackedFormat.Exl3TrellisK4 then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 16, block_cols ← 16, block_payload_bytes ← 128, block_scale_bytes ← 0, global_scale_bytes ← 0, codebook_table_bytes ← 0, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← sign_b, has_pre_fwht ← pre_fwht, has_post_fwht ← post_fwht, fwht_block_size ← fwht_blk, split_k_parts ← split_k_parts }
+        case PackedFormat.Iq4Nl then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 1, block_cols ← 32, block_payload_bytes ← 16, block_scale_bytes ← 2, global_scale_bytes ← 0, codebook_table_bytes ← 64, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← 0, has_pre_fwht ← false, has_post_fwht ← false, fwht_block_size ← 0, split_k_parts ← split_k_parts }
+        case PackedFormat.Mxfp4G32 then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 1, block_cols ← 32, block_payload_bytes ← 16, block_scale_bytes ← 1, global_scale_bytes ← 0, codebook_table_bytes ← 0, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← 0, has_pre_fwht ← false, has_post_fwht ← false, fwht_block_size ← 0, split_k_parts ← split_k_parts }
+        case PackedFormat.Mxfp8G32 then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 1, block_cols ← 32, block_payload_bytes ← 32, block_scale_bytes ← 1, global_scale_bytes ← 0, codebook_table_bytes ← 0, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← 0, has_pre_fwht ← false, has_post_fwht ← false, fwht_block_size ← 0, split_k_parts ← split_k_parts }
+        case PackedFormat.Mxfp8Block2d128 then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 128, block_cols ← 128, block_payload_bytes ← 16384, block_scale_bytes ← 1, global_scale_bytes ← 0, codebook_table_bytes ← 0, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← 0, has_pre_fwht ← false, has_post_fwht ← false, fwht_block_size ← 0, split_k_parts ← split_k_parts }
+        case PackedFormat.Nvfp4G16 then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 1, block_cols ← 16, block_payload_bytes ← 8, block_scale_bytes ← 1, global_scale_bytes ← 4, codebook_table_bytes ← 0, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← 0, has_pre_fwht ← false, has_post_fwht ← false, fwht_block_size ← 0, split_k_parts ← split_k_parts }
+        case PackedFormat.TernaryTq2 then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 1, block_cols ← 256, block_payload_bytes ← 64, block_scale_bytes ← 2, global_scale_bytes ← 0, codebook_table_bytes ← 0, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← 0, has_pre_fwht ← false, has_post_fwht ← false, fwht_block_size ← 0, split_k_parts ← split_k_parts }
+        case PackedFormat.TernaryTq1 then return LayoutParams { format ← fmt, rows ← rows, cols ← cols, layers ← layers, block_rows ← 1, block_cols ← 256, block_payload_bytes ← 52, block_scale_bytes ← 2, global_scale_bytes ← 0, codebook_table_bytes ← 0, activation_elem_bytes ← F32_BYTES, sign_vector_elem_bytes ← 0, has_pre_fwht ← false, has_post_fwht ← false, fwht_block_size ← 0, split_k_parts ← split_k_parts }
+    }
+}
+
+fn signed_delta(unsigned actual, unsigned declared) → signed {
+    let signed a ← actual ↦ signed ⊥ 0
+    let signed d ← declared ↦ signed ⊥ 0
+    return a - d
+}
+
+fn make_work_demands(ByteBreakdown bytes, OpBreakdown ops, string memory_boundary, string compute_unit_kind) → list<m.WorkDemand> {
+    mut list<m.WorkDemand> demands ← [
+        m.memory_demand("packed_weight_payload", memory_boundary, to_f64(bytes.payload_bytes), m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "actual packed quantized weight payload bytes; never unpacked-equivalent")
+    ]
+    let unsigned meta ← bytes.scale_bytes + bytes.global_scale_bytes
+    if meta ≻ 0 {
+        demands.append(m.memory_demand("weight_scale_metadata", memory_boundary, to_f64(meta), m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "required per-block/group and global scale metadata bytes"))
+    }
+    demands.append(m.memory_demand("input_activation", memory_boundary, to_f64(bytes.input_activation_bytes), m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "input activation vector read once per pass"))
+    demands.append(m.memory_demand("output_activation", memory_boundary, to_f64(bytes.output_activation_bytes), m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "output activation vector(s) written per layer"))
+    if bytes.sign_vector_bytes ≻ 0 {
+        demands.append(m.memory_demand("hadamard_sign_vectors", memory_boundary, to_f64(bytes.sign_vector_bytes), m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "FWHT-128 sign vectors (suh/svh) read per pass"))
+    }
+    demands.append(m.compute_demand("math_gemv_flops", "fp32", "fp32", compute_unit_kind, false, to_f64(ops.math_gemv_flops), m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "dense-equivalent 2*layers*rows*cols mathematical projection FLOPs; decode/FWHT tracked separately"))
+    return demands
+}
+
+fn build_work_model(string workload_id, string form_label, ByteBreakdown bytes, OpBreakdown ops, string memory_boundary, string compute_unit_kind, list<string> assumptions, string uncertainty) → m.WorkModel {
+    let m.WorkPhase phase ← m.WorkPhase {
+        name ← "projection",
+        demands ← make_work_demands(bytes, ops, memory_boundary, compute_unit_kind),
+        required_serial ← true,
+        dependency_reason ← "single steady-state projection pass",
+        evidence ← m.EvidenceQuality.DerivedExact,
+        assumptions ← assumptions
+    }
+    return m.WorkModel {
+        name ← "§ (§)"(workload_id, form_label),
+        workload_id ← workload_id,
+        phases ← [phase],
+        evidence ← m.EvidenceQuality.DerivedExact,
+        assumptions ← assumptions,
+        uncertainty_note ← uncertainty
+    }
+}
+
+fn exl3_trellis_assumptions(signed form, ByteBreakdown bytes, OpBreakdown ops) → list<string> {
+    mut list<string> out ← [
+        "physical bandwidth numerator uses packed trellis bytes plus required activations/signs only; FP16-equivalent (§ B, §x) is informational only"(bytes.unpacked_equiv_bytes, bytes.unpacked_ratio),
+        "procedural MUL1 codebook requires 0 stored table bytes; § weights decoded on the fly"(ops.decode_weight_ops),
+        "Split-K partial buffer (§ B R+W) is internal transform traffic excluded from physical minimum"(bytes.split_k_partial_traffic_bytes)
+    ]
+    if form ≡ 0 or form ≡ 3 {
+        out.append("includes pre- and post-FWHT-128 (§ butterfly ops, § norm/sign ops, § B intermediate R+W)"(ops.fwht_butterfly_ops, ops.fwht_scale_ops, bytes.transform_intermediate_bytes))
+    }
+    else {
+        out.append("kernel-only GEMV form: pre-FWHT runs in setup outside the timed loop; no post-FWHT")
+    }
+    return out
+}
+
+fn exl3_form_label(signed form) → string {
+    switch form {
+        case 0 then return "form 0: specialized K=4 MUL1 Split-K + pre/post FWHT-128"
+        case 1 then return "form 1: specialized K=4 MUL1 Split-K GEMV only"
+        case 2 then return "form 2: output-tile-sharded slab K=4 MUL1 Split-K GEMV only"
+        default then return "form 3: generic runtime-K checked K=4 MUL1 Split-K + pre/post FWHT-128"
+    }
+}
+
+fn build_exl3_trellis_model(signed form, string memory_boundary, string compute_unit_kind) → PackedWorkloadModel ⇥ PackedModelError {
+    if form ∉ [0, 1, 2, 3] then throw err_form("exl3-trellis form must be 0..3, got §"(form))
+
+    let bool with_fwht ← form ≡ 0 or form ≡ 3
+    let bool is_slab ← form ≡ 2
+    let bool checked ← form ≡ 3
+    let string label ← exl3_form_label(form)
+
+    let LayoutParams lp ← format_layout(PackedFormat.Exl3TrellisK4, EXL3_TRELLIS_ROWS, EXL3_TRELLIS_COLS, 1, with_fwht, with_fwht, SPLIT_K_PARTS)
+    let ByteBreakdown bytes ← compute_layout_bytes(lp)
+    let OpBreakdown ops ← compute_layout_ops(lp)
+    let DeclaredComponentWork decl ← DeclaredComponentWork {
+        has_declared_bytes ← true,
+        declared_bytes_per_unit ← DECLARED_EXL3_TRELLIS_BYTES,
+        has_declared_flops ← true,
+        declared_flops_per_unit ← DECLARED_EXL3_TRELLIS_FLOPS,
+        describes_only_component ← with_fwht,
+        matches_default_form_only ← false,
+        byte_delta_vs_layout ← signed_delta(bytes.physical_total_bytes, DECLARED_EXL3_TRELLIS_BYTES),
+        note ← when with_fwht then "declared bytes/flops cover trellis + x + y and 2*M*N GEMV only; omits suh/svh sign vectors (+32768 B) and FWHT-128 ops" else "declared bytes/flops match kernel-only trellis + x + y; Split-K partial traffic tracked separately"
+    }
+    let list<string> notes ← exl3_trellis_assumptions(form, bytes, ops)
+    let string unc ← "on-the-fly MUL1 decode ALU cost may become instruction-issue bound on high-bandwidth memory"
+    let m.WorkModel wm ← build_work_model("inference:exl3-trellis", label, bytes, ops, memory_boundary, compute_unit_kind, notes, unc)
+
+    return PackedWorkloadModel {
+        workload_id ← "inference:exl3-trellis",
+        form ← form,
+        form_label ← label,
+        scope ← ExecutionScope.KernelOnly,
+        includes_fwht_in_timed_region ← with_fwht,
+        includes_output_fwht ← with_fwht,
+        uses_slab_layout ← is_slab,
+        checked_runtime_shape ← checked,
+        layout ← lp,
+        bytes ← bytes,
+        ops ← ops,
+        declared ← decl,
+        work_model ← wm,
+        assumptions ← notes,
+        uncertainty_note ← unc
+    }
+}
+
+@ public
+fn build_exl3_trellis_slab_model(unsigned rows coalesce EXL3_SLAB_DEFAULT_ROWS, unsigned layers coalesce EXL3_SLAB_DEFAULT_LAYERS, string memory_boundary coalesce "dram", string compute_unit_kind coalesce "simd") → PackedWorkloadModel ⇥ PackedModelError {
+    require rows ≽ EXL3_SLAB_MIN_ROWS and rows ≼ EXL3_SLAB_MAX_ROWS and rows % EXL3_SLAB_ROW_ALIGN ≡ 0 throw err_shape("exl3-trellis-slab rows must be a multiple of 256 in [256, 1048320]")
+    require layers ≽ 1 and layers ≼ EXL3_SLAB_MAX_LAYERS throw err_shape("exl3-trellis-slab layers must be in [1, 256]")
+
+    let LayoutParams lp ← format_layout(PackedFormat.Exl3TrellisK4, rows, EXL3_SLAB_COLS, layers, true, false, SPLIT_K_PARTS)
+    let ByteBreakdown bytes ← compute_layout_bytes(lp)
+    let OpBreakdown ops ← compute_layout_ops(lp)
+    let unsigned decl_bytes ← layers * (rows * 8192 + rows * F32_BYTES) + EXL3_SLAB_COLS * F32_BYTES
+    let unsigned decl_flops ← layers * rows * EXL3_SLAB_COLS * 2
+    let string label ← "complete slab: rows=§, layers=§, K=16384, pre-FWHT-128 + Split-K"(rows, layers)
+
+    let DeclaredComponentWork decl ← DeclaredComponentWork {
+        has_declared_bytes ← true,
+        declared_bytes_per_unit ← decl_bytes,
+        has_declared_flops ← true,
+        declared_flops_per_unit ← decl_flops,
+        describes_only_component ← true,
+        matches_default_form_only ← false,
+        byte_delta_vs_layout ← signed_delta(bytes.physical_total_bytes, decl_bytes),
+        note ← "declared formula layers*(rows*8192 + rows*4) + 65536 omits pre-FWHT sign vector suh16k (+65536 B) and FWHT-128 ops; no post-FWHT/svh in slab loop"
+    }
+    let list<string> notes ← [
+        "complete multi-layer owned-slab execution (distinct from single-projection kernel-only exl3-trellis)",
+        "physical bandwidth numerator uses packed trellis + x16k + y banks + suh16k only; FP16-equivalent (§ B, §x) is informational only"(bytes.unpacked_equiv_bytes, bytes.unpacked_ratio),
+        "pre-FWHT-128 runs once per pass across x16k (§ butterfly ops, § norm/sign ops, § B intermediate R+W); no post-FWHT"(ops.fwht_butterfly_ops, ops.fwht_scale_ops, bytes.transform_intermediate_bytes),
+        "Split-K partial buffer (§ B R+W) is internal transform traffic excluded from physical minimum"(bytes.split_k_partial_traffic_bytes)
+    ]
+    let string unc ← "multi-partition dispatch overhead and scalar-SIMT MUL1 decode ceiling separate execution time from raw HBM bandwidth"
+    let m.WorkModel wm ← build_work_model("inference:exl3-trellis-slab", label, bytes, ops, memory_boundary, compute_unit_kind, notes, unc)
+
+    return PackedWorkloadModel {
+        workload_id ← "inference:exl3-trellis-slab",
+        form ← 0,
+        form_label ← label,
+        scope ← ExecutionScope.CompleteSlab,
+        includes_fwht_in_timed_region ← true,
+        includes_output_fwht ← false,
+        uses_slab_layout ← true,
+        checked_runtime_shape ← false,
+        layout ← lp,
+        bytes ← bytes,
+        ops ← ops,
+        declared ← decl,
+        work_model ← wm,
+        assumptions ← notes,
+        uncertainty_note ← unc
+    }
+}
+
+fn iq4_form_label(signed form) → string {
+    switch form {
+        case 0 then return "form 0: u32-packed IQ4_NL Split-K"
+        case 1 then return "form 1: raw 18-byte u8-packed IQ4_NL Split-K"
+        case 2 then return "form 2: output-sharded u32 slab IQ4_NL GEMV"
+        default then return "form 3: checked struct IQ4_NL 1-lane-per-row"
+    }
+}
+
+fn build_iq4_nl_model(signed form, string memory_boundary, string compute_unit_kind) → PackedWorkloadModel ⇥ PackedModelError {
+    if form ∉ [0, 1, 2, 3] then throw err_form("iq4-nl-linear form must be 0..3, got §"(form))
+
+    let unsigned split_k ← when form ∈ [0, 1] then SPLIT_K_PARTS else 1
+    let bool is_slab ← form ≡ 2
+    let bool checked ← form ≡ 3
+    let string label ← iq4_form_label(form)
+
+    let LayoutParams lp ← format_layout(PackedFormat.Iq4Nl, QUANT_DEFAULT_DIM, QUANT_DEFAULT_DIM, 1, false, false, split_k)
+    let ByteBreakdown bytes ← compute_layout_bytes(lp)
+    let OpBreakdown ops ← compute_layout_ops(lp)
+    let DeclaredComponentWork decl ← DeclaredComponentWork {
+        has_declared_bytes ← true,
+        declared_bytes_per_unit ← DECLARED_IQ4_NL_BYTES,
+        has_declared_flops ← true,
+        declared_flops_per_unit ← DECLARED_IQ4_NL_FLOPS,
+        describes_only_component ← true,
+        matches_default_form_only ← false,
+        byte_delta_vs_layout ← signed_delta(bytes.physical_total_bytes, DECLARED_IQ4_NL_BYTES),
+        note ← "declared 9469952 B matches packed nibbles (8388608 B) + f16 scales (1048576 B) + x/y (32768 B); 64 B constant kvalues_iq4nl LUT tracked separately"
+    }
+    let list<string> notes ← [
+        "physical bandwidth numerator uses actual packed nibbles + f16 scales + activations (4.5 bpw weights); FP16-equivalent is informational only",
+        "16-entry kvalues_iq4nl LUT (64 B constant table) fits in one cache line and is reported separately in codebook_table_bytes",
+        "Split-K partial buffer (§ B R+W) is internal transform traffic excluded from physical minimum"(bytes.split_k_partial_traffic_bytes)
+    ]
+    let string unc ← "non-linear LUT decode throughput and raw 18-byte unaligned loads (form 1) may constrain utilization below memory peak"
+    let m.WorkModel wm ← build_work_model("inference:iq4-nl-linear", label, bytes, ops, memory_boundary, compute_unit_kind, notes, unc)
+
+    return PackedWorkloadModel {
+        workload_id ← "inference:iq4-nl-linear",
+        form ← form,
+        form_label ← label,
+        scope ← ExecutionScope.SingleProjection,
+        includes_fwht_in_timed_region ← false,
+        includes_output_fwht ← false,
+        uses_slab_layout ← is_slab,
+        checked_runtime_shape ← checked,
+        layout ← lp,
+        bytes ← bytes,
+        ops ← ops,
+        declared ← decl,
+        work_model ← wm,
+        assumptions ← notes,
+        uncertainty_note ← unc
+    }
+}
+
+fn mxfp_form_format(signed form) → PackedFormat {
+    switch form {
+        case 0 then return PackedFormat.Mxfp4G32
+        case 2 then return PackedFormat.Mxfp8Block2d128
+        default then return PackedFormat.Mxfp8G32
+    }
+}
+
+fn mxfp_form_label(signed form) → string {
+    switch form {
+        case 0 then return "form 0: MXFP4 E2M1 G=32 Split-K"
+        case 1 then return "form 1: MXFP8 E4M3FN G=32 Split-K"
+        case 2 then return "form 2: MXFP8 E4M3FN 2D 128x128 Split-K"
+        default then return "form 3: checked block_fp8 G=32 Split-K"
+    }
+}
+
+fn build_mxfp_model(signed form, string memory_boundary, string compute_unit_kind) → PackedWorkloadModel ⇥ PackedModelError {
+    if form ∉ [0, 1, 2, 3] then throw err_form("mxfp8-mxfp4-linear form must be 0..3, got §"(form))
+
+    let PackedFormat fmt ← mxfp_form_format(form)
+    let bool checked ← form ≡ 3
+    let string label ← mxfp_form_label(form)
+
+    let LayoutParams lp ← format_layout(fmt, QUANT_DEFAULT_DIM, QUANT_DEFAULT_DIM, 1, false, false, SPLIT_K_PARTS)
+    let ByteBreakdown bytes ← compute_layout_bytes(lp)
+    let OpBreakdown ops ← compute_layout_ops(lp)
+    let bool is_form0 ← form ≡ 0
+    let DeclaredComponentWork decl ← DeclaredComponentWork {
+        has_declared_bytes ← true,
+        declared_bytes_per_unit ← DECLARED_MXFP_BYTES,
+        has_declared_flops ← true,
+        declared_flops_per_unit ← DECLARED_MXFP_FLOPS,
+        describes_only_component ← ¬ is_form0,
+        matches_default_form_only ← true,
+        byte_delta_vs_layout ← signed_delta(bytes.physical_total_bytes, DECLARED_MXFP_BYTES),
+        note ← when is_form0 then "declared 8945664 B matches form 0 (MXFP4 G=32)" else "fixture main.fab prints hardcoded 8945664 B for all forms; true layout bytes for this MXFP8 form are computed separately"
+    }
+    let list<string> notes ← [
+        "physical bandwidth numerator uses actual packed payload + UE8M0 u8 scales + activations; FP16-equivalent is informational only",
+        "MXFP4 G=32 (8945664 B), MXFP8 G=32 (17334272 B), and MXFP8 2D 128x128 (16811008 B) differ in payload and scale metadata layout",
+        "Split-K partial buffer (§ B R+W) is internal transform traffic excluded from physical minimum"(bytes.split_k_partial_traffic_bytes)
+    ]
+    let string unc ← "UE8M0 and E4M3FN/E2M1 bit decoding ALU work is separated from mathematical 2*M*N GEMV FLOPs"
+    let m.WorkModel wm ← build_work_model("inference:mxfp8-mxfp4-linear", label, bytes, ops, memory_boundary, compute_unit_kind, notes, unc)
+
+    return PackedWorkloadModel {
+        workload_id ← "inference:mxfp8-mxfp4-linear",
+        form ← form,
+        form_label ← label,
+        scope ← ExecutionScope.SingleProjection,
+        includes_fwht_in_timed_region ← false,
+        includes_output_fwht ← false,
+        uses_slab_layout ← false,
+        checked_runtime_shape ← checked,
+        layout ← lp,
+        bytes ← bytes,
+        ops ← ops,
+        declared ← decl,
+        work_model ← wm,
+        assumptions ← notes,
+        uncertainty_note ← unc
+    }
+}
+
+fn nvfp4_form_label(signed form) → string {
+    switch form {
+        case 0 then return "form 0: u32 NVFP4 G=16 Split-K"
+        case 1 then return "form 1: u8 ModelOpt NVFP4 G=16 Split-K"
+        case 2 then return "form 2: output-sharded u32 slab NVFP4 G=16 GEMV"
+        default then return "form 3: checked u8 NVFP4 G=16 Split-K"
+    }
+}
+
+fn build_nvfp4_model(signed form, string memory_boundary, string compute_unit_kind) → PackedWorkloadModel ⇥ PackedModelError {
+    if form ∉ [0, 1, 2, 3] then throw err_form("nvfp4-linear form must be 0..3, got §"(form))
+
+    let unsigned split_k ← when form ≡ 2 then 1 else SPLIT_K_PARTS
+    let bool is_slab ← form ≡ 2
+    let bool checked ← form ≡ 3
+    let string label ← nvfp4_form_label(form)
+
+    let LayoutParams lp ← format_layout(PackedFormat.Nvfp4G16, QUANT_DEFAULT_DIM, QUANT_DEFAULT_DIM, 1, false, false, split_k)
+    let ByteBreakdown bytes ← compute_layout_bytes(lp)
+    let OpBreakdown ops ← compute_layout_ops(lp)
+    let DeclaredComponentWork decl ← DeclaredComponentWork {
+        has_declared_bytes ← true,
+        declared_bytes_per_unit ← DECLARED_NVFP4_BYTES,
+        has_declared_flops ← true,
+        declared_flops_per_unit ← DECLARED_NVFP4_FLOPS,
+        describes_only_component ← true,
+        matches_default_form_only ← false,
+        byte_delta_vs_layout ← signed_delta(bytes.physical_total_bytes, DECLARED_NVFP4_BYTES),
+        note ← "declared 9469952 B counts packed E2M1 (8388608 B) + FP8 G=16 scales (1048576 B) + x/y (32768 B); omits 4 B global f32 scale"
+    }
+    let list<string> notes ← [
+        "physical bandwidth numerator uses actual packed E2M1 nibbles + FP8 E4M3FN group-16 scales + 4 B global f32 scale + activations",
+        "Split-K partial buffer (§ B R+W) is internal transform traffic excluded from physical minimum"(bytes.split_k_partial_traffic_bytes)
+    ]
+    let string unc ← "dual-scale FP8 E4M3FN decode and E2M1 unpack ALU cost is separated from mathematical 2*M*N GEMV FLOPs"
+    let m.WorkModel wm ← build_work_model("inference:nvfp4-linear", label, bytes, ops, memory_boundary, compute_unit_kind, notes, unc)
+
+    return PackedWorkloadModel {
+        workload_id ← "inference:nvfp4-linear",
+        form ← form,
+        form_label ← label,
+        scope ← ExecutionScope.SingleProjection,
+        includes_fwht_in_timed_region ← false,
+        includes_output_fwht ← false,
+        uses_slab_layout ← is_slab,
+        checked_runtime_shape ← checked,
+        layout ← lp,
+        bytes ← bytes,
+        ops ← ops,
+        declared ← decl,
+        work_model ← wm,
+        assumptions ← notes,
+        uncertainty_note ← unc
+    }
+}
+
+fn ternary_form_label(signed form) → string {
+    switch form {
+        case 0 then return "form 0: TQ2_0 u32-packed Split-K"
+        case 1 then return "form 1: TQ1_0 base-3 SWAR u32 Split-K"
+        case 2 then return "form 2: output-sharded TQ2_0 u32 slab GEMV"
+        default then return "form 3: checked struct TQ2_0 1-lane-per-row"
+    }
+}
+
+fn build_ternary_model(signed form, string memory_boundary, string compute_unit_kind) → PackedWorkloadModel ⇥ PackedModelError {
+    if form ∉ [0, 1, 2, 3] then throw err_form("ternary-tq-linear form must be 0..3, got §"(form))
+
+    let bool is_tq1 ← form ≡ 1
+    let PackedFormat fmt ← when is_tq1 then PackedFormat.TernaryTq1 else PackedFormat.TernaryTq2
+    let unsigned split_k ← when form ∈ [0, 1] then SPLIT_K_PARTS else 1
+    let bool is_slab ← form ≡ 2
+    let bool checked ← form ≡ 3
+    let unsigned decl_bytes ← when is_tq1 then DECLARED_TQ1_BYTES else DECLARED_TQ2_BYTES
+    let string label ← ternary_form_label(form)
+
+    let LayoutParams lp ← format_layout(fmt, QUANT_DEFAULT_DIM, QUANT_DEFAULT_DIM, 1, false, false, split_k)
+    let ByteBreakdown bytes ← compute_layout_bytes(lp)
+    let OpBreakdown ops ← compute_layout_ops(lp)
+    let DeclaredComponentWork decl ← DeclaredComponentWork {
+        has_declared_bytes ← true,
+        declared_bytes_per_unit ← decl_bytes,
+        has_declared_flops ← true,
+        declared_flops_per_unit ← DECLARED_TQ_FLOPS,
+        describes_only_component ← true,
+        matches_default_form_only ← false,
+        byte_delta_vs_layout ← signed_delta(bytes.physical_total_bytes, decl_bytes),
+        note ← "declared bytes match active form (TQ1_0=3571712 B, TQ2_0=4358144 B); declared 2*M*N FLOPs is dense-equivalent while ternary dot uses M*N zero-multiply add/sub"
+    }
+    let list<string> notes ← [
+        "physical bandwidth numerator uses actual packed ternary payload + f16 block scales + activations; FP16-equivalent is informational only",
+        "ternary accumulation uses § zero-multiply add/sub ops plus § f16 block-scale multiplies (dense-equivalent 2*M*N FLOPs recorded separately)"(ops.ternary_add_sub_ops, ops.scale_apply_ops),
+        "Split-K partial buffer (§ B R+W) is internal transform traffic excluded from physical minimum"(bytes.split_k_partial_traffic_bytes)
+    ]
+    let string unc ← "TQ1_0 base-3 SWAR unpacking trades extra ALU decode ops for lower packed memory footprint (54 B vs 66 B per 256-weight block)"
+    let m.WorkModel wm ← build_work_model("inference:ternary-tq-linear", label, bytes, ops, memory_boundary, compute_unit_kind, notes, unc)
+
+    return PackedWorkloadModel {
+        workload_id ← "inference:ternary-tq-linear",
+        form ← form,
+        form_label ← label,
+        scope ← ExecutionScope.SingleProjection,
+        includes_fwht_in_timed_region ← false,
+        includes_output_fwht ← false,
+        uses_slab_layout ← is_slab,
+        checked_runtime_shape ← checked,
+        layout ← lp,
+        bytes ← bytes,
+        ops ← ops,
+        declared ← decl,
+        work_model ← wm,
+        assumptions ← notes,
+        uncertainty_note ← unc
+    }
+}
+
+@ public
+fn build_packed_model(string workload_id, signed form coalesce 0, string memory_boundary coalesce "dram", string compute_unit_kind coalesce "simd") → PackedWorkloadModel ⇥ PackedModelError {
+    switch workload_id {
+        case "inference:exl3-trellis" then return build_exl3_trellis_model(form, memory_boundary, compute_unit_kind)
+        case "inference:exl3-trellis-slab" {
+            if form ≢ 0 then throw err_form("exl3-trellis-slab takes rows/layers via build_exl3_trellis_slab_model; form must be 0")
+            return build_exl3_trellis_slab_model(EXL3_SLAB_DEFAULT_ROWS, EXL3_SLAB_DEFAULT_LAYERS, memory_boundary, compute_unit_kind)
+        }
+        case "inference:iq4-nl-linear" then return build_iq4_nl_model(form, memory_boundary, compute_unit_kind)
+        case "inference:mxfp8-mxfp4-linear" then return build_mxfp_model(form, memory_boundary, compute_unit_kind)
+        case "inference:nvfp4-linear" then return build_nvfp4_model(form, memory_boundary, compute_unit_kind)
+        case "inference:ternary-tq-linear" then return build_ternary_model(form, memory_boundary, compute_unit_kind)
+        default then throw err_unknown("unknown packed inference workload: «§»"(workload_id))
+    }
+}
+
+@ public
+fn build_informational_metrics(ByteBreakdown bytes, f64 ∪ none elapsed_seconds) → InformationalMetrics {
+    let f64 phys ← to_f64(bytes.physical_total_bytes)
+    let f64 unpacked ← to_f64(bytes.unpacked_equiv_bytes)
+    let f64 mult ← unpacked ÷ phys
+    mut f64 phys_gbps ← 0.0
+    mut f64 unp_gbps ← 0.0
+
+    if elapsed_seconds ⊭ none and elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 {
+        phys_gbps ← (phys ÷ 1.0e9) ÷ elapsed_seconds
+        unp_gbps ← (unpacked ÷ 1.0e9) ÷ elapsed_seconds
+    }
+
+    return InformationalMetrics {
+        physical_bytes ← bytes.physical_total_bytes,
+        unpacked_equiv_bytes ← bytes.unpacked_equiv_bytes,
+        unpacked_multiplier ← mult,
+        physical_rate_gbps ← phys_gbps,
+        unpacked_equiv_rate_gbps ← unp_gbps,
+        disclaimer ← "informational only: unpacked-equivalent (FP16-eq) rate MUST NOT be used for hardware efficiency grading"
+    }
+}
+
+@ public
+fn verify_physical_numerator(PackedWorkloadModel spec, m.TimeBound bound) → void ⇥ PackedModelError {
+    let f64 expected ← to_f64(spec.bytes.physical_total_bytes)
+    let f64 unpacked ← to_f64(spec.bytes.unpacked_equiv_bytes)
+    let f64 actual ← bound.useful_bytes_nominal
+    reject actual ≡ unpacked and unpacked ≢ expected throw err_unpacked("hardware grade numerator must never use unpacked-equivalent bytes")
+    require actual ≈ expected throw err_model("time bound useful bytes (§) do not match physical packed+metadata+activation bytes (§)"(actual, expected))
+}
+
+@ public
+fn evaluate_packed_model(PackedWorkloadModel spec, hw.HardwareProfile profile, f64 ∪ none elapsed_seconds, g.GradeMode mode, bool correct coalesce true, hw.ProfileKey ∪ none expected_key coalesce null) → PackedEvaluation ⇥ PackedModelError {
+    mut m.ModelEvaluation ∪ none maybe_eval ← null
+    do {
+        maybe_eval ← m.evaluate_model(spec.work_model, profile, elapsed_seconds, mode, correct, expected_key)
+    }
+    catch err {
+        throw err_model(err.message)
+    }
+    require maybe_eval ⊭ none throw err_model("model evaluation returned empty result")
+    let m.ModelEvaluation eval ← maybe_eval
+    verify_physical_numerator(spec, eval.bound)
+    let InformationalMetrics info ← build_informational_metrics(spec.bytes, elapsed_seconds)
+    return PackedEvaluation { spec ← spec, physical_evaluation ← eval, informational ← info }
+}
+
+@ public
+fn reconcile_catalog(cat.Catalog catalog) → CatalogReconciliation {
+    let list<string> expected ← packed_workload_ids()
+    mut list<string> matched ← empty
+    mut list<string> missing ← empty
+
+    for from expected let id {
+        let cat.CatalogEntry ∪ none entry ← cat.find_entry(catalog, id)
+        if entry ⊭ none {
+            matched.append(id)
+        }
+        else {
+            missing.append(id)
+        }
+    }
+
+    return CatalogReconciliation { expected_ids ← expected, matched_ids ← matched, missing_ids ← missing, all_present ← missing.length() ≡ 0 }
+}
+
++++ faber test
+import from "faber:fs"
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+import from "./model_inference_packed" let ip
+
+fn repo_root() → string {
+    if fs.is_regular("inference/corpus.toml") then return "."
+    if fs.is_regular("../../inference/corpus.toml") then return "../.."
+    panic "unable to locate repository root for inference_packed tests"
+}
+
+fn is_kernel_only(ip.ExecutionScope s) → bool {
+    match s {
+        case KernelOnly then return true
+        default then return false
+    }
+}
+
+fn is_complete_slab(ip.ExecutionScope s) → bool {
+    match s {
+        case CompleteSlab then return true
+        default then return false
+    }
+}
+
+fn is_single_projection(ip.ExecutionScope s) → bool {
+    match s {
+        case SingleProjection then return true
+        default then return false
+    }
+}
+
+fn is_red(g.GradeBand b) → bool {
+    match b {
+        case Red then return true
+        default then return false
+    }
+}
+
+fn is_over_peak(g.GradeBand b) → bool {
+    match b {
+        case OverPeak then return true
+        default then return false
+    }
+}
+
+describe "catalog reconciliation" {
+    test "all six packed quantization IDs exist in the live catalog" {
+        do {
+            let cat.Catalog loaded ← cat.load_catalog(repo_root())
+            let ip.CatalogReconciliation rec ← ip.reconcile_catalog(loaded)
+            assert rec.expected_ids.length() ≡ 6
+            assert rec.matched_ids.length() ≡ 6
+            assert rec.missing_ids.length() ≡ 0
+            assert rec.all_present
+
+            for from ip.packed_workload_ids() let id {
+                let ip.PackedWorkloadModel spec ← ip.build_packed_model(id)
+                assert spec.workload_id ≡ id
+                assert spec.bytes.payload_bytes ≻ 0
+                assert spec.bytes.physical_total_bytes ≻ spec.bytes.payload_bytes
+                assert spec.ops.math_gemv_flops ≻ 0
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "independent small-block byte arithmetic" {
+    test "IQ4_NL 1x32 block: 16 B nibbles + 2 B f16 scale + 64 B LUT separate" {
+        do {
+            let ip.LayoutParams lp ← ip.format_layout(ip.PackedFormat.Iq4Nl, 1, 32, 1, false, false, 1)
+            let ip.ByteBreakdown b ← ip.compute_layout_bytes(lp)
+            let ip.OpBreakdown o ← ip.compute_layout_ops(lp)
+            assert b.block_count_per_layer ≡ 1
+            assert b.payload_bytes ≡ 16
+            assert b.scale_bytes ≡ 2
+            assert b.global_scale_bytes ≡ 0
+            assert b.codebook_table_bytes ≡ 64
+            assert b.physical_weight_and_meta_bytes ≡ 18
+            assert b.input_activation_bytes ≡ 128
+            assert b.output_activation_bytes ≡ 4
+            assert b.physical_total_bytes ≡ 150
+            assert b.unpacked_equiv_bytes ≡ 64
+            assert b.effective_bits_per_weight ≈ 4.5
+            assert o.math_gemv_flops ≡ 64
+            assert o.scale_apply_ops ≡ 1
+            assert o.decode_weight_ops ≡ 32
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "NVFP4 1x16 group: 8 B E2M1 + 1 B FP8 scale + 4 B global f32 scale" {
+        do {
+            let ip.LayoutParams lp ← ip.format_layout(ip.PackedFormat.Nvfp4G16, 1, 16, 1, false, false, 1)
+            let ip.ByteBreakdown b ← ip.compute_layout_bytes(lp)
+            assert b.block_count_per_layer ≡ 1
+            assert b.payload_bytes ≡ 8
+            assert b.scale_bytes ≡ 1
+            assert b.global_scale_bytes ≡ 4
+            assert b.physical_weight_and_meta_bytes ≡ 13
+            assert b.input_activation_bytes ≡ 64
+            assert b.output_activation_bytes ≡ 4
+            assert b.physical_total_bytes ≡ 81
+            assert b.unpacked_equiv_bytes ≡ 32
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "MXFP4 G=32, MXFP8 G=32, and MXFP8 2D 128x128 single-block bytes" {
+        do {
+            let ip.ByteBreakdown b4 ← ip.compute_layout_bytes(ip.format_layout(ip.PackedFormat.Mxfp4G32, 1, 32, 1, false, false, 1))
+            assert b4.payload_bytes ≡ 16
+            assert b4.scale_bytes ≡ 1
+            assert b4.physical_weight_and_meta_bytes ≡ 17
+            assert b4.effective_bits_per_weight ≈ 4.25
+
+            let ip.ByteBreakdown b8 ← ip.compute_layout_bytes(ip.format_layout(ip.PackedFormat.Mxfp8G32, 1, 32, 1, false, false, 1))
+            assert b8.payload_bytes ≡ 32
+            assert b8.scale_bytes ≡ 1
+            assert b8.physical_weight_and_meta_bytes ≡ 33
+            assert b8.effective_bits_per_weight ≈ 8.25
+
+            let ip.ByteBreakdown b2d ← ip.compute_layout_bytes(ip.format_layout(ip.PackedFormat.Mxfp8Block2d128, 128, 128, 1, false, false, 1))
+            assert b2d.block_count_per_layer ≡ 1
+            assert b2d.payload_bytes ≡ 16384
+            assert b2d.scale_bytes ≡ 1
+            assert b2d.physical_weight_and_meta_bytes ≡ 16385
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "TQ2_0 vs TQ1_0 single 256-weight block bytes and EXL3 16x16 tile" {
+        do {
+            let ip.ByteBreakdown tq2 ← ip.compute_layout_bytes(ip.format_layout(ip.PackedFormat.TernaryTq2, 1, 256, 1, false, false, 1))
+            assert tq2.payload_bytes ≡ 64
+            assert tq2.scale_bytes ≡ 2
+            assert tq2.physical_weight_and_meta_bytes ≡ 66
+            assert tq2.effective_bits_per_weight ≈ 2.0625
+
+            let ip.ByteBreakdown tq1 ← ip.compute_layout_bytes(ip.format_layout(ip.PackedFormat.TernaryTq1, 1, 256, 1, false, false, 1))
+            assert tq1.payload_bytes ≡ 52
+            assert tq1.scale_bytes ≡ 2
+            assert tq1.physical_weight_and_meta_bytes ≡ 54
+            assert tq1.effective_bits_per_weight ≈ 1.6875
+
+            let ip.ByteBreakdown exl ← ip.compute_layout_bytes(ip.format_layout(ip.PackedFormat.Exl3TrellisK4, 16, 16, 1, false, false, 1))
+            assert exl.payload_bytes ≡ 128
+            assert exl.scale_bytes ≡ 0
+            assert exl.physical_weight_and_meta_bytes ≡ 128
+            assert exl.effective_bits_per_weight ≈ 4.0
+            assert exl.unpacked_equiv_bytes ≡ 512
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "trellis forms and kernel-only vs complete slab" {
+    test "exl3-trellis form 0 (pre/post FWHT) vs form 1 (GEMV only) vs form 2 (slab) vs form 3 (checked)" {
+        do {
+            let ip.PackedWorkloadModel f0 ← ip.build_packed_model("inference:exl3-trellis", 0)
+            let ip.PackedWorkloadModel f1 ← ip.build_packed_model("inference:exl3-trellis", 1)
+            let ip.PackedWorkloadModel f2 ← ip.build_packed_model("inference:exl3-trellis", 2)
+            let ip.PackedWorkloadModel f3 ← ip.build_packed_model("inference:exl3-trellis", 3)
+
+            assert is_kernel_only(f0.scope)
+            assert is_kernel_only(f1.scope)
+            assert is_kernel_only(f2.scope)
+            assert is_kernel_only(f3.scope)
+
+            # Form 0 and 3 include pre+post FWHT and sign vectors (suh+svh = 32768 B).
+            assert f0.includes_fwht_in_timed_region
+            assert f0.includes_output_fwht
+            assert f0.bytes.sign_vector_bytes ≡ 32768
+            assert f0.bytes.physical_total_bytes ≡ 8454144
+            assert f0.declared.byte_delta_vs_layout ≡ 32768
+            assert f0.declared.describes_only_component
+            assert f0.ops.fwht_butterfly_ops ≡ 57344
+            assert f0.ops.fwht_scale_ops ≡ 16384
+            assert f0.bytes.transform_intermediate_bytes ≡ 131072
+            assert f0.bytes.split_k_partial_traffic_bytes ≡ 524288
+
+            # Form 1 is GEMV-only: no FWHT or sign vectors in timed region.
+            assert ¬ f1.includes_fwht_in_timed_region
+            assert ¬ f1.includes_output_fwht
+            assert f1.bytes.sign_vector_bytes ≡ 0
+            assert f1.bytes.physical_total_bytes ≡ 8421376
+            assert f1.declared.byte_delta_vs_layout ≡ 0
+            assert ¬ f1.declared.describes_only_component
+            assert f1.ops.fwht_butterfly_ops ≡ 0
+            assert f1.ops.fwht_scale_ops ≡ 0
+            assert f1.bytes.transform_intermediate_bytes ≡ 0
+
+            # Form 2 uses slab layout without FWHT; form 3 is checked runtime-K with FWHT.
+            assert f2.uses_slab_layout
+            assert ¬ f2.includes_fwht_in_timed_region
+            assert f3.checked_runtime_shape
+            assert f3.includes_fwht_in_timed_region
+            assert f3.bytes.physical_total_bytes ≡ f0.bytes.physical_total_bytes
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "ternary-tq-linear form 0 (TQ2_0) vs form 1 (TQ1_0 base-3) exact layout match" {
+        do {
+            let ip.PackedWorkloadModel tq2 ← ip.build_packed_model("inference:ternary-tq-linear", 0)
+            let ip.PackedWorkloadModel tq1 ← ip.build_packed_model("inference:ternary-tq-linear", 1)
+            let ip.PackedWorkloadModel slab ← ip.build_packed_model("inference:ternary-tq-linear", 2)
+
+            assert is_single_projection(tq2.scope)
+            assert tq2.bytes.payload_bytes ≡ 4194304
+            assert tq2.bytes.scale_bytes ≡ 131072
+            assert tq2.bytes.physical_total_bytes ≡ 4358144
+            assert tq2.declared.byte_delta_vs_layout ≡ 0
+            assert tq2.ops.ternary_add_sub_ops ≡ 16777216
+            assert tq2.ops.math_gemv_flops ≡ 33554432
+
+            assert tq1.bytes.payload_bytes ≡ 3407872
+            assert tq1.bytes.scale_bytes ≡ 131072
+            assert tq1.bytes.physical_total_bytes ≡ 3571712
+            assert tq1.declared.byte_delta_vs_layout ≡ 0
+            assert tq1.bytes.physical_total_bytes ≺ tq2.bytes.physical_total_bytes
+
+            assert slab.uses_slab_layout
+            assert slab.bytes.split_k_partial_traffic_bytes ≡ 0
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "exl3-trellis-slab stays distinct from single-projection exl3-trellis" {
+        do {
+            let ip.PackedWorkloadModel kernel_m ← ip.build_packed_model("inference:exl3-trellis", 0)
+            let ip.PackedWorkloadModel slab_m ← ip.build_exl3_trellis_slab_model(4096, 2)
+
+            assert is_kernel_only(kernel_m.scope)
+            assert is_complete_slab(slab_m.scope)
+            assert slab_m.includes_fwht_in_timed_region
+            assert ¬ slab_m.includes_output_fwht
+            assert slab_m.bytes.payload_bytes ≡ 67108864
+            assert slab_m.bytes.input_activation_bytes ≡ 65536
+            assert slab_m.bytes.output_activation_bytes ≡ 32768
+            assert slab_m.bytes.sign_vector_bytes ≡ 65536
+            assert slab_m.declared.declared_bytes_per_unit ≡ 67207168
+            assert slab_m.declared.byte_delta_vs_layout ≡ 65536
+            assert slab_m.bytes.physical_total_bytes ≡ 67272704
+            assert slab_m.ops.math_gemv_flops ≡ 268435456
+            assert slab_m.ops.fwht_butterfly_ops ≡ 114688
+            assert slab_m.ops.fwht_scale_ops ≡ 32768
+            assert slab_m.bytes.unpacked_equiv_bytes ≡ 268435456
+            assert slab_m.bytes.payload_bytes ≻ kernel_m.bytes.payload_bytes
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "mxfp8-mxfp4-linear exposes per-form true bytes separately from hardcoded declared figure" {
+        do {
+            let ip.PackedWorkloadModel f0 ← ip.build_packed_model("inference:mxfp8-mxfp4-linear", 0)
+            let ip.PackedWorkloadModel f1 ← ip.build_packed_model("inference:mxfp8-mxfp4-linear", 1)
+            let ip.PackedWorkloadModel f2 ← ip.build_packed_model("inference:mxfp8-mxfp4-linear", 2)
+
+            assert f0.bytes.physical_total_bytes ≡ 8945664
+            assert f0.declared.byte_delta_vs_layout ≡ 0
+            assert ¬ f0.declared.describes_only_component
+
+            assert f1.bytes.physical_total_bytes ≡ 17334272
+            assert f1.declared.declared_bytes_per_unit ≡ 8945664
+            assert f1.declared.describes_only_component
+            assert f1.declared.matches_default_form_only
+            assert f1.declared.byte_delta_vs_layout ≡ 8388608
+
+            assert f2.bytes.scale_bytes ≡ 1024
+            assert f2.bytes.physical_total_bytes ≡ 16811008
+            assert f2.declared.declared_bytes_per_unit ≡ 8945664
+            assert f2.declared.describes_only_component
+            assert f2.declared.byte_delta_vs_layout ≡ 7865344
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "unpacked-equivalent bytes never grade physical utilization" {
+    test "evaluate_packed_model uses actual packed+metadata bytes, never FP16-eq" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let ip.PackedWorkloadModel slab ← ip.build_exl3_trellis_slab_model(4096, 2)
+            # 500 GB/s DRAM peak. Physical = 67,272,704 B -> t_min = 0.000134545408 s.
+            # Unpacked FP16-eq = 268,435,456 B -> would falsely claim ~3.99x higher rate.
+            # At elapsed = 0.0004 s: physical = 168.18 GB/s (33.6% -> Red),
+            # while FP16-eq informational rate = 671.09 GB/s (134.2% -> would falsely OverPeak!).
+            let ip.PackedEvaluation eval ← ip.evaluate_packed_model(slab, synth, 0.0004, g.GradeMode.Production)
+
+            assert eval.physical_evaluation.bound.complete
+            assert eval.physical_evaluation.bound.useful_bytes_nominal ≈ (slab.bytes.physical_total_bytes ↦ f64)
+            assert eval.physical_evaluation.bound.useful_bytes_nominal ≉ (slab.bytes.unpacked_equiv_bytes ↦ f64)
+            assert is_red(eval.physical_evaluation.band)
+            assert ¬ eval.physical_evaluation.qualifies
+            assert eval.informational.physical_bytes ≡ slab.bytes.physical_total_bytes
+            assert eval.informational.unpacked_equiv_bytes ≡ slab.bytes.unpacked_equiv_bytes
+            assert eval.informational.unpacked_equiv_rate_gbps ≻ 500.0
+            assert eval.informational.physical_rate_gbps ≺ 200.0
+            assert eval.informational.disclaimer.contains("MUST NOT")
+
+            # Verify a hypothetical FP16-eq numerator triggers OverPeak if misused, proving separation.
+            let g.GradeResult bad_unpacked ← g.grade_rate(eval.informational.unpacked_equiv_rate_gbps, 500.0, g.GradeMode.Production, true, "GB/s", "GB/s")
+            assert is_over_peak(bad_unpacked.band)
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "verify_physical_numerator rejects a time bound carrying unpacked-equivalent bytes" {
+        do {
+            let ip.PackedWorkloadModel spec ← ip.build_packed_model("inference:exl3-trellis", 1)
+            let m.TimeBound forged ← m.TimeBound {
+                model_name ← "forged",
+                workload_id ← spec.workload_id,
+                phases ← [],
+                t_min_low ← 0.001,
+                t_min_nominal ← 0.001,
+                t_min_high ← 0.001,
+                limiting_phase ← "projection",
+                limiting_resource ← "mem:dram",
+                limiting_resource_low ← "mem:dram",
+                limiting_resource_high ← "mem:dram",
+                useful_bytes_nominal ← spec.bytes.unpacked_equiv_bytes ↦ f64,
+                useful_ops_nominal ← spec.ops.math_gemv_flops ↦ f64,
+                wasted_bytes ← 0.0,
+                wasted_ops ← 0.0,
+                missing_resources ← [],
+                complete ← true,
+                evidence ← m.EvidenceQuality.DerivedExact,
+                assumptions ← [],
+                uncertainty_notes ← []
+            }
+            mut bool rejected ← false
+            do {
+                ip.verify_physical_numerator(spec, forged)
+            }
+            catch err {
+                match err {
+                    case UnpackedPeakForbidden let ? then rejected ← true
+                    default then rejected ← false
+                }
+            }
+
+            assert rejected
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "nvfp4 global scale and input validation" {
+    test "nvfp4-linear accounts for 4 B global f32 scale separately from declared figure" {
+        do {
+            let ip.PackedWorkloadModel nv ← ip.build_packed_model("inference:nvfp4-linear", 0)
+            assert nv.bytes.payload_bytes ≡ 8388608
+            assert nv.bytes.scale_bytes ≡ 1048576
+            assert nv.bytes.global_scale_bytes ≡ 4
+            assert nv.bytes.physical_total_bytes ≡ 9469956
+            assert nv.declared.declared_bytes_per_unit ≡ 9469952
+            assert nv.declared.byte_delta_vs_layout ≡ 4
+            assert nv.declared.describes_only_component
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects invalid forms, unknown IDs, and unaligned slab shapes" {
+        mut bool bad_form ← false
+        do {
+            let ip.PackedWorkloadModel ? ← ip.build_packed_model("inference:exl3-trellis", 4)
+        }
+        catch err {
+            match err {
+                case InvalidForm let ? then bad_form ← true
+                default then bad_form ← false
+            }
+        }
+        assert bad_form
+
+        mut bool bad_id ← false
+        do {
+            let ip.PackedWorkloadModel ? ← ip.build_packed_model("inference:nonexistent", 0)
+        }
+        catch err {
+            match err {
+                case UnknownWorkload let ? then bad_id ← true
+                default then bad_id ← false
+            }
+        }
+        assert bad_id
+
+        mut bool bad_rows ← false
+        do {
+            let ip.PackedWorkloadModel ? ← ip.build_exl3_trellis_slab_model(300, 1)
+        }
+        catch err {
+            match err {
+                case InvalidShape let ? then bad_rows ← true
+                default then bad_rows ← false
+            }
+        }
+        assert bad_rows
+    }
+}
