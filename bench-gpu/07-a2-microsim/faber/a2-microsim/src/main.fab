@@ -19,9 +19,9 @@ Because $\Delta t$ decreases as the field maximum grows, each step depends on
 the device reduction from the preceding step.
 
 +++ faber
-import from "norma:fs"
-
-import from "norma:time"
+import from "faber:console"
+import from "faber:fs"
+import from "faber:time"
 
 
 @ public
@@ -41,10 +41,10 @@ kernel advance(tensor<f32, [4]> seed, mut tensor<f32, [4]> clock) → void {
 @ public
 kernel stage1<size H, size W>(tensor<f32, [H, W]> u, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> stage, i32 h, i32 w) → void {
     let f32 dt ← clock[0]
-    let tensor<f32, [H, W]> left ← u.shift([0, 1]).edge<clamp>()
-    let tensor<f32, [H, W]> right ← u.shift([0, -1]).edge<clamp>()
-    let tensor<f32, [H, W]> up ← u.shift([1, 0]).edge<clamp>()
-    let tensor<f32, [H, W]> down ← u.shift([-1, 0]).edge<clamp>()
+    let tensor<f32, [H, W]> left ← u.shift([0, 1]).edge<via clamp>()
+    let tensor<f32, [H, W]> right ← u.shift([0, -1]).edge<via clamp>()
+    let tensor<f32, [H, W]> up ← u.shift([1, 0]).edge<via clamp>()
+    let tensor<f32, [H, W]> down ← u.shift([-1, 0]).edge<via clamp>()
 
     for from u at [i, j] thread lane let c {
         let f32 lap ← left[[i, j]] + right[[i, j]] + up[[i, j]] + down[[i, j]] - 4.0 * c
@@ -55,10 +55,10 @@ kernel stage1<size H, size W>(tensor<f32, [H, W]> u, tensor<f32, [4]> clock, mut
 @ public
 kernel stage2<size H, size W>(tensor<f32, [H, W]> stage, tensor<f32, [4]> clock, mut tensor<f32, [H, W]> u, i32 h, i32 w) → void {
     let f32 dt ← clock[0]
-    let tensor<f32, [H, W]> left ← stage.shift([0, 1]).edge<clamp>()
-    let tensor<f32, [H, W]> right ← stage.shift([0, -1]).edge<clamp>()
-    let tensor<f32, [H, W]> up ← stage.shift([1, 0]).edge<clamp>()
-    let tensor<f32, [H, W]> down ← stage.shift([-1, 0]).edge<clamp>()
+    let tensor<f32, [H, W]> left ← stage.shift([0, 1]).edge<via clamp>()
+    let tensor<f32, [H, W]> right ← stage.shift([0, -1]).edge<via clamp>()
+    let tensor<f32, [H, W]> up ← stage.shift([1, 0]).edge<via clamp>()
+    let tensor<f32, [H, W]> down ← stage.shift([-1, 0]).edge<via clamp>()
 
     for from stage at [i, j] thread lane let s {
         let f32 u0 ← u[[i, j]]
@@ -76,16 +76,16 @@ kernel wave_speed<size H, size W>(tensor<f32, [H, W]> u, mut tensor<f32, [4]> cl
 
 @ cli { name = "gpu-perf-a2-microsim" }
 @ operand { type = string, binding = out }
-@ operand { type = int, binding = reps }
-@ operand { type = int, binding = windows }
-@ operand { type = int, binding = warmup }
-@ operand { type = int, binding = h }
-@ operand { type = int, binding = w }
-@ operand { type = int, binding = steps }
+@ operand { type = signed, binding = reps }
+@ operand { type = signed, binding = windows }
+@ operand { type = signed, binding = warmup }
+@ operand { type = signed, binding = h }
+@ operand { type = signed, binding = w }
+@ operand { type = signed, binding = steps }
 main args args {
-    let int h ← args.h
-    let int w ← args.w
-    let int steps ← args.steps
+    let signed h ← args.h
+    let signed w ← args.w
+    let signed steps ← args.steps
     let size H ← h
     let size W ← w
     let i32 hh ← h ↦ i32
@@ -96,9 +96,9 @@ main args args {
     let tensor<f32, [4]> seed ← tf32[4] {}
     mut tensor<f32, [4]> clock ← tf32[4] {}
 
-    let int warmup ← args.warmup
-    let int reps ← args.reps
-    let int first_start ← time.monotonic()
+    let signed warmup ← args.warmup
+    let signed reps ← args.reps
+    let signed first_start ← time.monotonic()
 
     do device {
         fill(dom, mut u)
@@ -112,11 +112,11 @@ main args args {
         }
     }
     catch err {
-        print "gpu-perf: kernel failure during the first rep"
+        console.out ⇇ "gpu-perf: kernel failure during the first rep\n"
     }
 
     mut f32 sentinel ← clock[0] + clock[1]
-    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+    console.out ⇇ "gpu-perf: first_rep_ns §\n"(time.monotonic() - first_start)
 
     do device {
         for exclusive warmup let q {
@@ -132,13 +132,13 @@ main args args {
         }
     }
     catch err {
-        print "gpu-perf: kernel failure during warmup"
+        console.out ⇇ "gpu-perf: kernel failure during warmup\n"
     }
 
     sentinel ← sentinel + clock[0] + clock[1]
 
     for exclusive args.windows let q {
-        let int start ← time.monotonic()
+        let signed start ← time.monotonic()
 
         do device {
             for exclusive reps let t {
@@ -154,14 +154,14 @@ main args args {
             }
         }
         catch err {
-            print "gpu-perf: kernel failure during a window"
+            console.out ⇇ "gpu-perf: kernel failure during a window\n"
         }
 
         sentinel ← sentinel + clock[0] + clock[1]
-        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+        console.out ⇇ "gpu-perf: window_ns §\n"(time.monotonic() - start)
     }
 
-    print "a2-microsim: dt " + (clock[0] ↦ string) + " max " + (clock[1] ↦ string) + " sentinel " + (sentinel ↦ string)
+    console.out ⇇ "a2-microsim: dt § max § sentinel §\n"(clock[0], clock[1], sentinel)
 
     if args.out ≢ "-" {
         mut list<f32> both ← u.flatten()
