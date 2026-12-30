@@ -25,9 +25,10 @@ middle index. The \texttt{+++ text stdout} section below records the exact
 output of \texttt{faber run . -- 32} (32 elements, no samples).
 
 +++ faber
-import from "norma:time"
+import from "faber:console"
+import from "faber:time"
 
-fn input_a(int n) → list<f32> {
+fn input_a(signed n) → list<f32> {
     mut list<f32> values ← empty
 
     for exclusive n let i {
@@ -37,7 +38,7 @@ fn input_a(int n) → list<f32> {
     return values
 }
 
-fn input_b(int n) → list<f32> {
+fn input_b(signed n) → list<f32> {
     mut list<f32> values ← empty
 
     for exclusive n let i {
@@ -61,8 +62,8 @@ main args argv {
         panic "too many arguments"
     }
 
-    let int n ← argv[0] ↦ int ⊥ 0
-    let int samples ← argv.get(1) coalesce "0" ↦ int ⊥ (-1)
+    let signed n ↤ argv[0] ⊥ 0
+    let signed samples ↤ argv.get(1) ⁇ "0" ⊥ -1
 
     if n ≺ 1 {
         panic "n must be at least 1"
@@ -76,15 +77,15 @@ main args argv {
         panic "samples must be at most 100"
     }
 
-    let tensor<f32, [size n]> a ← input_a(n) ↦ tensor<f32, [size n]>
-    let tensor<f32, [size n]> b ← input_b(n) ↦ tensor<f32, [size n]>
+    let tensor<f32, [size n]> a ↤ input_a(n)
+    let tensor<f32, [size n]> b ↤ input_b(n)
 
     if samples ≡ 0 {
         let tensor<f32, [size n]> o ← solve(a, b)
         let list<f32> flat ← o.flatten()
 
         for from flat let value {
-            print value
+            console.out ⇇ "§\n"(value)
         }
     }
     else {
@@ -92,24 +93,22 @@ main args argv {
         # sample prints its complete output after timing; the token consumes
         # the touch reads so no solve is dead code.
         mut f64 token ← 0.0
-        mut int sample ← 0
 
-        while sample ≼ samples {
-            let int started ← time.monotonic()
+        for inclusive samples let sample {
+            let signed started ← time.monotonic()
             let tensor<f32, [size n]> o ← solve(a, b)
             let f32 touch ← o.get([n / 2])
-            let int elapsed ← time.monotonic() - started
+            let signed elapsed ← time.monotonic() - started
             token ← token + (touch ↦ f64)
-            sample ← sample + 1
-            print elapsed
+            console.out ⇇ "§\n"(elapsed)
             let list<f32> flat ← o.flatten()
 
             for from flat let value {
-                print value
+                console.out ⇇ "§\n"(value)
             }
         }
 
-        print token
+        console.out ⇇ "§\n"(token)
     }
 }
 

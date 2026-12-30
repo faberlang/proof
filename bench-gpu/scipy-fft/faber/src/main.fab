@@ -3,14 +3,13 @@ locale = "en"
 
 +++ faber
 # Batched unnormalized real FFT: packed half-size complex FFT plus full-spectrum reconstruction.
-import from "norma:fs"
-
-import from "norma:process"
-
-import from "norma:time"
+import from "faber:console"
+import from "faber:fs"
+import from "faber:process"
+import from "faber:time"
 
 fn fft(mut list<f64> re, mut list<f64> im, list<f64> twr, list<f64> twi, wrapping<i64> plan_stride) → void {
-    let int n ← re.length()
+    let signed n ← re.length()
     assert n ≻ 0 and n ∧ n - 1 ≡ 0
     # A trapping i64 cell proves the n/2 store fits from the operand width;
     # explicit conversion would otherwise retain a redundant TryFrom guard.
@@ -23,13 +22,13 @@ fn fft(mut list<f64> re, mut list<f64> im, list<f64> twr, list<f64> twi, wrappin
     for range 1 ‥ n let i {
         mut b64 bit ← bit_seed
 
-        while j ∧ bit ≢ 0 {
+        for ∞ while j ∧ bit ≢ 0 {
             j ← j ⊻ bit
             bit ← bit ⇒ 1
         }
 
         j ← j ⊻ bit
-        let int j_index ← (j ↦ i64) ↦ int
+        let signed j_index ← j ↦ i64
 
         if i ≺ j_index {
             let f64 tr ← re[i]
@@ -47,20 +46,20 @@ fn fft(mut list<f64> re, mut list<f64> im, list<f64> twr, list<f64> twi, wrappin
     # let this backend emit native index arithmetic; all f64 math is unchanged.
     mut wrapping<i64> half ← 1
 
-    while half ≺ n {
+    for ∞ while half ≺ n {
         let wrapping<i64> stride ← (n ↦ wrapping<i64>) / 2 / half * plan_stride
         mut wrapping<i64> base ← 0
 
-        while base ≺ n {
+        for ∞ while base ≺ n {
             mut wrapping<i64> pos ← 0
 
-            while pos ≺ half {
+            for ∞ while pos ≺ half {
                 let wrapping<i64> i0 ← base + pos
                 let wrapping<i64> i1 ← i0 + half
                 let wrapping<i64> tw ← pos * stride
-                let int a ← i0 ↦ int
-                let int b ← i1 ↦ int
-                let int t ← tw ↦ int
+                let signed a ← i0 ↦ signed
+                let signed b ← i1 ↦ signed
+                let signed t ← tw ↦ signed
                 let f64 wr ← twr[t]
                 let f64 wi ← twi[t]
                 let f64 br ← re[b]
@@ -89,7 +88,7 @@ fn transform(list<list<f64>> input, list<f64> twr, list<f64> twi) → list<list<
     mut list<list<f64>> output ← []
 
     for from input let row {
-        let int n ← row.length()
+        let signed n ← row.length()
 
         # At the measured smoke length, packing/reconstruction costs more than
         # it saves. Keep the direct complex path for these tiny transforms.
@@ -106,7 +105,7 @@ fn transform(list<list<f64>> input, list<f64> twr, list<f64> twi) → list<list<
             output.append(imaginary)
         }
         else {
-            let int m ← n / 2
+            let signed m ← n / 2
             let wrapping<i64> m_wr ← m ↦ wrapping<i64>
             mut list<f64> packed_re ← []
             mut list<f64> packed_im ← []
@@ -114,11 +113,11 @@ fn transform(list<list<f64>> input, list<f64> twr, list<f64> twi) → list<list<
             # carrier. The reconstruction also has 0<=q<m and k+m<n.
             mut wrapping<i64> k_wr ← 0
 
-            while k_wr ≺ m_wr {
+            for ∞ while k_wr ≺ m_wr {
                 let wrapping<i64> even_wr ← 2 * k_wr
                 let wrapping<i64> odd_wr ← even_wr + 1
-                let int even ← even_wr ↦ int
-                let int odd ← odd_wr ↦ int
+                let signed even ← even_wr ↦ signed
+                let signed odd ← odd_wr ↦ signed
                 packed_re.append(row[even])
                 packed_im.append(row[odd])
                 k_wr ← k_wr + 1
@@ -138,15 +137,15 @@ fn transform(list<list<f64>> input, list<f64> twr, list<f64> twi) → list<list<
 
             k_wr ← 0
 
-            while k_wr ≺ m_wr {
+            for ∞ while k_wr ≺ m_wr {
                 mut wrapping<i64> q_wr ← m_wr - k_wr
 
                 if q_wr ≡ m_wr {
                     q_wr ← 0
                 }
 
-                let int k ← k_wr ↦ int
-                let int q ← q_wr ↦ int
+                let signed k ← k_wr ↦ signed
+                let signed q ← q_wr ↦ signed
                 let f64 ar ← packed_re[k]
                 let f64 ai ← packed_im[k]
                 let f64 br ← packed_re[q]
@@ -160,7 +159,7 @@ fn transform(list<list<f64>> input, list<f64> twr, list<f64> twi) → list<list<
                 let f64 pr ← wr * dr - wi * di
                 let f64 pi ← wr * di + wi * dr
                 let wrapping<i64> upper_wr ← k_wr + m_wr
-                let int upper ← upper_wr ↦ int
+                let signed upper ← upper_wr ↦ signed
                 real[k] ← (sr + pi) / 2.0
                 imaginary[k] ← (si - pr) / 2.0
                 real[upper] ← (sr - pi) / 2.0
@@ -176,7 +175,7 @@ fn transform(list<list<f64>> input, list<f64> twr, list<f64> twi) → list<list<
     return output
 }
 
-fn chunk_payload(ref list<list<f64>> input, ref list<f64> twr, ref list<f64> twi, int row_start, int row_count) → list<list<f64>> {
+fn chunk_payload(ref list<list<f64>> input, ref list<f64> twr, ref list<f64> twi, signed row_start, signed row_count) → list<list<f64>> {
     mut list<list<f64>> payload ← []
     let list<f64> twr_copy ← copy twr
     let list<f64> twi_copy ← copy twi
@@ -190,8 +189,7 @@ fn chunk_payload(ref list<list<f64>> input, ref list<f64> twr, ref list<f64> twi
     return payload
 }
 
-@ answer 'fft:chunk'
-fn transform_chunk(list<list<f64>> payload) → list<list<f64>> {
+answer 'fft:chunk' (list<list<f64>> payload) → list<list<f64>> {
     let list<f64> twr ← payload[0]
     let list<f64> twi ← payload[1]
     mut list<list<f64>> rows ← []
@@ -204,7 +202,7 @@ fn transform_chunk(list<list<f64>> payload) → list<list<f64>> {
 }
 
 fn execute(ref list<list<f64>> input, ref list<f64> twr, ref list<f64> twi, trapping<i64, 1 … 8> worker_budget) → list<list<f64>> {
-    let int batch ← input.length()
+    let signed batch ← input.length()
     # Preserve the admitted 1..8 fact in the controller instead of widening
     # it to an unconstrained int before division, remainder and decrement.
     mut trapping<i64, 1 … 8> workers ← worker_budget
@@ -215,25 +213,25 @@ fn execute(ref list<list<f64>> input, ref list<f64> twr, ref list<f64> twi, trap
 
     if workers ≡ 1 then return transform(input, twr, twi)
 
-    let int rows_per_chunk ← batch / workers
-    let int extra_rows ← batch % workers
-    let int dispatched_workers ← workers - 1
-    mut int row_start ← 0
+    let signed rows_per_chunk ← batch / workers
+    let signed extra_rows ← batch % workers
+    let signed dispatched_workers ← workers - 1
+    mut signed row_start ← 0
     mut list<channel<list<list<f64>>, list<list<f64>>>> pending ← []
 
     for exclusive dispatched_workers let worker {
-        mut int row_count ← rows_per_chunk
+        mut signed row_count ← rows_per_chunk
 
         if worker ≺ extra_rows {
             row_count ← row_count + 1
         }
 
         let list<list<f64>> payload ← chunk_payload(ref input, ref twr, ref twi, row_start, row_count)
-        pending.append(call 'fft:chunk' (payload))
+        pending.append(open 'fft:chunk' (payload))
         row_start ← row_start + row_count
     }
 
-    mut int last_count ← rows_per_chunk
+    mut signed last_count ← rows_per_chunk
 
     if dispatched_workers ≺ extra_rows {
         last_count ← last_count + 1
@@ -267,11 +265,11 @@ fn execute(ref list<list<f64>> input, ref list<f64> twr, ref list<f64> twi, trap
 main {
     let list<string> args ← process.argv()
     let list<string> lines ← fs.read_lines(args[0])
-    let int batch ← lines[0] ↦ int
-    let int n ← lines[1] ↦ int
-    let int windows ← args.get(1) coalesce "0" ↦ int
-    let int repetitions ← args.get(2) coalesce "1" ↦ int
-    let int requested_workers ← args.get(3) coalesce "1" ↦ int
+    let signed batch ↤ lines[0]
+    let signed n ↤ lines[1]
+    let signed windows ↤ args.get(1) coalesce "0"
+    let signed repetitions ↤ args.get(2) coalesce "1"
+    let signed requested_workers ↤ args.get(3) coalesce "1"
     let trapping<i64, 1 … 8> worker_budget ← requested_workers
     assert batch ≻ 0
     assert n ≻ 0 and n ∧ n - 1 ≡ 0
@@ -294,34 +292,34 @@ main {
     mut list<f64> twi ← []
 
     for exclusive n / 2 let k {
-        let f64 angle ← -6.283185307179586 * (k ↦ f64) / (n ↦ f64)
+        let f64 angle ← -6.283185307179586 * (k ↦ f64) ÷ (n ↦ f64)
         twr.append(angle.cos())
         twi.append(angle.sin())
     }
 
-    let int first_start ← time.monotonic()
+    let signed first_start ← time.monotonic()
     mut list<list<f64>> result ← execute(ref input, ref twr, ref twi, worker_budget)
-    let int first_end ← time.monotonic()
+    let signed first_end ← time.monotonic()
     mut f64 touch ← 0.0
 
     if windows ≻ 0 {
-        print "F,§"(((first_end - first_start) ↦ f64) / 1.0e9)
+        console.out ⇇ "F,§\n"(((first_end - first_start) ↦ f64) ÷ 1.0e9)
     }
 
     for exclusive windows let window {
-        let int start ← time.monotonic()
+        let signed start ← time.monotonic()
 
         for exclusive repetitions let repetition {
             result ← execute(ref input, ref twr, ref twi, worker_budget)
             touch ← touch + result[0][0]
         }
 
-        let int end ← time.monotonic()
-        print "T,§,§"(window, ((end - start) ↦ f64) / 1.0e9 / (repetitions ↦ f64))
+        let signed end ← time.monotonic()
+        console.out ⇇ "T,§,§\n"(window, ((end - start) ↦ f64) ÷ 1.0e9 ÷ (repetitions ↦ f64))
     }
 
     if windows ≻ 0 {
-        print "C,§"(touch)
+        console.out ⇇ "C,§\n"(touch)
     }
 
     # Serialization is outside timing. Every final coefficient is checked.
@@ -330,7 +328,7 @@ main {
         let list<f64> imaginary_row ← result[2 * row + 1]
 
         for exclusive n let k {
-            print "§,§,§,§"(row, k, real_row[k], imaginary_row[k])
+            console.out ⇇ "§,§,§,§\n"(row, k, real_row[k], imaginary_row[k])
         }
     }
 }
