@@ -168,31 +168,31 @@ fn verify_tq2_output_flat(
     tensor<f16, [65536]> s_flat,
     tensor<f32, [4096]> x,
     tensor<f32, [4096]> y
-) → int {
-    mut int mismatches ← 0
+) → signed {
+    mut signed mismatches ← 0
 
     for exclusive 32 let ri {
-        let int row ← ri * 127
+        let signed row ← ri * 127
         mut f64 acc ← 0.0
 
         for exclusive 16 let b {
             let f64 d ← (s_flat[[row * 16 + b]] ↦ f32) ↦ f64
             mut f64 b_acc ← 0.0
-            let int w_blk ← row * 256 + b * 16
-            let int x_blk ← b * 256
+            let signed w_blk ← row * 256 + b * 16
+            let signed x_blk ← b * 256
 
             for exclusive 2 let half {
-                let int w_half ← w_blk + half * 8
-                let int x_half ← x_blk + half * 128
+                let signed w_half ← w_blk + half * 8
+                let signed x_half ← x_blk + half * 128
 
                 for exclusive 8 let wi {
-                    let int word ← qs_flat[[w_half + wi]] ↦ int
-                    let int x_base ← x_half + wi * 4
+                    let signed word ← qs_flat[[w_half + wi]] ↦ signed
+                    let signed x_base ← x_half + wi * 4
 
                     for exclusive 4 let bo {
-                        let int byte_v ← (word ⇒ (bo * 8)) ∧ 255
+                        let signed byte_v ← (word ⇒ (bo * 8)) ∧ 255
                         for exclusive 4 let sl {
-                            let int q ← (byte_v ⇒ (sl * 2)) ∧ 3
+                            let signed q ← (byte_v ⇒ (sl * 2)) ∧ 3
                             let f64 t ← (q - 1) ↦ f64
                             b_acc ← b_acc + t * (x[[x_base + bo + sl * 32]] ↦ f64)
                         }
@@ -220,28 +220,28 @@ fn verify_tq1_output_flat(
     tensor<f16, [65536]> s_flat,
     tensor<f32, [4096]> x,
     tensor<f32, [4096]> y
-) → int {
-    mut int mismatches ← 0
+) → signed {
+    mut signed mismatches ← 0
 
     for exclusive 32 let ri {
-        let int row ← ri * 127
+        let signed row ← ri * 127
         mut f64 acc ← 0.0
 
         for exclusive 16 let b {
             let f64 d ← (s_flat[[row * 16 + b]] ↦ f32) ↦ f64
             mut f64 b_acc ← 0.0
-            let int w_blk ← row * 208 + b * 13
-            let int x_blk ← b * 256
+            let signed w_blk ← row * 208 + b * 13
+            let signed x_blk ← b * 256
 
             # Segment 0: 8 u32 words -> 32 bytes x 5 trits (stride 32)
             for exclusive 8 let wi {
-                let int word ← payload_flat[[w_blk + wi]] ↦ int
+                let signed word ← payload_flat[[w_blk + wi]] ↦ signed
                 for exclusive 4 let bo {
-                    let int byte_v ← (word ⇒ (bo * 8)) ∧ 255
-                    let int i0 ← wi * 4 + bo
+                    let signed byte_v ← (word ⇒ (bo * 8)) ∧ 255
+                    let signed i0 ← wi * 4 + bo
                     for exclusive 5 let m {
-                        let int q_u8 ← (byte_v * (REF_POW3[m] ↦ int)) ∧ 255
-                        let int xi ← (q_u8 * 3) ⇒ 8
+                        let signed q_u8 ← (byte_v * (REF_POW3[m] ↦ signed)) ∧ 255
+                        let signed xi ← (q_u8 * 3) ⇒ 8
                         let f64 t ← (xi - 1) ↦ f64
                         b_acc ← b_acc + t * (x[[x_blk + m * 32 + i0]] ↦ f64)
                     }
@@ -250,13 +250,13 @@ fn verify_tq1_output_flat(
 
             # Segment 1: 4 u32 words -> 16 bytes x 5 trits (stride 16)
             for exclusive 4 let wi {
-                let int word ← payload_flat[[w_blk + 8 + wi]] ↦ int
+                let signed word ← payload_flat[[w_blk + 8 + wi]] ↦ signed
                 for exclusive 4 let bo {
-                    let int byte_v ← (word ⇒ (bo * 8)) ∧ 255
-                    let int i0 ← wi * 4 + bo
+                    let signed byte_v ← (word ⇒ (bo * 8)) ∧ 255
+                    let signed i0 ← wi * 4 + bo
                     for exclusive 5 let m {
-                        let int q_u8 ← (byte_v * (REF_POW3[m] ↦ int)) ∧ 255
-                        let int xi ← (q_u8 * 3) ⇒ 8
+                        let signed q_u8 ← (byte_v * (REF_POW3[m] ↦ signed)) ∧ 255
+                        let signed xi ← (q_u8 * 3) ⇒ 8
                         let f64 t ← (xi - 1) ↦ f64
                         b_acc ← b_acc + t * (x[[x_blk + 160 + m * 16 + i0]] ↦ f64)
                     }
@@ -264,12 +264,12 @@ fn verify_tq1_output_flat(
             }
 
             # Segment 2: 1 u32 word -> 4 bytes x 4 trits (stride 4)
-            let int wh ← payload_flat[[w_blk + 12]] ↦ int
+            let signed wh ← payload_flat[[w_blk + 12]] ↦ signed
             for exclusive 4 let bo {
-                let int byte_v ← (wh ⇒ (bo * 8)) ∧ 255
+                let signed byte_v ← (wh ⇒ (bo * 8)) ∧ 255
                 for exclusive 4 let m {
-                    let int q_u8 ← (byte_v * (REF_POW3[m] ↦ int)) ∧ 255
-                    let int xi ← (q_u8 * 3) ⇒ 8
+                    let signed q_u8 ← (byte_v * (REF_POW3[m] ↦ signed)) ∧ 255
+                    let signed xi ← (q_u8 * 3) ⇒ 8
                     let f64 t ← (xi - 1) ↦ f64
                     b_acc ← b_acc + t * (x[[x_blk + 240 + m * 4 + bo]] ↦ f64)
                 }
@@ -294,11 +294,11 @@ fn verify_tq1_output_flat(
 # -------------------------------------------------------------------------
 
 @ cli { name = "ternary-tq-linear" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = form }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = form }
 main args args {
-    let int n ← args.n
-    let int form ← args.form
+    let signed n ← args.n
+    let signed form ← args.form
 
     # Setup 1: Exhaustive 81x4 TQ2_0 and 256x5 TQ1_0 codec probes
     let tensor<u32, [81, 4]> dom_tq2_81 ← tu32[81, 4] {}
@@ -393,7 +393,7 @@ main args args {
 
     mut tensor<f32, [4096, 16]> part4k ← tf32[4096, 16] {}
     mut tensor<f32, [4096]> y4k ← tf32[4096] {}
-    mut int mismatches ← 0
+    mut signed mismatches ← 0
 
     if form ≡ 1 {
         let tensor<u32, [851968]> dom_w1 ← tu32[851968] {}
@@ -466,7 +466,7 @@ main args args {
         mismatches ← verify_tq2_output_flat(w4k_tq2_flat, s4k_flat, x4k, y4k)
     }
 
-    let int unit_bytes ← (form ≡ 1) ✓ 3571712 ✗ 4358144
+    let signed unit_bytes ← (form ≡ 1) ✓ 3571712 ✗ 4358144
 
     console.print("unit ternary_tq_linear")
     console.print("bytes_per_unit §"(unit_bytes))

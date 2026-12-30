@@ -118,10 +118,10 @@ fn host_synth_word(u32 idx, u32 seed) → u32 {
 
 fn host_fwht_128_block(list<f64> block) → list<f64> {
     mut list<f64> seg ← copy block
-    mut int step ← 1
+    mut signed step ← 1
 
     for exclusive 7 {
-        mut int i ← 0
+        mut signed i ← 0
 
         for exclusive 128 {
             if i ≺ 128 {
@@ -148,15 +148,15 @@ fn host_fwht_128_block(list<f64> block) → list<f64> {
     return seg
 }
 
-fn host_row_dot_f64(int row, list<f64> x_had, u32 seed) → f64 {
+fn host_row_dot_f64(signed row, list<f64> x_had, u32 seed) → f64 {
     mut f64 acc ← 0.0
-    let int tile ← row / 32
-    let int lid ← row % 32
+    let signed tile ← row / 32
+    let signed lid ← row % 32
 
     for exclusive 16 let kp {
-        let int warp ← tile * 16 + kp
-        let int warp_base ← warp * 4096
-        let int k_base ← kp * 1024
+        let signed warp ← tile * 16 + kp
+        let signed warp_base ← warp * 4096
+        let signed k_base ← kp * 1024
 
         for exclusive 64 let blk {
             let u32 j0 ← (warp_base + blk * 64 + lid) ↦ u32 ⊥ 0 ∷ u32
@@ -166,7 +166,7 @@ fn host_row_dot_f64(int row, list<f64> x_had, u32 seed) → f64 {
             let b32 cb ← c ↦ b32
             let u32 m01 ← (cb ⇐ 12 ∨ ab ⇒ 20) ↦ u32
             let u32 m10 ← (ab ⇐ 12 ∨ cb ⇒ 20) ↦ u32
-            let int kb ← k_base + blk * 16
+            let signed kb ← k_base + blk * 16
             acc ← acc + host_mul1_f64(a ∧ 65535 ∷ u32) * x_had[kb]
             acc ← acc + host_mul1_f64(a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 1]
             acc ← acc + host_mul1_f64(a ⇒ 8 ∷ u32 ∧ 65535 ∷ u32) * x_had[kb + 2]
@@ -190,7 +190,7 @@ fn host_row_dot_f64(int row, list<f64> x_had, u32 seed) → f64 {
 }
 
 # NaN-safe tolerance check: unordered NaN fails `<= tol` and counts as a mismatch.
-fn verify_row_f64(int row, f64 got, list<f64> x_had, u32 seed) → int {
+fn verify_row_f64(signed row, f64 got, list<f64> x_had, u32 seed) → signed {
     let f64 want ← host_row_dot_f64(row, x_had, seed)
     let f64 tol ← 0.002 + 0.0005 * want.abs()
 
@@ -199,14 +199,14 @@ fn verify_row_f64(int row, f64 got, list<f64> x_had, u32 seed) → int {
     return 0
 }
 
-fn verify_seams_f64<size Out>(int rows, tensor<f32, [Out]> y, list<f64> x_had, u32 seed) → int {
-    mut int bad ← 0
+fn verify_seams_f64<size Out>(signed rows, tensor<f32, [Out]> y, list<f64> x_had, u32 seed) → signed {
+    mut signed bad ← 0
     bad ← bad + verify_row_f64(0, y[[0]] ↦ f64, x_had, seed)
     bad ← bad + verify_row_f64(rows - 1, y[[rows - 1]] ↦ f64, x_had, seed)
 
     for range 1 ‥ 8 let k {
         for range -1 ‥ 2 let dr {
-            let int r ← k * rows / 8 + dr
+            let signed r ← k * rows / 8 + dr
             bad ← bad + verify_row_f64(r, y[[r]] ↦ f64, x_had, seed)
         }
     }
@@ -215,13 +215,13 @@ fn verify_seams_f64<size Out>(int rows, tensor<f32, [Out]> y, list<f64> x_had, u
 }
 
 @ cli { name = "exl3-trellis-slab" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = rows }
-@ operand { type = int, binding = layers }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = rows }
+@ operand { type = signed, binding = layers }
 main args args {
-    let int n ← args.n
-    let int rows ← args.rows
-    let int layers ← args.layers
+    let signed n ← args.n
+    let signed rows ← args.rows
+    let signed layers ← args.layers
 
     if rows ≺ 256 or rows % 256 ≢ 0 or rows ≻ 1048320 {
         console.print("exl3-trellis-slab: rows must be a multiple of 256 in [256, 1048320]")
@@ -244,8 +244,8 @@ main args args {
     let u64 h_mul1 ← fnv1a_u16_1d(cb_mul1)
 
     # Setup 2: Owned-slab multi-layer weight banks + activation tensors
-    let int b_len ← rows * 16
-    let int w_len ← rows * 2048
+    let signed b_len ← rows * 16
+    let signed w_len ← rows * 2048
     let size Out ← rows
     let size B ← b_len
     let size WFlat ← w_len
@@ -297,12 +297,12 @@ main args args {
 
     # Independently build full 16,384-element host FWHT-128 activation and
     # verify every element of GPU xhad16k (NaN-safe).
-    mut int mismatches ← 0
+    mut signed mismatches ← 0
     mut list<f64> xhad_host ← empty
 
     for exclusive 128 let blk {
         mut list<f64> x_blk ← empty
-        let int base ← blk * 128
+        let signed base ← blk * 128
 
         for exclusive 128 let i {
             x_blk.append((x16k[[base + i]] ↦ f64) * (suh16k[[base + i]] ↦ f64))
@@ -325,7 +325,7 @@ main args args {
     # Verify 23 seam rows retained from the benchmark loop for bank 0 (y_first),
     # plus 23 seam rows for the final bank (y) when layers >= 2.
     mismatches ← mismatches + verify_seams_f64(rows, y_first, xhad_host, 107 ∷ u32)
-    mut int checked ← 23
+    mut signed checked ← 23
 
     if layers ≽ 2 {
         let u32 last_seed ← (107 + (layers - 1) * 13) ↦ u32 ⊥ 0 ∷ u32
@@ -333,8 +333,8 @@ main args args {
         checked ← checked + 23
     }
 
-    let int bytes_per_unit ← layers * (rows * 8192 + rows * 4) + 65536
-    let int flops_per_unit ← layers * rows * 16384 * 2
+    let signed bytes_per_unit ← layers * (rows * 8192 + rows * 4) + 65536
+    let signed flops_per_unit ← layers * rows * 16384 * 2
     console.print("unit exl3_slab_linear")
     console.print("rows §"(rows))
     console.print("layers §"(layers))
