@@ -1,0 +1,1249 @@
++++ toml
+locale = "en"
+
++++ faber
+# Run manifest, artifact fingerprinting, path scrubbing, and release sidecar
+# verification for the benchmark ladder.
+#
+# Comparison keys capture comparable workload/oracle/hardware/flag identity;
+# exact resume keys bind compiler binary digests, providers, repo state, and
+# OS version so any change invalidates reuse.
+
+import from "faber:crypto"
+import from "faber:encoding"
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+import from "faber:value"
+
+@ public
+const string MANIFEST_SCHEMA = "proof.ladder.manifest.v1"
+
+@ public
+enum ProviderState {
+    Present = 0,
+    Missing = 1,
+    Builtin = 2
+}
+
+@ public
+union ManifestError {
+    @ shared
+    string message
+
+    InvalidDigest,
+    DigestMismatch,
+    InvalidSidecar,
+    InvalidPath,
+    UnsafeField,
+    InvalidManifest,
+    IoFailure,
+    CryptoFailure
+}
+
+@ public
+class DigestEntry {
+    let string rel_path
+    let string sha256
+}
+
+@ public
+class CompilerIdentity {
+    let string release_channel
+    let string release_tag
+    let string version
+    let string sha256
+    let string source_commit
+    let string archive_sha256
+}
+
+@ public
+class ProviderIdentity {
+    let string name
+    let string kind
+    let ProviderState state
+    let string version
+    let string sha256
+}
+
+@ public
+class RepoState {
+    let string revision
+    let bool dirty
+    let string dirty_digest
+}
+
+@ public
+class EnvironmentProfile {
+    let string device_variant
+    let string os_name
+    let string os_version
+    let string arch
+    let string allocation
+    let unsigned thread_budget
+    let map<string, string> limits
+}
+
+@ public
+class RunManifest {
+    let string schema
+    let CompilerIdentity compiler
+    let string target_provider
+    let list<ProviderIdentity> providers
+    let list<DigestEntry> workload_digests
+    let list<DigestEntry> oracle_digests
+    let list<string> effective_flags
+    let RepoState repo
+    let EnvironmentProfile env
+}
+
+@ public
+class ReleaseIdentity {
+    let string archive
+    let string archive_sha256
+    let string binary_sha256
+    let string source_commit
+    let map<string, signed> schema_versions
+    let signed ∪ none protocol_version
+}
+
+fn err_invalid_digest(string msg) → ManifestError {
+    return variant InvalidDigest { message ← msg }
+}
+
+fn err_mismatch(string msg) → ManifestError {
+    return variant DigestMismatch { message ← msg }
+}
+
+fn err_sidecar(string msg) → ManifestError {
+    return variant InvalidSidecar { message ← msg }
+}
+
+fn err_path(string msg) → ManifestError {
+    return variant InvalidPath { message ← msg }
+}
+
+fn err_unsafe(string msg) → ManifestError {
+    return variant UnsafeField { message ← msg }
+}
+
+fn err_manifest(string msg) → ManifestError {
+    return variant InvalidManifest { message ← msg }
+}
+
+fn err_io(string msg) → ManifestError {
+    return variant IoFailure { message ← msg }
+}
+
+fn err_crypto(string msg) → ManifestError {
+    return variant CryptoFailure { message ← msg }
+}
+
+fn provider_state_name(ProviderState state) → string {
+    match all state {
+        case ProviderState.Present then return "present"
+        case ProviderState.Missing then return "missing"
+        case ProviderState.Builtin then return "builtin"
+    }
+}
+
+fn parse_provider_state(string raw) → ProviderState ⇥ ManifestError {
+    switch raw {
+        case "present" then return ProviderState.Present
+        case "missing" then return ProviderState.Missing
+        case "builtin" then return ProviderState.Builtin
+        default then throw err_manifest("unknown provider state: §"(raw))
+    }
+}
+
+fn lower_hex_char(string[1] ch) → string ∪ none {
+    if ch.digit() then return ch
+
+    switch ch {
+        case "a", "A" then return "a"
+        case "b", "B" then return "b"
+        case "c", "C" then return "c"
+        case "d", "D" then return "d"
+        case "e", "E" then return "e"
+        case "f", "F" then return "f"
+        default then return null
+    }
+}
+
+@ public
+fn normalize_sha256(string raw) → string ⇥ ManifestError {
+    let string trimmed ← raw.trim()
+    require trimmed.length() ≡ 64 throw err_invalid_digest("expected 64 hex chars for sha256")
+    mut list<string> out ← []
+
+    for from trimmed let ch {
+        let string ∪ none norm ← lower_hex_char(ch)
+        if norm ⊨ none then throw err_invalid_digest("invalid hex char in sha256")
+        out.append(norm)
+    }
+
+    return out.join("")
+}
+
+fn normalize_optional_sha256(string raw) → string ⇥ ManifestError {
+    if raw.trim().length() ≡ 0 then return ""
+
+    return normalize_sha256(raw)
+}
+
+@ public
+fn sha256_bytes(list<b8> data) → string ⇥ ManifestError {
+    do {
+        let list<b8> sum ← crypto.digest<via sha256>(data)
+        return encoding.hex(sum)
+    }
+    catch err {
+        throw err_crypto("sha256 failed: §"(err))
+    }
+}
+
+@ public
+fn sha256_text(string text) → string ⇥ ManifestError {
+    let list<b8> raw ↤ text
+    return sha256_bytes(raw)
+}
+
+@ public
+fn sha256_file(string file_path) → string ⇥ ManifestError {
+    do {
+        let string sum ← fs.digest_file(file_path)
+        return normalize_sha256(sum)
+    }
+    catch err {
+        throw err_io("failed to digest file")
+    }
+}
+
+@ public
+fn verify_digest(string actual, string expected, string label) → void ⇥ ManifestError {
+    let string norm_actual ← normalize_sha256(actual)
+    let string norm_expected ← normalize_sha256(expected)
+    require norm_actual ≡ norm_expected throw err_mismatch("§ sha256 mismatch"(label))
+}
+
+fn to_posix(string raw) → string {
+    return raw.replace("\\", "/")
+}
+
+fn strip_trailing_slashes(string raw) → string {
+    mut string s ← to_posix(raw)
+
+    for ∞ while s.length() ≻ 1 and s.ends_with("/") {
+        s ← s.slice(0, s.length() - 1) ⊥ s
+    }
+
+    return s
+}
+
+fn has_windows_drive(string s) → bool {
+    if s.length() ≺ 3 then return false
+
+    let string second ← s.slice(1, 2) ⊥ ""
+    let string third ← s.slice(2, 3) ⊥ ""
+    if second ≢ ":" then return false
+
+    return third.starts_with("/") or third.starts_with("\\")
+}
+
+@ public
+fn looks_like_absolute_path(string text) → bool {
+    let string trimmed ← text.trim()
+    if trimmed.starts_with("/") then return true
+
+    if trimmed.starts_with("\\\\") then return true
+
+    if has_windows_drive(trimmed) then return true
+
+    return false
+}
+
+fn is_path_segment_abs(string token) → bool {
+    if looks_like_absolute_path(token) then return true
+
+    let signed ∪ none eq_idx ← token.find("=")
+    if eq_idx ⊨ none then return false
+
+    let string rhs ← token.slice(eq_idx + 1, token.length()) ⊥ ""
+    return looks_like_absolute_path(rhs)
+}
+
+fn contains_abs_path_token(string text) → bool {
+    if looks_like_absolute_path(text) then return true
+
+    let list<string> parts ← text.split(" ")
+
+    for from parts let part {
+        if is_path_segment_abs(part) then return true
+    }
+
+    return false
+}
+
+fn has_parent_escape(string rel) → bool {
+    let list<string> segments ← rel.split("/")
+
+    for from segments let seg {
+        if seg ≡ ".." then return true
+    }
+
+    return false
+}
+
+@ public
+fn normalize_rel_path(string root, string candidate) → string ⇥ ManifestError {
+    let string norm_root ← strip_trailing_slashes(root.trim())
+    let string norm_cand ← to_posix(candidate.trim())
+    mut string rel ← norm_cand
+
+    if norm_root.length() ≻ 0 {
+        let string prefix ← when norm_root ≡ "/" then "/" else norm_root + "/"
+        if norm_cand ≡ norm_root then throw err_path("candidate equals root directory")
+        if norm_cand.starts_with(prefix) {
+            rel ← norm_cand.slice(prefix.length(), norm_cand.length()) ⊥ ""
+        }
+    }
+
+    for ∞ while rel.starts_with("./") {
+        rel ← rel.slice(2, rel.length()) ⊥ ""
+    }
+
+    require rel.length() ≻ 0 throw err_path("empty relative path")
+    reject looks_like_absolute_path(rel) throw err_path("absolute path not allowed")
+    reject has_parent_escape(rel) throw err_path("parent escape not allowed")
+    return rel
+}
+
+fn apply_redactions(string input, list<string> redactions) → string {
+    mut string out ← input
+
+    for from redactions let needle {
+        let string cleaned ← needle.trim()
+        if cleaned.length() ≻ 0 {
+            out ← out.replace(cleaned, "<redacted>")
+            let string posix_needle ← to_posix(cleaned)
+            if posix_needle ≢ cleaned {
+                out ← out.replace(posix_needle, "<redacted>")
+            }
+        }
+    }
+
+    return out
+}
+
+fn scrub_token(string token) → string {
+    if looks_like_absolute_path(token) then return "<path>"
+
+    let signed ∪ none eq_idx ← token.find("=")
+    if eq_idx ⊨ none then return token
+
+    let string lhs ← token.slice(0, eq_idx) ⊥ ""
+    let string rhs ← token.slice(eq_idx + 1, token.length()) ⊥ ""
+    if looks_like_absolute_path(rhs) then return "§=<path>"(lhs)
+
+    return token
+}
+
+@ public
+fn scrub_text(string raw, list<string> redactions coalesce []) → string {
+    let string redacted ← apply_redactions(raw, redactions)
+    let list<string> parts ← redacted.split(" ")
+    mut list<string> out ← []
+
+    for from parts let part {
+        out.append(scrub_token(part))
+    }
+
+    return out.join(" ")
+}
+
+@ public
+fn scrub_flags(list<string> flags, list<string> redactions coalesce []) → list<string> {
+    mut list<string> out ← []
+
+    for from flags let flag {
+        out.append(scrub_text(flag, redactions))
+    }
+
+    return out
+}
+
+@ public
+fn digest_file_entries(string root, list<string> rel_paths) → list<DigestEntry> ⇥ ManifestError {
+    mut list<DigestEntry> entries ← []
+
+    for from rel_paths let raw_path {
+        let string rel ← normalize_rel_path(root, raw_path)
+        let string full ← path.join([root, rel])
+        let string sum ← sha256_file(full)
+        entries.append(DigestEntry { rel_path ← rel, sha256 ← sum })
+    }
+
+    let list<DigestEntry> ordered ← sort via asc from entries let e {
+        return e.rel_path
+    }
+    return ordered
+}
+
+fn collect_tree_paths(string root, string current, mut list<string> out) → void ⇥ ManifestError {
+    let list<string> names ↤ fs.list_dir(current) ⊥ []
+    let list<string> sorted_names ← names.sorted()
+
+    for from sorted_names let name {
+        if name ∈ [".", "..", ".git"] then continue
+
+        let string child ← path.join([current, name])
+        mut bool is_dir ← false
+        do {
+            let fs.FileStatus status ← fs.stat(child)
+            is_dir ← status.is_directory
+        }
+        catch err {
+            throw err_io("stat failed")
+        }
+
+        if is_dir {
+            collect_tree_paths(root, child, mut out)
+        }
+        else {
+            out.append(normalize_rel_path(root, child))
+        }
+    }
+}
+
+@ public
+fn digest_tree(string root) → list<DigestEntry> ⇥ ManifestError {
+    do {
+        let list<string> names ← fs.list_dir(root)
+        reject names.length() ≺ 0 throw err_io("invalid directory listing")
+    }
+    catch err {
+        match err {
+            case ManifestError then throw err
+            default then throw err_io("failed to list directory")
+        }
+    }
+
+    mut list<string> rels ← []
+    collect_tree_paths(root, root, mut rels)
+    return digest_file_entries(root, rels)
+}
+
+fn check_safe_field(string label, string value, list<string> forbidden) → void ⇥ ManifestError {
+    reject contains_abs_path_token(value) throw err_unsafe("§ contains absolute path"(label))
+
+    for from forbidden let token {
+        let string cleaned ← token.trim()
+        if cleaned.length() ≻ 0 and value.contains(cleaned) {
+            throw err_unsafe("§ contains forbidden token"(label))
+        }
+    }
+}
+
+fn validate_limits_safe(map<string, string> limits, list<string> forbidden) → void ⇥ ManifestError {
+    for ref limits let k {
+        let string v ← limits.get(k) ⁇ ""
+        check_safe_field("env.limits.key", k, forbidden)
+        check_safe_field("env.limits.§"(k), v, forbidden)
+    }
+}
+
+fn validate_digests_safe(string label, list<DigestEntry> entries, list<string> forbidden) → void ⇥ ManifestError {
+    for from entries let entry {
+        check_safe_field(label, entry.rel_path, forbidden)
+        reject has_parent_escape(entry.rel_path) throw err_path("§ has parent escape"(label))
+        let string ? ← normalize_sha256(entry.sha256)
+    }
+}
+
+@ public
+fn validate_public_safe(RunManifest m, list<string> forbidden_tokens coalesce []) → void ⇥ ManifestError {
+    check_safe_field("compiler.release_channel", m.compiler.release_channel, forbidden_tokens)
+    check_safe_field("compiler.release_tag", m.compiler.release_tag, forbidden_tokens)
+    check_safe_field("compiler.version", m.compiler.version, forbidden_tokens)
+    check_safe_field("target_provider", m.target_provider, forbidden_tokens)
+    check_safe_field("repo.revision", m.repo.revision, forbidden_tokens)
+    check_safe_field("env.device_variant", m.env.device_variant, forbidden_tokens)
+    check_safe_field("env.os_name", m.env.os_name, forbidden_tokens)
+    check_safe_field("env.os_version", m.env.os_version, forbidden_tokens)
+    check_safe_field("env.arch", m.env.arch, forbidden_tokens)
+    check_safe_field("env.allocation", m.env.allocation, forbidden_tokens)
+    validate_limits_safe(m.env.limits, forbidden_tokens)
+    validate_digests_safe("workload_digests", m.workload_digests, forbidden_tokens)
+    validate_digests_safe("oracle_digests", m.oracle_digests, forbidden_tokens)
+
+    for from m.effective_flags let flag {
+        check_safe_field("effective_flags", flag, forbidden_tokens)
+    }
+
+    for from m.providers let p {
+        check_safe_field("provider.name", p.name, forbidden_tokens)
+        check_safe_field("provider.kind", p.kind, forbidden_tokens)
+        check_safe_field("provider.version", p.version, forbidden_tokens)
+    }
+}
+
+fn canonicalize_digests(list<DigestEntry> entries) → list<DigestEntry> ⇥ ManifestError {
+    mut list<DigestEntry> norm ← []
+
+    for from entries let entry {
+        let string rel ← normalize_rel_path("", entry.rel_path)
+        let string sum ← normalize_sha256(entry.sha256)
+        norm.append(DigestEntry { rel_path ← rel, sha256 ← sum })
+    }
+
+    return sort via asc from norm let e {
+        return e.rel_path
+    }
+}
+
+fn canonicalize_providers(list<ProviderIdentity> providers) → list<ProviderIdentity> ⇥ ManifestError {
+    mut list<ProviderIdentity> norm ← []
+
+    for from providers let p {
+        require p.name.trim().length() ≻ 0 throw err_manifest("provider name must not be empty")
+        let string sum ← normalize_optional_sha256(p.sha256)
+        norm.append(ProviderIdentity { name ← p.name.trim(), kind ← p.kind.trim(), state ← p.state, version ← p.version.trim(), sha256 ← sum })
+    }
+
+    return sort via asc from norm let p {
+        return "§\u{0}§\u{0}§"(p.kind, p.name, provider_state_name(p.state))
+    }
+}
+
+fn canonicalize_limits(map<string, string> limits) → map<string, string> {
+    mut map<string, string> out ← empty
+
+    for ref limits let k {
+        let string v ← limits.get(k) ⁇ ""
+        out[k.trim()] ← v.trim()
+    }
+
+    return out
+}
+
+fn canonicalize_flags(list<string> flags) → list<string> {
+    mut list<string> cleaned ← []
+
+    for from flags let flag {
+        let string t ← flag.trim()
+        if t.length() ≻ 0 {
+            cleaned.append(t)
+        }
+    }
+
+    return cleaned.sorted()
+}
+
+fn canonicalize_compiler(CompilerIdentity c) → CompilerIdentity ⇥ ManifestError {
+    require c.version.trim().length() ≻ 0 throw err_manifest("compiler version must not be empty")
+    let string bin_sum ← normalize_sha256(c.sha256)
+    let string arch_sum ← normalize_optional_sha256(c.archive_sha256)
+    return CompilerIdentity { release_channel ← c.release_channel.trim(), release_tag ← c.release_tag.trim(), version ← c.version.trim(), sha256 ← bin_sum, source_commit ← c.source_commit.trim(), archive_sha256 ← arch_sum }
+}
+
+fn canonicalize_repo(RepoState repo) → RepoState ⇥ ManifestError {
+    let string dirty_sum ← normalize_optional_sha256(repo.dirty_digest)
+    return RepoState { revision ← repo.revision.trim(), dirty ← repo.dirty, dirty_digest ← dirty_sum }
+}
+
+@ public
+fn canonical_manifest(RunManifest m) → RunManifest ⇥ ManifestError {
+    require m.schema ≡ MANIFEST_SCHEMA throw err_manifest("unsupported manifest schema: §"(m.schema))
+    require m.target_provider.trim().length() ≻ 0 throw err_manifest("target_provider must not be empty")
+    let CompilerIdentity compiler ← canonicalize_compiler(m.compiler)
+    let list<ProviderIdentity> providers ← canonicalize_providers(m.providers)
+    let list<DigestEntry> workloads ← canonicalize_digests(m.workload_digests)
+    let list<DigestEntry> oracles ← canonicalize_digests(m.oracle_digests)
+    let list<string> flags ← canonicalize_flags(m.effective_flags)
+    let RepoState repo ← canonicalize_repo(m.repo)
+    let EnvironmentProfile env ← EnvironmentProfile { device_variant ← m.env.device_variant.trim(), os_name ← m.env.os_name.trim(), os_version ← m.env.os_version.trim(), arch ← m.env.arch.trim(), allocation ← m.env.allocation.trim(), thread_budget ← m.env.thread_budget, limits ← canonicalize_limits(m.env.limits) }
+    let RunManifest out ← RunManifest { schema ← m.schema, compiler ← compiler, target_provider ← m.target_provider.trim(), providers ← providers, workload_digests ← workloads, oracle_digests ← oracles, effective_flags ← flags, repo ← repo, env ← env }
+    validate_public_safe(out)
+    return out
+}
+
+fn digest_entries_to_value(list<DigestEntry> entries) → value {
+    mut list<value> out ← []
+
+    for from entries let e {
+        mut map<string, value> obj ← empty
+        obj["rel_path"] ↤ e.rel_path
+        obj["sha256"] ↤ e.sha256
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn providers_to_value(list<ProviderIdentity> providers) → value {
+    mut list<value> out ← []
+
+    for from providers let p {
+        mut map<string, value> obj ← empty
+        obj["name"] ↤ p.name
+        obj["kind"] ↤ p.kind
+        obj["state"] ↤ provider_state_name(p.state)
+        obj["version"] ↤ p.version
+        obj["sha256"] ↤ p.sha256
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn strings_to_value(list<string> items) → value {
+    mut list<value> out ← []
+
+    for from items let s {
+        out.append(s ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn string_map_to_value(map<string, string> items) → value {
+    mut map<string, value> out ← empty
+
+    for ref items let k {
+        let string v ← items.get(k) ⁇ ""
+        out[k] ↤ v
+    }
+
+    return out ↦ value
+}
+
+fn compiler_to_value(CompilerIdentity c) → value {
+    mut map<string, value> obj ← empty
+    obj["release_channel"] ↤ c.release_channel
+    obj["release_tag"] ↤ c.release_tag
+    obj["version"] ↤ c.version
+    obj["sha256"] ↤ c.sha256
+    obj["source_commit"] ↤ c.source_commit
+    obj["archive_sha256"] ↤ c.archive_sha256
+    return obj ↦ value
+}
+
+fn repo_to_value(RepoState r) → value {
+    mut map<string, value> obj ← empty
+    obj["revision"] ↤ r.revision
+    obj["dirty"] ↤ r.dirty
+    obj["dirty_digest"] ↤ r.dirty_digest
+    return obj ↦ value
+}
+
+fn env_to_value(EnvironmentProfile e, bool include_os_version) → value {
+    mut map<string, value> obj ← empty
+    obj["device_variant"] ↤ e.device_variant
+    obj["os_name"] ↤ e.os_name
+    if include_os_version {
+        obj["os_version"] ↤ e.os_version
+    }
+
+    obj["arch"] ↤ e.arch
+    obj["allocation"] ↤ e.allocation
+    obj["thread_budget"] ↤ e.thread_budget ↦ signed ⊥ 0
+    obj["limits"] ← string_map_to_value(e.limits)
+    return obj ↦ value
+}
+
+fn map_to_json(map<string, value> root) → json ⇥ ManifestError {
+    do {
+        return (root ↦ value) ↦ json
+    }
+    catch err {
+        throw err_manifest("failed to convert manifest to json: §"(err))
+    }
+}
+
+@ public
+fn manifest_to_json(RunManifest m) → json ⇥ ManifestError {
+    let RunManifest c ← canonical_manifest(m)
+    mut map<string, value> root ← empty
+    root["schema"] ↤ c.schema
+    root["compiler"] ← compiler_to_value(c.compiler)
+    root["target_provider"] ↤ c.target_provider
+    root["providers"] ← providers_to_value(c.providers)
+    root["workload_digests"] ← digest_entries_to_value(c.workload_digests)
+    root["oracle_digests"] ← digest_entries_to_value(c.oracle_digests)
+    root["effective_flags"] ← strings_to_value(c.effective_flags)
+    root["repo"] ← repo_to_value(c.repo)
+    root["env"] ← env_to_value(c.env, true)
+    return map_to_json(root)
+}
+
+@ public
+fn manifest_to_string(RunManifest m) → string ⇥ ManifestError {
+    return json.stringify(manifest_to_json(m))
+}
+
+@ public
+fn comparison_key(RunManifest m) → string ⇥ ManifestError {
+    let RunManifest c ← canonical_manifest(m)
+    mut map<string, value> payload ← empty
+    payload["key_kind"] ↤ "comparison"
+    payload["schema"] ↤ c.schema
+    payload["target_provider"] ↤ c.target_provider
+    payload["workload_digests"] ← digest_entries_to_value(c.workload_digests)
+    payload["oracle_digests"] ← digest_entries_to_value(c.oracle_digests)
+    payload["effective_flags"] ← strings_to_value(c.effective_flags)
+    payload["env"] ← env_to_value(c.env, false)
+    let json doc ← map_to_json(payload)
+    return sha256_text(json.stringify(doc))
+}
+
+@ public
+fn resume_key(RunManifest m) → string ⇥ ManifestError {
+    let RunManifest c ← canonical_manifest(m)
+    mut map<string, value> payload ← empty
+    payload["key_kind"] ↤ "resume"
+    payload["schema"] ↤ c.schema
+    payload["compiler"] ← compiler_to_value(c.compiler)
+    payload["target_provider"] ↤ c.target_provider
+    payload["providers"] ← providers_to_value(c.providers)
+    payload["workload_digests"] ← digest_entries_to_value(c.workload_digests)
+    payload["oracle_digests"] ← digest_entries_to_value(c.oracle_digests)
+    payload["effective_flags"] ← strings_to_value(c.effective_flags)
+    payload["repo"] ← repo_to_value(c.repo)
+    payload["env"] ← env_to_value(c.env, true)
+    let json doc ← map_to_json(payload)
+    return sha256_text(json.stringify(doc))
+}
+
+@ public
+fn manifest_digest(RunManifest m) → string ⇥ ManifestError {
+    return sha256_text(manifest_to_string(m))
+}
+
+@ public
+fn can_compare(RunManifest a, RunManifest b) → bool ⇥ ManifestError {
+    return comparison_key(a) ≡ comparison_key(b)
+}
+
+@ public
+fn can_resume(RunManifest a, RunManifest b) → bool ⇥ ManifestError {
+    return resume_key(a) ≡ resume_key(b)
+}
+
+fn req_str(value obj, string key) → string ⇥ ManifestError {
+    let value v ← value.get(obj, key)
+    require value.is_string(v) throw err_manifest("missing or non-string field: §"(key))
+    return v ↦ string ⊥ ""
+}
+
+fn opt_str(value obj, string key) → string ⇥ ManifestError {
+    let value v ← value.get(obj, key)
+    if value.is_null(v) then return ""
+
+    require value.is_string(v) throw err_manifest("non-string field: §"(key))
+    return v ↦ string ⊥ ""
+}
+
+fn req_bool(value obj, string key) → bool ⇥ ManifestError {
+    let value v ← value.get(obj, key)
+    require value.is_bool(v) throw err_manifest("missing or non-bool field: §"(key))
+    return v ↦ bool ⊥ false
+}
+
+fn req_uint(value obj, string key) → unsigned ⇥ ManifestError {
+    let value v ← value.get(obj, key)
+    require value.is_int(v) throw err_manifest("missing or non-int field: §"(key))
+    let signed n ↤ v ⊥ -1
+    require n ≽ 0 throw err_manifest("negative unsigned field: §"(key))
+    return n ↦ unsigned ⊥ 0
+}
+
+fn read_digest_entries(value obj, string key) → list<DigestEntry> ⇥ ManifestError {
+    let value arr_v ← value.get(obj, key)
+    require value.is_list(arr_v) throw err_manifest("missing or non-list field: §"(key))
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<DigestEntry> out ← []
+
+    for from items let item {
+        require value.is_map(item) throw err_manifest("digest entry must be an object")
+        out.append(DigestEntry { rel_path ← req_str(item, "rel_path"), sha256 ← req_str(item, "sha256") })
+    }
+
+    return out
+}
+
+fn read_providers(value obj, string key) → list<ProviderIdentity> ⇥ ManifestError {
+    let value arr_v ← value.get(obj, key)
+    require value.is_list(arr_v) throw err_manifest("missing or non-list field: §"(key))
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<ProviderIdentity> out ← []
+
+    for from items let item {
+        require value.is_map(item) throw err_manifest("provider entry must be an object")
+        let ProviderState state ← parse_provider_state(req_str(item, "state"))
+        out.append(ProviderIdentity { name ← req_str(item, "name"), kind ← opt_str(item, "kind"), state ← state, version ← opt_str(item, "version"), sha256 ← opt_str(item, "sha256") })
+    }
+
+    return out
+}
+
+fn read_strings(value obj, string key) → list<string> ⇥ ManifestError {
+    let value arr_v ← value.get(obj, key)
+    require value.is_list(arr_v) throw err_manifest("missing or non-list field: §"(key))
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<string> out ← []
+
+    for from items let item {
+        require value.is_string(item) throw err_manifest("expected string element in §"(key))
+        out.append(item ↦ string ⊥ "")
+    }
+
+    return out
+}
+
+fn read_string_map(value obj, string key) → map<string, string> ⇥ ManifestError {
+    let value map_v ← value.get(obj, key)
+    require value.is_map(map_v) throw err_manifest("missing or non-map field: §"(key))
+    let map<string, value> raw ↤ map_v ⊥ empty
+    mut map<string, string> out ← empty
+
+    for ref raw let k {
+        let value v ← raw.get(k) ⁇ ("" ↦ value)
+        require value.is_string(v) throw err_manifest("expected string value in §.§"(key, k))
+        out[k] ↤ v ⊥ ""
+    }
+
+    return out
+}
+
+@ public
+fn manifest_from_json(json doc) → RunManifest ⇥ ManifestError {
+    let value root ↤ doc
+    require value.is_map(root) throw err_manifest("manifest must be a JSON object")
+    let value comp_v ← value.get(root, "compiler")
+    let value repo_v ← value.get(root, "repo")
+    let value env_v ← value.get(root, "env")
+    require value.is_map(comp_v) throw err_manifest("missing compiler object")
+    require value.is_map(repo_v) throw err_manifest("missing repo object")
+    require value.is_map(env_v) throw err_manifest("missing env object")
+    let CompilerIdentity compiler ← CompilerIdentity { release_channel ← opt_str(comp_v, "release_channel"), release_tag ← opt_str(comp_v, "release_tag"), version ← req_str(comp_v, "version"), sha256 ← req_str(comp_v, "sha256"), source_commit ← opt_str(comp_v, "source_commit"), archive_sha256 ← opt_str(comp_v, "archive_sha256") }
+    let RepoState repo ← RepoState { revision ← opt_str(repo_v, "revision"), dirty ← req_bool(repo_v, "dirty"), dirty_digest ← opt_str(repo_v, "dirty_digest") }
+    let EnvironmentProfile env ← EnvironmentProfile { device_variant ← opt_str(env_v, "device_variant"), os_name ← opt_str(env_v, "os_name"), os_version ← opt_str(env_v, "os_version"), arch ← opt_str(env_v, "arch"), allocation ← opt_str(env_v, "allocation"), thread_budget ← req_uint(env_v, "thread_budget"), limits ← read_string_map(env_v, "limits") }
+    let RunManifest parsed ← RunManifest { schema ← req_str(root, "schema"), compiler ← compiler, target_provider ← req_str(root, "target_provider"), providers ← read_providers(root, "providers"), workload_digests ← read_digest_entries(root, "workload_digests"), oracle_digests ← read_digest_entries(root, "oracle_digests"), effective_flags ← read_strings(root, "effective_flags"), repo ← repo, env ← env }
+    return canonical_manifest(parsed)
+}
+
+@ public
+fn manifest_from_string(string raw) → RunManifest ⇥ ManifestError {
+    do {
+        let json doc ← json.parse(raw)
+        return manifest_from_json(doc)
+    }
+    catch err {
+        match err {
+            case ManifestError then throw err
+            case string then throw err_manifest("invalid manifest json: §"(err))
+        }
+    }
+}
+
+@ public
+fn parse_sha256_sidecar(string raw) → string ⇥ ManifestError {
+    let string trimmed ← raw.trim()
+    require trimmed.length() ≻ 0 throw err_sidecar("empty sha256 sidecar")
+    let list<string> lines ← trimmed.split("\n")
+    let string first_line ← lines[0].trim()
+    let list<string> tokens ← first_line.split(" ")
+    mut string digest_token ← ""
+
+    for from tokens let tok {
+        let string t ← tok.trim()
+        if t.length() ≻ 0 {
+            digest_token ← t
+            break
+        }
+    }
+
+    require digest_token.length() ≻ 0 throw err_sidecar("missing digest in sha256 sidecar")
+    return normalize_sha256(digest_token)
+}
+
+fn opt_str_alias(value obj, string primary, string fallback) → string ⇥ ManifestError {
+    let value v1 ← value.get(obj, primary)
+    if ¬ value.is_null(v1) {
+        require value.is_string(v1) throw err_sidecar("non-string field: §"(primary))
+        return v1 ↦ string ⊥ ""
+    }
+
+    let value v2 ← value.get(obj, fallback)
+    if value.is_null(v2) then return ""
+
+    require value.is_string(v2) throw err_sidecar("non-string field: §"(fallback))
+    return v2 ↦ string ⊥ ""
+}
+
+fn read_schema_versions(value obj) → map<string, signed> ⇥ ManifestError {
+    mut value map_v ← value.get(obj, "schemaVersions")
+    if value.is_null(map_v) {
+        map_v ← value.get(obj, "schema_versions")
+    }
+
+    mut map<string, signed> out ← empty
+    if value.is_null(map_v) then return out
+
+    require value.is_map(map_v) throw err_sidecar("schemaVersions must be an object")
+    let map<string, value> raw ↤ map_v ⊥ empty
+
+    for ref raw let k {
+        let value v ← raw.get(k) ⁇ (0 ↦ value)
+        require value.is_int(v) throw err_sidecar("schema version must be an integer: §"(k))
+        out[k] ↤ v ⊥ 0
+    }
+
+    return out
+}
+
+fn read_protocol_version(value obj) → signed ∪ none ⇥ ManifestError {
+    mut value v ← value.get(obj, "protocolVersion")
+    if value.is_null(v) {
+        v ← value.get(obj, "protocol_version")
+    }
+
+    if value.is_null(v) then return null
+
+    require value.is_int(v) throw err_sidecar("protocolVersion must be an integer")
+    return v ↦ signed ⊥ 0
+}
+
+fn parse_json_for_sidecar(string raw) → json ⇥ ManifestError {
+    do {
+        return json.parse(raw)
+    }
+    catch err {
+        throw err_sidecar("invalid identity.json syntax")
+    }
+}
+
+fn read_text_file(string file_path, string err_msg) → string ⇥ ManifestError {
+    do {
+        return fs.read_file<string>(file_path)
+    }
+    catch err {
+        throw err_io(err_msg)
+    }
+}
+
+@ public
+fn parse_identity_json(string raw) → ReleaseIdentity ⇥ ManifestError {
+    let json doc ← parse_json_for_sidecar(raw)
+    let value root ↤ doc
+    require value.is_map(root) throw err_sidecar("identity.json must be a JSON object")
+    let string archive ← opt_str_alias(root, "archive", "archive")
+    let string archive_sha ← normalize_optional_sha256(opt_str_alias(root, "archiveSha256", "archive_sha256"))
+    let string binary_sha ← normalize_optional_sha256(opt_str_alias(root, "binarySha256", "binary_sha256"))
+    let string commit ← opt_str_alias(root, "sourceCommit", "source_commit")
+    let map<string, signed> schemas ← read_schema_versions(root)
+    let signed ∪ none proto ← read_protocol_version(root)
+    require archive_sha.length() ≻ 0 or binary_sha.length() ≻ 0 throw err_sidecar("identity.json missing archiveSha256 and binarySha256")
+    return ReleaseIdentity { archive ← archive, archive_sha256 ← archive_sha, binary_sha256 ← binary_sha, source_commit ← commit, schema_versions ← schemas, protocol_version ← proto }
+}
+
+@ public
+fn verify_identity_sidecar_text(string actual_sha256, string identity_json_text, bool is_binary coalesce false) → ReleaseIdentity ⇥ ManifestError {
+    let ReleaseIdentity id ← parse_identity_json(identity_json_text)
+    let string expected ← when is_binary then id.binary_sha256 else id.archive_sha256
+    let string field ← when is_binary then "binarySha256" else "archiveSha256"
+    require expected.length() ≻ 0 throw err_sidecar("identity.json missing §"(field))
+    verify_digest(actual_sha256, expected, "identity.json §"(field))
+    return id
+}
+
+@ public
+fn verify_release_sidecars(string artifact_path, string sha256_sidecar_path, string identity_json_path coalesce "", bool is_binary coalesce false) → ReleaseIdentity ∪ none ⇥ ManifestError {
+    let string actual ← sha256_file(artifact_path)
+    let string sidecar_raw ← read_text_file(sha256_sidecar_path, "failed to read sha256 sidecar")
+    let string sidecar_sha ← parse_sha256_sidecar(sidecar_raw)
+    verify_digest(actual, sidecar_sha, "sha256 sidecar")
+    if identity_json_path.trim().length() ≡ 0 then return null
+
+    let string id_raw ← read_text_file(identity_json_path, "failed to read identity.json")
+    let ReleaseIdentity id ← verify_identity_sidecar_text(actual, id_raw, is_binary)
+    return id
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "./manifest" let m
+
+fn sample_manifest(string compiler_sha, string oracle_sha, m.ProviderState ext_state, string ext_ver, string revision) → m.RunManifest {
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "128"
+    limits["cpu_quota"] ← "8"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← compiler_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            m.ProviderIdentity { name ← "clif", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" },
+            m.ProviderIdentity { name ← "numpy", kind ← "external", state ← ext_state, version ← ext_ver, sha256 ← "" }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "workloads/sample/main.fab", sha256 ← "1111111111111111111111111111111111111111111111111111111111111111" }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "workloads/sample/oracle.json", sha256 ← oracle_sha }
+        ],
+        effective_flags ← ["--device=cpu", "--threads=4"],
+        repo ← m.RepoState { revision ← revision, dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← "apple-m-series",
+            os_name ← "macos",
+            os_version ← "15.4",
+            arch ← "aarch64",
+            allocation ← "dedicated",
+            thread_budget ← 4,
+            limits ← limits
+        }
+    }
+}
+
+fn manifest_from_checkout(string root, string compiler_sha, string oracle_rel, string workload_rel) → m.RunManifest ⇥ m.ManifestError {
+    let list<m.DigestEntry> workloads ← m.digest_file_entries(root, [workload_rel])
+    let list<m.DigestEntry> oracles ← m.digest_file_entries(root, [oracle_rel])
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← compiler_sha,
+            source_commit ← "",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            m.ProviderIdentity { name ← "clif", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }
+        ],
+        workload_digests ← workloads,
+        oracle_digests ← oracles,
+        effective_flags ← m.scrub_flags(["--device=cpu", "--library-home=" + root], [root]),
+        repo ← m.RepoState { revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← "cpu-x86_64",
+            os_name ← "linux",
+            os_version ← "6.8",
+            arch ← "x86_64",
+            allocation ← "container",
+            thread_budget ← 4,
+            limits ← limits
+        }
+    }
+}
+
+describe "manifest fingerprinting" {
+    test "moving checkout preserves content identity and leaks no absolute paths" {
+        let string base ← fs.create_temp_dir("", "proof-manifest-move-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let string dir_a ← path.join([base, "checkout-a"])
+            let string nested ← path.join([base, "nested"])
+            let string dir_b ← path.join([nested, "checkout-b"])
+            fs.create_dir(dir_a) ⊥ pass
+            fs.create_dir(nested) ⊥ pass
+            fs.create_dir(dir_b) ⊥ pass
+            fs.create_dir(path.join([dir_a, "workloads"])) ⊥ pass
+            fs.create_dir(path.join([dir_b, "workloads"])) ⊥ pass
+            let string w_rel ← "workloads/case.fab"
+            let string o_rel ← "workloads/oracle.json"
+            fs.write_file(path.join([dir_a, w_rel]), "main { pass }\n") ⊥ pass
+            fs.write_file(path.join([dir_b, w_rel]), "main { pass }\n") ⊥ pass
+            fs.write_file(path.join([dir_a, o_rel]), «{"expected": 42}») ⊥ pass
+            fs.write_file(path.join([dir_b, o_rel]), «{"expected": 42}») ⊥ pass
+            let string comp_sha ← m.sha256_text("compiler-binary-v1")
+            let m.RunManifest ma ← manifest_from_checkout(dir_a, comp_sha, o_rel, w_rel)
+            let m.RunManifest mb ← manifest_from_checkout(dir_b, comp_sha, o_rel, w_rel)
+            assert m.comparison_key(ma) ≡ m.comparison_key(mb)
+            assert m.resume_key(ma) ≡ m.resume_key(mb)
+            assert m.manifest_digest(ma) ≡ m.manifest_digest(mb)
+            let string wire ← m.manifest_to_string(ma)
+            assert ¬ wire.contains(dir_a)
+            assert ¬ wire.contains(dir_b)
+            assert ¬ wire.contains(base)
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "changing provider or oracle invalidates reuse" {
+        let string sha_a ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let string oracle_1 ← "2222222222222222222222222222222222222222222222222222222222222222"
+        let string oracle_2 ← "3333333333333333333333333333333333333333333333333333333333333333"
+        let m.RunManifest base ← sample_manifest(sha_a, oracle_1, m.ProviderState.Present, "2.1.0", "rev1")
+        let m.RunManifest diff_provider_ver ← sample_manifest(sha_a, oracle_1, m.ProviderState.Present, "2.2.0", "rev1")
+        let m.RunManifest missing_provider ← sample_manifest(sha_a, oracle_1, m.ProviderState.Missing, "", "rev1")
+        let m.RunManifest diff_oracle ← sample_manifest(sha_a, oracle_2, m.ProviderState.Present, "2.1.0", "rev1")
+        do {
+            assert m.can_compare(base, diff_provider_ver)
+            assert ¬ m.can_resume(base, diff_provider_ver)
+            assert m.can_compare(base, missing_provider)
+            assert ¬ m.can_resume(base, missing_provider)
+            assert ¬ m.can_compare(base, diff_oracle)
+            assert ¬ m.can_resume(base, diff_oracle)
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "same compiler version string with different binary digest is distinct" {
+        do {
+            let string bin_1 ← m.sha256_text("faber-binary-build-one")
+            let string bin_2 ← m.sha256_text("faber-binary-build-two")
+            let string oracle ← "2222222222222222222222222222222222222222222222222222222222222222"
+            let m.RunManifest m1 ← sample_manifest(bin_1, oracle, m.ProviderState.Missing, "", "rev1")
+            let m.RunManifest m2 ← sample_manifest(bin_2, oracle, m.ProviderState.Missing, "", "rev1")
+            assert m1.compiler.version ≡ m2.compiler.version
+            assert m.comparison_key(m1) ≡ m.comparison_key(m2)
+            assert m.resume_key(m1) ≢ m.resume_key(m2)
+            assert m.manifest_digest(m1) ≢ m.manifest_digest(m2)
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "comparison key stays stable across revision while resume key changes" {
+        do {
+            let string sha_a ← m.sha256_text("same-bin")
+            let string oracle ← "2222222222222222222222222222222222222222222222222222222222222222"
+            let m.RunManifest m1 ← sample_manifest(sha_a, oracle, m.ProviderState.Builtin, "1.0", "rev-a")
+            let m.RunManifest m2 ← sample_manifest(sha_a, oracle, m.ProviderState.Builtin, "1.0", "rev-b")
+            assert m.comparison_key(m1) ≡ m.comparison_key(m2)
+            assert m.resume_key(m1) ≢ m.resume_key(m2)
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects unsafe absolute paths in manifest fields" {
+        let string sha_a ← m.sha256_text("bin") ⊥ ""
+        let string oracle ← "2222222222222222222222222222222222222222222222222222222222222222"
+        let m.RunManifest bad ← m.RunManifest {
+            schema ← m.MANIFEST_SCHEMA,
+            compiler ← m.CompilerIdentity {
+                release_channel ← "local",
+                release_tag ← "",
+                version ← "1.44.0",
+                sha256 ← sha_a,
+                source_commit ← "",
+                archive_sha256 ← ""
+            },
+            target_provider ← "clif",
+            providers ← [],
+            workload_digests ← [],
+            oracle_digests ← [m.DigestEntry { rel_path ← "oracle.json", sha256 ← oracle }],
+            effective_flags ← ["--library-home=/opt/private/lib"],
+            repo ← m.RepoState { revision ← "rev", dirty ← false, dirty_digest ← "" },
+            env ← m.EnvironmentProfile {
+                device_variant ← "cpu",
+                os_name ← "linux",
+                os_version ← "6.8",
+                arch ← "x86_64",
+                allocation ← "dedicated",
+                thread_budget ← 2,
+                limits ← empty
+            }
+        }
+        mut bool rejected ← false
+        do {
+            let string ? ← m.resume_key(bad)
+        }
+        catch err {
+            rejected ← true
+        }
+
+        assert rejected
+    }
+
+    test "round-trips manifest JSON deterministically" {
+        do {
+            let string sha_a ← m.sha256_text("round-trip-bin")
+            let string oracle ← "4444444444444444444444444444444444444444444444444444444444444444"
+            let m.RunManifest original ← sample_manifest(sha_a, oracle, m.ProviderState.Present, "1.26.4", "deadbeef")
+            let string encoded ← m.manifest_to_string(original)
+            let m.RunManifest decoded ← m.manifest_from_string(encoded)
+            assert m.manifest_to_string(decoded) ≡ encoded
+            assert m.resume_key(decoded) ≡ m.resume_key(original)
+            assert m.comparison_key(decoded) ≡ m.comparison_key(original)
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "verifies matching release sidecars and rejects mismatched digest" {
+        let string base ← fs.create_temp_dir("", "proof-manifest-sidecar-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let string artifact ← path.join([base, "faber-v1.44.0-aarch64-apple-darwin.tar.gz"])
+            let string sha_path ← artifact + ".sha256"
+            let string id_path ← path.join([base, "faber-v1.44.0-aarch64-apple-darwin.identity.json"])
+            let string bad_sha_path ← path.join([base, "bad.sha256"])
+            let string bad_id_path ← path.join([base, "bad.identity.json"])
+            fs.write_file(artifact, "synthetic-release-archive-bytes") ⊥ pass
+            let string actual ← m.sha256_file(artifact)
+            let string wrong ← m.sha256_text("different-archive-bytes")
+            fs.write_file(sha_path, "§  faber-v1.44.0-aarch64-apple-darwin.tar.gz\n"(actual)) ⊥ pass
+            fs.write_file(bad_sha_path, "§  faber-v1.44.0-aarch64-apple-darwin.tar.gz\n"(wrong)) ⊥ pass
+            let string good_id ← «{"archive":"faber-v1.44.0-aarch64-apple-darwin.tar.gz","archiveSha256":"§","binarySha256":"§","sourceCommit":"0123456789abcdef","schemaVersions":{"hir":1},"protocolVersion":1}»(actual, wrong)
+            let string bad_id ← «{"archive":"faber-v1.44.0-aarch64-apple-darwin.tar.gz","archiveSha256":"§","binarySha256":"§","sourceCommit":"0123456789abcdef"}»(wrong, actual)
+            fs.write_file(id_path, good_id) ⊥ pass
+            fs.write_file(bad_id_path, bad_id) ⊥ pass
+            let m.ReleaseIdentity ∪ none verified ← m.verify_release_sidecars(artifact, sha_path, id_path, false)
+            assert verified ⊭ none
+            if verified ⊭ none {
+                assert verified.archive_sha256 ≡ actual
+                assert (verified.protocol_version coalesce -1) ≡ 1
+            }
+
+            mut bool rejected_sha ← false
+            do {
+                let m.ReleaseIdentity ∪ none ? ← m.verify_release_sidecars(artifact, bad_sha_path, "", false)
+            }
+            catch err {
+                rejected_sha ← true
+            }
+
+            assert rejected_sha
+            mut bool rejected_id ← false
+            do {
+                let m.ReleaseIdentity ∪ none ? ← m.verify_release_sidecars(artifact, sha_path, bad_id_path, false)
+            }
+            catch err {
+                rejected_id ← true
+            }
+
+            assert rejected_id
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+}
