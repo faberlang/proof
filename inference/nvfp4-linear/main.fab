@@ -138,16 +138,16 @@ fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
     return h ↦ u64
 }
 
-fn host_e2m1_f64(int nib) → f64 {
-    let int n ← nib ∧ 15
+fn host_e2m1_f64(signed nib) → f64 {
+    let signed n ← nib ∧ 15
     let f64 mag ← REF_E2M1_MAG[n ∧ 7] ↦ f64
     return ((n ∧ 8) ≢ 0) ✓ -mag ✗ mag
 }
 
 fn host_fp8_e4m3fn_f64(u8 byte) → f64 {
-    let int b ← byte ↦ int
-    let int ebits ← (b ⇒ 3) ∧ 15
-    let int mant ← b ∧ 7
+    let signed b ← byte ↦ signed
+    let signed ebits ← (b ⇒ 3) ∧ 15
+    let signed mant ← b ∧ 7
     let f64 sgn ← ((b ∧ 128) ≢ 0) ✓ -1.0 ✗ 1.0
 
     if ebits ≡ 0 {
@@ -158,27 +158,27 @@ fn host_fp8_e4m3fn_f64(u8 byte) → f64 {
     return sgn * p2 * (1.0 + (mant ↦ f64) * 0.125)
 }
 
-fn verify_nvfp4_output_flat(tensor<u32, [2097152]> w_flat, tensor<u8, [1048576]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y, f32 global_scale) → int {
-    mut int mismatches ← 0
+fn verify_nvfp4_output_flat(tensor<u32, [2097152]> w_flat, tensor<u8, [1048576]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y, f32 global_scale) → signed {
+    mut signed mismatches ← 0
     let f64 gs ← global_scale ↦ f64
 
     # Verify 32 strided rows across [0..4096) in exact f64
     for exclusive 32 let ri {
-        let int row ← ri * 127
+        let signed row ← ri * 127
         mut f64 acc ← 0.0
 
         for exclusive 256 let g {
             let f64 local_s ← host_fp8_e4m3fn_f64(s_flat[[row * 256 + g]])
             mut f64 g_acc ← 0.0
-            let int w_base ← row * 512 + g * 2
-            let int x_base ← g * 16
+            let signed w_base ← row * 512 + g * 2
+            let signed x_base ← g * 16
 
             for exclusive 2 let w_off {
-                let int word ← w_flat[[w_base + w_off]] ↦ int
-                let int j_base ← x_base + w_off * 8
+                let signed word ← w_flat[[w_base + w_off]] ↦ signed
+                let signed j_base ← x_base + w_off * 8
 
                 for exclusive 8 let k {
-                    let int nib ← (word ⇒ (k * 4)) ∧ 15
+                    let signed nib ← (word ⇒ (k * 4)) ∧ 15
                     g_acc ← g_acc + host_e2m1_f64(nib) * (x[[j_base + k]] ↦ f64)
                 }
             }
@@ -199,11 +199,11 @@ fn verify_nvfp4_output_flat(tensor<u32, [2097152]> w_flat, tensor<u8, [1048576]>
 }
 
 @ cli { name = "nvfp4-linear" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = form }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = form }
 main args args {
-    let int n ← args.n
-    let int form ← args.form
+    let signed n ← args.n
+    let signed form ← args.form
 
     # Setup 1: Exhaustive 16-state E2M1 and 256-state FP8 E4M3FN codec checks
     let tensor<u32, [16]> dom16 ← tu32[16] {}
@@ -308,7 +308,7 @@ main args args {
         }
     }
 
-    let int mismatches ← verify_nvfp4_output_flat(w4k_flat, s4k_flat, x4k, y4k, GLOBAL_SCALE)
+    let signed mismatches ← verify_nvfp4_output_flat(w4k_flat, s4k_flat, x4k, y4k, GLOBAL_SCALE)
     console.print("unit nvfp4_linear")
     console.print("bytes_per_unit 9469952")
     console.print("flops_per_unit 33554432")

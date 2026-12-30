@@ -144,10 +144,10 @@ fn host_mul1_f64(u32 idx) → f64 {
 
 fn host_fwht_128_block(list<f64> block) → list<f64> {
     mut list<f64> seg ← copy block
-    mut int step ← 1
+    mut signed step ← 1
 
     for exclusive 7 {
-        mut int i ← 0
+        mut signed i ← 0
 
         for exclusive 128 {
             if i ≺ 128 {
@@ -174,8 +174,8 @@ fn host_fwht_128_block(list<f64> block) → list<f64> {
     return seg
 }
 
-fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k, tensor<f32, [4096]> suh4k, tensor<f32, [4096]> svh4k, tensor<f32, [4096]> xhad4k, tensor<f32, [4096]> yraw4k, tensor<f32, [4096]> y4k, bool check_post_fwht) → int {
-    mut int mismatches ← 0
+fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k, tensor<f32, [4096]> suh4k, tensor<f32, [4096]> svh4k, tensor<f32, [4096]> xhad4k, tensor<f32, [4096]> yraw4k, tensor<f32, [4096]> y4k, bool check_post_fwht) → signed {
+    mut signed mismatches ← 0
     mut list<f64> x_blk ← empty
 
     for exclusive 128 let i {
@@ -196,16 +196,16 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
 
     # Verify output tile 0 and nonzero output tile 137 (rows 0..15 and 2192..2207)
     # so axis-0 slab indexing and splitk_slab_combine are checked on nonzero tiles.
-    let list<int> check_tiles ← [0, 137]
+    let list<signed> check_tiles ← [0, 137]
 
     for from check_tiles let tn {
         for exclusive 16 let c {
-            let int c_lo ← c % 8
-            let int c_hi ← c / 8
+            let signed c_lo ← c % 8
+            let signed c_hi ← c / 8
             mut f64 acc ← 0.0
 
             for exclusive 256 let tk {
-                let int k_base ← tk * 16
+                let signed k_base ← tk * 16
 
                 for exclusive 4 let q {
                     mut u32 idx0 ← 0 ∷ u32
@@ -214,8 +214,8 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
                     mut u32 idx3 ← 0 ∷ u32
 
                     if c_hi ≡ 0 {
-                        let int w_base ← (c_lo * 4 + q + 31) % 32
-                        let int w_next ← (w_base + 1) % 32
+                        let signed w_base ← (c_lo * 4 + q + 31) % 32
+                        let signed w_next ← (w_base + 1) % 32
                         let u32 a ← trellis[[tk, tn, w_base]]
                         let u32 b ← trellis[[tk, tn, w_next]]
                         let b32 ab ← a ↦ b32
@@ -226,7 +226,7 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
                         idx0 ← (ab ⇐ 4 ∨ bb ⇒ 28) ↦ u32 ∧ 65535 ∷ u32
                     }
                     else {
-                        let int w_idx ← (c_lo * 4 + q) % 32
+                        let signed w_idx ← (c_lo * 4 + q) % 32
                         let u32 a ← trellis[[tk, tn, w_idx]]
                         idx3 ← a ∧ 65535 ∷ u32
                         idx2 ← a ⇒ 4 ∷ u32 ∧ 65535 ∷ u32
@@ -234,7 +234,7 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
                         idx0 ← a ⇒ 12 ∷ u32 ∧ 65535 ∷ u32
                     }
 
-                    let int k0 ← k_base + q * 2
+                    let signed k0 ← k_base + q * 2
                     acc ← acc + host_mul1_f64(idx0) * (xhad4k[[k0]] ↦ f64) + host_mul1_f64(idx1) * (xhad4k[[k0 + 1]] ↦ f64) + host_mul1_f64(idx2) * (xhad4k[[k0 + 8]] ↦ f64) + host_mul1_f64(idx3) * (xhad4k[[k0 + 9]] ↦ f64)
                 }
             }
@@ -276,7 +276,7 @@ fn verify_k4_output(tensor<u32, [256, 256, 32]> trellis, tensor<f32, [4096]> x4k
 # -------------------------------------------------------------------------
 
 @ public
-fn run_exl3(int n, int form) → void {
+fn run_exl3(signed n, signed form) → void {
     if form ≺ 0 or form ≻ 3 {
         panic "exl3-trellis: unsupported form (expected 0..3)"
     }
@@ -388,7 +388,7 @@ fn run_exl3(int n, int form) → void {
     }
 
     let bool check_post ← form ≡ 0 or form ≡ 3
-    let int mismatches ← verify_k4_output(w_k4, x4k, suh4k, svh4k, xhad4k, yraw4k, y4k, check_post)
+    let signed mismatches ← verify_k4_output(w_k4, x4k, suh4k, svh4k, xhad4k, yraw4k, y4k, check_post)
     console.out ⇇ "unit exl3_linear\n"
     console.out ⇇ "bytes_per_unit 8421376\n"
     console.out ⇇ "flops_per_unit 33554432\n"
@@ -402,8 +402,8 @@ fn run_exl3(int n, int form) → void {
 }
 
 @ cli { name = "exl3-trellis" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = form }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = form }
 main args args {
     run_exl3(args.n, args.form)
 }

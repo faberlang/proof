@@ -184,14 +184,14 @@ fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
     return h ↦ u64
 }
 
-fn host_e2m1_f64(int nib) → f64 {
-    let int n ← nib ∧ 15
+fn host_e2m1_f64(signed nib) → f64 {
+    let signed n ← nib ∧ 15
     let f64 mag ← REF_E2M1_MAG[n ∧ 7] ↦ f64
     return ((n ∧ 8) ≢ 0) ✓ -mag ✗ mag
 }
 
 fn host_ue8m0_f64(u8 byte) → f64 {
-    let int e ← byte ↦ int
+    let signed e ← byte ↦ signed
     if e ≡ 0 {
         let f32 sub ← ((4194304 ∷ u32) ↦ b32) ↦ f32
         return sub ↦ f64
@@ -200,10 +200,10 @@ fn host_ue8m0_f64(u8 byte) → f64 {
     return val ↦ f64
 }
 
-fn host_fp8_e4m3fn_f64(int byte) → f64 {
-    let int b ← byte ∧ 255
-    let int ebits ← (b ⇒ 3) ∧ 15
-    let int mant ← b ∧ 7
+fn host_fp8_e4m3fn_f64(signed byte) → f64 {
+    let signed b ← byte ∧ 255
+    let signed ebits ← (b ⇒ 3) ∧ 15
+    let signed mant ← b ∧ 7
     let f64 sgn ← ((b ∧ 128) ≢ 0) ✓ -1.0 ✗ 1.0
 
     if ebits ≡ 0 {
@@ -215,25 +215,25 @@ fn host_fp8_e4m3fn_f64(int byte) → f64 {
 }
 
 @ public
-fn verify_mxfp4_output(tensor<u32, [2097152]> w_flat, tensor<u8, [524288]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
-    mut int mismatches ← 0
+fn verify_mxfp4_output(tensor<u32, [2097152]> w_flat, tensor<u8, [524288]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → signed {
+    mut signed mismatches ← 0
 
     for exclusive 32 let ri {
-        let int row ← ri * 127
+        let signed row ← ri * 127
         mut f64 acc ← 0.0
 
         for exclusive 128 let g {
             let f64 s ← host_ue8m0_f64(s_flat[[row * 128 + g]])
             mut f64 g_acc ← 0.0
-            let int w_base ← row * 512 + g * 4
-            let int x_base ← g * 32
+            let signed w_base ← row * 512 + g * 4
+            let signed x_base ← g * 32
 
             for exclusive 4 let w_off {
-                let int word ← w_flat[[w_base + w_off]] ↦ int
-                let int j_base ← x_base + w_off * 8
+                let signed word ← w_flat[[w_base + w_off]] ↦ signed
+                let signed j_base ← x_base + w_off * 8
 
                 for exclusive 8 let k {
-                    let int nib ← (word ⇒ (k * 4)) ∧ 15
+                    let signed nib ← (word ⇒ (k * 4)) ∧ 15
                     g_acc ← g_acc + host_e2m1_f64(nib) * (x[[j_base + k]] ↦ f64)
                 }
             }
@@ -253,25 +253,25 @@ fn verify_mxfp4_output(tensor<u32, [2097152]> w_flat, tensor<u8, [524288]> s_fla
 }
 
 @ public
-fn verify_mxfp8_g32_output(tensor<u32, [4194304]> w_flat, tensor<u8, [524288]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
-    mut int mismatches ← 0
+fn verify_mxfp8_g32_output(tensor<u32, [4194304]> w_flat, tensor<u8, [524288]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → signed {
+    mut signed mismatches ← 0
 
     for exclusive 32 let ri {
-        let int row ← ri * 127
+        let signed row ← ri * 127
         mut f64 acc ← 0.0
 
         for exclusive 128 let g {
             let f64 s ← host_ue8m0_f64(s_flat[[row * 128 + g]])
             mut f64 g_acc ← 0.0
-            let int w_base ← row * 1024 + g * 8
-            let int x_base ← g * 32
+            let signed w_base ← row * 1024 + g * 8
+            let signed x_base ← g * 32
 
             for exclusive 8 let w_off {
-                let int word ← w_flat[[w_base + w_off]] ↦ int
-                let int j_base ← x_base + w_off * 4
+                let signed word ← w_flat[[w_base + w_off]] ↦ signed
+                let signed j_base ← x_base + w_off * 4
 
                 for exclusive 4 let k {
-                    let int raw_b ← (word ⇒ (k * 8)) ∧ 255
+                    let signed raw_b ← (word ⇒ (k * 8)) ∧ 255
                     g_acc ← g_acc + host_fp8_e4m3fn_f64(raw_b) * (x[[j_base + k]] ↦ f64)
                 }
             }
@@ -291,26 +291,26 @@ fn verify_mxfp8_g32_output(tensor<u32, [4194304]> w_flat, tensor<u8, [524288]> s
 }
 
 @ public
-fn verify_mxfp8_2d_output(tensor<u32, [4194304]> w_flat, tensor<u8, [1024]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
-    mut int mismatches ← 0
+fn verify_mxfp8_2d_output(tensor<u32, [4194304]> w_flat, tensor<u8, [1024]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → signed {
+    mut signed mismatches ← 0
 
     for exclusive 32 let ri {
-        let int row ← ri * 127
-        let int sr ← row / 128
+        let signed row ← ri * 127
+        let signed sr ← row / 128
         mut f64 acc ← 0.0
 
         for exclusive 32 let sc {
             let f64 s ← host_ue8m0_f64(s_flat[[sr * 32 + sc]])
             mut f64 b_acc ← 0.0
-            let int w_base ← row * 1024 + sc * 32
-            let int x_base ← sc * 128
+            let signed w_base ← row * 1024 + sc * 32
+            let signed x_base ← sc * 128
 
             for exclusive 32 let w_off {
-                let int word ← w_flat[[w_base + w_off]] ↦ int
-                let int j_base ← x_base + w_off * 4
+                let signed word ← w_flat[[w_base + w_off]] ↦ signed
+                let signed j_base ← x_base + w_off * 4
 
                 for exclusive 4 let k {
-                    let int raw_b ← (word ⇒ (k * 8)) ∧ 255
+                    let signed raw_b ← (word ⇒ (k * 8)) ∧ 255
                     b_acc ← b_acc + host_fp8_e4m3fn_f64(raw_b) * (x[[j_base + k]] ↦ f64)
                 }
             }
@@ -330,11 +330,11 @@ fn verify_mxfp8_2d_output(tensor<u32, [4194304]> w_flat, tensor<u8, [1024]> s_fl
 }
 
 @ cli { name = "mxfp8-mxfp4-linear" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = form }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = form }
 main args args {
-    let int n ← args.n
-    let int form ← args.form
+    let signed n ← args.n
+    let signed form ← args.form
 
     # Setup 1: Exhaustive 256-state UE8M0, 256-state FP8 E4M3FN, and 16-state E2M1 codec checks
     let tensor<u32, [256]> dom256 ← tu32[256] {}
@@ -385,7 +385,7 @@ main args args {
 
     mut tensor<f32, [4096, 16]> part4k ← tf32[4096, 16] {}
     mut tensor<f32, [4096]> y4k ← tf32[4096] {}
-    mut int mismatches ← 0
+    mut signed mismatches ← 0
 
     if form ≡ 0 {
         let tensor<u32, [2097152]> dom_w4k_fp4 ← tu32[2097152] {}

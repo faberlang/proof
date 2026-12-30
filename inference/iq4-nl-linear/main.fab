@@ -144,26 +144,26 @@ fn fnv1a_u32_2d<size R, size C>(tensor<u32, [R, C]> t) → u64 {
     return h ↦ u64
 }
 
-fn verify_iq4_nl_output_flat(tensor<u32, [2097152]> w_flat, tensor<f16, [524288]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → int {
-    mut int mismatches ← 0
+fn verify_iq4_nl_output_flat(tensor<u32, [2097152]> w_flat, tensor<f16, [524288]> s_flat, tensor<f32, [4096]> x, tensor<f32, [4096]> y) → signed {
+    mut signed mismatches ← 0
 
     # Verify 32 strided rows across [0..4096) in exact f64
     for exclusive 32 let ri {
-        let int row ← ri * 127
+        let signed row ← ri * 127
         mut f64 acc ← 0.0
 
         for exclusive 128 let b {
             let f64 d ← s_flat[[row * 128 + b]] ↦ f64
             mut f64 b_acc ← 0.0
-            let int w_base ← row * 512 + b * 4
-            let int x_base ← b * 32
+            let signed w_base ← row * 512 + b * 4
+            let signed x_base ← b * 32
 
             for exclusive 4 let w_off {
-                let int word ← w_flat[[w_base + w_off]] ↦ int
+                let signed word ← w_flat[[w_base + w_off]] ↦ signed
 
                 for exclusive 4 let bi {
-                    let int byte ← (word ⇒ (bi * 8)) ∧ 255
-                    let int j ← w_off * 4 + bi
+                    let signed byte ← (word ⇒ (bi * 8)) ∧ 255
+                    let signed j ← w_off * 4 + bi
                     let f64 q_lo ← REF_KVALUES_IQ4NL[byte ∧ 15] ↦ f64
                     let f64 q_hi ← REF_KVALUES_IQ4NL[(byte ⇒ 4) ∧ 15] ↦ f64
                     b_acc ← b_acc + q_lo * (x[[x_base + j]] ↦ f64) + q_hi * (x[[x_base + j + 16]] ↦ f64)
@@ -185,11 +185,11 @@ fn verify_iq4_nl_output_flat(tensor<u32, [2097152]> w_flat, tensor<f16, [524288]
 }
 
 @ cli { name = "iq4-nl-linear" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = form }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = form }
 main args args {
-    let int n ← args.n
-    let int form ← args.form
+    let signed n ← args.n
+    let signed form ← args.form
 
     # Setup 1: Exhaustive 16-entry GGML kvalues_iq4nl codebook check
     let tensor<u32, [16]> dom16 ← tu32[16] {}
@@ -308,7 +308,7 @@ main args args {
         }
     }
 
-    let int mismatches ← verify_iq4_nl_output_flat(w4k_flat, s4k_flat, x4k, y4k)
+    let signed mismatches ← verify_iq4_nl_output_flat(w4k_flat, s4k_flat, x4k, y4k)
     console.print("unit iq4_nl_linear")
     console.print("bytes_per_unit 9469952")
     console.print("flops_per_unit 33554432")
