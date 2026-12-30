@@ -32,6 +32,8 @@ Host \texttt{f64} reference recomputes all $15 L$ probabilities from the
 closed-form dyadic scores and checks $|p - \hat{p}| \le 10^{-5} + 10^{-4}|\hat{p}|$.
 
 +++ faber
+import from "norma:console"
+
 @ public
 kernel fill_scores<size C>(mut tensor<f32, [15, C]> fs, i32 fspos) → void {
     for from fs at [h, c] thread lane let old {
@@ -129,25 +131,25 @@ kernel row_softmax_into<size H, size C>(tensor<f32, [H, C]> rsi, mut tensor<f32,
     rso ⇇ rsi.softmax()
 }
 
-fn score(int h, int c) → f64 {
+fn score(signed h, signed c) → f64 {
     return ((h * 7 + c * 3) % 11 ↦ f64) * 0.25 - 1.0
 }
 
-fn outside(f64 got, f64 want) → int {
+fn outside(f64 got, f64 want) → unsigned {
     if (got - want).abs() ≻ 0.00001 + 0.0001 * want.abs() then return 1
 
     return 0
 }
 
 @ cli { name = "softmax-decode" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = context }
-@ operand { type = int, binding = form }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = context }
+@ operand { type = signed, binding = form }
 main args args {
-    let int n ← args.n
-    let int context ← args.context
-    let int form ← args.form
-    let int pos ← context - 8
+    let signed n ← args.n
+    let signed context ← args.context
+    let signed form ← args.form
+    let signed pos ← context - 8
     let i32 pos32 ← pos ↦ i32
     let size C ← context
     mut tensor<f32, [15, size C]> sc ← tf32[15, size C] {}
@@ -208,7 +210,7 @@ main args args {
         panic err
     }
 
-    mut int bad ← 0
+    mut unsigned bad ← 0
 
     for exclusive 15 let h {
         mut f64 m ← score(h, 0)
@@ -251,8 +253,8 @@ main args args {
         }
     }
 
-    print "unit softmax"
-    print "elements_outside_tolerance §"(bad)
+    console.out ⇇ "unit softmax\n"
+    console.out ⇇ "elements_outside_tolerance §\n"(bad)
 }
 
 +++ text stdout

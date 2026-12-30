@@ -19,6 +19,8 @@ each sum every $64$th product, followed by a combine launch ($2$ launches total)
 \texttt{faber run --device <metal|cpu> inference/clean-room/qkv-split/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 @ public
 kernel fill2<size N, size K>(mut tensor<f32, [N, K]> w) → void {
     for from w at [r, c] thread lane let old {
@@ -103,18 +105,18 @@ kernel qkv_fin<size R, size P>(tensor<f32, [R, P]> qfp, mut tensor<f32, [R]> qfo
     }
 }
 
-fn weigh_section(tensor<f32, [1600]> y, int start, int rows) → int {
-    mut int total ← 0
+fn weigh_section(tensor<f32, [1600]> y, signed start, signed rows) → signed {
+    mut signed total ← 0
 
     for exclusive rows let i {
-        total ← total + (y[[start + i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[start + i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
 @ cli { name = "qkv-split" }
-@ operand { type = int, binding = n }
+@ operand { type = unsigned, binding = n }
 main args args {
     mut tensor<f32, [960, 960]> wq ← tf32[960, 960] {}
     mut tensor<f32, [320, 960]> wk ← tf32[320, 960] {}
@@ -137,12 +139,12 @@ main args args {
         panic err
     }
 
-    print "unit qkv"
-    print "bytes_per_unit 6154240"
-    print "flops_per_unit 3072000"
-    print "q §"(weigh_section(y, 0, 960))
-    print "k §"(weigh_section(y, 960, 320))
-    print "v §"(weigh_section(y, 1280, 320))
+    console.out ⇇ "unit qkv\n"
+    console.out ⇇ "bytes_per_unit 6154240\n"
+    console.out ⇇ "flops_per_unit 3072000\n"
+    console.out ⇇ "q §\n"(weigh_section(y, 0, 960))
+    console.out ⇇ "k §\n"(weigh_section(y, 960, 320))
+    console.out ⇇ "v §\n"(weigh_section(y, 1280, 320))
 }
 
 +++ text stdout
