@@ -14,21 +14,52 @@ AD twin of \texttt{attention-backward-hand} for SmolLM2-360M ($G = 5$ KV groups 
 \[
 P = \operatorname{softmax}\bigl(0.125\,(Q K^\top) + M\bigr), \qquad O = P V
 \]
-via \texttt{@ radix backward "attend\_group\_backward"} over externally transposed $K^\top$ (avoiding KIR lowering limits on inline transpose and CPU strided-view faults). Useful work is $315.80\,\mathrm{MFLOP}$ and $4.26\,\mathrm{MB}$ compulsory traffic per unit. Run with \texttt{faber run --device metal training/clean-room/attention-backward-ad/main.fab -- <n>}.
+via decomposed single-op \texttt{@ faber \{ lane = "air" \}} / \texttt{@ faber backward} companions (\texttt{scores}, \texttt{scale\_mask}, \texttt{softmax\_rows}, \texttt{context}) chained over externally transposed $K^\top$ (avoiding multi-matmul \texttt{E0478} lowering limits on fused backward kernels). Useful work is $315.80\,\mathrm{MFLOP}$ and $4.26\,\mathrm{MB}$ compulsory traffic per unit. Run with \texttt{faber run --device metal training/clean-room/attention-backward-ad/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 const size T = 256
 
 const size R = 768
 
-@ radix { lane = "air" }
-@ radix backward "attend_group_backward"
+@ faber { lane = "air" }
+@ faber backward "scores_backward"
 @ public
-kernel attend_group(tensor<f32, [768, 64]> q, tensor<f32, [64, 256]> kt, tensor<f32, [256, 64]> v, tensor<f32, [768, 256]> m) → tensor<f32, [768, 64]> {
-    let _ s ← q ⋅ kt
-    let _ w ← s * 0.125 + m
-    let _ p ← w.softmax()
+kernel scores(tensor<f32, [768, 64]> q, tensor<f32, [64, 256]> kt) → tensor<f32, [768, 256]> {
+    return q ⋅ kt
+}
+
+@ faber { lane = "air" }
+@ faber backward "scale_mask_backward"
+@ public
+kernel scale_mask(tensor<f32, [768, 256]> s, tensor<f32, [768, 256]> m) → tensor<f32, [768, 256]> {
+    return s * 0.125 + m
+}
+
+@ faber { lane = "air" }
+@ faber backward "softmax_rows_backward"
+@ public
+kernel softmax_rows(tensor<f32, [768, 256]> w) → tensor<f32, [768, 256]> {
+    return w.softmax()
+}
+
+@ faber { lane = "air" }
+@ faber backward "context_backward"
+@ public
+kernel context(tensor<f32, [768, 256]> p, tensor<f32, [256, 64]> v) → tensor<f32, [768, 64]> {
     return p ⋅ v
+}
+
+fn attend_group_backward_step(tensor<f32, [768, 64]> q, tensor<f32, [64, 256]> kt, tensor<f32, [256, 64]> v, tensor<f32, [768, 256]> m, tensor<f32, [768, 64]> gdo) → tuple<tensor<f32, [768, 64]>, tensor<f32, [64, 256]>, tensor<f32, [256, 64]>> {
+    let _ s ← scores(q, kt)
+    let _ w ← scale_mask(s, m)
+    let _ p ← softmax_rows(w)
+    let [dp, gv] ← context_backward(p, v, null, gdo)
+    let [dw] ← softmax_rows_backward(w, null, dp)
+    let [ds, ?] ← scale_mask_backward(s, m, null, dw)
+    let [gq, gkt] ← scores_backward(q, kt, null, ds)
+    return [gq, gkt, gv]
 }
 
 @ public
@@ -38,14 +69,10 @@ kernel transpose_2d<size A, size B>(tensor<f32, [A, B]> src, mut tensor<f32, [B,
     }
 }
 
-fn nil() → void {
-    pass
-}
-
 @ public
 kernel fill_q(mut tensor<f32, [768, 64]> q, i32 g) → void {
     for from q at [r, d] thread lane let old {
-        q[[r, d]] ← ((((g * 3 + r / 256) * 5 + r % 256 * 7 + d * 3) % 13 ↦ f32) - 6.0) * 0.25
+        q[[r, d]] ← ((((g * 3 + r / 256) * 5 + (r % 256) * 7 + d * 3) % 13 ↦ f32) - 6.0) * 0.25
     }
 }
 
@@ -66,7 +93,7 @@ kernel fill_v(mut tensor<f32, [256, 64]> v, i32 g) → void {
 @ public
 kernel fill_do(mut tensor<f32, [768, 64]> gdo, i32 g) → void {
     for from gdo at [r, d] thread lane let old {
-        gdo[[r, d]] ← ((((g * 3 + r / 256) * 7 + r % 256 * 3 + d * 5) % 11 ↦ f32) - 5.0) * 0.125
+        gdo[[r, d]] ← ((((g * 3 + r / 256) * 7 + (r % 256) * 3 + d * 5) % 11 ↦ f32) - 5.0) * 0.125
     }
 }
 
@@ -82,37 +109,39 @@ kernel fill_mask(mut tensor<f32, [768, 256]> m) → void {
     }
 }
 
-fn q_val(int h, int t, int d) → f64 {
+fn q_val(signed h, signed t, signed d) → f64 {
     return (((h * 5 + t * 7 + d * 3) % 13 ↦ f64) - 6.0) * 0.25
 }
 
-fn k_val(int g, int t, int d) → f64 {
+fn k_val(signed g, signed t, signed d) → f64 {
     return (((g * 3 + t * 5 + d * 7) % 11 ↦ f64) - 5.0) * 0.25
 }
 
-fn v_val(int g, int t, int d) → f64 {
+fn v_val(signed g, signed t, signed d) → f64 {
     return (((g * 7 + t * 3 + d * 5) % 17 ↦ f64) - 8.0) * 0.0625
 }
 
-fn do_val(int h, int t, int d) → f64 {
+fn do_val(signed h, signed t, signed d) → f64 {
     return (((h * 7 + t * 3 + d * 5) % 11 ↦ f64) - 5.0) * 0.125
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor) → int {
+fn outside(f64 got, f64 want, f64 floor) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
-    let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ got_exponent ← (got_bits ⇒ 52) ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
-    let _ want_exponent ← want_bits ⇒ 52 ∧ 2047 ∷ u64
+    let _ want_exponent ← (want_bits ⇒ 52) ∧ 2047 ∷ u64
 
-    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 then return 1
+    if got_exponent ≡ 2047 ∷ u64 or want_exponent ≡ 2047 ∷ u64 {
+        return 1
+    }
 
     if (got - want).abs() ≻ floor + 0.0001 * want.abs() then return 1
 
     return 0
 }
 
-fn check_group(int g, tensor<f32, [768, 64]> dq, tensor<f32, [256, 64]> dk, tensor<f32, [256, 64]> dv) → list<int> {
+fn check_group(signed g, tensor<f32, [768, 64]> dq, tensor<f32, [256, 64]> dk, tensor<f32, [256, 64]> dv) → list<signed> {
     let list<f32> dq_flat ← dq.flatten()
     let list<f32> dk_flat ← dk.flatten()
     let list<f32> dv_flat ← dv.flatten()
@@ -130,10 +159,10 @@ fn check_group(int g, tensor<f32, [768, 64]> dq, tensor<f32, [256, 64]> dk, tens
         }
     }
 
-    mut int bad_dq ← 0
+    mut signed bad_dq ← 0
 
     for exclusive 3 let h_in {
-        let int h ← g * 3 + h_in
+        let signed h ← g * 3 + h_in
 
         for exclusive 256 let i {
             mut list<f64> qq ← []
@@ -198,18 +227,18 @@ fn check_group(int g, tensor<f32, [768, 64]> dq, tensor<f32, [256, 64]> dk, tens
                     want_dv[j * 64 + d] ← want_dv[j * 64 + d] + scores[j] * gdo[d]
                 }
 
-                let f64 got_q ← dq_flat[(h_in * 256 + i) * 64 + d] ↦ f64
+                let f64 got_q ↤ dq_flat[(h_in * 256 + i) * 64 + d]
                 bad_dq ← bad_dq + outside(got_q, aq * 0.125, 0.00001)
             }
         }
     }
 
-    mut int bad_dk ← 0
-    mut int bad_dv ← 0
+    mut signed bad_dk ← 0
+    mut signed bad_dv ← 0
 
     for exclusive 256 let j {
         for exclusive 64 let d {
-            let int idx ← j * 64 + d
+            let signed idx ← j * 64 + d
             bad_dk ← bad_dk + outside(dk_flat[idx] ↦ f64, want_dk[idx], 0.00005)
             bad_dv ← bad_dv + outside(dv_flat[idx] ↦ f64, want_dv[idx], 0.00005)
         }
@@ -219,9 +248,9 @@ fn check_group(int g, tensor<f32, [768, 64]> dq, tensor<f32, [256, 64]> dk, tens
 }
 
 @ cli { name = "attention-backward-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [768, 64]> q0 ← empty
     mut tensor<f32, [768, 64]> q1 ← empty
     mut tensor<f32, [768, 64]> q2 ← empty
@@ -283,48 +312,43 @@ main args args {
 
     for exclusive n let step {
         transpose_2d(k0, mut kt)
-        let _ r0 ← attend_group_backward(q0, kt, v0, m, nil(), do0)
-        let [aq0, akt0, av0, ?] ← r0
+        let [aq0, akt0, av0] ← attend_group_backward_step(q0, kt, v0, m, do0)
         dq0 ← aq0
         transpose_2d(akt0, mut dk0)
         dv0 ← av0
         transpose_2d(k1, mut kt)
-        let _ r1 ← attend_group_backward(q1, kt, v1, m, nil(), do1)
-        let [aq1, akt1, av1, ?] ← r1
+        let [aq1, akt1, av1] ← attend_group_backward_step(q1, kt, v1, m, do1)
         dq1 ← aq1
         transpose_2d(akt1, mut dk1)
         dv1 ← av1
         transpose_2d(k2, mut kt)
-        let _ r2 ← attend_group_backward(q2, kt, v2, m, nil(), do2)
-        let [aq2, akt2, av2, ?] ← r2
+        let [aq2, akt2, av2] ← attend_group_backward_step(q2, kt, v2, m, do2)
         dq2 ← aq2
         transpose_2d(akt2, mut dk2)
         dv2 ← av2
         transpose_2d(k3, mut kt)
-        let _ r3 ← attend_group_backward(q3, kt, v3, m, nil(), do3)
-        let [aq3, akt3, av3, ?] ← r3
+        let [aq3, akt3, av3] ← attend_group_backward_step(q3, kt, v3, m, do3)
         dq3 ← aq3
         transpose_2d(akt3, mut dk3)
         dv3 ← av3
         transpose_2d(k4, mut kt)
-        let _ r4 ← attend_group_backward(q4, kt, v4, m, nil(), do4)
-        let [aq4, akt4, av4, ?] ← r4
+        let [aq4, akt4, av4] ← attend_group_backward_step(q4, kt, v4, m, do4)
         dq4 ← aq4
         transpose_2d(akt4, mut dk4)
         dv4 ← av4
     }
 
-    let list<int> b0 ← check_group(0, dq0, dk0, dv0)
-    let list<int> b1 ← check_group(1, dq1, dk1, dv1)
-    let list<int> b2 ← check_group(2, dq2, dk2, dv2)
-    let list<int> b3 ← check_group(3, dq3, dk3, dv3)
-    let list<int> b4 ← check_group(4, dq4, dk4, dv4)
-    print "unit attention-backward"
-    print "bytes_per_unit 4259840"
-    print "flops_per_unit 315801600"
-    print "dq_outside_tolerance §"(b0[0] + b1[0] + b2[0] + b3[0] + b4[0])
-    print "dk_outside_tolerance §"(b0[1] + b1[1] + b2[1] + b3[1] + b4[1])
-    print "dv_outside_tolerance §"(b0[2] + b1[2] + b2[2] + b3[2] + b4[2])
+    let list<signed> b0 ← check_group(0, dq0, dk0, dv0)
+    let list<signed> b1 ← check_group(1, dq1, dk1, dv1)
+    let list<signed> b2 ← check_group(2, dq2, dk2, dv2)
+    let list<signed> b3 ← check_group(3, dq3, dk3, dv3)
+    let list<signed> b4 ← check_group(4, dq4, dk4, dv4)
+    console.out ⇇ "unit attention-backward\n"
+    console.out ⇇ "bytes_per_unit 4259840\n"
+    console.out ⇇ "flops_per_unit 315801600\n"
+    console.out ⇇ "dq_outside_tolerance §\n"(b0[0] + b1[0] + b2[0] + b3[0] + b4[0])
+    console.out ⇇ "dk_outside_tolerance §\n"(b0[1] + b1[1] + b2[1] + b3[1] + b4[1])
+    console.out ⇇ "dv_outside_tolerance §\n"(b0[2] + b1[2] + b2[2] + b3[2] + b4[2])
 }
 
 +++ faber test
