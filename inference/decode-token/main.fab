@@ -84,23 +84,23 @@ fn outside_tolerance(f64 got, f64 want) → bool {
     return (got - want).abs() ≻ 0.00001 + 0.0001 * want.abs()
 }
 
-fn weight(int r, int c, int seed) → f64 {
+fn weight(signed r, signed c, signed seed) → f64 {
     return (((r * 7 + c * 3 + seed) % 11 ↦ f64) - 5.0) * 0.02
 }
 
-fn norm_weight(int j, int seed) → f64 {
+fn norm_weight(signed j, signed seed) → f64 {
     return 1.0 + (((j * 5 + seed) % 7 ↦ f64) - 3.0) * 0.01
 }
 
-fn key_row(int c, int j, int seed) → f64 {
+fn key_row(signed c, signed j, signed seed) → f64 {
     return (((c * 7 + j * 3 + seed) % 11 ↦ f64) - 5.0) * 0.1
 }
 
-fn value_row(int c, int j, int seed) → f64 {
+fn value_row(signed c, signed j, signed seed) → f64 {
     return (((c * 3 + j * 5 + seed) % 17 ↦ f64) - 8.0) * 0.0625
 }
 
-fn ref_rmsnorm(list<f64> x, int seed) → list<f64> {
+fn ref_rmsnorm(list<f64> x, signed seed) → list<f64> {
     mut f64 ss ← 0.0
 
     for exclusive 960 let j {
@@ -117,7 +117,7 @@ fn ref_rmsnorm(list<f64> x, int seed) → list<f64> {
     return out
 }
 
-fn ref_gemv(list<f64> x, int rows, int cols, int seed) → list<f64> {
+fn ref_gemv(list<f64> x, signed rows, signed cols, signed seed) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive rows let r {
@@ -133,13 +133,13 @@ fn ref_gemv(list<f64> x, int rows, int cols, int seed) → list<f64> {
     return out
 }
 
-fn ref_rope(list<f64> x, int pos) → list<f64> {
+fn ref_rope(list<f64> x, signed pos) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive x.length() let j {
-        let int jj ← j % 64
-        let int base ← j - jj
-        let int p ← jj % 32
+        let signed jj ← j % 64
+        let signed base ← j - jj
+        let signed p ← jj % 32
         let f64 freq ← (-(p ↦ f64) / 32.0 * 11.512925).exp()
         let f64 ang ← (pos ↦ f64) * freq
 
@@ -156,7 +156,7 @@ fn ref_rope(list<f64> x, int pos) → list<f64> {
 
 # One layer: h -> h + o(attn(norm(h))) -> ... + down(swiglu(gate, up)), at `pos`,
 # with weights seeded from `seed` and cache rows before `pos` from the closed forms.
-fn ref_layer(list<f64> h, int pos, int seed) → list<f64> {
+fn ref_layer(list<f64> h, signed pos, signed seed) → list<f64> {
     let list<f64> xn ← ref_rmsnorm(h, seed + 7)
     let list<f64> q ← ref_rope(ref_gemv(xn, 960, 960, seed), pos)
     let list<f64> k ← ref_rope(ref_gemv(xn, 320, 960, seed + 1), pos)
@@ -164,7 +164,7 @@ fn ref_layer(list<f64> h, int pos, int seed) → list<f64> {
     mut list<f64> ctx ← []
 
     for exclusive 15 let head {
-        let int base ← head / 3 * 64
+        let signed base ← head / 3 * 64
         mut list<f64> sc ← []
         mut f64 top ← -1.0e300
 
@@ -268,14 +268,14 @@ fn layer_step<size C>(tensor<f32, [960]> hin, mut tensor<f32, [960]> hout, tenso
 }
 
 @ cli { name = "decode-token" }
-@ operand { type = int, binding = n }
-@ operand { type = int, binding = context }
-@ operand { type = int, binding = readback }
+@ operand { type = signed, binding = n }
+@ operand { type = signed, binding = context }
+@ operand { type = signed, binding = readback }
 main args args {
-    let int n ← args.n
-    let int context ← args.context
-    let int readback ← args.readback
-    mut int last_id ← -1
+    let signed n ← args.n
+    let signed context ← args.context
+    let signed readback ← args.readback
+    mut signed last_id ← -1
     let size C ← context
     let i32 pos ← (context - 1) ↦ i32
 
@@ -387,7 +387,7 @@ main args args {
         }
 
         if readback ≡ 1 {
-            last_id ← ids[[0]] ↦ int
+            last_id ← ids[[0]] ↦ signed
         }
     }
 
@@ -400,7 +400,7 @@ main args args {
 
     let list<f64> want ← ref_layer(h31, context - 1, 31 * 13)
     mut list<f64> h32 ← []
-    mut int bad_layer ← 0
+    mut signed bad_layer ← 0
 
     for exclusive 960 let j {
         let f64 got ← hb[[j]] ↦ f64
@@ -413,10 +413,10 @@ main args args {
 
     # Sampled head rows, from the downloaded final hidden state.
     let list<f64> fx ← ref_rmsnorm(h32, 4001)
-    mut int bad_head ← 0
+    mut signed bad_head ← 0
 
     for exclusive 507 let i {
-        let int r ← i * 97
+        let signed r ← i * 97
         mut f64 acc ← 0.0
 
         for exclusive 960 let c {
@@ -431,7 +431,7 @@ main args args {
     }
 
     # The device argmax against the downloaded logits (lowest index on ties).
-    mut int best ← 0
+    mut signed best ← 0
     mut f32 top ← logits[[0]]
 
     for range 1 ‥ 49152 let r {
@@ -441,7 +441,7 @@ main args args {
         }
     }
 
-    let int chosen ← ids[[0]] ↦ int
+    let signed chosen ← ids[[0]] ↦ signed
     console.out ⇇ "unit token\n"
     console.out ⇇ "bytes_per_unit 1447034880\n"
     console.out ⇇ "launches_per_unit 611\n"
