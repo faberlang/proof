@@ -1,0 +1,1289 @@
++++ toml
+locale = "en"
+
++++ faber
+# Pure scheduling and reconciliation for alternating A/B revision pairs.
+# Matches non-revision workload and resource settings via manifest comparison
+# keys and host assignment ids, alternates AB/BA order by repetition, isolates
+# warmups and diagnostic reruns from measured trials, holds larger work levels
+# on correctness failure or timeout per workload path, and never combines
+# unrelated halves or reports an incomplete pair as a speedup.
+
+import from "./manifest" let m
+import from "./plan" let p
+import from "./receipt" let r
+
+@ public
+const string PAIRS_SCHEMA = "proof.ladder.pairs.v1"
+
+@ public
+const unsigned PAIRS_VERSION = 1
+
+@ public
+enum RevisionSide {
+    A = 0,
+    B = 1
+}
+
+@ public
+enum TrialKind {
+    Warmup = 0,
+    Measured = 1,
+    Diagnostic = 2
+}
+
+@ public
+enum PairOrder {
+    AB = 0,
+    BA = 1
+}
+
+@ public
+enum PairStatus {
+    Planned = 0,
+    Incomplete = 1,
+    Complete = 2,
+    Held = 3,
+    Rejected = 4
+}
+
+@ public
+enum HoldReason {
+    None = 0,
+    CorrectnessFailure = 1,
+    Timeout = 2
+}
+
+@ public
+union PairsError {
+    @ shared
+    string message
+
+    IncompatiblePairing,
+    InvalidSchedule,
+    ManifestFailure
+}
+
+@ public
+class RevisionEndpoint {
+    let string label
+    let string revision
+    let m.RunManifest manifest
+    let string env_id
+}
+
+@ public
+class PairHalfSlot {
+    let string slot_key
+    let string pair_key
+    let string logical_key
+    let RevisionSide side
+    let string revision
+    let TrialKind trial_kind
+    let unsigned slot_index
+    let unsigned repetition_index
+    let unsigned warmup_index
+    let string env_id
+    let string comparison_key
+}
+
+@ public
+class PlannedPair {
+    let string pair_key
+    let string point_key
+    let string workload_path
+    let string case_id
+    let string suite
+    let string domain
+    let string variant
+    let string input_shape
+    let string work_count
+    let string target
+    let string device
+    let unsigned threads
+    let p.PlanMode mode
+    let unsigned warmups
+    let unsigned repetition_index
+    let unsigned repetition_count
+    let PairOrder order
+    let string comparison_key
+    let string env_id
+    let string revision_a
+    let string revision_b
+    let list<PairHalfSlot> warmup_slots
+    let PairHalfSlot first_half
+    let PairHalfSlot second_half
+}
+
+@ public
+class PairSchedule {
+    let string schema
+    let unsigned version
+    let string plan_digest
+    let string comparison_key
+    let string env_id
+    let string revision_a
+    let string revision_b
+    let list<PlannedPair> pairs
+    let list<PairHalfSlot> execution_order
+}
+
+@ public
+class PairObservation {
+    let string pair_key
+    let string slot_key
+    let RevisionSide side
+    let string revision
+    let TrialKind trial_kind
+    let r.AttemptReceipt receipt
+}
+
+@ public
+class RejectedObservation {
+    let string pair_key
+    let string slot_key
+    let string attempt_id
+    let string reason
+}
+
+@ public
+class HoldDecision {
+    let string workload_path
+    let string trigger_point_key
+    let string trigger_work_count
+    let string trigger_pair_key
+    let HoldReason reason
+    let string detail
+}
+
+@ public
+class ReconciledPair {
+    let PlannedPair planned
+    let PairStatus status
+    let HoldReason hold_reason
+    let string reason
+    let list<PairObservation> warmups
+    let PairObservation ∪ none obs_a
+    let PairObservation ∪ none obs_b
+    let list<PairObservation> diagnostics
+    let f64 ∪ none duration_a_seconds
+    let f64 ∪ none duration_b_seconds
+    let f64 ∪ none speedup_a_over_b
+}
+
+@ public
+class PairCounts {
+    let unsigned planned
+    let unsigned attempted
+    let unsigned complete
+    let unsigned incomplete
+    let unsigned unattempted
+    let unsigned held
+    let unsigned rejected
+    let unsigned speedup_eligible
+    let unsigned warmup_observations
+    let unsigned diagnostic_observations
+    let unsigned rejected_observations
+}
+
+@ public
+class PairReconciliation {
+    let string schema
+    let unsigned version
+    let string plan_digest
+    let string comparison_key
+    let string env_id
+    let string revision_a
+    let string revision_b
+    let list<ReconciledPair> pairs
+    let list<HoldDecision> holds
+    let list<PairObservation> warmup_observations
+    let list<PairObservation> diagnostic_observations
+    let list<RejectedObservation> rejected_observations
+    let PairCounts counts
+}
+
+class PairBucket {
+    let PlannedPair planned
+    mut list<PairObservation> warmups
+    mut PairObservation ∪ none obs_a
+    mut PairObservation ∪ none obs_b
+    mut list<PairObservation> diagnostics
+    mut bool rejected_compat
+    mut string reject_reason
+}
+
+class WarmupBuildResult {
+    let list<PairHalfSlot> slots
+    let unsigned next_index
+}
+
+class PairBuildResult {
+    let PlannedPair pair
+    let unsigned next_index
+}
+
+fn err_compat(string msg) → PairsError {
+    return variant IncompatiblePairing { message ← msg }
+}
+
+fn err_schedule(string msg) → PairsError {
+    return variant InvalidSchedule { message ← msg }
+}
+
+fn err_manifest(string msg) → PairsError {
+    return variant ManifestFailure { message ← msg }
+}
+
+@ public
+fn revision_side_name(RevisionSide side) → string {
+    match all side {
+        case RevisionSide.A then return "A"
+        case RevisionSide.B then return "B"
+    }
+}
+
+@ public
+fn trial_kind_name(TrialKind kind) → string {
+    match all kind {
+        case TrialKind.Warmup then return "warmup"
+        case TrialKind.Measured then return "measured"
+        case TrialKind.Diagnostic then return "diagnostic"
+    }
+}
+
+@ public
+fn pair_order_name(PairOrder order) → string {
+    match all order {
+        case PairOrder.AB then return "AB"
+        case PairOrder.BA then return "BA"
+    }
+}
+
+@ public
+fn pair_status_name(PairStatus status) → string {
+    match all status {
+        case PairStatus.Planned then return "planned"
+        case PairStatus.Incomplete then return "incomplete"
+        case PairStatus.Complete then return "complete"
+        case PairStatus.Held then return "held"
+        case PairStatus.Rejected then return "rejected"
+    }
+}
+
+@ public
+fn hold_reason_name(HoldReason reason) → string {
+    match all reason {
+        case HoldReason.None then return "none"
+        case HoldReason.CorrectnessFailure then return "correctness_failure"
+        case HoldReason.Timeout then return "timeout"
+    }
+}
+
+@ public
+fn pairs_error_tag(PairsError err) → string {
+    match all err {
+        case IncompatiblePairing let ? then return "incompatible_pairing"
+        case InvalidSchedule let ? then return "invalid_schedule"
+        case ManifestFailure let ? then return "manifest_failure"
+    }
+}
+
+@ public
+fn order_for_repetition(unsigned repetition_index) → PairOrder {
+    if repetition_index % 2 ≡ 0 then return PairOrder.AB
+
+    return PairOrder.BA
+}
+
+fn escape_part(string raw) → string {
+    return raw.replace("\\", "\\\\").replace("|", "\\|")
+}
+
+@ public
+fn workload_path_key(p.PlannedPoint point) → string {
+    let list<string> parts ← ["mode=§"(p.plan_mode_name(point.mode)), "case=§"(escape_part(point.case_id)), "variant=§"(escape_part(point.variant)), "shape=§"(escape_part(point.input_shape)), "target=§"(escape_part(point.target)), "device=§"(escape_part(point.device)), "threads=§"(point.threads), "warmups=§"(point.warmups)]
+    return parts.join("|")
+}
+
+fn parse_numeric_level(string raw) → signed ∪ none {
+    let string trimmed ← raw.trim()
+    if trimmed.length() ≡ 0 then return null
+
+    for from trimmed let ch {
+        if ¬ ch.digit() then return null
+    }
+
+    do {
+        let signed n ↤ trimmed
+        if n ≺ 0 then return null
+
+        return n
+    }
+    catch err {
+        return null
+    }
+}
+
+fn symbolic_level_rank(string raw) → signed ∪ none {
+    switch raw.trim().lowercase() {
+        case "default" then return 0
+        case "tiny" then return 1
+        case "small" then return 2
+        case "medium" then return 3
+        case "large" then return 4
+        case "xlarge" then return 5
+        case "huge" then return 6
+        default then return null
+    }
+}
+
+fn compare_signed(signed a, signed b) → signed {
+    if a ≺ b then return -1
+    if a ≻ b then return 1
+
+    return 0
+}
+
+@ public
+fn compare_work_levels(string lhs, string rhs) → signed {
+    if lhs ≡ rhs then return 0
+
+    let signed ∪ none nl ← parse_numeric_level(lhs)
+    let signed ∪ none nr ← parse_numeric_level(rhs)
+    if nl ⊭ none and nr ⊭ none {
+        return compare_signed(nl, nr)
+    }
+
+    let signed ∪ none sl ← symbolic_level_rank(lhs)
+    let signed ∪ none sr ← symbolic_level_rank(rhs)
+    if sl ⊭ none and sr ⊭ none {
+        return compare_signed(sl, sr)
+    }
+
+    if lhs ≺ rhs then return -1
+
+    return 1
+}
+
+fn comparison_key_for(RevisionEndpoint ep) → string ⇥ PairsError {
+    do {
+        return m.comparison_key(ep.manifest)
+    }
+    catch err {
+        throw err_manifest("manifest comparison key failed for §: §"(ep.label, err.message))
+    }
+}
+
+fn check_manifest_compatible(RevisionEndpoint rev_a, RevisionEndpoint rev_b) → void ⇥ PairsError {
+    mut bool same ← false
+    do {
+        same ← m.can_compare(rev_a.manifest, rev_b.manifest)
+    }
+    catch err {
+        throw err_manifest("manifest comparison failed: §"(err.message))
+    }
+
+    require same throw err_compat("revision manifests differ on non-revision workload or resource settings")
+}
+
+@ public
+fn check_pair_compatibility(RevisionEndpoint rev_a, RevisionEndpoint rev_b) → string ⇥ PairsError {
+    let string rev_a_id ← rev_a.revision.trim()
+    let string rev_b_id ← rev_b.revision.trim()
+    require rev_a_id.length() ≻ 0 throw err_schedule("revision A must not be empty")
+    require rev_b_id.length() ≻ 0 throw err_schedule("revision B must not be empty")
+    let string env_a ← rev_a.env_id.trim()
+    let string env_b ← rev_b.env_id.trim()
+    require env_a ≡ env_b throw err_compat("host/hardware assignment mismatch: '§' vs '§'"(env_a, env_b))
+    check_manifest_compatible(rev_a, rev_b)
+    return comparison_key_for(rev_a)
+}
+
+fn make_slot(string pair_key, string logical_key, RevisionSide side, string revision, TrialKind trial_kind, unsigned slot_index, unsigned rep_index, unsigned warmup_index, string env_id, string comp_key) → PairHalfSlot {
+    let string side_tag ← revision_side_name(side)
+    let string slot_key ← when trial_kind ≡ TrialKind.Warmup then "§|warmup=§|side=§"(pair_key, warmup_index, side_tag) else "§|measured|side=§"(pair_key, side_tag)
+    return PairHalfSlot { slot_key ← slot_key, pair_key ← pair_key, logical_key ← logical_key, side ← side, revision ← revision, trial_kind ← trial_kind, slot_index ← slot_index, repetition_index ← rep_index, warmup_index ← warmup_index, env_id ← env_id, comparison_key ← comp_key }
+}
+
+fn build_pair_warmups(p.PlannedPoint point, string pair_key, string logical_key, unsigned rep, PairOrder order, RevisionEndpoint rev_a, RevisionEndpoint rev_b, string comp_key, string env_id, unsigned next_slot_index) → WarmupBuildResult {
+    mut list<PairHalfSlot> slots ← empty
+    mut unsigned idx ← next_slot_index
+    let RevisionSide first_side ← when order ≡ PairOrder.AB then RevisionSide.A else RevisionSide.B
+    let RevisionSide second_side ← when order ≡ PairOrder.AB then RevisionSide.B else RevisionSide.A
+    let string first_rev ← when order ≡ PairOrder.AB then rev_a.revision.trim() else rev_b.revision.trim()
+    let string second_rev ← when order ≡ PairOrder.AB then rev_b.revision.trim() else rev_a.revision.trim()
+
+    for exclusive point.warmups let w {
+        slots.append(make_slot(pair_key, logical_key, first_side, first_rev, TrialKind.Warmup, idx, rep, w, env_id, comp_key))
+        idx ↑
+        slots.append(make_slot(pair_key, logical_key, second_side, second_rev, TrialKind.Warmup, idx, rep, w, env_id, comp_key))
+        idx ↑
+    }
+
+    return WarmupBuildResult { slots ← slots, next_index ← idx }
+}
+
+fn build_planned_pair(p.PlannedPoint point, unsigned rep, RevisionEndpoint rev_a, RevisionEndpoint rev_b, string comp_key, string env_id, unsigned start_slot_index) → PairBuildResult {
+    let string path_key ← workload_path_key(point)
+    let string logical_key ← p.make_logical_key(point.point_key, rep)
+    let string pair_key ← "pair|§|rep=§"(point.point_key, rep)
+    let PairOrder order ← order_for_repetition(rep)
+    let RevisionSide first_side ← when order ≡ PairOrder.AB then RevisionSide.A else RevisionSide.B
+    let RevisionSide second_side ← when order ≡ PairOrder.AB then RevisionSide.B else RevisionSide.A
+    let string first_rev ← when order ≡ PairOrder.AB then rev_a.revision.trim() else rev_b.revision.trim()
+    let string second_rev ← when order ≡ PairOrder.AB then rev_b.revision.trim() else rev_a.revision.trim()
+    let WarmupBuildResult w_res ← build_pair_warmups(point, pair_key, logical_key, rep, order, rev_a, rev_b, comp_key, env_id, start_slot_index)
+    mut unsigned idx ← w_res.next_index
+    let PairHalfSlot first_half ← make_slot(pair_key, logical_key, first_side, first_rev, TrialKind.Measured, idx, rep, 0, env_id, comp_key)
+    idx ↑
+    let PairHalfSlot second_half ← make_slot(pair_key, logical_key, second_side, second_rev, TrialKind.Measured, idx, rep, 0, env_id, comp_key)
+    idx ↑
+    let PlannedPair planned ← PlannedPair { pair_key ← pair_key, point_key ← point.point_key, workload_path ← path_key, case_id ← point.case_id, suite ← point.suite, domain ← point.domain, variant ← point.variant, input_shape ← point.input_shape, work_count ← point.work_count, target ← point.target, device ← point.device, threads ← point.threads, mode ← point.mode, warmups ← point.warmups, repetition_index ← rep, repetition_count ← point.repetitions, order ← order, comparison_key ← comp_key, env_id ← env_id, revision_a ← rev_a.revision.trim(), revision_b ← rev_b.revision.trim(), warmup_slots ← w_res.slots, first_half ← first_half, second_half ← second_half }
+    return PairBuildResult { pair ← planned, next_index ← idx }
+}
+
+fn point_before(p.PlannedPoint a, p.PlannedPoint b) → bool {
+    let string path_a ← workload_path_key(a)
+    let string path_b ← workload_path_key(b)
+    if path_a ≢ path_b then return path_a ≺ path_b
+
+    let signed wcmp ← compare_work_levels(a.work_count, b.work_count)
+    if wcmp ≢ 0 then return wcmp ≺ 0
+
+    return a.point_key ≺ b.point_key
+}
+
+fn sort_points_for_schedule(list<p.PlannedPoint> points) → list<p.PlannedPoint> {
+    mut list<p.PlannedPoint> out ← copy points
+
+    for exclusive out.length() let i {
+        mut signed best ← i
+
+        for range i + 1 ‥ out.length() let j {
+            if point_before(out[j], out[best]) {
+                best ← j
+            }
+        }
+
+        if best ≢ i {
+            out.swap(i, best) ⊥ pass
+        }
+    }
+
+    return out
+}
+
+fn append_pair_slots(PlannedPair pair, mut list<PairHalfSlot> execution_order) → void {
+    for from pair.warmup_slots let wslot {
+        execution_order.append(wslot)
+    }
+
+    execution_order.append(pair.first_half)
+    execution_order.append(pair.second_half)
+}
+
+@ public
+fn schedule_pairs(p.BenchmarkPlan plan, RevisionEndpoint rev_a, RevisionEndpoint rev_b) → PairSchedule ⇥ PairsError {
+    let string comp_key ← check_pair_compatibility(rev_a, rev_b)
+    require plan.points.length() ≻ 0 throw err_schedule("cannot schedule pairs from an empty plan")
+    let string env_id ← rev_a.env_id.trim()
+    let list<p.PlannedPoint> ordered_points ← sort_points_for_schedule(plan.points)
+    mut list<PlannedPair> pairs ← empty
+    mut list<PairHalfSlot> execution_order ← empty
+    mut unsigned slot_index ← 0
+
+    for from ordered_points let point {
+        require point.repetitions ≻ 0 throw err_schedule("point '§' has zero repetitions"(point.point_key))
+
+        for exclusive point.repetitions let rep {
+            let PairBuildResult res ← build_planned_pair(point, rep, rev_a, rev_b, comp_key, env_id, slot_index)
+            slot_index ← res.next_index
+            append_pair_slots(res.pair, mut execution_order)
+            pairs.append(res.pair)
+        }
+    }
+
+    return PairSchedule { schema ← PAIRS_SCHEMA, version ← PAIRS_VERSION, plan_digest ← plan.plan_digest, comparison_key ← comp_key, env_id ← env_id, revision_a ← rev_a.revision.trim(), revision_b ← rev_b.revision.trim(), pairs ← pairs, execution_order ← execution_order }
+}
+
+fn init_buckets(PairSchedule schedule) → list<PairBucket> {
+    mut list<PairBucket> buckets ← empty
+
+    for from schedule.pairs let pair {
+        buckets.append(PairBucket { planned ← pair, warmups ← empty, obs_a ← null, obs_b ← null, diagnostics ← empty, rejected_compat ← false, reject_reason ← "" })
+    }
+
+    return buckets
+}
+
+fn index_buckets(list<PairBucket> buckets) → map<string, signed> {
+    mut map<string, signed> index ← empty
+
+    for from buckets at [i] let bucket {
+        index[bucket.planned.pair_key] ← i
+    }
+
+    return index
+}
+
+fn reject_obs(PairObservation obs, string reason, mut list<RejectedObservation> rejected) → void {
+    rejected.append(RejectedObservation { pair_key ← obs.pair_key, slot_key ← obs.slot_key, attempt_id ← obs.receipt.attempt_id, reason ← reason })
+}
+
+fn check_obs_identity(PairObservation obs, PlannedPair pair) → string ∪ none {
+    if obs.receipt.identity.comparison_key ≢ pair.comparison_key then return "incompatible comparison_key between halves"
+    if obs.receipt.identity.env_id.trim() ≢ pair.env_id then return "changed host/hardware env_id between halves"
+
+    return null
+}
+
+fn find_warmup_slot(PlannedPair pair, string slot_key) → PairHalfSlot ∪ none {
+    for from pair.warmup_slots let slot {
+        if slot.slot_key ≡ slot_key then return slot
+    }
+
+    return null
+}
+
+fn find_measured_slot(PlannedPair pair, string slot_key) → PairHalfSlot ∪ none {
+    if pair.first_half.slot_key ≡ slot_key then return pair.first_half
+    if pair.second_half.slot_key ≡ slot_key then return pair.second_half
+
+    return null
+}
+
+fn expected_revision(PlannedPair pair, RevisionSide side) → string {
+    if side ≡ RevisionSide.A then return pair.revision_a
+
+    return pair.revision_b
+}
+
+fn ingest_warmup(PairObservation obs, mut PairBucket bucket, mut list<PairObservation> all_warmups, mut list<RejectedObservation> rejected) → void {
+    if r.attempt_kind_name(obs.receipt.kind) ≢ "warmup" {
+        reject_obs(obs, "warmup observation must carry warmup receipt kind", mut rejected)
+        return
+    }
+
+    let string ∪ none id_err ← check_obs_identity(obs, bucket.planned)
+    if id_err ⊭ none {
+        reject_obs(obs, id_err, mut rejected)
+        return
+    }
+
+    let PairHalfSlot ∪ none slot ← find_warmup_slot(bucket.planned, obs.slot_key)
+    if slot ⊨ none {
+        reject_obs(obs, "warmup slot_key does not match planned warmup slot", mut rejected)
+        return
+    }
+    if slot.side ≢ obs.side or slot.revision ≢ obs.revision {
+        reject_obs(obs, "warmup side or revision mismatch", mut rejected)
+        return
+    }
+
+    bucket.warmups.append(obs)
+    all_warmups.append(obs)
+}
+
+fn ingest_diagnostic(PairObservation obs, mut PairBucket bucket, mut list<PairObservation> all_diagnostics, mut list<RejectedObservation> rejected) → void {
+    let string ∪ none id_err ← check_obs_identity(obs, bucket.planned)
+    if id_err ⊭ none {
+        reject_obs(obs, id_err, mut rejected)
+        return
+    }
+    if obs.revision ≢ expected_revision(bucket.planned, obs.side) {
+        reject_obs(obs, "diagnostic revision does not match side", mut rejected)
+        return
+    }
+
+    bucket.diagnostics.append(obs)
+    all_diagnostics.append(obs)
+}
+
+fn attach_measured(PairObservation obs, mut PairBucket bucket, mut list<RejectedObservation> rejected) → void {
+    if obs.side ≡ RevisionSide.A {
+        if bucket.obs_a ⊭ none {
+            reject_obs(obs, "duplicate measured observation for side A", mut rejected)
+            return
+        }
+
+        bucket.obs_a ← obs
+        return
+    }
+
+    if bucket.obs_b ⊭ none {
+        reject_obs(obs, "duplicate measured observation for side B", mut rejected)
+        return
+    }
+
+    bucket.obs_b ← obs
+}
+
+fn ingest_measured(PairObservation obs, mut PairBucket bucket, mut list<RejectedObservation> rejected) → void {
+    if r.attempt_kind_name(obs.receipt.kind) ≢ "measured" {
+        reject_obs(obs, "measured observation must carry measured receipt kind", mut rejected)
+        return
+    }
+
+    let string ∪ none id_err ← check_obs_identity(obs, bucket.planned)
+    if id_err ⊭ none {
+        bucket.rejected_compat ← true
+        bucket.reject_reason ← id_err
+        reject_obs(obs, id_err, mut rejected)
+        return
+    }
+
+    let PairHalfSlot ∪ none slot ← find_measured_slot(bucket.planned, obs.slot_key)
+    if slot ⊨ none {
+        reject_obs(obs, "measured slot_key does not match pair half", mut rejected)
+        return
+    }
+    if slot.side ≢ obs.side or slot.revision ≢ obs.revision {
+        reject_obs(obs, "measured side or revision does not match scheduled half", mut rejected)
+        return
+    }
+
+    attach_measured(obs, mut bucket, mut rejected)
+}
+
+fn ingest_observation(PairObservation obs, mut list<PairBucket> buckets, map<string, signed> bucket_index, mut list<PairObservation> all_warmups, mut list<PairObservation> all_diagnostics, mut list<RejectedObservation> rejected) → void {
+    let signed ∪ none idx ← bucket_index.get(obs.pair_key)
+    if idx ⊨ none {
+        reject_obs(obs, "unknown pair_key", mut rejected)
+        return
+    }
+
+    match all obs.trial_kind {
+        case TrialKind.Warmup then ingest_warmup(obs, mut buckets[idx], mut all_warmups, mut rejected)
+        case TrialKind.Diagnostic then ingest_diagnostic(obs, mut buckets[idx], mut all_diagnostics, mut rejected)
+        case TrialKind.Measured then ingest_measured(obs, mut buckets[idx], mut rejected)
+    }
+}
+
+fn hold_trigger_for_receipt(r.AttemptReceipt rec) → HoldReason {
+    if r.correctness_name(rec.correctness) ≡ "failed" then return HoldReason.CorrectnessFailure
+    if r.attempt_status_name(rec.status) ≡ "timed_out" then return HoldReason.Timeout
+
+    return HoldReason.None
+}
+
+fn bucket_hold_trigger(PairBucket bucket) → HoldReason {
+    let PairObservation ∪ none oa ← bucket.obs_a
+    if oa ⊭ none {
+        let HoldReason ra ← hold_trigger_for_receipt(oa.receipt)
+        if ra ≢ HoldReason.None then return ra
+    }
+
+    let PairObservation ∪ none ob ← bucket.obs_b
+    if ob ⊭ none {
+        let HoldReason rb ← hold_trigger_for_receipt(ob.receipt)
+        if rb ≢ HoldReason.None then return rb
+    }
+
+    return HoldReason.None
+}
+
+fn maybe_record_hold(PairBucket bucket, mut list<HoldDecision> holds, mut map<string, signed> hold_index) → void {
+    let HoldReason trigger ← bucket_hold_trigger(bucket)
+    if trigger ≡ HoldReason.None then return
+
+    let string path ← bucket.planned.workload_path
+    let signed ∪ none existing_idx ← hold_index.get(path)
+    if existing_idx ⊭ none {
+        let HoldDecision existing ← holds[existing_idx]
+        if compare_work_levels(bucket.planned.work_count, existing.trigger_work_count) ≽ 0 then return
+    }
+
+    let HoldDecision decision ← HoldDecision { workload_path ← path, trigger_point_key ← bucket.planned.point_key, trigger_work_count ← bucket.planned.work_count, trigger_pair_key ← bucket.planned.pair_key, reason ← trigger, detail ← "§ at work_count=§"(hold_reason_name(trigger), bucket.planned.work_count) }
+    if existing_idx ⊭ none {
+        holds[existing_idx] ← decision
+        return
+    }
+
+    hold_index[path] ← holds.length()
+    holds.append(decision)
+}
+
+fn compute_holds(list<PairBucket> buckets) → list<HoldDecision> {
+    mut list<HoldDecision> holds ← empty
+    mut map<string, signed> hold_index ← empty
+
+    for from buckets let bucket {
+        maybe_record_hold(bucket, mut holds, mut hold_index)
+    }
+
+    return holds
+}
+
+@ public
+fn is_workload_held(list<HoldDecision> holds, string workload_path, string work_count) → HoldDecision ∪ none {
+    for from holds let h {
+        if h.workload_path ≡ workload_path and compare_work_levels(work_count, h.trigger_work_count) ≻ 0 {
+            return h
+        }
+    }
+
+    return null
+}
+
+fn non_pass_reason(string side_label, r.AttemptReceipt rec) → string {
+    let string status ← r.attempt_status_name(rec.status)
+    let string corr ← r.correctness_name(rec.correctness)
+    if corr ≡ "failed" then return "side § correctness failed"(side_label)
+    if status ≢ "passed" then return "side § status=§"(side_label, status)
+
+    return "side § did not qualify"(side_label)
+}
+
+fn finalize_complete(PairBucket bucket, PairObservation oa, PairObservation ob, f64 da, f64 db) → ReconciledPair {
+    return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Complete, hold_reason ← HoldReason.None, reason ← "", warmups ← bucket.warmups, obs_a ← oa, obs_b ← ob, diagnostics ← bucket.diagnostics, duration_a_seconds ← da, duration_b_seconds ← db, speedup_a_over_b ← da ÷ db }
+}
+
+fn finalize_single_half(PairBucket bucket, PairObservation ∪ none oa, PairObservation ∪ none ob, HoldReason self_trigger) → ReconciledPair {
+    if oa ⊭ none {
+        let f64 da ← r.duration_to_seconds(oa.receipt.duration)
+        let string msg ← when r.is_qualifying_pass(oa.receipt) then "missing side B measured observation" else non_pass_reason("A", oa.receipt)
+        return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Incomplete, hold_reason ← self_trigger, reason ← msg, warmups ← bucket.warmups, obs_a ← oa, obs_b ← null, diagnostics ← bucket.diagnostics, duration_a_seconds ← da, duration_b_seconds ← null, speedup_a_over_b ← null }
+    }
+
+    if ob ⊭ none {
+        let f64 db ← r.duration_to_seconds(ob.receipt.duration)
+        let string msg ← when r.is_qualifying_pass(ob.receipt) then "missing side A measured observation" else non_pass_reason("B", ob.receipt)
+        return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Incomplete, hold_reason ← self_trigger, reason ← msg, warmups ← bucket.warmups, obs_a ← null, obs_b ← ob, diagnostics ← bucket.diagnostics, duration_a_seconds ← null, duration_b_seconds ← db, speedup_a_over_b ← null }
+    }
+
+    return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Planned, hold_reason ← HoldReason.None, reason ← "", warmups ← bucket.warmups, obs_a ← null, obs_b ← null, diagnostics ← bucket.diagnostics, duration_a_seconds ← null, duration_b_seconds ← null, speedup_a_over_b ← null }
+}
+
+fn finalize_bucket(PairBucket bucket, list<HoldDecision> holds) → ReconciledPair {
+    if bucket.rejected_compat then return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Rejected, hold_reason ← HoldReason.None, reason ← bucket.reject_reason, warmups ← bucket.warmups, obs_a ← bucket.obs_a, obs_b ← bucket.obs_b, diagnostics ← bucket.diagnostics, duration_a_seconds ← null, duration_b_seconds ← null, speedup_a_over_b ← null }
+
+    let HoldDecision ∪ none hold ← is_workload_held(holds, bucket.planned.workload_path, bucket.planned.work_count)
+    if hold ⊭ none then return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Held, hold_reason ← hold.reason, reason ← "held after §"(hold.detail), warmups ← bucket.warmups, obs_a ← bucket.obs_a, obs_b ← bucket.obs_b, diagnostics ← bucket.diagnostics, duration_a_seconds ← null, duration_b_seconds ← null, speedup_a_over_b ← null }
+
+    let HoldReason self_trigger ← bucket_hold_trigger(bucket)
+    let PairObservation ∪ none oa ← bucket.obs_a
+    let PairObservation ∪ none ob ← bucket.obs_b
+    if oa ⊨ none or ob ⊨ none {
+        return finalize_single_half(bucket, oa, ob, self_trigger)
+    }
+
+    let f64 da ← r.duration_to_seconds(oa.receipt.duration)
+    let f64 db ← r.duration_to_seconds(ob.receipt.duration)
+    if ¬ r.is_qualifying_pass(oa.receipt) then return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Incomplete, hold_reason ← self_trigger, reason ← non_pass_reason("A", oa.receipt), warmups ← bucket.warmups, obs_a ← oa, obs_b ← ob, diagnostics ← bucket.diagnostics, duration_a_seconds ← da, duration_b_seconds ← db, speedup_a_over_b ← null }
+    if ¬ r.is_qualifying_pass(ob.receipt) then return ReconciledPair { planned ← bucket.planned, status ← PairStatus.Incomplete, hold_reason ← self_trigger, reason ← non_pass_reason("B", ob.receipt), warmups ← bucket.warmups, obs_a ← oa, obs_b ← ob, diagnostics ← bucket.diagnostics, duration_a_seconds ← da, duration_b_seconds ← db, speedup_a_over_b ← null }
+
+    return finalize_complete(bucket, oa, ob, da, db)
+}
+
+fn tally_counts(list<ReconciledPair> pairs, unsigned warmup_count, unsigned diagnostic_count, unsigned rejected_obs_count) → PairCounts {
+    mut unsigned attempted ← 0
+    mut unsigned complete ← 0
+    mut unsigned incomplete ← 0
+    mut unsigned unattempted ← 0
+    mut unsigned held ← 0
+    mut unsigned rejected ← 0
+    mut unsigned speedup_eligible ← 0
+
+    for from pairs let pair {
+        let bool has_measured ← pair.obs_a ⊭ none or pair.obs_b ⊭ none
+        if has_measured or pair.status ≡ PairStatus.Rejected {
+            attempted ↑
+        }
+        if pair.speedup_a_over_b ⊭ none {
+            speedup_eligible ↑
+        }
+
+        match all pair.status {
+            case PairStatus.Planned then unattempted ↑
+            case PairStatus.Incomplete then incomplete ↑
+            case PairStatus.Complete then complete ↑
+            case PairStatus.Held then held ↑
+            case PairStatus.Rejected then rejected ↑
+        }
+    }
+
+    return PairCounts { planned ← pairs.length(), attempted ← attempted, complete ← complete, incomplete ← incomplete, unattempted ← unattempted, held ← held, rejected ← rejected, speedup_eligible ← speedup_eligible, warmup_observations ← warmup_count, diagnostic_observations ← diagnostic_count, rejected_observations ← rejected_obs_count }
+}
+
+@ public
+fn reconcile_pairs(PairSchedule schedule, list<PairObservation> observations) → PairReconciliation {
+    mut list<PairBucket> buckets ← init_buckets(schedule)
+    let map<string, signed> bucket_index ← index_buckets(buckets)
+    mut list<PairObservation> all_warmups ← empty
+    mut list<PairObservation> all_diagnostics ← empty
+    mut list<RejectedObservation> rejected ← empty
+
+    for from observations let obs {
+        ingest_observation(obs, mut buckets, bucket_index, mut all_warmups, mut all_diagnostics, mut rejected)
+    }
+
+    let list<HoldDecision> holds ← compute_holds(buckets)
+    mut list<ReconciledPair> finalized ← empty
+
+    for from buckets let bucket {
+        finalized.append(finalize_bucket(bucket, holds))
+    }
+
+    let PairCounts counts ← tally_counts(finalized, all_warmups.length(), all_diagnostics.length(), rejected.length())
+    return PairReconciliation { schema ← PAIRS_SCHEMA, version ← PAIRS_VERSION, plan_digest ← schedule.plan_digest, comparison_key ← schedule.comparison_key, env_id ← schedule.env_id, revision_a ← schedule.revision_a, revision_b ← schedule.revision_b, pairs ← finalized, holds ← holds, warmup_observations ← all_warmups, diagnostic_observations ← all_diagnostics, rejected_observations ← rejected, counts ← counts }
+}
+
+@ public
+fn complete_pairs(PairReconciliation rec) → list<ReconciledPair> {
+    mut list<ReconciledPair> out ← empty
+
+    for from rec.pairs let pair {
+        if pair.status ≡ PairStatus.Complete {
+            out.append(pair)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn incomplete_pairs(PairReconciliation rec) → list<ReconciledPair> {
+    mut list<ReconciledPair> out ← empty
+
+    for from rec.pairs let pair {
+        if pair.status ≡ PairStatus.Incomplete {
+            out.append(pair)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn held_pairs(PairReconciliation rec) → list<ReconciledPair> {
+    mut list<ReconciledPair> out ← empty
+
+    for from rec.pairs let pair {
+        if pair.status ≡ PairStatus.Held {
+            out.append(pair)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn format_pair_summary(PairReconciliation rec) → string {
+    let PairCounts c ← rec.counts
+    return "pairs planned=§ attempted=§ complete=§ incomplete=§ unattempted=§ held=§ rejected=§ speedups=§ warmups=§ diagnostics=§"(c.planned, c.attempted, c.complete, c.incomplete, c.unattempted, c.held, c.rejected, c.speedup_eligible, c.warmup_observations, c.diagnostic_observations)
+}
+
++++ faber test
+import from "./manifest" let m
+import from "./plan" let p
+import from "./receipt" let r
+import from "./pairs" let pr
+
+fn test_manifest(string rev, string compiler_ver, string device_variant, string arch, string allocation, unsigned threads, list<string> flags, string workload_sha, string oracle_sha) → m.RunManifest {
+    let string bin_sha ← m.sha256_text("compiler-§-§"(compiler_ver, rev)) ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v§"(compiler_ver),
+            version ← compiler_ver,
+            sha256 ← bin_sha,
+            source_commit ← rev,
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            m.ProviderIdentity {
+                name ← "clif",
+                kind ← "target",
+                state ← m.ProviderState.Builtin,
+                version ← compiler_ver,
+                sha256 ← ""
+            }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "bench/sample.fab", sha256 ← workload_sha }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "bench/oracle.json", sha256 ← oracle_sha }
+        ],
+        effective_flags ← flags,
+        repo ← m.RepoState { revision ← rev, dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← device_variant,
+            os_name ← "linux",
+            os_version ← "6.8",
+            arch ← arch,
+            allocation ← allocation,
+            thread_budget ← threads,
+            limits ← limits
+        }
+    }
+}
+
+fn default_manifest(string rev, string compiler_ver) → m.RunManifest {
+    return test_manifest(rev, compiler_ver, "cpu-generic", "x86_64", "dedicated", 4, ["--device=cpu", "--threads=4"], "1111111111111111111111111111111111111111111111111111111111111111", "2222222222222222222222222222222222222222222222222222222222222222")
+}
+
+fn make_endpoint(string label, string rev, m.RunManifest manifest, string env_id) → pr.RevisionEndpoint {
+    return pr.RevisionEndpoint {
+        label ← label,
+        revision ← rev,
+        manifest ← manifest,
+        env_id ← env_id
+    }
+}
+
+fn make_point(string case_id, string input_shape, string work_count, string target, string device, unsigned threads, unsigned warmups, unsigned reps) → p.PlannedPoint {
+    let string pkey ← p.make_point_key(p.PlanMode.Production, case_id, "default", input_shape, work_count, target, device, threads, warmups)
+    return p.PlannedPoint {
+        point_key ← pkey,
+        case_id ← case_id,
+        suite ← "bench",
+        domain ← "numeric",
+        category ← "compute",
+        source_path ← "bench/§.fab"(case_id),
+        variant ← "default",
+        input_shape ← input_shape,
+        work_count ← work_count,
+        target ← target,
+        device ← device,
+        threads ← threads,
+        mode ← p.PlanMode.Production,
+        warmups ← warmups,
+        repetitions ← reps
+    }
+}
+
+fn make_plan(list<p.PlannedPoint> points) → p.BenchmarkPlan {
+    mut list<p.PlannedAttempt> attempts ← empty
+
+    for from points let pt {
+        for exclusive pt.repetitions let rep {
+            attempts.append(p.PlannedAttempt {
+                logical_key ← p.make_logical_key(pt.point_key, rep),
+                point_key ← pt.point_key,
+                case_id ← pt.case_id,
+                suite ← pt.suite,
+                domain ← pt.domain,
+                variant ← pt.variant,
+                input_shape ← pt.input_shape,
+                work_count ← pt.work_count,
+                target ← pt.target,
+                device ← pt.device,
+                threads ← pt.threads,
+                mode ← pt.mode,
+                warmups ← pt.warmups,
+                repetition_index ← rep,
+                repetition_count ← pt.repetitions
+            })
+        }
+    }
+
+    let string digest ← m.sha256_text("synthetic-plan-v1") ⊥ ""
+    let string cat_digest ← m.sha256_text("synthetic-catalog-v1") ⊥ ""
+    return p.BenchmarkPlan {
+        schema ← p.PLAN_SCHEMA,
+        version ← p.PLAN_VERSION,
+        name ← "pair-test",
+        mode ← p.PlanMode.Production,
+        catalog_digest ← cat_digest,
+        plan_digest ← digest,
+        points ← points,
+        attempts ← attempts,
+        coverage ← p.PlanCoverage {
+            selected_cases ← points.length(),
+            planned_points ← points.length(),
+            planned_attempts ← attempts.length(),
+            unsupported_points ← 0,
+            domains ← ["numeric"],
+            suites ← ["bench"],
+            targets ← ["clif"],
+            devices ← ["cpu"],
+            unsupported ← empty
+        }
+    }
+}
+
+fn must_schedule(p.BenchmarkPlan plan, pr.RevisionEndpoint rev_a, pr.RevisionEndpoint rev_b) → pr.PairSchedule {
+    do {
+        return pr.schedule_pairs(plan, rev_a, rev_b)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn expect_compat_error(p.BenchmarkPlan plan, pr.RevisionEndpoint rev_a, pr.RevisionEndpoint rev_b) → bool {
+    do {
+        let pr.PairSchedule ? ← pr.schedule_pairs(plan, rev_a, rev_b)
+        return false
+    }
+    catch err {
+        return pr.pairs_error_tag(err) ≡ "incompatible_pairing"
+    }
+}
+
+fn make_receipt(pr.PairHalfSlot slot, string plan_digest, m.RunManifest manifest, string attempt_id, r.AttemptKind kind, r.AttemptStatus status, r.CorrectnessVerdict correctness, f64 ms, string reason) → r.AttemptReceipt {
+    do {
+        let r.ReceiptIdentity id ← r.bind_receipt_identity(slot.logical_key, plan_digest, manifest, slot.env_id)
+        let r.AttemptReceipt draft ← r.AttemptReceipt {
+            schema ← r.RECEIPT_SCHEMA,
+            identity ← id,
+            attempt_id ← attempt_id,
+            kind ← kind,
+            status ← status,
+            correctness ← correctness,
+            duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms },
+            work_counters ← [r.WorkCounter { name ← "ops", value ← 1024.0, unit ← "op" }],
+            exit_status ← when status ≡ r.AttemptStatus.Passed then 0 else 1,
+            reason ← reason,
+            artifact_digests ← empty,
+            record_sha256 ← ""
+        }
+        return r.seal_receipt(draft)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn make_obs(pr.PairHalfSlot slot, pr.TrialKind trial_kind, string plan_digest, m.RunManifest manifest, string attempt_id, r.AttemptStatus status, r.CorrectnessVerdict correctness, f64 ms, string reason) → pr.PairObservation {
+    let r.AttemptKind rkind ← when trial_kind ≡ pr.TrialKind.Warmup then r.AttemptKind.Warmup else r.AttemptKind.Measured
+    let r.AttemptReceipt rec ← make_receipt(slot, plan_digest, manifest, attempt_id, rkind, status, correctness, ms, reason)
+    return pr.PairObservation {
+        pair_key ← slot.pair_key,
+        slot_key ← slot.slot_key,
+        side ← slot.side,
+        revision ← slot.revision,
+        trial_kind ← trial_kind,
+        receipt ← rec
+    }
+}
+
+fn manifest_for_side(pr.RevisionSide side, m.RunManifest ma, m.RunManifest mb) → m.RunManifest {
+    if side ≡ pr.RevisionSide.A then return ma
+
+    return mb
+}
+
+describe "revision pair scheduling" {
+    test "alternates AB/BA across five paired repetitions and isolates warmups" {
+        let m.RunManifest ma ← default_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1.44.0")
+        let m.RunManifest mb ← default_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0")
+        let pr.RevisionEndpoint ea ← make_endpoint("A", "rev-a", ma, "pool-cpu-01")
+        let pr.RevisionEndpoint eb ← make_endpoint("B", "rev-b", mb, "pool-cpu-01")
+        let p.BenchmarkPlan plan ← make_plan([make_point("bench:saxpy", "default", "4096", "clif", "cpu", 4, 1, 5)])
+        let pr.PairSchedule sched ← must_schedule(plan, ea, eb)
+        assert sched.pairs.length() ≡ 5
+        assert sched.execution_order.length() ≡ 20
+        assert pr.pair_order_name(sched.pairs[0].order) ≡ "AB"
+        assert pr.pair_order_name(sched.pairs[1].order) ≡ "BA"
+        assert pr.pair_order_name(sched.pairs[2].order) ≡ "AB"
+        assert pr.pair_order_name(sched.pairs[3].order) ≡ "BA"
+        assert pr.pair_order_name(sched.pairs[4].order) ≡ "AB"
+        assert pr.revision_side_name(sched.pairs[0].first_half.side) ≡ "A"
+        assert pr.revision_side_name(sched.pairs[0].second_half.side) ≡ "B"
+        assert pr.revision_side_name(sched.pairs[1].first_half.side) ≡ "B"
+        assert pr.revision_side_name(sched.pairs[1].second_half.side) ≡ "A"
+        assert pr.revision_side_name(sched.pairs[4].first_half.side) ≡ "A"
+        assert pr.revision_side_name(sched.pairs[4].second_half.side) ≡ "B"
+
+        for from sched.pairs let pair {
+            assert pair.warmup_slots.length() ≡ 2
+            assert pr.trial_kind_name(pair.warmup_slots[0].trial_kind) ≡ "warmup"
+            assert pr.trial_kind_name(pair.warmup_slots[1].trial_kind) ≡ "warmup"
+            assert pair.warmup_slots[0].slot_index ≺ pair.first_half.slot_index
+            assert pair.warmup_slots[1].slot_index ≺ pair.first_half.slot_index
+            assert pair.first_half.slot_index ≺ pair.second_half.slot_index
+        }
+    }
+
+    test "preserves interrupted halves as incomplete and never combines unrelated pairs" {
+        let m.RunManifest ma ← default_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1.44.0")
+        let m.RunManifest mb ← default_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0")
+        let pr.RevisionEndpoint ea ← make_endpoint("A", "rev-a", ma, "pool-cpu-01")
+        let pr.RevisionEndpoint eb ← make_endpoint("B", "rev-b", mb, "pool-cpu-01")
+        let p.BenchmarkPlan plan ← make_plan([make_point("bench:saxpy", "default", "4096", "clif", "cpu", 4, 1, 2)])
+        let pr.PairSchedule sched ← must_schedule(plan, ea, eb)
+        let pr.PlannedPair p0 ← sched.pairs[0]
+        let pr.PlannedPair p1 ← sched.pairs[1]
+        let list<pr.PairObservation> obs ← [
+            make_obs(p0.warmup_slots[0], pr.TrialKind.Warmup, sched.plan_digest, ma, "w0-a", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 100.0, ""),
+            make_obs(p0.first_half, pr.TrialKind.Measured, sched.plan_digest, ma, "p0-a", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 20.0, ""),
+            make_obs(p1.first_half, pr.TrialKind.Measured, sched.plan_digest, mb, "p1-b", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 10.0, ""),
+            make_obs(p0.first_half, pr.TrialKind.Diagnostic, sched.plan_digest, ma, "diag-0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 99.0, "")
+        ]
+        let pr.PairReconciliation rec ← pr.reconcile_pairs(sched, obs)
+        assert rec.counts.planned ≡ 2
+        assert rec.counts.attempted ≡ 2
+        assert rec.counts.complete ≡ 0
+        assert rec.counts.incomplete ≡ 2
+        assert rec.counts.unattempted ≡ 0
+        assert rec.counts.held ≡ 0
+        assert rec.counts.speedup_eligible ≡ 0
+        assert rec.counts.warmup_observations ≡ 1
+        assert rec.counts.diagnostic_observations ≡ 1
+        assert rec.counts.rejected_observations ≡ 0
+        assert pr.pair_status_name(rec.pairs[0].status) ≡ "incomplete"
+        assert pr.pair_status_name(rec.pairs[1].status) ≡ "incomplete"
+        assert rec.pairs[0].speedup_a_over_b ⊨ none
+        assert rec.pairs[1].speedup_a_over_b ⊨ none
+        assert rec.pairs[0].obs_a ⊭ none
+        assert rec.pairs[0].obs_b ⊨ none
+        assert rec.pairs[1].obs_a ⊨ none
+        assert rec.pairs[1].obs_b ⊭ none
+    }
+
+    test "rejects changed host or hardware assignment at schedule and reconcile time" {
+        let m.RunManifest ma ← default_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1.44.0")
+        let m.RunManifest mb ← default_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0")
+        let m.RunManifest mb_gpu ← test_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0", "gpu-other", "x86_64", "dedicated", 4, ["--device=cpu", "--threads=4"], "1111111111111111111111111111111111111111111111111111111111111111", "2222222222222222222222222222222222222222222222222222222222222222")
+        let m.RunManifest mb_flags ← test_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0", "cpu-generic", "x86_64", "dedicated", 4, ["--device=cpu", "--threads=8"], "1111111111111111111111111111111111111111111111111111111111111111", "2222222222222222222222222222222222222222222222222222222222222222")
+        let p.BenchmarkPlan plan ← make_plan([make_point("bench:saxpy", "default", "4096", "clif", "cpu", 4, 0, 1)])
+        assert expect_compat_error(plan, make_endpoint("A", "rev-a", ma, "pool-cpu-01"), make_endpoint("B", "rev-b", mb, "pool-cpu-02"))
+        assert expect_compat_error(plan, make_endpoint("A", "rev-a", ma, "pool-cpu-01"), make_endpoint("B", "rev-b", mb_gpu, "pool-cpu-01"))
+        assert expect_compat_error(plan, make_endpoint("A", "rev-a", ma, "pool-cpu-01"), make_endpoint("B", "rev-b", mb_flags, "pool-cpu-01"))
+        let pr.PairSchedule sched ← must_schedule(plan, make_endpoint("A", "rev-a", ma, "pool-cpu-01"), make_endpoint("B", "rev-b", mb, "pool-cpu-01"))
+        let pr.PlannedPair p0 ← sched.pairs[0]
+        let pr.PairHalfSlot moved_slot ← pr.PairHalfSlot { env_id ← "pool-cpu-02" } from p0.second_half
+        let list<pr.PairObservation> obs ← [
+            make_obs(p0.first_half, pr.TrialKind.Measured, sched.plan_digest, ma, "p0-a", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 12.0, ""),
+            make_obs(moved_slot, pr.TrialKind.Measured, sched.plan_digest, mb, "p0-b-moved", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 6.0, "")
+        ]
+        let pr.PairReconciliation rec ← pr.reconcile_pairs(sched, obs)
+        assert rec.counts.planned ≡ 1
+        assert rec.counts.attempted ≡ 1
+        assert rec.counts.complete ≡ 0
+        assert rec.counts.rejected ≡ 1
+        assert rec.counts.speedup_eligible ≡ 0
+        assert rec.counts.rejected_observations ≡ 1
+        assert pr.pair_status_name(rec.pairs[0].status) ≡ "rejected"
+        assert rec.pairs[0].speedup_a_over_b ⊨ none
+        assert rec.pairs[0].obs_b ⊨ none
+    }
+
+    test "holds larger levels on failure or timeout without blocking independent workloads" {
+        let m.RunManifest ma ← default_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1.44.0")
+        let m.RunManifest mb ← default_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0")
+        let pr.RevisionEndpoint ea ← make_endpoint("A", "rev-a", ma, "pool-cpu-01")
+        let pr.RevisionEndpoint eb ← make_endpoint("B", "rev-b", mb, "pool-cpu-01")
+        let p.BenchmarkPlan plan ← make_plan([
+            make_point("bench:alpha", "default", "16384", "clif", "cpu", 4, 0, 1),
+            make_point("bench:alpha", "default", "1024", "clif", "cpu", 4, 0, 1),
+            make_point("bench:alpha", "default", "4096", "clif", "cpu", 4, 0, 1),
+            make_point("bench:beta", "default", "1024", "clif", "cpu", 4, 0, 1),
+            make_point("bench:beta", "default", "4096", "clif", "cpu", 4, 0, 1),
+            make_point("bench:beta", "default", "16384", "clif", "cpu", 4, 0, 1),
+            make_point("bench:gamma", "default", "1024", "clif", "cpu", 4, 0, 1),
+            make_point("bench:gamma", "default", "4096", "clif", "cpu", 4, 0, 1),
+            make_point("bench:gamma", "default", "16384", "clif", "cpu", 4, 0, 1)
+        ])
+        let pr.PairSchedule sched ← must_schedule(plan, ea, eb)
+        assert sched.pairs.length() ≡ 9
+        assert sched.pairs[0].case_id ≡ "bench:alpha"
+        assert sched.pairs[0].work_count ≡ "1024"
+        assert sched.pairs[1].work_count ≡ "4096"
+        assert sched.pairs[2].work_count ≡ "16384"
+        mut list<pr.PairObservation> obs ← empty
+
+        for from sched.pairs at [i] let pair {
+            let m.RunManifest m_first ← manifest_for_side(pair.first_half.side, ma, mb)
+            let m.RunManifest m_second ← manifest_for_side(pair.second_half.side, ma, mb)
+            if pair.case_id ≡ "bench:alpha" and pair.work_count ≡ "16384" then continue
+            if pair.case_id ≡ "bench:gamma" and pair.work_count ≡ "16384" then continue
+
+            if pair.case_id ≡ "bench:alpha" and pair.work_count ≡ "4096" {
+                obs.append(make_obs(pair.first_half, pr.TrialKind.Measured, sched.plan_digest, m_first, "a-§-1"(i), r.AttemptStatus.Failed, r.CorrectnessVerdict.Failed, 5.0, "checksum mismatch"))
+                obs.append(make_obs(pair.second_half, pr.TrialKind.Measured, sched.plan_digest, m_second, "a-§-2"(i), r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 4.0, ""))
+                continue
+            }
+            if pair.case_id ≡ "bench:gamma" and pair.work_count ≡ "4096" {
+                obs.append(make_obs(pair.first_half, pr.TrialKind.Measured, sched.plan_digest, m_first, "g-§-1"(i), r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 6.0, ""))
+                obs.append(make_obs(pair.second_half, pr.TrialKind.Measured, sched.plan_digest, m_second, "g-§-2"(i), r.AttemptStatus.TimedOut, r.CorrectnessVerdict.NotRun, 30000.0, "timeout"))
+                continue
+            }
+
+            obs.append(make_obs(pair.first_half, pr.TrialKind.Measured, sched.plan_digest, m_first, "ok-§-1"(i), r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 20.0, ""))
+            obs.append(make_obs(pair.second_half, pr.TrialKind.Measured, sched.plan_digest, m_second, "ok-§-2"(i), r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 10.0, ""))
+        }
+
+        let pr.PairReconciliation rec ← pr.reconcile_pairs(sched, obs)
+        assert rec.counts.planned ≡ 9
+        assert rec.counts.attempted ≡ 7
+        assert rec.counts.complete ≡ 5
+        assert rec.counts.incomplete ≡ 2
+        assert rec.counts.held ≡ 2
+        assert rec.counts.unattempted ≡ 0
+        assert rec.counts.rejected ≡ 0
+        assert rec.counts.speedup_eligible ≡ 5
+        assert rec.counts.complete + rec.counts.incomplete + rec.counts.held + rec.counts.unattempted + rec.counts.rejected ≡ rec.counts.planned
+        assert rec.holds.length() ≡ 2
+        assert pr.complete_pairs(rec).length() ≡ 5
+        assert pr.incomplete_pairs(rec).length() ≡ 2
+        assert pr.held_pairs(rec).length() ≡ 2
+        assert pr.pair_status_name(rec.pairs[0].status) ≡ "complete"
+        let f64 ∪ none sp0 ← rec.pairs[0].speedup_a_over_b
+        assert sp0 ⊭ none
+        if sp0 ⊭ none {
+            assert sp0 ≈ 2.0
+        }
+        assert pr.pair_status_name(rec.pairs[1].status) ≡ "incomplete"
+        assert pr.hold_reason_name(rec.pairs[1].hold_reason) ≡ "correctness_failure"
+        assert pr.pair_status_name(rec.pairs[2].status) ≡ "held"
+        assert pr.hold_reason_name(rec.pairs[2].hold_reason) ≡ "correctness_failure"
+        assert pr.pair_status_name(rec.pairs[3].status) ≡ "complete"
+        assert pr.pair_status_name(rec.pairs[4].status) ≡ "complete"
+        assert pr.pair_status_name(rec.pairs[5].status) ≡ "complete"
+        assert pr.pair_status_name(rec.pairs[7].status) ≡ "incomplete"
+        assert pr.hold_reason_name(rec.pairs[7].hold_reason) ≡ "timeout"
+        assert pr.pair_status_name(rec.pairs[8].status) ≡ "held"
+        assert pr.hold_reason_name(rec.pairs[8].hold_reason) ≡ "timeout"
+        assert pr.format_pair_summary(rec).contains("held=2")
+    }
+
+    test "keeps BA speedup orientation, compares work levels, and rejects duplicate or unrelated observations" {
+        assert pr.compare_work_levels("1024", "4096") ≡ -1
+        assert pr.compare_work_levels("4096", "16384") ≡ -1
+        assert pr.compare_work_levels("16384", "4096") ≡ 1
+        assert pr.compare_work_levels("small", "medium") ≡ -1
+        assert pr.compare_work_levels("medium", "large") ≡ -1
+        let m.RunManifest ma ← default_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1.44.0")
+        let m.RunManifest mb ← default_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0")
+        let p.BenchmarkPlan plan ← make_plan([make_point("bench:saxpy", "default", "4096", "clif", "cpu", 4, 0, 2)])
+        let pr.PairSchedule sched ← must_schedule(plan, make_endpoint("A", "rev-a", ma, "pool-cpu-01"), make_endpoint("B", "rev-b", mb, "pool-cpu-01"))
+        let pr.PlannedPair p0 ← sched.pairs[0]
+        let pr.PlannedPair p1 ← sched.pairs[1]
+        assert pr.pair_order_name(p0.order) ≡ "AB"
+        assert pr.pair_order_name(p1.order) ≡ "BA"
+        let pr.PairHalfSlot bogus_slot ← pr.PairHalfSlot { pair_key ← "pair|unknown|rep=0" } from p0.first_half
+        let list<pr.PairObservation> obs ← [
+            make_obs(p0.first_half, pr.TrialKind.Measured, sched.plan_digest, ma, "p0-a-1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 20.0, ""),
+            make_obs(p0.first_half, pr.TrialKind.Measured, sched.plan_digest, ma, "p0-a-dup", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 999.0, ""),
+            make_obs(p0.second_half, pr.TrialKind.Measured, sched.plan_digest, mb, "p0-b-1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 10.0, ""),
+            make_obs(p1.first_half, pr.TrialKind.Measured, sched.plan_digest, mb, "p1-b-1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 5.0, ""),
+            make_obs(p1.second_half, pr.TrialKind.Measured, sched.plan_digest, ma, "p1-a-1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 20.0, ""),
+            make_obs(bogus_slot, pr.TrialKind.Measured, sched.plan_digest, ma, "bogus-1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 1.0, "")
+        ]
+        let pr.PairReconciliation rec ← pr.reconcile_pairs(sched, obs)
+        assert rec.counts.planned ≡ 2
+        assert rec.counts.attempted ≡ 2
+        assert rec.counts.complete ≡ 2
+        assert rec.counts.speedup_eligible ≡ 2
+        assert rec.counts.rejected_observations ≡ 2
+        let f64 ∪ none sp0 ← rec.pairs[0].speedup_a_over_b
+        assert sp0 ⊭ none
+        if sp0 ⊭ none {
+            assert sp0 ≈ 2.0
+        }
+
+        let f64 ∪ none sp1 ← rec.pairs[1].speedup_a_over_b
+        assert sp1 ⊭ none
+        if sp1 ⊭ none {
+            assert sp1 ≈ 4.0
+        }
+    }
+}
