@@ -1,0 +1,1230 @@
++++ toml
+locale = "en"
+
++++ faber
+# Work models for bench-gpu vector, matrix, and row comparison scenarios.
+# Covers 01-saxpy through 06-rows using declared shapes, f32 dtype, explicit
+# memory boundaries, and compulsory read/write + arithmetic conventions.
+# Warmups are excluded; one iteration is separated from one timed window so
+# scaling by window_reps multiplies useful work exactly once.
+
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+const unsigned F32_BYTES = 4
+const string DEFAULT_DTYPE = "f32"
+const string DEFAULT_COMPUTE_PRECISION = "fp32"
+const string DEFAULT_ACCUMULATION = "fp32"
+const string DEFAULT_MEMORY_BOUNDARY = "dram"
+const string DEFAULT_COMPUTE_UNIT = "simd"
+
+@ public
+enum ScenarioId {
+    Saxpy = 0,
+    GridReduce = 1,
+    Scan = 2,
+    Gemm = 3,
+    Gemv = 4,
+    Rows = 5
+}
+
+@ public
+enum SizeTier {
+    Small = 0,
+    Medium = 1,
+    Large = 2
+}
+
+@ public
+enum MeasureScope {
+    Iteration = 0,
+    Window = 1
+}
+
+@ public
+enum JustificationStatus {
+    Justified = 0,
+    JustifiedWithCaveat = 1,
+    Unjustified = 2
+}
+
+@ public
+union ComparisonModelError {
+    @ shared
+    string message
+
+    UnknownScenario,
+    UnknownSize,
+    InvalidShape,
+    InvalidReps,
+    InvalidScope,
+    UnjustifiedVariant,
+    ModelFailure
+}
+
+@ public
+class ScenarioShape {
+    let unsigned n
+    let unsigned rows
+    let unsigned cols
+    let unsigned m
+    let unsigned k
+    let unsigned t
+    let unsigned d
+    let string dtype
+    let unsigned elem_bytes
+    let string accumulation
+}
+
+@ public
+class SizeSpec {
+    let SizeTier tier
+    let string canonical_name
+    let string declared_name
+    let ScenarioShape shape
+    let unsigned default_window_reps
+    let unsigned default_windows
+    let unsigned default_warmups
+    let string raw_parameters
+}
+
+@ public
+class VariantSpec {
+    let string name
+    let bool is_twin
+    let string device
+    let string mode
+    let string dtype
+    let string accumulation
+    let string kernels_per_rep
+    let JustificationStatus status
+    let string note
+}
+
+@ public
+class ScenarioFamily {
+    let ScenarioId id
+    let string case_name
+    let string catalog_id
+    let string summary
+    let string op_signature
+    let string memory_boundary
+    let string arithmetic_convention
+    let string read_write_summary
+    let string dtype
+    let unsigned elem_bytes
+    let string accumulation
+    let string oracle_kind
+    let list<SizeSpec> sizes
+    let list<VariantSpec> variants
+    let list<string> base_assumptions
+    let string uncertainty_note
+}
+
+@ public
+class VariantAudit {
+    let string scenario_id
+    let string name
+    let bool is_twin
+    let JustificationStatus status
+    let string reason
+}
+
+@ public
+class WorkBreakdown {
+    let unsigned read_bytes_per_iter
+    let unsigned write_bytes_per_iter
+    let unsigned total_bytes_per_iter
+    let unsigned ops_per_iter
+    let unsigned effective_reps
+    let unsigned total_read_bytes
+    let unsigned total_write_bytes
+    let unsigned total_bytes
+    let unsigned total_ops
+    let unsigned warmups_excluded_count
+    let unsigned launch_count_per_iter
+    let unsigned extra_unfused_read_bytes_per_iter
+}
+
+@ public
+class ScenarioWorkModel {
+    let ScenarioId scenario
+    let string catalog_id
+    let SizeTier size
+    let string declared_size
+    let MeasureScope scope
+    let string variant_name
+    let JustificationStatus justification
+    let string justification_reason
+    let bool warmups_excluded
+    let unsigned window_reps
+    let ScenarioShape shape
+    let WorkBreakdown breakdown
+    let string memory_boundary
+    let string arithmetic_convention
+    let m.WorkModel ∪ none work_model
+    let list<string> assumptions
+    let string uncertainty_note
+}
+
+fn err_scenario(string msg) → ComparisonModelError {
+    return variant UnknownScenario { message ← msg }
+}
+
+fn err_size(string msg) → ComparisonModelError {
+    return variant UnknownSize { message ← msg }
+}
+
+fn err_shape(string msg) → ComparisonModelError {
+    return variant InvalidShape { message ← msg }
+}
+
+fn err_reps(string msg) → ComparisonModelError {
+    return variant InvalidReps { message ← msg }
+}
+
+fn err_scope(string msg) → ComparisonModelError {
+    return variant InvalidScope { message ← msg }
+}
+
+fn err_unjustified(string msg) → ComparisonModelError {
+    return variant UnjustifiedVariant { message ← msg }
+}
+
+fn err_model(string msg) → ComparisonModelError {
+    return variant ModelFailure { message ← msg }
+}
+
+@ public
+fn scenario_id_name(ScenarioId id) → string {
+    match all id {
+        case ScenarioId.Saxpy then return "01-saxpy"
+        case ScenarioId.GridReduce then return "02-grid-reduce"
+        case ScenarioId.Scan then return "03-scan"
+        case ScenarioId.Gemm then return "04-gemm"
+        case ScenarioId.Gemv then return "05-gemv"
+        case ScenarioId.Rows then return "06-rows"
+    }
+}
+
+@ public
+fn scenario_catalog_id(ScenarioId id) → string {
+    return "bench-gpu:§"(scenario_id_name(id))
+}
+
+@ public
+fn parse_scenario_id(string raw) → ScenarioId ⇥ ComparisonModelError {
+    switch raw.trim() {
+        case "01-saxpy", "bench-gpu:01-saxpy", "saxpy" then return ScenarioId.Saxpy
+        case "02-grid-reduce", "bench-gpu:02-grid-reduce", "grid-reduce" then return ScenarioId.GridReduce
+        case "03-scan", "bench-gpu:03-scan", "scan" then return ScenarioId.Scan
+        case "04-gemm", "bench-gpu:04-gemm", "gemm" then return ScenarioId.Gemm
+        case "05-gemv", "bench-gpu:05-gemv", "gemv" then return ScenarioId.Gemv
+        case "06-rows", "bench-gpu:06-rows", "rows" then return ScenarioId.Rows
+        default then throw err_scenario("unknown comparison-core scenario: «§»"(raw))
+    }
+}
+
+@ public
+fn size_tier_name(SizeTier tier) → string {
+    match all tier {
+        case SizeTier.Small then return "small"
+        case SizeTier.Medium then return "medium"
+        case SizeTier.Large then return "large"
+    }
+}
+
+@ public
+fn declared_size_name(SizeTier tier) → string {
+    match all tier {
+        case SizeTier.Small then return "smoke"
+        case SizeTier.Medium then return "medium"
+        case SizeTier.Large then return "large"
+    }
+}
+
+@ public
+fn parse_size_tier(string raw) → SizeTier ⇥ ComparisonModelError {
+    switch raw.trim().lowercase() {
+        case "small", "smoke" then return SizeTier.Small
+        case "medium" then return SizeTier.Medium
+        case "large" then return SizeTier.Large
+        default then throw err_size("unknown size tier: «§»"(raw))
+    }
+}
+
+@ public
+fn measure_scope_name(MeasureScope scope) → string {
+    match all scope {
+        case MeasureScope.Iteration then return "iteration"
+        case MeasureScope.Window then return "window"
+    }
+}
+
+@ public
+fn justification_label(JustificationStatus status) → string {
+    match all status {
+        case JustificationStatus.Justified then return "justified"
+        case JustificationStatus.JustifiedWithCaveat then return "justified_with_caveat"
+        case JustificationStatus.Unjustified then return "unjustified"
+    }
+}
+
+@ public
+fn is_unjustified(JustificationStatus status) → bool {
+    match all status {
+        case JustificationStatus.Justified then return false
+        case JustificationStatus.JustifiedWithCaveat then return false
+        case JustificationStatus.Unjustified then return true
+    }
+}
+
+@ public
+fn all_scenario_ids() → list<ScenarioId> {
+    return [ScenarioId.Saxpy, ScenarioId.GridReduce, ScenarioId.Scan, ScenarioId.Gemm, ScenarioId.Gemv, ScenarioId.Rows]
+}
+
+@ public
+fn all_size_tiers() → list<SizeTier> {
+    return [SizeTier.Small, SizeTier.Medium, SizeTier.Large]
+}
+
+fn shape_1d(unsigned n) → ScenarioShape {
+    return ScenarioShape { n ← n, rows ← 0, cols ← 0, m ← 0, k ← 0, t ← 0, d ← 0, dtype ← DEFAULT_DTYPE, elem_bytes ← F32_BYTES, accumulation ← DEFAULT_ACCUMULATION }
+}
+
+fn shape_grid(unsigned rows, unsigned cols) → ScenarioShape {
+    return ScenarioShape { n ← 0, rows ← rows, cols ← cols, m ← 0, k ← 0, t ← 0, d ← 0, dtype ← DEFAULT_DTYPE, elem_bytes ← F32_BYTES, accumulation ← DEFAULT_ACCUMULATION }
+}
+
+fn shape_gemm(unsigned mm, unsigned kk, unsigned nn) → ScenarioShape {
+    return ScenarioShape { n ← nn, rows ← 0, cols ← 0, m ← mm, k ← kk, t ← 0, d ← 0, dtype ← DEFAULT_DTYPE, elem_bytes ← F32_BYTES, accumulation ← DEFAULT_ACCUMULATION }
+}
+
+fn shape_gemv(unsigned mm, unsigned kk) → ScenarioShape {
+    return ScenarioShape { n ← 0, rows ← 0, cols ← 0, m ← mm, k ← kk, t ← 0, d ← 0, dtype ← DEFAULT_DTYPE, elem_bytes ← F32_BYTES, accumulation ← DEFAULT_ACCUMULATION }
+}
+
+fn shape_rows(unsigned tt, unsigned dd) → ScenarioShape {
+    return ScenarioShape { n ← 0, rows ← 0, cols ← 0, m ← 0, k ← 0, t ← tt, d ← dd, dtype ← DEFAULT_DTYPE, elem_bytes ← F32_BYTES, accumulation ← DEFAULT_ACCUMULATION }
+}
+
+fn make_size(SizeTier tier, ScenarioShape shape, unsigned reps, unsigned windows, unsigned warmups, string raw_params) → SizeSpec {
+    return SizeSpec { tier ← tier, canonical_name ← size_tier_name(tier), declared_name ← declared_size_name(tier), shape ← shape, default_window_reps ← reps, default_windows ← windows, default_warmups ← warmups, raw_parameters ← raw_params }
+}
+
+fn make_variant(string name, bool is_twin, string device, string mode, string kernels_per_rep, JustificationStatus status, string note) → VariantSpec {
+    return VariantSpec { name ← name, is_twin ← is_twin, device ← device, mode ← mode, dtype ← DEFAULT_DTYPE, accumulation ← DEFAULT_ACCUMULATION, kernels_per_rep ← kernels_per_rep, status ← status, note ← note }
+}
+
+fn family_saxpy() → ScenarioFamily {
+    return ScenarioFamily {
+        id ← ScenarioId.Saxpy,
+        case_name ← "01-saxpy",
+        catalog_id ← "bench-gpu:01-saxpy",
+        summary ← "Vector AXPY o = 2.0 * x + y over [N] f32 tensors",
+        op_signature ← "o[N] = 2.0 * x[N] + y[N]",
+        memory_boundary ← DEFAULT_MEMORY_BOUNDARY,
+        arithmetic_convention ← "2*N f32 FLOPs (1 mul + 1 add per element)",
+        read_write_summary ← "read x[N] + read y[N] + write o[N] = 3*N*elem_bytes",
+        dtype ← DEFAULT_DTYPE,
+        elem_bytes ← F32_BYTES,
+        accumulation ← DEFAULT_ACCUMULATION,
+        oracle_kind ← "allclose",
+        sizes ← [
+            make_size(SizeTier.Small, shape_1d(262147 ↦ unsigned), 1 ↦ unsigned, 1 ↦ unsigned, 0 ↦ unsigned, "1 1 0 n=262147"),
+            make_size(SizeTier.Medium, shape_1d(1048576 ↦ unsigned), 5000 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "5000 5 2 n=1048576"),
+            make_size(SizeTier.Large, shape_1d(67108864 ↦ unsigned), 125 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "125 5 2 n=67108864")
+        ],
+        variants ← [
+            make_variant("metal", false, "metal", "run-device", "1", JustificationStatus.Justified, "single fused saxpy kernel; probe readback runs once per window outside reps loop"),
+            make_variant("mlx_idiomatic", true, "metal", "twin", "2", JustificationStatus.JustifiedWithCaveat, "eager multiply+add materializes an intermediate vector; avoidable traffic stays in elapsed time only"),
+            make_variant("mlx_compiled", true, "metal", "twin", "1", JustificationStatus.Justified, "compiled fused kernel matching compulsory 3*N*4 B and 2*N FLOPs"),
+            make_variant("mlx_metal_kernel", true, "metal", "twin", "1", JustificationStatus.Justified, "custom Metal kernel matching compulsory 3*N*4 B and 2*N FLOPs"),
+            make_variant("torch_mps", true, "mps", "twin", "2", JustificationStatus.JustifiedWithCaveat, "eager multiply+add materializes an intermediate vector; avoidable traffic stays in elapsed time only")
+        ],
+        base_assumptions ← [
+            "first_rep_ns and warmup iterations are excluded from timed window work",
+            "per-window 1-element probe readback is synchronization overhead, not scaled by window_reps",
+            "compulsory bytes assume minimum reads of x and y and write of o at the configured boundary"
+        ],
+        uncertainty_note ← "small and medium working sets may hit L2/SLC cache across repeated reps"
+    }
+}
+
+fn family_grid_reduce() → ScenarioFamily {
+    return ScenarioFamily {
+        id ← ScenarioId.GridReduce,
+        case_name ← "02-grid-reduce",
+        catalog_id ← "bench-gpu:02-grid-reduce",
+        summary ← "Whole-grid max and sum reductions over [R, C] f32 field into [2] output",
+        op_signature ← "out[2] = [max(src[R, C]), sum(src[R, C])]",
+        memory_boundary ← DEFAULT_MEMORY_BOUNDARY,
+        arithmetic_convention ← "2*(R*C - 1) f32 ops ((R*C - 1) max comparisons + (R*C - 1) additions)",
+        read_write_summary ← "compulsory read src[R, C] once + write out[2] = (R*C + 2)*elem_bytes",
+        dtype ← DEFAULT_DTYPE,
+        elem_bytes ← F32_BYTES,
+        accumulation ← DEFAULT_ACCUMULATION,
+        oracle_kind ← "allclose",
+        sizes ← [
+            make_size(SizeTier.Small, shape_grid(130 ↦ unsigned, 515 ↦ unsigned), 1 ↦ unsigned, 1 ↦ unsigned, 0 ↦ unsigned, "1 1 0 rows=130 cols=515"),
+            make_size(SizeTier.Medium, shape_grid(1024 ↦ unsigned, 1024 ↦ unsigned), 5000 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "5000 5 2 rows=1024 cols=1024"),
+            make_size(SizeTier.Large, shape_grid(4096 ↦ unsigned, 4096 ↦ unsigned), 500 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "500 5 2 rows=4096 cols=4096")
+        ],
+        variants ← [
+            make_variant("metal", false, "metal", "run-device", "2", JustificationStatus.JustifiedWithCaveat, "dispatches grid_max and grid_sum as two separate kernels; second read of src is not added to compulsory useful bytes"),
+            make_variant("mlx_idiomatic", true, "metal", "twin", "2", JustificationStatus.JustifiedWithCaveat, "dispatches max and sum separately; second read of src stays in elapsed time only"),
+            make_variant("torch_mps", true, "mps", "twin", "2", JustificationStatus.JustifiedWithCaveat, "dispatches amax and sum separately; second read of src stays in elapsed time only")
+        ],
+        base_assumptions ← [
+            "first_rep_ns and warmup iterations are excluded from timed window work",
+            "compulsory bytes count a single read of src[R, C] and 2-element write to out[2]",
+            "unfused two-launch implementations perform an extra src read per iteration (recorded separately, not in useful bytes)",
+            "max comparisons are counted at 1 op each alongside f32 additions as a lower-bound op count"
+        ],
+        uncertainty_note ← "if two-kernel src reads miss cache on large grids, effective DRAM traffic exceeds the single-read lower bound"
+    }
+}
+
+fn family_scan() → ScenarioFamily {
+    return ScenarioFamily {
+        id ← ScenarioId.Scan,
+        case_name ← "03-scan",
+        catalog_id ← "bench-gpu:03-scan",
+        summary ← "Inclusive prefix sum over [N] f32 vector",
+        op_signature ← "y[N] = inclusive_scan_sum(x[N])",
+        memory_boundary ← DEFAULT_MEMORY_BOUNDARY,
+        arithmetic_convention ← "N - 1 f32 additions (minimum sequential inclusive prefix sum work)",
+        read_write_summary ← "compulsory read x[N] + write y[N] = 2*N*elem_bytes",
+        dtype ← DEFAULT_DTYPE,
+        elem_bytes ← F32_BYTES,
+        accumulation ← DEFAULT_ACCUMULATION,
+        oracle_kind ← "exact-f32",
+        sizes ← [
+            make_size(SizeTier.Small, shape_1d(100003 ↦ unsigned), 1 ↦ unsigned, 1 ↦ unsigned, 0 ↦ unsigned, "1 1 0 n=100003"),
+            make_size(SizeTier.Medium, shape_1d(1048576 ↦ unsigned), 500 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "500 5 2 n=1048576"),
+            make_size(SizeTier.Large, shape_1d(16777216 ↦ unsigned), 40 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "40 5 2 n=16777216")
+        ],
+        variants ← [
+            make_variant("metal", false, "metal", "run-device", "1", JustificationStatus.JustifiedWithCaveat, "parallel scan may execute extra block-summary passes and adds beyond sequential N-1; useful work stays at compulsory minimum"),
+            make_variant("mlx_idiomatic", true, "metal", "twin", "1", JustificationStatus.JustifiedWithCaveat, "cumsum primitive matches compulsory 2*N*4 B and N-1 adds; internal multi-pass traffic is excluded"),
+            make_variant("torch_mps", true, "mps", "twin", "1", JustificationStatus.JustifiedWithCaveat, "cumsum primitive matches compulsory 2*N*4 B and N-1 adds; internal multi-pass traffic is excluded")
+        ],
+        base_assumptions ← [
+            "first_rep_ns and warmup iterations are excluded from timed window work",
+            "per-window 1-element probe readback is synchronization overhead, not scaled by window_reps",
+            "compulsory bytes exclude algorithm-specific intermediate tile-sum buffers"
+        ],
+        uncertainty_note ← "parallel scan implementations may perform up to ~2x more additions and extra block-sum memory traffic"
+    }
+}
+
+fn family_gemm() → ScenarioFamily {
+    return ScenarioFamily {
+        id ← ScenarioId.Gemm,
+        case_name ← "04-gemm",
+        catalog_id ← "bench-gpu:04-gemm",
+        summary ← "Dense f32 matrix multiplication C[M, N] = A[M, K] * B[K, N] with f32 accumulation",
+        op_signature ← "C[M, N] = A[M, K] @ B[K, N]",
+        memory_boundary ← DEFAULT_MEMORY_BOUNDARY,
+        arithmetic_convention ← "2*M*N*K f32 FLOPs (f32 operands, f32 accumulate)",
+        read_write_summary ← "read A[M, K] + read B[K, N] + write C[M, N] = (M*K + K*N + M*N)*elem_bytes",
+        dtype ← DEFAULT_DTYPE,
+        elem_bytes ← F32_BYTES,
+        accumulation ← DEFAULT_ACCUMULATION,
+        oracle_kind ← "allclose",
+        sizes ← [
+            make_size(SizeTier.Small, shape_gemm(100 ↦ unsigned, 70 ↦ unsigned, 90 ↦ unsigned), 1 ↦ unsigned, 1 ↦ unsigned, 0 ↦ unsigned, "1 1 0 m=100 k=70 n=90"),
+            make_size(SizeTier.Medium, shape_gemm(256 ↦ unsigned, 256 ↦ unsigned, 256 ↦ unsigned), 5000 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "5000 5 2 m=256 k=256 n=256"),
+            make_size(SizeTier.Large, shape_gemm(2048 ↦ unsigned, 2048 ↦ unsigned, 2048 ↦ unsigned), 10 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "10 5 2 m=2048 k=2048 n=2048")
+        ],
+        variants ← [
+            make_variant("metal", false, "metal", "run-device", "1", JustificationStatus.Justified, "f32 matmul with f32 accumulate; probe readback runs once per window outside reps loop"),
+            make_variant("mlx_idiomatic", true, "metal", "twin", "1", JustificationStatus.Justified, "library f32 matmul with f32 accumulate (no TF32/bf16/f16)"),
+            make_variant("torch_mps", true, "mps", "twin", "1", JustificationStatus.Justified, "library f32 matmul with float32 precision set to highest")
+        ],
+        base_assumptions ← [
+            "first_rep_ns and warmup iterations are excluded from timed window work",
+            "per-window 1-element probe readback is synchronization overhead, not scaled by window_reps",
+            "uses standard 2*M*N*K FLOP convention for dense GEMM with f32 accumulation"
+        ],
+        uncertainty_note ← "small and medium matrices may remain cache-resident across repeated reps"
+    }
+}
+
+fn family_gemv() → ScenarioFamily {
+    return ScenarioFamily {
+        id ← ScenarioId.Gemv,
+        case_name ← "05-gemv",
+        catalog_id ← "bench-gpu:05-gemv",
+        summary ← "Dense f32 matrix-vector product y[M] = W[M, K] * x[K] with f32 accumulation",
+        op_signature ← "y[M] = W[M, K] @ x[K]",
+        memory_boundary ← DEFAULT_MEMORY_BOUNDARY,
+        arithmetic_convention ← "2*M*K f32 FLOPs (f32 operands, f32 accumulate)",
+        read_write_summary ← "read W[M, K] + read x[K] + write y[M] = (M*K + K + M)*elem_bytes",
+        dtype ← DEFAULT_DTYPE,
+        elem_bytes ← F32_BYTES,
+        accumulation ← DEFAULT_ACCUMULATION,
+        oracle_kind ← "allclose",
+        sizes ← [
+            make_size(SizeTier.Small, shape_gemv(531 ↦ unsigned, 407 ↦ unsigned), 1 ↦ unsigned, 1 ↦ unsigned, 0 ↦ unsigned, "1 1 0 m=531 k=407"),
+            make_size(SizeTier.Medium, shape_gemv(960 ↦ unsigned, 960 ↦ unsigned), 2000 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "2000 5 2 m=960 k=960"),
+            make_size(SizeTier.Large, shape_gemv(49152 ↦ unsigned, 960 ↦ unsigned), 200 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "200 5 2 m=49152 k=960")
+        ],
+        variants ← [
+            make_variant("metal", false, "metal", "run-device", "1", JustificationStatus.JustifiedWithCaveat, "f32 GEMV with f32 accumulate; medium 3.69 MB W can stay L2/SLC cache-resident across reps"),
+            make_variant("mlx_idiomatic", true, "metal", "twin", "1", JustificationStatus.JustifiedWithCaveat, "library f32 GEMV; medium size can be dispatch-bound and cache-resident"),
+            make_variant("torch_mps", true, "mps", "twin", "1", JustificationStatus.JustifiedWithCaveat, "library f32 GEMV via torch.mv; medium size can be dispatch-bound and cache-resident")
+        ],
+        base_assumptions ← [
+            "first_rep_ns and warmup iterations are excluded from timed window work",
+            "per-window 1-element probe readback is synchronization overhead, not scaled by window_reps",
+            "compulsory bytes count W[M, K] read once, x[K] read once, and y[M] written once"
+        ],
+        uncertainty_note ← "medium (960x960) weight matrix (~3.69 MB) can remain cache-resident, making DRAM-only bounds appear above peak without cache measurement"
+    }
+}
+
+fn family_rows() → ScenarioFamily {
+    return ScenarioFamily {
+        id ← ScenarioId.Rows,
+        case_name ← "06-rows",
+        catalog_id ← "bench-gpu:06-rows",
+        summary ← "Row softmax and RMSNorm over [T, D] f32 activations with [D] scale vector",
+        op_signature ← "sp[T, D] = softmax(x[T, D]); ro[T, D] = rms_norm(x[T, D], w[D], 1e-5)",
+        memory_boundary ← DEFAULT_MEMORY_BOUNDARY,
+        arithmetic_convention ← "9*T*D f32 ops ((5*D - 2) softmax + (4*D + 2) rms_norm per row; exp/rsqrt counted as 1 op each)",
+        read_write_summary ← "compulsory read x[T, D] once + read w[D] + write sp[T, D] + write ro[T, D] = (3*T*D + D)*elem_bytes",
+        dtype ← DEFAULT_DTYPE,
+        elem_bytes ← F32_BYTES,
+        accumulation ← DEFAULT_ACCUMULATION,
+        oracle_kind ← "allclose",
+        sizes ← [
+            make_size(SizeTier.Small, shape_rows(37 ↦ unsigned, 130 ↦ unsigned), 1 ↦ unsigned, 1 ↦ unsigned, 0 ↦ unsigned, "1 1 0 t=37 d=130"),
+            make_size(SizeTier.Medium, shape_rows(1 ↦ unsigned, 960 ↦ unsigned), 800 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "800 5 2 t=1 d=960"),
+            make_size(SizeTier.Large, shape_rows(2048 ↦ unsigned, 960 ↦ unsigned), 500 ↦ unsigned, 5 ↦ unsigned, 2 ↦ unsigned, "500 5 2 t=2048 d=960")
+        ],
+        variants ← [
+            make_variant("metal", false, "metal", "run-device", "2", JustificationStatus.JustifiedWithCaveat, "two launches (row_softmax, row_rmsnorm); extra x read is excluded from compulsory useful bytes and exp/rsqrt count as 1 op each"),
+            make_variant("mlx_idiomatic", true, "metal", "twin", "2", JustificationStatus.JustifiedWithCaveat, "two launches (mx.softmax, mx.fast.rms_norm); extra x read excluded and exp/rsqrt count as 1 op each"),
+            make_variant("torch_mps", true, "mps", "twin", "backend-dispatched", JustificationStatus.JustifiedWithCaveat, "internal MPS kernel count not pinned by twin; mathematical useful work matches compulsory minimum")
+        ],
+        base_assumptions ← [
+            "first_rep_ns and warmup iterations are excluded from timed window work",
+            "per-window 2-element probe readback is synchronization overhead, not scaled by window_reps",
+            "compulsory bytes read shared activation x[T, D] once; unfused second read stays in elapsed time only",
+            "transcendental exp and rsqrt are counted as 1 op each, yielding a conservative op lower bound"
+        ],
+        uncertainty_note ← "unfused two-launch execution reads x twice (4*T*D + D floats) if evicted from cache; transcendental op cost exceeds 1 scalar FLOP"
+    }
+}
+
+@ public
+fn family_table() → list<ScenarioFamily> {
+    return [family_saxpy(), family_grid_reduce(), family_scan(), family_gemm(), family_gemv(), family_rows()]
+}
+
+@ public
+fn lookup_family(ScenarioId id) → ScenarioFamily {
+    match all id {
+        case ScenarioId.Saxpy then return family_saxpy()
+        case ScenarioId.GridReduce then return family_grid_reduce()
+        case ScenarioId.Scan then return family_scan()
+        case ScenarioId.Gemm then return family_gemm()
+        case ScenarioId.Gemv then return family_gemv()
+        case ScenarioId.Rows then return family_rows()
+    }
+}
+
+@ public
+fn lookup_size_spec(ScenarioFamily family, SizeTier tier) → SizeSpec {
+    for from family.sizes let spec {
+        if spec.tier ≡ tier then return spec
+    }
+
+    return family.sizes[0]
+}
+
+@ public
+fn lookup_variant_spec(ScenarioFamily family, string name) → VariantSpec ∪ none {
+    let string target ← name.trim()
+
+    for from family.variants let spec {
+        if spec.name ≡ target then return spec
+    }
+
+    return null
+}
+
+fn validate_dtype_and_bytes(ScenarioShape shape) → void ⇥ ComparisonModelError {
+    let string dt ← shape.dtype.trim().lowercase()
+    require dt.length() ≻ 0 throw err_shape("shape dtype must not be empty")
+    require shape.elem_bytes ≻ 0 throw err_shape("shape elem_bytes must be positive")
+    if dt ≡ "f32" {
+        require shape.elem_bytes ≡ F32_BYTES throw err_shape("f32 dtype requires elem_bytes = 4")
+    }
+}
+
+fn validate_shape_for_scenario(ScenarioId id, ScenarioShape shape) → void ⇥ ComparisonModelError {
+    validate_dtype_and_bytes(shape)
+
+    match all id {
+        case ScenarioId.Saxpy then require shape.n ≻ 0 throw err_shape("01-saxpy requires n > 0")
+        case ScenarioId.GridReduce {
+            require shape.rows ≻ 0 throw err_shape("02-grid-reduce requires rows > 0")
+            require shape.cols ≻ 0 throw err_shape("02-grid-reduce requires cols > 0")
+        }
+        case ScenarioId.Scan then require shape.n ≻ 0 throw err_shape("03-scan requires n > 0")
+        case ScenarioId.Gemm {
+            require shape.m ≻ 0 throw err_shape("04-gemm requires m > 0")
+            require shape.k ≻ 0 throw err_shape("04-gemm requires k > 0")
+            require shape.n ≻ 0 throw err_shape("04-gemm requires n > 0")
+        }
+        case ScenarioId.Gemv {
+            require shape.m ≻ 0 throw err_shape("05-gemv requires m > 0")
+            require shape.k ≻ 0 throw err_shape("05-gemv requires k > 0")
+        }
+        case ScenarioId.Rows {
+            require shape.t ≻ 0 throw err_shape("06-rows requires t > 0")
+            require shape.d ≻ 0 throw err_shape("06-rows requires d > 0")
+        }
+    }
+}
+
+fn compute_effective_reps(unsigned window_reps, MeasureScope scope) → unsigned ⇥ ComparisonModelError {
+    require window_reps ≻ 0 throw err_reps("window_reps must be >= 1")
+
+    match all scope {
+        case MeasureScope.Iteration {
+            require window_reps ≡ 1 throw err_scope("MeasureScope.Iteration requires window_reps == 1; use MeasureScope.Window for multi-rep windows")
+            return 1
+        }
+        case MeasureScope.Window then return window_reps
+    }
+}
+
+fn scale_breakdown(unsigned read_b, unsigned write_b, unsigned ops, unsigned reps, unsigned warmups, unsigned launches, unsigned extra_read_b) → WorkBreakdown {
+    let unsigned total_iter_b ← read_b + write_b
+    return WorkBreakdown {
+        read_bytes_per_iter ← read_b,
+        write_bytes_per_iter ← write_b,
+        total_bytes_per_iter ← total_iter_b,
+        ops_per_iter ← ops,
+        effective_reps ← reps,
+        total_read_bytes ← read_b * reps,
+        total_write_bytes ← write_b * reps,
+        total_bytes ← total_iter_b * reps,
+        total_ops ← ops * reps,
+        warmups_excluded_count ← warmups,
+        launch_count_per_iter ← launches,
+        extra_unfused_read_bytes_per_iter ← extra_read_b
+    }
+}
+
+fn breakdown_saxpy(ScenarioShape shape, unsigned reps, unsigned warmups) → WorkBreakdown {
+    let unsigned eb ← shape.elem_bytes
+    let unsigned read_b ← 2 * shape.n * eb
+    let unsigned write_b ← shape.n * eb
+    let unsigned ops ← 2 * shape.n
+    return scale_breakdown(read_b, write_b, ops, reps, warmups, 1 ↦ unsigned, 0 ↦ unsigned)
+}
+
+fn breakdown_grid_reduce(ScenarioShape shape, unsigned reps, unsigned warmups) → WorkBreakdown {
+    let unsigned eb ← shape.elem_bytes
+    let unsigned elems ← shape.rows * shape.cols
+    let unsigned read_b ← elems * eb
+    let unsigned write_b ← 2 * eb
+    let unsigned ops ← 2 * (elems - 1)
+    return scale_breakdown(read_b, write_b, ops, reps, warmups, 2 ↦ unsigned, read_b)
+}
+
+fn breakdown_scan(ScenarioShape shape, unsigned reps, unsigned warmups) → WorkBreakdown {
+    let unsigned eb ← shape.elem_bytes
+    let unsigned read_b ← shape.n * eb
+    let unsigned write_b ← shape.n * eb
+    let unsigned ops ← shape.n - 1
+    return scale_breakdown(read_b, write_b, ops, reps, warmups, 1 ↦ unsigned, 0 ↦ unsigned)
+}
+
+fn breakdown_gemm(ScenarioShape shape, unsigned reps, unsigned warmups) → WorkBreakdown {
+    let unsigned eb ← shape.elem_bytes
+    let unsigned read_elems ← shape.m * shape.k + shape.k * shape.n
+    let unsigned write_elems ← shape.m * shape.n
+    let unsigned read_b ← read_elems * eb
+    let unsigned write_b ← write_elems * eb
+    let unsigned ops ← 2 * shape.m * shape.n * shape.k
+    return scale_breakdown(read_b, write_b, ops, reps, warmups, 1 ↦ unsigned, 0 ↦ unsigned)
+}
+
+fn breakdown_gemv(ScenarioShape shape, unsigned reps, unsigned warmups) → WorkBreakdown {
+    let unsigned eb ← shape.elem_bytes
+    let unsigned read_elems ← shape.m * shape.k + shape.k
+    let unsigned write_elems ← shape.m
+    let unsigned read_b ← read_elems * eb
+    let unsigned write_b ← write_elems * eb
+    let unsigned ops ← 2 * shape.m * shape.k
+    return scale_breakdown(read_b, write_b, ops, reps, warmups, 1 ↦ unsigned, 0 ↦ unsigned)
+}
+
+fn breakdown_rows(ScenarioShape shape, unsigned reps, unsigned warmups) → WorkBreakdown {
+    let unsigned eb ← shape.elem_bytes
+    let unsigned td ← shape.t * shape.d
+    let unsigned read_b ← (td + shape.d) * eb
+    let unsigned write_b ← 2 * td * eb
+    let unsigned ops ← 9 * td
+    return scale_breakdown(read_b, write_b, ops, reps, warmups, 2 ↦ unsigned, td * eb)
+}
+
+@ public
+fn compute_breakdown(ScenarioId id, ScenarioShape shape, unsigned window_reps, MeasureScope scope, unsigned warmup_reps coalesce 0) → WorkBreakdown ⇥ ComparisonModelError {
+    validate_shape_for_scenario(id, shape)
+    let unsigned reps ← compute_effective_reps(window_reps, scope)
+
+    match all id {
+        case ScenarioId.Saxpy then return breakdown_saxpy(shape, reps, warmup_reps)
+        case ScenarioId.GridReduce then return breakdown_grid_reduce(shape, reps, warmup_reps)
+        case ScenarioId.Scan then return breakdown_scan(shape, reps, warmup_reps)
+        case ScenarioId.Gemm then return breakdown_gemm(shape, reps, warmup_reps)
+        case ScenarioId.Gemv then return breakdown_gemv(shape, reps, warmup_reps)
+        case ScenarioId.Rows then return breakdown_rows(shape, reps, warmup_reps)
+    }
+}
+
+@ public
+fn audit_variant(ScenarioFamily family, string name, bool is_twin coalesce false, string ∪ none observed_dtype coalesce null, string ∪ none observed_accum coalesce null) → VariantAudit {
+    let VariantSpec ∪ none spec ← lookup_variant_spec(family, name)
+    if spec ⊨ none {
+        return VariantAudit { scenario_id ← family.catalog_id, name ← name, is_twin ← is_twin, status ← JustificationStatus.Unjustified, reason ← "unregistered variant «§» for «§»; useful work cannot be justified"(name, family.case_name) }
+    }
+
+    if spec.is_twin ≢ is_twin {
+        return VariantAudit { scenario_id ← family.catalog_id, name ← name, is_twin ← is_twin, status ← JustificationStatus.Unjustified, reason ← "variant/twin role mismatch for «§» in «§»"(name, family.case_name) }
+    }
+
+    if observed_dtype ⊭ none {
+        let string got_dt ← observed_dtype.trim().lowercase()
+        if got_dt ≢ family.dtype {
+            return VariantAudit { scenario_id ← family.catalog_id, name ← name, is_twin ← is_twin, status ← JustificationStatus.Unjustified, reason ← "precision mismatch for «§»: observed «§» vs declared «§»"(name, got_dt, family.dtype) }
+        }
+    }
+
+    if observed_accum ⊭ none {
+        let string got_acc ← observed_accum.trim().lowercase()
+        if got_acc ≢ family.accumulation {
+            return VariantAudit { scenario_id ← family.catalog_id, name ← name, is_twin ← is_twin, status ← JustificationStatus.Unjustified, reason ← "accumulation mismatch for «§»: observed «§» vs declared «§»"(name, got_acc, family.accumulation) }
+        }
+    }
+
+    return VariantAudit { scenario_id ← family.catalog_id, name ← name, is_twin ← spec.is_twin, status ← spec.status, reason ← spec.note }
+}
+
+@ public
+fn audit_catalog_entry(ScenarioFamily family, cat.CatalogEntry entry) → list<VariantAudit> {
+    mut list<VariantAudit> audits ← empty
+
+    for from entry.variants let v {
+        audits.append(audit_variant(family, v.name, false))
+    }
+
+    for from entry.twins let t {
+        audits.append(audit_variant(family, t.name, true))
+    }
+
+    return audits
+}
+
+fn infer_is_twin(ScenarioFamily family, string name) → bool {
+    let VariantSpec ∪ none spec ← lookup_variant_spec(family, name)
+    if spec ⊭ none then return spec.is_twin
+
+    return false
+}
+
+fn resolve_size_tier(SizeTier ∪ none tier, string size_label) → SizeTier {
+    if tier ⊭ none then return tier
+    do {
+        return parse_size_tier(size_label)
+    }
+    catch err {
+        return SizeTier.Small
+    }
+}
+
+fn shape_summary(ScenarioId id, ScenarioShape shape) → string {
+    match all id {
+        case ScenarioId.Saxpy then return "n=§"(shape.n)
+        case ScenarioId.GridReduce then return "rows=§ cols=§"(shape.rows, shape.cols)
+        case ScenarioId.Scan then return "n=§"(shape.n)
+        case ScenarioId.Gemm then return "m=§ k=§ n=§"(shape.m, shape.k, shape.n)
+        case ScenarioId.Gemv then return "m=§ k=§"(shape.m, shape.k)
+        case ScenarioId.Rows then return "t=§ d=§"(shape.t, shape.d)
+    }
+}
+
+fn build_underlying_model(ScenarioFamily family, string size_label, string variant_name, MeasureScope scope, ScenarioShape shape, WorkBreakdown breakdown, string boundary, string unit_kind, list<string> assumptions) → m.WorkModel {
+    let f64 read_b ↤ breakdown.total_read_bytes
+    let f64 write_b ↤ breakdown.total_write_bytes
+    let f64 total_ops ↤ breakdown.total_ops
+    let string scope_name ← measure_scope_name(scope)
+    let string dims ← shape_summary(family.id, shape)
+    let string read_note ← "compulsory reads across § (§ reps, § warmups excluded)"(dims, breakdown.effective_reps, breakdown.warmups_excluded_count)
+    let string write_note ← "compulsory writes across § (§ reps, § warmups excluded)"(dims, breakdown.effective_reps, breakdown.warmups_excluded_count)
+    let string ops_note ← "§ (§ reps, § warmups excluded)"(family.arithmetic_convention, breakdown.effective_reps, breakdown.warmups_excluded_count)
+
+    let list<m.WorkDemand> demands ← [
+        m.memory_demand("compulsory_reads", boundary, read_b, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, read_note),
+        m.memory_demand("compulsory_writes", boundary, write_b, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, write_note),
+        m.compute_demand("useful_ops", DEFAULT_COMPUTE_PRECISION, family.accumulation, unit_kind, false, total_ops, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, ops_note)
+    ]
+    let m.WorkPhase phase ← m.WorkPhase {
+        name ← "§:§:§"(family.case_name, size_label, scope_name),
+        demands ← demands,
+        required_serial ← true,
+        dependency_reason ← "single timed § over compulsory reads, writes, and ops"(scope_name),
+        evidence ← m.EvidenceQuality.DerivedExact,
+        assumptions ← assumptions
+    }
+    return m.WorkModel {
+        name ← "§/§/§"(family.case_name, size_label, variant_name),
+        workload_id ← family.catalog_id,
+        phases ← [phase],
+        evidence ← m.EvidenceQuality.DerivedExact,
+        assumptions ← assumptions,
+        uncertainty_note ← family.uncertainty_note
+    }
+}
+
+fn collect_assumptions(ScenarioFamily family, VariantAudit audit, WorkBreakdown breakdown, MeasureScope scope) → list<string> {
+    mut list<string> out ← copy family.base_assumptions
+    out.append("scope=§ effective_reps=§ warmups_excluded=§"(measure_scope_name(scope), breakdown.effective_reps, breakdown.warmups_excluded_count))
+    if breakdown.extra_unfused_read_bytes_per_iter ≻ 0 {
+        out.append("unfused extra read excluded from useful bytes: § B/iter"(breakdown.extra_unfused_read_bytes_per_iter))
+    }
+    if audit.reason.length() ≻ 0 {
+        out.append("variant: §"(audit.reason))
+    }
+
+    return out
+}
+
+@ public
+fn build_shape_work_model(
+    ScenarioId id,
+    ScenarioShape shape,
+    string size_label,
+    unsigned window_reps coalesce 1,
+    MeasureScope ∪ none scope coalesce null,
+    string variant_name coalesce "metal",
+    string memory_boundary coalesce "dram",
+    string compute_unit_kind coalesce "simd",
+    unsigned warmup_reps coalesce 0,
+    string ∪ none observed_dtype coalesce null,
+    string ∪ none observed_accum coalesce null
+) → ScenarioWorkModel ⇥ ComparisonModelError {
+    let MeasureScope resolved_scope ← scope ⁇ MeasureScope.Window
+    let ScenarioFamily family ← lookup_family(id)
+    let WorkBreakdown breakdown ← compute_breakdown(id, shape, window_reps, resolved_scope, warmup_reps)
+    let bool is_twin ← infer_is_twin(family, variant_name)
+    let VariantAudit audit ← audit_variant(family, variant_name, is_twin, observed_dtype, observed_accum)
+    let SizeTier tier ← resolve_size_tier(null, size_label)
+    let list<string> assumptions ← collect_assumptions(family, audit, breakdown, resolved_scope)
+    let string declared_name ← declared_size_name(tier)
+
+    if is_unjustified(audit.status) {
+        return ScenarioWorkModel {
+            scenario ← id,
+            catalog_id ← family.catalog_id,
+            size ← tier,
+            declared_size ← declared_name,
+            scope ← resolved_scope,
+            variant_name ← variant_name,
+            justification ← audit.status,
+            justification_reason ← audit.reason,
+            warmups_excluded ← true,
+            window_reps ← breakdown.effective_reps,
+            shape ← shape,
+            breakdown ← breakdown,
+            memory_boundary ← memory_boundary,
+            arithmetic_convention ← family.arithmetic_convention,
+            work_model ← null,
+            assumptions ← assumptions,
+            uncertainty_note ← family.uncertainty_note
+        }
+    }
+
+    let m.WorkModel wm ← build_underlying_model(family, size_label, variant_name, resolved_scope, shape, breakdown, memory_boundary, compute_unit_kind, assumptions)
+    return ScenarioWorkModel {
+        scenario ← id,
+        catalog_id ← family.catalog_id,
+        size ← tier,
+        declared_size ← declared_name,
+        scope ← resolved_scope,
+        variant_name ← variant_name,
+        justification ← audit.status,
+        justification_reason ← audit.reason,
+        warmups_excluded ← true,
+        window_reps ← breakdown.effective_reps,
+        shape ← shape,
+        breakdown ← breakdown,
+        memory_boundary ← memory_boundary,
+        arithmetic_convention ← family.arithmetic_convention,
+        work_model ← wm,
+        assumptions ← assumptions,
+        uncertainty_note ← family.uncertainty_note
+    }
+}
+
+@ public
+fn build_scenario_work_model(
+    ScenarioId id,
+    SizeTier tier,
+    unsigned window_reps coalesce 1,
+    MeasureScope ∪ none scope coalesce null,
+    string variant_name coalesce "metal",
+    string memory_boundary coalesce "dram",
+    string compute_unit_kind coalesce "simd",
+    unsigned warmup_reps coalesce 0,
+    string ∪ none observed_dtype coalesce null,
+    string ∪ none observed_accum coalesce null
+) → ScenarioWorkModel ⇥ ComparisonModelError {
+    let ScenarioFamily family ← lookup_family(id)
+    let SizeSpec spec ← lookup_size_spec(family, tier)
+    return build_shape_work_model(
+        id,
+        spec.shape,
+        spec.canonical_name,
+        window_reps,
+        scope,
+        variant_name,
+        memory_boundary,
+        compute_unit_kind,
+        warmup_reps,
+        observed_dtype,
+        observed_accum
+    )
+}
+
+@ public
+fn evaluate_scenario_work_model(
+    ScenarioWorkModel swm,
+    hw.HardwareProfile profile,
+    f64 ∪ none elapsed_seconds,
+    g.GradeMode mode,
+    bool correct coalesce true,
+    hw.ProfileKey ∪ none expected_key coalesce null
+) → m.ModelEvaluation ⇥ ComparisonModelError {
+    if is_unjustified(swm.justification) {
+        throw err_unjustified(swm.justification_reason)
+    }
+
+    let m.WorkModel ∪ none wm ← swm.work_model
+    require wm ⊭ none throw err_unjustified("scenario work model is missing underlying WorkModel")
+
+    do {
+        return m.evaluate_model(wm, profile, elapsed_seconds, mode, correct, expected_key)
+    }
+    catch err {
+        throw err_model(err.message)
+    }
+}
+
++++ faber test
+import from "faber:fs"
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+import from "./model_comparison_core" let cc
+
+fn repo_root() → string {
+    if fs.is_regular("bench-gpu/corpus.toml") then return "."
+    if fs.is_regular("../../bench-gpu/corpus.toml") then return "../.."
+    panic "unable to locate repository root for comparison_core tests"
+}
+
+describe "family table and all three declared sizes" {
+    test "contains all six comparison-core scenarios with three sizes each" {
+        let list<cc.ScenarioFamily> table ← cc.family_table()
+        assert table.length() ≡ 6
+
+        for from table let fam {
+            assert fam.sizes.length() ≡ 3
+            assert fam.dtype ≡ "f32"
+            assert fam.elem_bytes ≡ 4
+            assert fam.accumulation ≡ "fp32"
+            assert fam.variants.length() ≽ 3
+            assert fam.catalog_id.starts_with("bench-gpu:")
+        }
+    }
+
+    test "exercises all three declared sizes across all six scenarios offline" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        mut unsigned built_count ← 0
+
+        for from cc.all_scenario_ids() let id {
+            let cc.ScenarioFamily fam ← cc.lookup_family(id)
+
+            for from cc.all_size_tiers() let tier {
+                let cc.SizeSpec spec ← cc.lookup_size_spec(fam, tier)
+                do {
+                    let cc.ScenarioWorkModel swm ← cc.build_scenario_work_model(
+                        id,
+                        tier,
+                        spec.default_window_reps,
+                        cc.MeasureScope.Window,
+                        "metal",
+                        "dram",
+                        "simd",
+                        spec.default_warmups
+                    )
+                    assert ¬ cc.is_unjustified(swm.justification)
+                    assert swm.warmups_excluded
+                    assert swm.window_reps ≡ spec.default_window_reps
+                    assert swm.breakdown.warmups_excluded_count ≡ spec.default_warmups
+                    assert swm.breakdown.total_bytes ≻ 0
+                    assert swm.breakdown.total_ops ≻ 0
+
+                    let m.WorkModel ∪ none wm ← swm.work_model
+                    assert wm ⊭ none
+                    if wm ⊭ none {
+                        let m.TimeBound bound ← m.compute_time_bound(wm, synth)
+                        assert bound.complete
+                        let f64 expected_bytes ↤ swm.breakdown.total_bytes
+                        let f64 expected_ops ↤ swm.breakdown.total_ops
+                        assert bound.useful_bytes_nominal ≈ expected_bytes
+                        assert bound.useful_ops_nominal ≈ expected_ops
+                    }
+
+                    built_count ↑
+                }
+                catch err {
+                    assert false
+                }
+            }
+        }
+
+        assert built_count ≡ 18
+    }
+
+    test "catalog entries for 01-saxpy through 06-rows match family table variants and twins" {
+        do {
+            let cat.Catalog catalog ← cat.load_catalog(repo_root())
+
+            for from cc.all_scenario_ids() let id {
+                let cc.ScenarioFamily fam ← cc.lookup_family(id)
+                let cat.CatalogEntry ∪ none entry ← cat.find_entry(catalog, fam.catalog_id)
+                assert entry ⊭ none
+                if entry ⊭ none {
+                    let list<cc.VariantAudit> audits ← cc.audit_catalog_entry(fam, entry)
+                    assert audits.length() ≡ entry.variants.length() + entry.twins.length()
+
+                    for from audits let a {
+                        assert ¬ cc.is_unjustified(a.status)
+                    }
+                }
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "parses small/smoke aliases and scenario names" {
+        do {
+            assert cc.size_tier_name(cc.parse_size_tier("smoke")) ≡ "small"
+            assert cc.size_tier_name(cc.parse_size_tier("small")) ≡ "small"
+            assert cc.size_tier_name(cc.parse_size_tier("medium")) ≡ "medium"
+            assert cc.size_tier_name(cc.parse_size_tier("large")) ≡ "large"
+            assert cc.declared_size_name(cc.SizeTier.Small) ≡ "smoke"
+            assert cc.scenario_id_name(cc.parse_scenario_id("04-gemm")) ≡ "04-gemm"
+            assert cc.scenario_id_name(cc.parse_scenario_id("bench-gpu:02-grid-reduce")) ≡ "02-grid-reduce"
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "hand-checked non-square GEMM and tail grid-reduce" {
+    test "04-gemm small (m=100, k=70, n=90) exact bytes and 2*M*N*K FLOPs" {
+        do {
+            # A: 100*70*4 = 28,000 B, B: 70*90*4 = 25,200 B, C: 100*90*4 = 36,000 B
+            # read = 53,200 B, write = 36,000 B, total = 89,200 B
+            # FLOPs = 2 * 100 * 90 * 70 = 1,260,000
+            let cc.ScenarioWorkModel swm ← cc.build_scenario_work_model(cc.ScenarioId.Gemm, cc.SizeTier.Small, 1, cc.MeasureScope.Iteration)
+            assert swm.shape.m ≡ 100
+            assert swm.shape.k ≡ 70
+            assert swm.shape.n ≡ 90
+            assert swm.breakdown.read_bytes_per_iter ≡ 53200
+            assert swm.breakdown.write_bytes_per_iter ≡ 36000
+            assert swm.breakdown.total_bytes_per_iter ≡ 89200
+            assert swm.breakdown.ops_per_iter ≡ 1260000
+            assert swm.breakdown.total_bytes ≡ 89200
+            assert swm.breakdown.total_ops ≡ 1260000
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "02-grid-reduce small (rows=130, cols=515) tail reduction exact bytes and ops" {
+        do {
+            # elems = 130 * 515 = 66,950 (non-multiple of 4 on both axes)
+            # compulsory read = 66,950 * 4 = 267,800 B, write out[2] = 8 B, total = 267,808 B
+            # extra unfused second read = 267,800 B (excluded from useful bytes)
+            # ops = 2 * (66,950 - 1) = 133,898
+            let cc.ScenarioWorkModel swm ← cc.build_scenario_work_model(cc.ScenarioId.GridReduce, cc.SizeTier.Small, 1, cc.MeasureScope.Iteration)
+            assert swm.shape.rows ≡ 130
+            assert swm.shape.cols ≡ 515
+            assert swm.breakdown.read_bytes_per_iter ≡ 267800
+            assert swm.breakdown.write_bytes_per_iter ≡ 8
+            assert swm.breakdown.total_bytes_per_iter ≡ 267808
+            assert swm.breakdown.extra_unfused_read_bytes_per_iter ≡ 267800
+            assert swm.breakdown.ops_per_iter ≡ 133898
+            assert swm.breakdown.total_bytes ≡ 267808
+            assert swm.breakdown.total_ops ≡ 133898
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "05-gemv large (m=49152, k=960) and 06-rows large (t=2048, d=960) match formulas" {
+        do {
+            # 05-gemv: W=49152*960=47185920, x=960 -> read=47186880*4=188747520 B, y=49152*4=196608 B
+            # ops = 2*49152*960 = 94371840
+            let cc.ScenarioWorkModel gemv ← cc.build_scenario_work_model(cc.ScenarioId.Gemv, cc.SizeTier.Large, 1, cc.MeasureScope.Iteration)
+            assert gemv.breakdown.read_bytes_per_iter ≡ 188747520
+            assert gemv.breakdown.write_bytes_per_iter ≡ 196608
+            assert gemv.breakdown.total_bytes_per_iter ≡ 188944128
+            assert gemv.breakdown.ops_per_iter ≡ 94371840
+
+            # 06-rows: td=2048*960=1966080 -> read=(1966080+960)*4=7868160 B, write=2*1966080*4=15728640 B
+            # ops = 9*1966080 = 17694720
+            let cc.ScenarioWorkModel rows ← cc.build_scenario_work_model(cc.ScenarioId.Rows, cc.SizeTier.Large, 1, cc.MeasureScope.Iteration)
+            assert rows.breakdown.read_bytes_per_iter ≡ 7868160
+            assert rows.breakdown.write_bytes_per_iter ≡ 15728640
+            assert rows.breakdown.total_bytes_per_iter ≡ 23596800
+            assert rows.breakdown.ops_per_iter ≡ 17694720
+            assert rows.breakdown.extra_unfused_read_bytes_per_iter ≡ 7864320
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "window repeat scaling and warmup exclusion" {
+    test "changing window_reps scales useful bytes and ops linearly exactly once" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+
+        for from cc.all_scenario_ids() let id {
+            do {
+                let cc.ScenarioWorkModel iter1 ← cc.build_scenario_work_model(id, cc.SizeTier.Small, 1, cc.MeasureScope.Iteration, "metal", "dram", "simd", 0)
+                let cc.ScenarioWorkModel win7 ← cc.build_scenario_work_model(id, cc.SizeTier.Small, 7, cc.MeasureScope.Window, "metal", "dram", "simd", 5)
+                let cc.ScenarioWorkModel win21 ← cc.build_scenario_work_model(id, cc.SizeTier.Small, 21, cc.MeasureScope.Window, "metal", "dram", "simd", 19)
+
+                assert win7.breakdown.total_bytes ≡ iter1.breakdown.total_bytes_per_iter * 7
+                assert win7.breakdown.total_ops ≡ iter1.breakdown.ops_per_iter * 7
+                assert win21.breakdown.total_bytes ≡ win7.breakdown.total_bytes * 3
+                assert win21.breakdown.total_ops ≡ win7.breakdown.total_ops * 3
+                assert win7.breakdown.warmups_excluded_count ≡ 5
+                assert win21.breakdown.warmups_excluded_count ≡ 19
+
+                let m.WorkModel ∪ none wm7 ← win7.work_model
+                let m.WorkModel ∪ none wm21 ← win21.work_model
+                assert wm7 ⊭ none and wm21 ⊭ none
+                if wm7 ⊭ none and wm21 ⊭ none {
+                    let m.TimeBound b7 ← m.compute_time_bound(wm7, synth)
+                    let m.TimeBound b21 ← m.compute_time_bound(wm21, synth)
+                    let f64 exp_bytes_21 ↤ win21.breakdown.total_bytes
+                    let f64 exp_ops_21 ↤ win21.breakdown.total_ops
+                    assert b21.useful_bytes_nominal ≈ exp_bytes_21
+                    assert b21.useful_ops_nominal ≈ exp_ops_21
+                    assert (b21.t_min_nominal ⁇ -1.0) ≈ (b7.t_min_nominal ⁇ -2.0) * 3.0
+                }
+            }
+            catch err {
+                assert false
+            }
+        }
+    }
+
+    test "rejects Iteration scope with window_reps > 1 and rejects window_reps == 0" {
+        mut bool bad_scope ← false
+        do {
+            let cc.ScenarioWorkModel ? ← cc.build_scenario_work_model(cc.ScenarioId.Saxpy, cc.SizeTier.Small, 4, cc.MeasureScope.Iteration)
+        }
+        catch err {
+            match err {
+                case InvalidScope let ? then bad_scope ← true
+                default then bad_scope ← false
+            }
+        }
+
+        mut bool bad_reps ← false
+        do {
+            let cc.ScenarioWorkModel ? ← cc.build_scenario_work_model(cc.ScenarioId.Saxpy, cc.SizeTier.Small, 0, cc.MeasureScope.Window)
+        }
+        catch err {
+            match err {
+                case InvalidReps let ? then bad_reps ← true
+                default then bad_reps ← false
+            }
+        }
+
+        assert bad_scope
+        assert bad_reps
+    }
+}
+
+describe "unjustified variant flagging and evaluation" {
+    test "flags unregistered variant and precision mismatch as Unjustified and blocks evaluation" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        do {
+            let cc.ScenarioWorkModel unknown ← cc.build_scenario_work_model(cc.ScenarioId.Saxpy, cc.SizeTier.Small, 1, cc.MeasureScope.Window, "phantom_backend")
+            assert cc.is_unjustified(unknown.justification)
+            assert unknown.work_model ⊨ none
+            assert unknown.justification_reason.contains("phantom_backend")
+
+            let cc.ScenarioWorkModel mismatch ← cc.build_scenario_work_model(cc.ScenarioId.Gemm, cc.SizeTier.Small, 1, cc.MeasureScope.Window, "metal", "dram", "simd", 0, "fp16", "fp32")
+            assert cc.is_unjustified(mismatch.justification)
+            assert mismatch.work_model ⊨ none
+            assert mismatch.justification_reason.contains("fp16")
+
+            mut bool blocked_unknown ← false
+            do {
+                let m.ModelEvaluation ? ← cc.evaluate_scenario_work_model(unknown, synth, 0.001, g.GradeMode.Production)
+            }
+            catch err {
+                match err {
+                    case UnjustifiedVariant let ? then blocked_unknown ← true
+                    default then blocked_unknown ← false
+                }
+            }
+
+            assert blocked_unknown
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "evaluates justified model against synthetic hardware profile" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        do {
+            # 05-gemv large, 200 reps: 37.7888256 GB / 500 GB/s = 0.0755776512 s
+            let cc.ScenarioWorkModel swm ← cc.build_scenario_work_model(cc.ScenarioId.Gemv, cc.SizeTier.Large, 200, cc.MeasureScope.Window, "metal", "dram", "simd", 2)
+            let m.ModelEvaluation eval ← cc.evaluate_scenario_work_model(swm, synth, 0.080, g.GradeMode.Production)
+            assert eval.bound.complete
+            assert eval.bound.limiting_resource ≡ "mem:dram"
+            assert (eval.bound.t_min_nominal ⁇ -1.0) ≈ 0.0755776512
+            assert eval.qualifies
+        }
+        catch err {
+            assert false
+        }
+    }
+}
