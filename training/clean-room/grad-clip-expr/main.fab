@@ -17,6 +17,8 @@ Whole-tensor twin of \texttt{grad-clip-lane} over one SmolLM2-360M layer ($9{,}8
 Uses one \texttt{reduce via sum} per tensor (14 launches), one host round-trip to compute the scalar scale (since \texttt{ScalarMath(Sqrt)} has no whole-tensor kernel plan), and 7 \texttt{out ⇇ g * s} scaling launches (21 launches total). Host \texttt{f64} oracle checks $\|g\|_2$ to relative $10^{-5}$ and clipped entries to $10^{-9} + 10^{-5}|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal training/clean-room/grad-clip-expr/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 @ public
 kernel fill_grad<size R, size C>(mut tensor<f32, [R, C]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
@@ -36,12 +38,12 @@ kernel scale_into<size R, size C>(tensor<f32, [R, C]> g, mut tensor<f32, [R, C]>
     out ⇇ g * s
 }
 
-fn reference_sum(int R, int C, int layer) → int {
-    mut int total ← 0
+fn reference_sum(signed R, signed C, signed layer) → signed {
+    mut signed total ← 0
 
     for exclusive R let r {
         for exclusive C let k {
-            let int b ← (r * 5 + k * 11 + layer * 3) % 13 - 6
+            let signed b ← (r * 5 + k * 11 + layer * 3) % 13 - 6
             total ← total + b * b
         }
     }
@@ -50,7 +52,7 @@ fn reference_sum(int R, int C, int layer) → int {
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -63,9 +65,9 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
     return 0
 }
 
-fn check<size R, size C>(tensor<f32, [R, C]> c, int layer, f64 scale) → int {
+fn check<size R, size C>(tensor<f32, [R, C]> c, signed layer, f64 scale) → signed {
     let list<f32> flat ← c.flatten()
-    mut int bad ← 0
+    mut signed bad ← 0
 
     for exclusive R let r {
         for exclusive C let k {
@@ -78,9 +80,9 @@ fn check<size R, size C>(tensor<f32, [R, C]> c, int layer, f64 scale) → int {
 }
 
 @ cli { name = "grad-clip-expr" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [960, 960]> g_q ← tensor<f32, [960, 960]> {}
     mut tensor<f32, [320, 960]> g_k ← tensor<f32, [320, 960]> {}
     mut tensor<f32, [320, 960]> g_v ← tensor<f32, [320, 960]> {}
@@ -155,17 +157,17 @@ main args args {
         scale ← 1024.0 / want_norm
     }
 
-    mut int clipped ← 0
+    mut signed clipped ← 0
 
     if norm ≻ 1024.0 {
         clipped ← 1
     }
 
-    print "unit grad-clip"
-    print "bytes_per_unit 117964800"
-    print "clipped §"(clipped)
-    print "norm_outside_tolerance §"(outside(norm, want_norm, 0.0, 0.00001))
-    print "gradient_outside_tolerance §"(check(c_q, 0, scale) + check(c_k, 1, scale) + check(c_v, 2, scale) + check(c_o, 3, scale) + check(c_gate, 4, scale) + check(c_up, 5, scale) + check(c_down, 6, scale))
+    console.out ⇇ "unit grad-clip\n"
+    console.out ⇇ "bytes_per_unit 117964800\n"
+    console.out ⇇ "clipped §\n"(clipped)
+    console.out ⇇ "norm_outside_tolerance §\n"(outside(norm, want_norm, 0.0, 0.00001))
+    console.out ⇇ "gradient_outside_tolerance §\n"(check(c_q, 0, scale) + check(c_k, 1, scale) + check(c_v, 2, scale) + check(c_o, 3, scale) + check(c_gate, 4, scale) + check(c_up, 5, scale) + check(c_down, 6, scale))
 }
 
 +++ faber test

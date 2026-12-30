@@ -22,6 +22,7 @@ p' &= d\,p - \eta\,\frac{m' / b_1}{\sqrt{v' / b_2} + \varepsilon}.
 Compulsory out-of-place traffic is $275.25\,\mathrm{MB}$ per unit ($40\,\mathrm{B}$/weight actual across 3 passes). Host \texttt{f64} oracle checks every 8th row against \texttt{ATOL} $+$ \texttt{RTOL}$|y_{\mathrm{ref}}|$. Run with \texttt{faber run --device metal training/clean-room/adamw-layer-expr/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
 import from "norma:kernel"
 
 @ public
@@ -79,10 +80,10 @@ fn outside_tolerance(f64 got, f64 want, f64 tolerance) → bool {
     return (got - want).abs() ≻ tolerance
 }
 
-fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<f32, [R, C]> vn, int layer) → list<int> {
-    mut int bad_p ← 0
-    mut int bad_m ← 0
-    mut int bad_v ← 0
+fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<f32, [R, C]> vn, signed layer) → list<signed> {
+    mut signed bad_p ← 0
+    mut signed bad_m ← 0
+    mut signed bad_v ← 0
 
     for exclusive R let r {
         if r % 8 ≡ 0 {
@@ -114,9 +115,9 @@ fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<
 }
 
 @ cli { name = "adamw-layer-expr" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let f32 lr ← 0.001
     let f32 decay ← 0.99999
     let f32 b1 ← 0.9
@@ -233,19 +234,19 @@ main args args {
         panic err
     }
 
-    print "unit layer"
-    print "bytes_per_unit 275251200"
-    print "launches_per_unit 21"
-    let list<int> bad_q ← check(pn_q, mn_q, vn_q, 0)
-    let list<int> bad_k ← check(pn_k, mn_k, vn_k, 1)
-    let list<int> bad_v ← check(pn_v, mn_v, vn_v, 2)
-    let list<int> bad_o ← check(pn_o, mn_o, vn_o, 3)
-    let list<int> bad_gate ← check(pn_gate, mn_gate, vn_gate, 4)
-    let list<int> bad_up ← check(pn_up, mn_up, vn_up, 5)
-    let list<int> bad_down ← check(pn_down, mn_down, vn_down, 6)
-    print "p_outside_tolerance §"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
-    print "m_outside_tolerance §"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
-    print "v_outside_tolerance §"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
+    console.out ⇇ "unit layer\n"
+    console.out ⇇ "bytes_per_unit 275251200\n"
+    console.out ⇇ "launches_per_unit 21\n"
+    let list<signed> bad_q ← check(pn_q, mn_q, vn_q, 0)
+    let list<signed> bad_k ← check(pn_k, mn_k, vn_k, 1)
+    let list<signed> bad_v ← check(pn_v, mn_v, vn_v, 2)
+    let list<signed> bad_o ← check(pn_o, mn_o, vn_o, 3)
+    let list<signed> bad_gate ← check(pn_gate, mn_gate, vn_gate, 4)
+    let list<signed> bad_up ← check(pn_up, mn_up, vn_up, 5)
+    let list<signed> bad_down ← check(pn_down, mn_down, vn_down, 6)
+    console.out ⇇ "p_outside_tolerance §\n"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
+    console.out ⇇ "m_outside_tolerance §\n"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
+    console.out ⇇ "v_outside_tolerance §\n"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
 }
 
 +++ faber test

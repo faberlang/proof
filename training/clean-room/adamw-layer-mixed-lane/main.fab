@@ -16,6 +16,7 @@ Lane-fused twin of \texttt{adamw-layer-mixed-expr} over one SmolLM2-360M layer (
 Compulsory traffic is $275.25\,\mathrm{MB}$ per unit ($32\,\mathrm{B}$/weight actual due to the second packing pass). Shares the identical dyadic inputs and host \texttt{f64} tolerances with \texttt{adamw-layer-mixed-expr}. Run with \texttt{faber run --device metal training/clean-room/adamw-layer-mixed-lane/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
 import from "norma:kernel"
 
 kernel bf16_bits(f32 x) → b32 {
@@ -84,7 +85,7 @@ kernel unpack_rows<size R, size RH, size C>(tensor<u32, [RH, C]> p, mut tensor<f
 
         if rh ≽ 0 and rh ≺ RH {
             let b32 word ← p[[rh, c]] ↦ b32
-            y[[r, c]] ← bf16_value(r % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+            y[[r, c]] ← bf16_value(when r % 2 ≡ 0 then word else word ⇒ 16)
         }
     }
 }
@@ -96,7 +97,7 @@ kernel adamw_step<size R, size RH, size C>(tensor<f32, [R, C]> p, tensor<u32, [R
 
         if rh ≽ 0 and rh ≺ RH {
             let b32 word ← g[[rh, c]] ↦ b32
-            let f32 gi ← bf16_value(r % 2 ≡ 0 ✓ word ✗ word ⇒ 16)
+            let f32 gi ← bf16_value(when r % 2 ≡ 0 then word else word ⇒ 16)
             let f32 mi ← m[[r, c]] * b1 + gi * omb1
             let f32 vi ← v[[r, c]] * b2 + gi * gi * omb2
             mn[[r, c]] ← mi
@@ -111,11 +112,11 @@ fn outside_tolerance(f64 got, f64 want, f64 tolerance) → bool {
     return ¬ ((got - want).abs() ≼ tolerance)
 }
 
-fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<f32, [R, C]> vn, tensor<f32, [R, C]> ph, int layer) → list<int> {
-    mut int bad_p ← 0
-    mut int bad_m ← 0
-    mut int bad_v ← 0
-    mut int bad_h ← 0
+fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<f32, [R, C]> vn, tensor<f32, [R, C]> ph, signed layer) → list<signed> {
+    mut signed bad_p ← 0
+    mut signed bad_m ← 0
+    mut signed bad_v ← 0
+    mut signed bad_h ← 0
 
     for exclusive R let r {
         if r % 8 ≡ 0 {
@@ -151,9 +152,9 @@ fn check<size R, size C>(tensor<f32, [R, C]> pn, tensor<f32, [R, C]> mn, tensor<
 }
 
 @ cli { name = "adamw-layer-mixed-lane" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let f32 lr ← 0.001
     let f32 decay ← 0.99999
     let f32 b1 ← 0.9
@@ -284,20 +285,20 @@ main args args {
     unpack_rows(ph_gate, mut pf_gate)
     unpack_rows(ph_up, mut pf_up)
     unpack_rows(ph_down, mut pf_down)
-    print "unit layer"
-    print "bytes_per_unit 275251200"
-    print "launches_per_unit 14"
-    let list<int> bad_q ← check(pn_q, mn_q, vn_q, pf_q, 0)
-    let list<int> bad_k ← check(pn_k, mn_k, vn_k, pf_k, 1)
-    let list<int> bad_v ← check(pn_v, mn_v, vn_v, pf_v, 2)
-    let list<int> bad_o ← check(pn_o, mn_o, vn_o, pf_o, 3)
-    let list<int> bad_gate ← check(pn_gate, mn_gate, vn_gate, pf_gate, 4)
-    let list<int> bad_up ← check(pn_up, mn_up, vn_up, pf_up, 5)
-    let list<int> bad_down ← check(pn_down, mn_down, vn_down, pf_down, 6)
-    print "p_outside_tolerance §"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
-    print "m_outside_tolerance §"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
-    print "v_outside_tolerance §"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
-    print "h_outside_tolerance §"(bad_q[3] + bad_k[3] + bad_v[3] + bad_o[3] + bad_gate[3] + bad_up[3] + bad_down[3])
+    console.out ⇇ "unit layer\n"
+    console.out ⇇ "bytes_per_unit 275251200\n"
+    console.out ⇇ "launches_per_unit 14\n"
+    let list<signed> bad_q ← check(pn_q, mn_q, vn_q, pf_q, 0)
+    let list<signed> bad_k ← check(pn_k, mn_k, vn_k, pf_k, 1)
+    let list<signed> bad_v ← check(pn_v, mn_v, vn_v, pf_v, 2)
+    let list<signed> bad_o ← check(pn_o, mn_o, vn_o, pf_o, 3)
+    let list<signed> bad_gate ← check(pn_gate, mn_gate, vn_gate, pf_gate, 4)
+    let list<signed> bad_up ← check(pn_up, mn_up, vn_up, pf_up, 5)
+    let list<signed> bad_down ← check(pn_down, mn_down, vn_down, pf_down, 6)
+    console.out ⇇ "p_outside_tolerance §\n"(bad_q[0] + bad_k[0] + bad_v[0] + bad_o[0] + bad_gate[0] + bad_up[0] + bad_down[0])
+    console.out ⇇ "m_outside_tolerance §\n"(bad_q[1] + bad_k[1] + bad_v[1] + bad_o[1] + bad_gate[1] + bad_up[1] + bad_down[1])
+    console.out ⇇ "v_outside_tolerance §\n"(bad_q[2] + bad_k[2] + bad_v[2] + bad_o[2] + bad_gate[2] + bad_up[2] + bad_down[2])
+    console.out ⇇ "h_outside_tolerance §\n"(bad_q[3] + bad_k[3] + bad_v[3] + bad_o[3] + bad_gate[3] + bad_up[3] + bad_down[3])
 }
 
 +++ faber test
