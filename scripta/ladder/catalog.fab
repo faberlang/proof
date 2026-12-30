@@ -1,0 +1,1034 @@
++++ toml
+locale = "en"
+
++++ faber
+# Deterministic, read-only inventory across the five benchmark suites:
+# bench, bench-gpu, inference, training, and stencil.
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+import from "faber:toml"
+import from "faber:value"
+
+const unsigned CATALOG_VERSION = 1
+
+@ public
+enum EntryKind {
+    FixedWork = 0,
+    Ramp = 1,
+    Comparison = 2,
+    FixedCheck = 3,
+    ExpectedFailure = 4
+}
+
+@ public
+union CatalogError {
+    @ shared
+    string message
+
+    MissingManifest,
+    MissingSource,
+    DuplicateId,
+    InvalidManifest,
+    IoFailure
+}
+
+@ public
+class ComparisonVariant {
+    let string name
+    let string directory
+    let string source_path
+    let string device
+    let string mode
+    let list<string> build_flags
+}
+
+@ public
+class ComparisonTwin {
+    let string name
+    let string run
+}
+
+@ public
+class CatalogEntry {
+    let string id
+    let string suite
+    let string name
+    let EntryKind kind
+    let string source_path
+    let string header_path
+    let string category
+    let string domain
+    let string summary
+    let string work_units
+    let bool clean_room
+    let string protocol
+    let list<string> args
+    let list<string> fixed_args
+    let list<string> optional_deps
+    let list<string> target_restrictions
+    let list<string> skip_targets
+    let list<string> expected_diagnostics
+    let list<ComparisonVariant> variants
+    let list<ComparisonTwin> twins
+}
+
+@ public
+class CatalogSummary {
+    let unsigned total
+    let unsigned bench
+    let unsigned bench_gpu
+    let unsigned inference
+    let unsigned training
+    let unsigned stencil
+    let unsigned fixed_work
+    let unsigned ramps
+    let unsigned comparisons
+    let unsigned fixed_checks
+    let unsigned expected_failures
+    let unsigned comparison_variants
+    let unsigned comparison_twins
+}
+
+@ public
+class Catalog {
+    let unsigned version
+    let string repo_root
+    let list<CatalogEntry> entries
+}
+
+@ public
+fn suite_names() → list<string> {
+    return ["bench", "bench-gpu", "inference", "training", "stencil"]
+}
+
+@ public
+fn entry_kind_name(EntryKind kind) → string {
+    match kind {
+        case FixedWork then return "fixed_work"
+        case Ramp then return "ramp"
+        case Comparison then return "comparison"
+        case FixedCheck then return "fixed_check"
+        case ExpectedFailure then return "expected_failure"
+    }
+}
+
+@ public
+fn parse_entry_kind(string name) → EntryKind ∪ none {
+    switch name {
+        case "fixed_work" then return FixedWork
+        case "ramp" then return Ramp
+        case "comparison" then return Comparison
+        case "fixed_check" then return FixedCheck
+        case "expected_failure" then return ExpectedFailure
+        default then return null
+    }
+}
+
+fn read_text(string file_path) → string ⇥ CatalogError {
+    do {
+        return fs.read_file<string>(file_path)
+    }
+    catch err {
+        throw variant IoFailure { message ← "failed to read §: §"(file_path, err) }
+    }
+}
+
+fn parse_toml_text(string text, string context) → value ⇥ CatalogError {
+    do {
+        return toml.parse(text)
+    }
+    catch err {
+        throw variant InvalidManifest { message ← "invalid TOML in §: §"(context, err) }
+    }
+}
+
+fn list_dir_sorted(string dir_path) → list<string> ⇥ CatalogError {
+    if ¬ fs.is_directory(dir_path) then return empty
+
+    do {
+        let list<string> raw ← fs.list_dir(dir_path)
+        return raw.sorted()
+    }
+    catch err {
+        throw variant IoFailure { message ← "failed to list §: §"(dir_path, err) }
+    }
+}
+
+fn extract_toml_header(string content) → string {
+    let list<string> lines ← content.split("\n")
+    if lines.length() ≡ 0 then return ""
+    if lines[0].trim() ≢ "+++ toml" then return ""
+    mut list<string> out ← empty
+
+    for range 1 ‥ lines.length() let i {
+        let string line ← lines[i]
+        if line.starts_with("+++ ") then break
+        out.append(line)
+    }
+
+    return out.join("\n")
+}
+
+fn string_from_value(value v, string fallback) → string {
+    if ¬ value.is_string(v) then return fallback
+    let string out ↤ v ⊥ fallback
+    return out
+}
+
+fn value_string(value tbl, string key, string fallback) → string {
+    let value v ← value.get(tbl, key)
+    return string_from_value(v, fallback)
+}
+
+fn value_string_list(value v) → list<string> {
+    if ¬ value.is_list(v) then return empty
+    mut list<string> out ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value item ← value.get_index(v, i)
+        if value.is_null(item) then break
+        if value.is_string(item) {
+            let string s ↤ item ⊥ ""
+            out.append(s)
+        }
+        elif value.is_int(item) {
+            let signed n ↤ item ⊥ 0
+            out.append("§"(n))
+        }
+        elif value.is_bool(item) {
+            let bool b ↤ item ⊥ false
+            out.append("§"(b))
+        }
+        i ↑
+    }
+
+    return out
+}
+
+fn unique_sorted(list<string> items) → list<string> {
+    if items.length() ≡ 0 then return empty
+    let list<string> ordered ← items.sorted()
+    mut list<string> out ← empty
+
+    for from ordered let item {
+        if item.length() ≡ 0 then continue
+        if out.length() ≡ 0 or out[out.length() - 1] ≢ item {
+            out.append(item)
+        }
+    }
+
+    return out
+}
+
+fn parse_table_keys(value tbl) → list<string> {
+    if ¬ value.is_map(tbl) then return empty
+    let string dumped ← toml.stringify(tbl) ⊥ ""
+    if dumped.length() ≡ 0 then return empty
+    mut list<string> keys ← empty
+
+    for from dumped.split("\n") let line {
+        let signed eq ← line.find(" = ") ⁇ (-1)
+        if eq ≺ 1 then continue
+        let string raw_key ← line.slice(0, eq) ⊥ ""
+        let string trimmed ← raw_key.trim().replace(«"», "")
+        if trimmed.length() ≻ 0 {
+            keys.append(trimmed)
+        }
+    }
+
+    return unique_sorted(keys)
+}
+
+fn build_domain_map(value manifest) → map<string, string> {
+    mut map<string, string> cat_to_domain ← empty
+    let value domains ← value.get(manifest, "domains")
+    let list<string> domain_names ← parse_table_keys(domains)
+
+    for from domain_names let dom {
+        let value cats_v ← value.get(domains, dom)
+        let list<string> cats ← value_string_list(cats_v)
+
+        for from cats let cat {
+            cat_to_domain[cat] ← dom
+        }
+    }
+
+    return cat_to_domain
+}
+
+fn extract_import_spec(string trimmed) → string {
+    if ¬ (trimmed.starts_with("import ") or trimmed.starts_with("importa ")) {
+        return ""
+    }
+    let signed first_q ← trimmed.find(«"») ⁇ (-1)
+    if first_q ≺ 0 then return ""
+    let string rest ← trimmed.slice(first_q + 1, trimmed.length()) ⊥ ""
+    let signed second_q ← rest.find(«"») ⁇ (-1)
+    if second_q ≼ 0 then return ""
+    return rest.slice(0, second_q) ⊥ ""
+}
+
+fn dep_namespace_from_spec(string spec) → string {
+    if spec.length() ≡ 0 then return ""
+    if spec.starts_with("./") or spec.starts_with("../") or spec.starts_with("§") {
+        return ""
+    }
+    let signed colon ← spec.find(":") ⁇ (-1)
+    if colon ≼ 0 then return ""
+    let string ns ← spec.slice(0, colon) ⊥ ""
+    if ns ∈ ["faber", "norma"] then return ""
+    return ns
+}
+
+fn detect_optional_deps_in_source(string content) → list<string> {
+    mut list<string> deps ← empty
+    mut bool in_faber ← true
+    let list<string> lines ← content.split("\n")
+
+    for from lines let line {
+        let string trimmed ← line.trim()
+        if trimmed.starts_with("+++ ") {
+            in_faber ← trimmed ≡ "+++ faber" or trimmed.starts_with("+++ faber ")
+            continue
+        }
+        if ¬ in_faber then continue
+        let string ns ← dep_namespace_from_spec(extract_import_spec(trimmed))
+        if ns.length() ≻ 0 {
+            deps.append(ns)
+        }
+    }
+
+    return unique_sorted(deps)
+}
+
+fn detect_env_dep_from_setup(string setup) → list<string> {
+    let string marker ← "bench-gpu/env/"
+    let signed idx ← setup.find(marker) ⁇ (-1)
+    if idx ≺ 0 then return empty
+    let string tail ← setup.slice(idx + marker.length(), setup.length()) ⊥ ""
+    let signed slash ← tail.find("/") ⁇ (-1)
+    let signed space ← tail.find(" ") ⁇ (-1)
+    mut signed end ← tail.length()
+    if slash ≽ 0 and slash ≺ end {
+        end ← slash
+    }
+    if space ≽ 0 and space ≺ end {
+        end ← space
+    }
+    if end ≼ 0 then return empty
+    let string env_name ← tail.slice(0, end) ⊥ ""
+    return ["env:§"(env_name)]
+}
+
+fn has_case_entry(string dir_path) → bool {
+    return fs.is_regular(path.join([dir_path, "main.fab"])) or fs.is_regular(path.join([dir_path, "faber.toml"]))
+}
+
+fn scan_cases_in_dir(string dir_path, string prefix) → list<string> ⇥ CatalogError {
+    let list<string> children ← list_dir_sorted(dir_path)
+    mut list<string> found ← empty
+
+    for from children let child {
+        if child.starts_with(".") then continue
+        if prefix.length() ≡ 0 and child ≡ "clean-room" {
+            continue
+        }
+        let string child_path ← path.join([dir_path, child])
+        if ¬ fs.is_directory(child_path) then continue
+        if ¬ has_case_entry(child_path) then continue
+        let string rel ← when prefix.length() ≡ 0 then child else "§/§"(prefix, child)
+        found.append(rel)
+    }
+
+    return found
+}
+
+fn discover_suite_case_names(string suite_dir, value manifest) → list<string> ⇥ CatalogError {
+    let value cases_v ← value.get(manifest, "cases")
+    if value.is_list(cases_v) then return value_string_list(cases_v)
+
+    mut list<string> found ← scan_cases_in_dir(suite_dir, "")
+    let string clean_dir ← path.join([suite_dir, "clean-room"])
+    if fs.is_directory(clean_dir) {
+        let list<string> clean_cases ← scan_cases_in_dir(clean_dir, "clean-room")
+        found.extend(clean_cases)
+    }
+
+    return unique_sorted(found)
+}
+
+class CasePaths {
+    let string source_path
+    let string header_path
+}
+
+class CaseClass {
+    let EntryKind kind
+    let string protocol
+}
+
+fn resolve_case_paths(string suite_name, string case_name, string suite_dir) → CasePaths ⇥ CatalogError {
+    let string case_dir ← path.join([suite_dir, case_name])
+    let string pkg_toml ← path.join([case_dir, "faber.toml"])
+    let string rel_base ← "§/§"(suite_name, case_name)
+
+    if fs.is_regular(pkg_toml) {
+        let string src_main ← path.join([case_dir, "src", "main.fab"])
+        require fs.is_regular(src_main) throw variant MissingSource { message ← "missing package entrypoint §/src/main.fab"(rel_base) }
+        return CasePaths { source_path ← rel_base, header_path ← "§/src/main.fab"(rel_base) }
+    }
+
+    let string main_fab ← path.join([case_dir, "main.fab"])
+    require fs.is_regular(main_fab) throw variant MissingSource { message ← "missing case source §/main.fab"(rel_base) }
+    return CasePaths { source_path ← "§/main.fab"(rel_base), header_path ← "§/main.fab"(rel_base) }
+}
+
+fn classify_case_entry(string suite_name, list<string> diagnostics, list<string> args) → CaseClass {
+    if diagnostics.length() ≻ 0 then return CaseClass { kind ← ExpectedFailure, protocol ← "reject" }
+
+    if suite_name ≡ "bench" then return CaseClass { kind ← FixedWork, protocol ← "fixed" }
+
+    if args.length() ≻ 0 then return CaseClass { kind ← Ramp, protocol ← "ramp" }
+
+    return CaseClass { kind ← FixedCheck, protocol ← "check" }
+}
+
+fn slice_fixed_args(list<string> args) → list<string> {
+    if args.length() ≼ 1 then return empty
+    mut list<string> out ← empty
+
+    for range 1 ‥ args.length() let i {
+        out.append(args[i])
+    }
+
+    return out
+}
+
+fn collect_header_targets(value header) → list<string> {
+    let value case_tbl ← value.get(header, "case")
+    if ¬ value.is_map(case_tbl) then return empty
+    let value targets_tbl ← value.get(case_tbl, "targets")
+    return parse_table_keys(targets_tbl)
+}
+
+fn load_standard_case(string repo_root, string suite_name, string case_name, map<string, string> domain_map) → CatalogEntry ⇥ CatalogError {
+    let string suite_dir ← path.join([repo_root, suite_name])
+    let _ paths ← resolve_case_paths(suite_name, case_name, suite_dir)
+    let string full_header ← path.join([repo_root, paths.header_path])
+    let string content ← read_text(full_header)
+    let string header_text ← extract_toml_header(content)
+    let value header ← when header_text.length() ≻ 0 then parse_toml_text(header_text, paths.header_path) else null
+
+    let string category ← value_string(header, "category", "")
+    let string domain ← domain_map.get(category) ⁇ ""
+    let string summary ← value_string(header, "summary", "")
+    let string work_units ← value_string(header, "work", "")
+    let list<string> diagnostics ← value_string_list(value.get(header, "diagnostics"))
+    let list<string> args ← value_string_list(value.find(header, "case.args"))
+    let list<string> skip_targets ← value_string_list(value.get(header, "skip_targets"))
+    let list<string> target_restrictions ← collect_header_targets(header)
+    let list<string> optional_deps ← detect_optional_deps_in_source(content)
+    let _ cls ← classify_case_entry(suite_name, diagnostics, args)
+    let list<string> fixed_args ← when cls.kind ≡ Ramp then slice_fixed_args(args) else empty
+
+    return CatalogEntry { id ← "§:§"(suite_name, case_name), suite ← suite_name, name ← case_name, kind ← cls.kind, source_path ← paths.source_path, header_path ← paths.header_path, category ← category, domain ← domain, summary ← summary, work_units ← work_units, clean_room ← case_name.starts_with("clean-room/"), protocol ← cls.protocol, args ← args, fixed_args ← fixed_args, optional_deps ← optional_deps, target_restrictions ← target_restrictions, skip_targets ← skip_targets, expected_diagnostics ← diagnostics, variants ← empty, twins ← empty }
+}
+
+fn check_relative_segment(string raw, string context) → void ⇥ CatalogError {
+    require raw.length() ≻ 0 throw variant InvalidManifest { message ← "empty relative path in §"(context) }
+    reject raw.starts_with("/") throw variant InvalidManifest { message ← "absolute path disallowed in §: §"(context, raw) }
+    for from raw.split("/") let part {
+        reject part ≡ ".." throw variant InvalidManifest { message ← "parent traversal disallowed in §: §"(context, raw) }
+    }
+}
+
+fn resolve_bench_gpu_cases_dir(value case_doc, value perf_doc) → string ⇥ CatalogError {
+    let string top_dir ← value_string(case_doc, "cases_dir", ".")
+    let string perf_dir ← value_string(perf_doc, "cases_dir", ".")
+    check_relative_segment(top_dir, "case.cases_dir")
+    check_relative_segment(perf_dir, "perf.cases_dir")
+    return when perf_dir ≢ "." then perf_dir else top_dir
+}
+
+fn load_bench_gpu_variants(string repo_root, string rel_case_base, string cases_dir, value perf_doc) → list<ComparisonVariant> ⇥ CatalogError {
+    let value vars_v ← value.get(perf_doc, "variant")
+    require value.is_list(vars_v) throw variant InvalidManifest { message ← "§/case.toml missing [[perf.variant]]"(rel_case_base) }
+
+    mut list<ComparisonVariant> variants ← empty
+    mut set<string> seen ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value var_v ← value.get_index(vars_v, i)
+        if value.is_null(var_v) then break
+        let string vname ← value_string(var_v, "name", "")
+        require vname.length() ≻ 0 throw variant InvalidManifest { message ← "§/case.toml variant[§] missing name"(rel_case_base, i) }
+        reject vname ∈ seen throw variant DuplicateId { message ← "duplicate variant '§' in §/case.toml"(vname, rel_case_base) }
+        seen.add(vname)
+
+        let string vdir ← value_string(var_v, "directory", "")
+        check_relative_segment(vdir, "§/case.toml variant '§'.directory"(rel_case_base, vname))
+        let string rel_var_dir ← when cases_dir ≡ "." then "§/§"(rel_case_base, vdir) else "§/§/§"(rel_case_base, cases_dir, vdir)
+        let string var_toml ← path.join([repo_root, rel_var_dir, "faber.toml"])
+        require fs.is_regular(var_toml) throw variant MissingSource { message ← "missing variant package §/faber.toml"(rel_var_dir) }
+
+        let string device ← value_string(var_v, "device", "")
+        let string mode ← value_string(var_v, "mode", "build-rust")
+        let list<string> flags ← value_string_list(value.get(var_v, "build_flags"))
+
+        variants.append(ComparisonVariant { name ← vname, directory ← vdir, source_path ← rel_var_dir, device ← device, mode ← mode, build_flags ← flags })
+        i ↑
+    }
+
+    require variants.length() ≻ 0 throw variant InvalidManifest { message ← "§/case.toml requires at least one variant"(rel_case_base) }
+    return variants
+}
+
+fn load_bench_gpu_twins(string rel_case_base, value perf_doc, list<ComparisonVariant> variants) → list<ComparisonTwin> ⇥ CatalogError {
+    let value twins_v ← value.get(perf_doc, "twin")
+    if ¬ value.is_list(twins_v) then return empty
+
+    mut set<string> reserved ← empty
+    reserved.add("baseline")
+    for from variants let v {
+        reserved.add(v.name)
+    }
+
+    mut list<ComparisonTwin> twins ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value t_v ← value.get_index(twins_v, i)
+        if value.is_null(t_v) then break
+        let string tname ← value_string(t_v, "name", "")
+        require tname.length() ≻ 0 throw variant InvalidManifest { message ← "§/case.toml twin[§] missing name"(rel_case_base, i) }
+        reject tname ∈ reserved throw variant DuplicateId { message ← "duplicate or colliding twin '§' in §/case.toml"(tname, rel_case_base) }
+        reserved.add(tname)
+        let string run_cmd ← value_string(t_v, "run", "")
+        require run_cmd.length() ≻ 0 throw variant InvalidManifest { message ← "§/case.toml twin '§' missing run"(rel_case_base, tname) }
+        twins.append(ComparisonTwin { name ← tname, run ← run_cmd })
+        i ↑
+    }
+
+    return twins
+}
+
+fn collect_variant_devices(list<ComparisonVariant> variants) → list<string> {
+    mut list<string> devs ← empty
+
+    for from variants let v {
+        if v.device.length() ≻ 0 {
+            devs.append(v.device)
+        }
+    }
+
+    return unique_sorted(devs)
+}
+
+fn load_bench_gpu_case(string repo_root, string case_name) → CatalogEntry ⇥ CatalogError {
+    let string rel_base ← "bench-gpu/§"(case_name)
+    let string rel_manifest ← "§/case.toml"(rel_base)
+    let string full_manifest ← path.join([repo_root, rel_manifest])
+    require fs.is_regular(full_manifest) throw variant MissingManifest { message ← "missing scenario manifest §"(rel_manifest) }
+
+    let value doc ← parse_toml_text(read_text(full_manifest), rel_manifest)
+    let string declared_id ← value_string(doc, "id", case_name)
+    require declared_id ≡ case_name throw variant InvalidManifest { message ← "§ declares id '§', expected '§'"(rel_manifest, declared_id, case_name) }
+
+    let value perf_doc ← value.get(doc, "perf")
+    require value.is_map(perf_doc) throw variant InvalidManifest { message ← "§ missing [perf] table"(rel_manifest) }
+
+    let string cases_dir ← resolve_bench_gpu_cases_dir(doc, perf_doc)
+    let list<ComparisonVariant> variants ← load_bench_gpu_variants(repo_root, rel_base, cases_dir, perf_doc)
+    let list<ComparisonTwin> twins ← load_bench_gpu_twins(rel_base, perf_doc, variants)
+    let string protocol ← value_string(perf_doc, "protocol", "wall")
+    let string setup_cmd ← value_string(value.get(perf_doc, "baseline"), "setup", "")
+    let list<string> optional_deps ← detect_env_dep_from_setup(setup_cmd)
+    let list<string> args ← value_string_list(value.get(doc, "args"))
+    let list<string> skip_targets ← value_string_list(value.get(doc, "skip_targets"))
+    let string category ← value_string(doc, "category", "comparison")
+    let string input_file ← value_string(value.get(perf_doc, "input"), "file", "")
+    if input_file.length() ≻ 0 {
+        check_relative_segment(input_file, "§ [perf.input].file"(rel_manifest))
+        let string full_input ← path.join([repo_root, rel_base, cases_dir, input_file])
+        require fs.is_regular(full_input) throw variant MissingSource { message ← "missing scenario input file §/§"(rel_base, input_file) }
+    }
+
+    return CatalogEntry { id ← "bench-gpu:§"(case_name), suite ← "bench-gpu", name ← case_name, kind ← Comparison, source_path ← rel_base, header_path ← rel_manifest, category ← category, domain ← "comparison", summary ← value_string(doc, "summary", ""), work_units ← value_string(doc, "work", protocol), clean_room ← false, protocol ← protocol, args ← args, fixed_args ← empty, optional_deps ← optional_deps, target_restrictions ← collect_variant_devices(variants), skip_targets ← skip_targets, expected_diagnostics ← empty, variants ← variants, twins ← twins }
+}
+
+@ public
+fn load_suite(string repo_root, string suite_name) → list<CatalogEntry> ⇥ CatalogError {
+    let string suite_dir ← path.join([repo_root, suite_name])
+    let string manifest_rel ← "§/corpus.toml"(suite_name)
+    let string manifest_path ← path.join([suite_dir, "corpus.toml"])
+    require fs.is_regular(manifest_path) throw variant MissingManifest { message ← "missing corpus manifest §"(manifest_rel) }
+
+    let value manifest ← parse_toml_text(read_text(manifest_path), manifest_rel)
+    let list<string> case_names ← discover_suite_case_names(suite_dir, manifest)
+    let map<string, string> domain_map ← build_domain_map(manifest)
+
+    mut set<string> seen_names ← empty
+    mut list<CatalogEntry> entries ← empty
+
+    for from case_names let case_name {
+        reject case_name ∈ seen_names throw variant DuplicateId { message ← "duplicate case '§' in suite '§'"(case_name, suite_name) }
+        seen_names.add(case_name)
+
+        if suite_name ≡ "bench-gpu" {
+            entries.append(load_bench_gpu_case(repo_root, case_name))
+        }
+        else {
+            entries.append(load_standard_case(repo_root, suite_name, case_name, domain_map))
+        }
+    }
+
+    return entries
+}
+
+@ public
+fn validate_catalog(Catalog catalog) → void ⇥ CatalogError {
+    mut set<string> seen_ids ← empty
+
+    for from catalog.entries let entry {
+        require entry.id.length() ≻ 0 throw variant InvalidManifest { message ← "catalog entry has empty id" }
+        reject entry.id ∈ seen_ids throw variant DuplicateId { message ← "duplicate catalog id '§'"(entry.id) }
+        seen_ids.add(entry.id)
+
+        let string full_source ← path.join([catalog.repo_root, entry.source_path])
+        let string full_header ← path.join([catalog.repo_root, entry.header_path])
+        require fs.exists(full_source) throw variant MissingSource { message ← "missing source path '§' for '§'"(entry.source_path, entry.id) }
+        require fs.is_regular(full_header) throw variant MissingSource { message ← "missing header path '§' for '§'"(entry.header_path, entry.id) }
+
+        for from entry.variants let v {
+            let string full_var ← path.join([catalog.repo_root, v.source_path, "faber.toml"])
+            require fs.is_regular(full_var) throw variant MissingSource { message ← "missing variant manifest '§/faber.toml' for '§'"(v.source_path, entry.id) }
+        }
+    }
+}
+
+@ public
+fn load_catalog(string repo_root) → Catalog ⇥ CatalogError {
+    mut list<CatalogEntry> entries ← empty
+
+    for from suite_names() let suite_name {
+        let list<CatalogEntry> suite_entries ← load_suite(repo_root, suite_name)
+        entries.extend(suite_entries)
+    }
+
+    let Catalog cat ← Catalog { version ← CATALOG_VERSION, repo_root ← repo_root, entries ← entries }
+    validate_catalog(cat)
+    return cat
+}
+
+@ public
+fn catalog_summary(Catalog catalog) → CatalogSummary {
+    mut unsigned bench ← 0
+    mut unsigned bench_gpu ← 0
+    mut unsigned inference ← 0
+    mut unsigned training ← 0
+    mut unsigned stencil ← 0
+    mut unsigned fixed_work ← 0
+    mut unsigned ramps ← 0
+    mut unsigned comparisons ← 0
+    mut unsigned fixed_checks ← 0
+    mut unsigned expected_failures ← 0
+    mut unsigned comparison_variants ← 0
+    mut unsigned comparison_twins ← 0
+
+    for from catalog.entries let entry {
+        switch entry.suite {
+            case "bench" then bench ↑
+            case "bench-gpu" then bench_gpu ↑
+            case "inference" then inference ↑
+            case "training" then training ↑
+            case "stencil" then stencil ↑
+            default {}
+        }
+        match entry.kind {
+            case FixedWork then fixed_work ↑
+            case Ramp then ramps ↑
+            case Comparison then comparisons ↑
+            case FixedCheck then fixed_checks ↑
+            case ExpectedFailure then expected_failures ↑
+        }
+        comparison_variants ← comparison_variants + entry.variants.length()
+        comparison_twins ← comparison_twins + entry.twins.length()
+    }
+
+    return CatalogSummary { total ← catalog.entries.length(), bench ← bench, bench_gpu ← bench_gpu, inference ← inference, training ← training, stencil ← stencil, fixed_work ← fixed_work, ramps ← ramps, comparisons ← comparisons, fixed_checks ← fixed_checks, expected_failures ← expected_failures, comparison_variants ← comparison_variants, comparison_twins ← comparison_twins }
+}
+
+@ public
+fn find_entry(Catalog catalog, string id) → CatalogEntry ∪ none {
+    for from catalog.entries let entry {
+        if entry.id ≡ id then return entry
+    }
+
+    return null
+}
+
+@ public
+fn entries_in_suite(Catalog catalog, string suite_name) → list<CatalogEntry> {
+    mut list<CatalogEntry> out ← empty
+
+    for from catalog.entries let entry {
+        if entry.suite ≡ suite_name {
+            out.append(entry)
+        }
+    }
+
+    return out
+}
+
+@ public
+fn entries_of_kind(Catalog catalog, EntryKind kind) → list<CatalogEntry> {
+    mut list<CatalogEntry> out ← empty
+
+    for from catalog.entries let entry {
+        if entry.kind ≡ kind {
+            out.append(entry)
+        }
+    }
+
+    return out
+}
+
+fn json_quote(string raw) → string {
+    let string escaped ← raw.replace("\\", "\\\\").replace(«"», «\"»).replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return «"§"»(escaped)
+}
+
+fn json_string_array(list<string> items) → string {
+    mut list<string> parts ← empty
+
+    for from items let item {
+        parts.append(json_quote(item))
+    }
+
+    return "[§]"(parts.join(","))
+}
+
+fn json_kv(string key, string encoded_value) → string {
+    return "§:§"(json_quote(key), encoded_value)
+}
+
+fn variant_to_json_text(ComparisonVariant v) → string {
+    let list<string> fields ← [json_kv("build_flags", json_string_array(v.build_flags)), json_kv("device", json_quote(v.device)), json_kv("directory", json_quote(v.directory)), json_kv("mode", json_quote(v.mode)), json_kv("name", json_quote(v.name)), json_kv("source_path", json_quote(v.source_path))]
+    return "{§}"(fields.join(","))
+}
+
+fn twin_to_json_text(ComparisonTwin t) → string {
+    let list<string> fields ← [json_kv("name", json_quote(t.name)), json_kv("run", json_quote(t.run))]
+    return "{§}"(fields.join(","))
+}
+
+fn entry_to_json_text(CatalogEntry entry) → string {
+    mut list<string> var_docs ← empty
+    for from entry.variants let v {
+        var_docs.append(variant_to_json_text(v))
+    }
+
+    mut list<string> twin_docs ← empty
+    for from entry.twins let t {
+        twin_docs.append(twin_to_json_text(t))
+    }
+
+    let list<string> fields ← [json_kv("args", json_string_array(entry.args)), json_kv("category", json_quote(entry.category)), json_kv("clean_room", "§"(entry.clean_room)), json_kv("domain", json_quote(entry.domain)), json_kv("expected_diagnostics", json_string_array(entry.expected_diagnostics)), json_kv("fixed_args", json_string_array(entry.fixed_args)), json_kv("header_path", json_quote(entry.header_path)), json_kv("id", json_quote(entry.id)), json_kv("kind", json_quote(entry_kind_name(entry.kind))), json_kv("name", json_quote(entry.name)), json_kv("optional_deps", json_string_array(entry.optional_deps)), json_kv("protocol", json_quote(entry.protocol)), json_kv("skip_targets", json_string_array(entry.skip_targets)), json_kv("source_path", json_quote(entry.source_path)), json_kv("suite", json_quote(entry.suite)), json_kv("summary", json_quote(entry.summary)), json_kv("target_restrictions", json_string_array(entry.target_restrictions)), json_kv("twins", "[§]"(twin_docs.join(","))), json_kv("variants", "[§]"(var_docs.join(","))), json_kv("work_units", json_quote(entry.work_units))]
+    return "{§}"(fields.join(","))
+}
+
+@ public
+fn catalog_to_json_text(Catalog catalog) → string {
+    let CatalogSummary s ← catalog_summary(catalog)
+    mut list<string> entry_docs ← empty
+
+    for from catalog.entries let entry {
+        entry_docs.append(entry_to_json_text(entry))
+    }
+
+    let list<string> summary_fields ← [json_kv("bench", "§"(s.bench)), json_kv("bench_gpu", "§"(s.bench_gpu)), json_kv("comparison_twins", "§"(s.comparison_twins)), json_kv("comparison_variants", "§"(s.comparison_variants)), json_kv("comparisons", "§"(s.comparisons)), json_kv("expected_failures", "§"(s.expected_failures)), json_kv("fixed_checks", "§"(s.fixed_checks)), json_kv("fixed_work", "§"(s.fixed_work)), json_kv("inference", "§"(s.inference)), json_kv("ramps", "§"(s.ramps)), json_kv("stencil", "§"(s.stencil)), json_kv("total", "§"(s.total)), json_kv("training", "§"(s.training))]
+    let list<string> root_fields ← [json_kv("entries", "[§]"(entry_docs.join(","))), json_kv("summary", "{§}"(summary_fields.join(","))), json_kv("version", "§"(catalog.version))]
+    return "{§}"(root_fields.join(","))
+}
+
+@ public
+fn catalog_to_json(Catalog catalog) → json ⇥ string {
+    return json.parse(catalog_to_json_text(catalog))
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+
+fn panic_kind() → EntryKind {
+    panic "unreachable entry kind"
+}
+
+fn fixture_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+    panic "unable to locate repository root for catalog tests"
+}
+
+fn synthetic_entry(string id, string suite, string name, string source_path, string header_path) → CatalogEntry {
+    let EntryKind kind ← parse_entry_kind("fixed_work") ⁇ panic_kind()
+    return CatalogEntry {
+        id ← id,
+        suite ← suite,
+        name ← name,
+        kind ← kind,
+        source_path ← source_path,
+        header_path ← header_path,
+        category ← "test",
+        domain ← "test",
+        summary ← "",
+        work_units ← "",
+        clean_room ← false,
+        protocol ← "fixed",
+        args ← empty,
+        fixed_args ← empty,
+        optional_deps ← empty,
+        target_restrictions ← empty,
+        skip_targets ← empty,
+        expected_diagnostics ← empty,
+        variants ← empty,
+        twins ← empty
+    }
+}
+
+fn must_load(string root) → Catalog {
+    do {
+        return load_catalog(root)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_json(Catalog cat) → json {
+    do {
+        return catalog_to_json(cat)
+    }
+    catch err {
+        panic err
+    }
+}
+
+fn must_temp_dir(string prefix) → string {
+    do {
+        return fs.create_temp_dir("", prefix)
+    }
+    catch err {
+        panic "temp dir failed: §"(err)
+    }
+}
+
+describe "catalog snapshot" {
+    test "counts match the five benchmark suites" {
+        let string root ← fixture_root()
+        let Catalog cat ← must_load(root)
+        let CatalogSummary s ← catalog_summary(cat)
+
+        assert s.bench ≡ 62
+        assert s.bench_gpu ≡ 23
+        assert s.inference ≡ 23
+        assert s.training ≡ 60
+        assert s.stencil ≡ 13
+        assert s.total ≡ 181
+        assert s.fixed_work ≡ 62
+        assert s.ramps ≡ 93
+        assert s.comparisons ≡ 23
+        assert s.fixed_checks ≡ 2
+        assert s.expected_failures ≡ 1
+        assert s.comparison_variants ≡ 32
+        assert s.comparison_twins ≡ 11
+    }
+
+    test "load_catalog is deterministic across repeated calls" {
+        let string root ← fixture_root()
+        let Catalog first ← must_load(root)
+        let Catalog second ← must_load(root)
+        let json first_doc ← must_json(first)
+        let json second_doc ← must_json(second)
+        let string first_wire ← json.stringify(first_doc)
+        let string second_wire ← json.stringify(second_doc)
+
+        assert first_wire ≡ second_wire
+        assert first_wire ≡ catalog_to_json_text(first)
+    }
+
+    test "classifies non-ramp training entries accurately" {
+        let string root ← fixture_root()
+        let Catalog cat ← must_load(root)
+
+        let _ gelu ← find_entry(cat, "training:clean-room/gelu-loss-primal")
+        assert gelu ⊭ none
+        assert entry_kind_name(gelu!kind) ≡ "fixed_check"
+        assert gelu!clean_room ≡ true
+        assert gelu!protocol ≡ "check"
+
+        let _ rec ← find_entry(cat, "training:clean-room/record-gradient-ad")
+        assert rec ⊭ none
+        assert entry_kind_name(rec!kind) ≡ "fixed_check"
+        assert rec!clean_room ≡ true
+
+        let _ rej ← find_entry(cat, "training:clean-room/record-gradient-sparse-ad")
+        assert rej ⊭ none
+        assert entry_kind_name(rej!kind) ≡ "expected_failure"
+        assert rej!expected_diagnostics.length() ≡ 1
+        assert rej!expected_diagnostics[0] ≡ "PKG001:record_gradient_sparse_unsettled"
+    }
+
+    test "does not enumerate candidate directories as active variants" {
+        let string root ← fixture_root()
+        let Catalog cat ← must_load(root)
+
+        let _ idot ← find_entry(cat, "bench-gpu:numba-integer-dot")
+        assert idot ⊭ none
+        assert idot!variants.length() ≡ 1
+        assert idot!variants[0].name ≡ "serial"
+    }
+
+    test "records domains, work units, dependencies, and devices" {
+        let string root ← fixture_root()
+        let Catalog cat ← must_load(root)
+
+        let _ mandelbrot ← find_entry(cat, "bench:float-mandelbrot")
+        assert mandelbrot ⊭ none
+        assert mandelbrot!domain ≡ "numerics"
+        assert mandelbrot!category ≡ "float"
+        assert mandelbrot!work_units.length() ≻ 0
+
+        let _ saxpy ← find_entry(cat, "bench-gpu:01-saxpy")
+        assert saxpy ⊭ none
+        assert saxpy!protocol ≡ "window_ns"
+        assert saxpy!twins.length() ≡ 3
+        assert saxpy!target_restrictions.length() ≡ 1
+        assert saxpy!target_restrictions[0] ≡ "metal"
+        assert saxpy!optional_deps.length() ≡ 1
+        assert saxpy!optional_deps[0] ≡ "env:metal"
+
+        let _ copy_state ← find_entry(cat, "stencil:copy-state")
+        assert copy_state ⊭ none
+        assert entry_kind_name(copy_state!kind) ≡ "ramp"
+        assert copy_state!source_path ≡ "stencil/copy-state"
+        assert copy_state!header_path ≡ "stencil/copy-state/src/main.fab"
+        assert copy_state!args.length() ≡ 1
+        assert copy_state!args[0] ≡ "2"
+
+        let _ attn ← find_entry(cat, "inference:attention-decode")
+        assert attn ⊭ none
+        assert entry_kind_name(attn!kind) ≡ "ramp"
+        assert attn!optional_deps.length() ≡ 1
+        assert attn!fixed_args.length() ≡ 1
+        assert attn!fixed_args[0] ≡ "512"
+    }
+}
+
+describe "catalog validation" {
+    test "rejects duplicate IDs" {
+        let string root ← fixture_root()
+        let CatalogEntry a ← synthetic_entry("bench:dup", "bench", "dup", "bench/float-mandelbrot/main.fab", "bench/float-mandelbrot/main.fab")
+        let CatalogEntry b ← synthetic_entry("bench:dup", "bench", "dup", "bench/float-mandelbrot/main.fab", "bench/float-mandelbrot/main.fab")
+        let Catalog cat ← Catalog { version ← 1, repo_root ← root, entries ← [a, b] }
+        mut bool saw_duplicate ← false
+
+        do {
+            validate_catalog(cat)
+        }
+        catch err {
+            match err {
+                case DuplicateId let ? { saw_duplicate ← true }
+                default { pass }
+            }
+        }
+
+        assert saw_duplicate
+    }
+
+    test "rejects missing source files" {
+        let string root ← fixture_root()
+        let CatalogEntry missing ← synthetic_entry("bench:ghost", "bench", "ghost", "bench/does-not-exist/main.fab", "bench/does-not-exist/main.fab")
+        let Catalog cat ← Catalog { version ← 1, repo_root ← root, entries ← [missing] }
+        mut bool saw_missing ← false
+
+        do {
+            validate_catalog(cat)
+        }
+        catch err {
+            match err {
+                case MissingSource let ? { saw_missing ← true }
+                default { pass }
+            }
+        }
+
+        assert saw_missing
+    }
+
+    test "rejects duplicate IDs in suite corpus manifest fixture" {
+        let string tmp ← must_temp_dir("proof-catalog-dup-")
+        let string suite_dir ← path.join([tmp, "stencil"])
+        let string case_dir ← path.join([suite_dir, "alpha"])
+        let string src_dir ← path.join([case_dir, "src"])
+        fs.create_dir(suite_dir) ⊥ pass
+        fs.create_dir(case_dir) ⊥ pass
+        fs.create_dir(src_dir) ⊥ pass
+        fs.write_file(path.join([suite_dir, "corpus.toml"]), «version = 1
+group = "stencil"
+cases = ["alpha", "alpha"]
+») ⊥ pass
+        fs.write_file(path.join([case_dir, "faber.toml"]), «[package]
+name = "alpha"
+») ⊥ pass
+        fs.write_file(path.join([src_dir, "main.fab"]), «+++ toml
+locale = "en"
+category = "stencil"
+[case]
+args = ["1"]
++++ faber
+main { pass }
+») ⊥ pass
+
+        mut bool saw_duplicate ← false
+        do {
+            let _ ? ← load_suite(tmp, "stencil")
+        }
+        catch err {
+            match err {
+                case DuplicateId let ? { saw_duplicate ← true }
+                default { pass }
+            }
+        }
+        fs.remove_tree(tmp) ⊥ pass
+
+        assert saw_duplicate
+    }
+
+    test "rejects missing source in suite corpus manifest fixture" {
+        let string tmp ← must_temp_dir("proof-catalog-missing-")
+        let string suite_dir ← path.join([tmp, "stencil"])
+        fs.create_dir(suite_dir) ⊥ pass
+        fs.write_file(path.join([suite_dir, "corpus.toml"]), «version = 1
+group = "stencil"
+cases = ["nonexistent"]
+») ⊥ pass
+
+        mut bool saw_missing ← false
+        do {
+            let _ ? ← load_suite(tmp, "stencil")
+        }
+        catch err {
+            match err {
+                case MissingSource let ? { saw_missing ← true }
+                default { pass }
+            }
+        }
+        fs.remove_tree(tmp) ⊥ pass
+
+        assert saw_missing
+    }
+}
