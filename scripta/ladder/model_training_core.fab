@@ -1,0 +1,957 @@
++++ toml
+locale = "en"
+
++++ faber
+# Audit and shared work-count formulas for the 28 core training entries across
+# GEMM/BF16 (8), optimizer/clipping/mixed-precision (11), loss/softmax (7), and
+# embedding (2). Separates fixed correctness fixtures from throughput ramps and
+# preserves missing work facts as null instead of silently substituting zero.
+
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+const unsigned SMOLLM2_TOKENS = 256
+const unsigned WIDE_VOCAB = 49152
+const unsigned SMOLLM2_DIM = 960
+const unsigned SMOLLM2_FFN = 2560
+const unsigned MUON_NORM_VECS = 2
+const unsigned MUON_NORM_DIM = 64
+const unsigned MUON_NS_ITERS = 5
+const unsigned DISTILL_CHUNKS = 4
+const unsigned DISTILL_CHUNK_TOKENS = 16
+const unsigned DISTILL_DIM = 32
+const unsigned DISTILL_VOCAB = 512
+
+const unsigned F32_BYTES = 4
+const unsigned BF16_BYTES = 2
+const unsigned I32_BYTES = 4
+
+@ public
+const string FIXED_PRIMAL_ID = "training:clean-room/gelu-loss-primal"
+
+@ public
+enum CoreFamily {
+    GemmForward = 0,
+    GemmBackward = 1,
+    Optimizer = 2,
+    LossSoftmax = 3,
+    Embedding = 4,
+    FixedCheckFixture = 5
+}
+
+@ public
+enum FactStatus {
+    Present = 0,
+    Missing = 1,
+    Excluded = 2
+}
+
+@ public
+enum GapSeverity {
+    Info = 0,
+    Warning = 1,
+    Critical = 2
+}
+
+@ public
+class MatrixShape {
+    let unsigned rows
+    let unsigned cols
+}
+
+@ public
+class WorkGap {
+    let string code
+    let GapSeverity severity
+    let string detail
+}
+
+@ public
+class DeclaredFacts {
+    let string entry_id
+    let string unit_label
+    let unsigned ∪ none flops_per_unit
+    let unsigned ∪ none bytes_per_unit
+    let unsigned ∪ none launches_per_unit
+    let FactStatus flops_status
+    let FactStatus bytes_status
+}
+
+@ public
+class DerivedWork {
+    let unsigned ∪ none flops_per_unit
+    let unsigned ∪ none bytes_per_unit
+    let unsigned ∪ none unique_bytes_per_unit
+    let unsigned wasted_flops_per_unit
+    let unsigned wasted_bytes_per_unit
+    let string formula_key
+    let string precision
+    let string accumulation
+    let bool required_serial
+}
+
+@ public
+class AuditEntry {
+    let string id
+    let string name
+    let string category
+    let CoreFamily family
+    let bool throughput_eligible
+    let string exclusion_reason
+    let bool clean_room
+    let string formula_key
+    let DeclaredFacts declared
+    let DerivedWork derived
+    let bool flops_match
+    let bool bytes_match
+    let list<WorkGap> gaps
+    let list<string> assumptions
+}
+
+@ public
+class ReconciliationReport {
+    let unsigned expected_count
+    let unsigned audited_count
+    let unsigned catalog_matched_count
+    let unsigned throughput_eligible_count
+    let unsigned fixed_check_count
+    let unsigned gemm_count
+    let unsigned optimizer_count
+    let unsigned loss_count
+    let unsigned embedding_count
+    let unsigned missing_flops_count
+    let unsigned missing_bytes_count
+    let unsigned discrepancy_count
+    let list<string> missing_from_catalog
+    let list<string> extra_in_catalog
+    let list<AuditEntry> entries
+}
+
+@ public
+fn core_family_name(CoreFamily family) → string {
+    match all family {
+        case GemmForward then return "gemm_forward"
+        case GemmBackward then return "gemm_backward"
+        case Optimizer then return "optimizer"
+        case LossSoftmax then return "loss_softmax"
+        case Embedding then return "embedding"
+        case FixedCheckFixture then return "fixed_check_fixture"
+    }
+}
+
+@ public
+fn is_core_family(CoreFamily a, CoreFamily b) → bool {
+    return core_family_name(a) ≡ core_family_name(b)
+}
+
+@ public
+fn fact_status_name(FactStatus status) → string {
+    match all status {
+        case Present then return "present"
+        case Missing then return "missing"
+        case Excluded then return "excluded"
+    }
+}
+
+@ public
+fn is_fact_status(FactStatus a, FactStatus b) → bool {
+    return fact_status_name(a) ≡ fact_status_name(b)
+}
+
+@ public
+fn gap_severity_name(GapSeverity severity) → string {
+    match all severity {
+        case Info then return "info"
+        case Warning then return "warning"
+        case Critical then return "critical"
+    }
+}
+
+@ public
+fn is_gap_severity(GapSeverity a, GapSeverity b) → bool {
+    return gap_severity_name(a) ≡ gap_severity_name(b)
+}
+
+@ public
+fn core_categories() → list<string> {
+    return ["embedding", "gemm", "loss", "optimizer"]
+}
+
+@ public
+fn smollm2_layer_projections() → list<MatrixShape> {
+    return [
+        MatrixShape { rows ← 960, cols ← 960 },
+        MatrixShape { rows ← 960, cols ← 320 },
+        MatrixShape { rows ← 960, cols ← 320 },
+        MatrixShape { rows ← 960, cols ← 960 },
+        MatrixShape { rows ← 960, cols ← 2560 },
+        MatrixShape { rows ← 960, cols ← 2560 },
+        MatrixShape { rows ← 2560, cols ← 960 }
+    ]
+}
+
+@ public
+fn muon_scaled_projections() → list<MatrixShape> {
+    return [
+        MatrixShape { rows ← 64, cols ← 64 },
+        MatrixShape { rows ← 32, cols ← 64 },
+        MatrixShape { rows ← 32, cols ← 64 },
+        MatrixShape { rows ← 64, cols ← 64 },
+        MatrixShape { rows ← 128, cols ← 64 },
+        MatrixShape { rows ← 128, cols ← 64 },
+        MatrixShape { rows ← 64, cols ← 128 }
+    ]
+}
+
+@ public
+fn gemm_flops(unsigned rows, unsigned inner, unsigned cols) → unsigned {
+    return 2 * rows * inner * cols
+}
+
+@ public
+fn gemm_backward_flops(unsigned rows, unsigned inner, unsigned cols) → unsigned {
+    return 4 * rows * inner * cols
+}
+
+@ public
+fn gemm_bytes_per_launch(unsigned rows, unsigned inner, unsigned cols, unsigned elem_bytes) → unsigned {
+    let unsigned elems ← rows * inner + inner * cols + rows * cols
+    return elems * elem_bytes
+}
+
+@ public
+fn layer_weight_count(list<MatrixShape> shapes) → unsigned {
+    mut unsigned total ← 0
+
+    for from shapes let s {
+        total ← total + s.rows * s.cols
+    }
+
+    return total
+}
+
+@ public
+fn layer_gemm_fwd_flops(unsigned tokens, list<MatrixShape> shapes) → unsigned {
+    mut unsigned total ← 0
+
+    for from shapes let s {
+        total ← total + gemm_flops(tokens, s.rows, s.cols)
+    }
+
+    return total
+}
+
+@ public
+fn layer_gemm_bwd_flops(unsigned tokens, list<MatrixShape> shapes) → unsigned {
+    mut unsigned total ← 0
+
+    for from shapes let s {
+        total ← total + gemm_backward_flops(tokens, s.rows, s.cols)
+    }
+
+    return total
+}
+
+@ public
+fn layer_gemm_fwd_bytes_per_launch(unsigned tokens, list<MatrixShape> shapes, unsigned elem_bytes) → unsigned {
+    mut unsigned total ← 0
+
+    for from shapes let s {
+        total ← total + gemm_bytes_per_launch(tokens, s.rows, s.cols, elem_bytes)
+    }
+
+    return total
+}
+
+@ public
+fn layer_gemm_fwd_bytes_unique(unsigned tokens, unsigned x_cols, unsigned h_cols, list<MatrixShape> shapes, unsigned elem_bytes) → unsigned {
+    mut unsigned out_elems ← 0
+
+    for from shapes let s {
+        out_elems ← out_elems + tokens * s.cols
+    }
+
+    let unsigned weight_elems ← layer_weight_count(shapes)
+    let unsigned input_elems ← tokens * x_cols + tokens * h_cols
+    return (weight_elems + out_elems + input_elems) * elem_bytes
+}
+
+@ public
+fn layer_gemm_bwd_bytes_per_launch(unsigned tokens, list<MatrixShape> shapes, unsigned elem_bytes) → unsigned {
+    mut unsigned total ← 0
+
+    for from shapes let s {
+        total ← total + 2 * gemm_bytes_per_launch(tokens, s.rows, s.cols, elem_bytes)
+    }
+
+    return total
+}
+
+@ public
+fn layer_gemm_bwd_bytes_unique(unsigned tokens, unsigned x_cols, unsigned h_cols, list<MatrixShape> shapes, unsigned elem_bytes) → unsigned {
+    mut unsigned dy_elems ← 0
+    mut unsigned dx_elems ← 0
+
+    for from shapes let s {
+        dy_elems ← dy_elems + tokens * s.cols
+        dx_elems ← dx_elems + tokens * s.rows
+    }
+
+    let unsigned weight_elems ← layer_weight_count(shapes)
+    let unsigned input_elems ← tokens * x_cols + tokens * h_cols
+    return (2 * weight_elems + dy_elems + dx_elems + input_elems) * elem_bytes
+}
+
+@ public
+fn optimizer_adamw_f32_bytes(unsigned params) → unsigned {
+    return 7 * F32_BYTES * params
+}
+
+@ public
+fn optimizer_adamw_mixed_bytes(unsigned params) → unsigned {
+    # Read p(f32)+g(bf16)+m(f32)+v(f32)=14B; write pn(f32)+mn(f32)+vn(f32)+ph(bf16)=14B.
+    return (3 * F32_BYTES + BF16_BYTES) * 2 * params
+}
+
+@ public
+fn optimizer_sgd_f32_bytes(unsigned params) → unsigned {
+    return 3 * F32_BYTES * params
+}
+
+@ public
+fn optimizer_grad_clip_bytes(unsigned params) → unsigned {
+    # Global L2 norm forces 2 reads of g (sumsq then scale) plus 1 write of clipped g.
+    return 3 * F32_BYTES * params
+}
+
+@ public
+fn muon_ns_flops(list<MatrixShape> shapes, unsigned iters) → unsigned {
+    mut unsigned per_iter ← 0
+
+    for from shapes let s {
+        let unsigned m_dim ← when s.rows ≼ s.cols then s.rows else s.cols
+        let unsigned n_dim ← when s.rows ≽ s.cols then s.rows else s.cols
+        let unsigned xxt ← 2 * m_dim * m_dim * n_dim
+        let unsigned a2 ← 2 * m_dim * m_dim * m_dim
+        let unsigned bx ← 2 * m_dim * m_dim * n_dim
+        per_iter ← per_iter + xxt + a2 + bx
+    }
+
+    return iters * per_iter
+}
+
+@ public
+fn muon_hybrid_bytes(list<MatrixShape> shapes, unsigned norm_vecs, unsigned norm_dim) → unsigned {
+    let unsigned w_2d ← layer_weight_count(shapes)
+    let unsigned bytes_2d ← 5 * F32_BYTES * w_2d
+    let unsigned bytes_1d ← 7 * F32_BYTES * norm_vecs * norm_dim
+    return bytes_2d + bytes_1d
+}
+
+@ public
+fn softmax_wide_bytes(unsigned rows, unsigned cols, unsigned elem_bytes) → unsigned {
+    return 2 * rows * cols * elem_bytes
+}
+
+@ public
+fn cross_entropy_hand_bytes(unsigned rows, unsigned cols) → unsigned {
+    return 2 * rows * cols * F32_BYTES + rows * I32_BYTES + rows * F32_BYTES
+}
+
+@ public
+fn cross_entropy_ad_bytes(unsigned rows, unsigned cols) → unsigned {
+    return 3 * rows * cols * F32_BYTES + F32_BYTES
+}
+
+@ public
+fn embedding_bwd_compulsory_bytes(unsigned tokens, unsigned vocab, unsigned dim) → unsigned {
+    return vocab * dim * F32_BYTES + tokens * dim * F32_BYTES + tokens * I32_BYTES
+}
+
+@ public
+fn embedding_bwd_declared_bytes(unsigned tokens, unsigned vocab, unsigned dim) → unsigned {
+    return vocab * dim * F32_BYTES + 2 * tokens * dim * F32_BYTES + tokens * I32_BYTES
+}
+
+@ public
+fn embedding_bwd_ad_dense_flops(unsigned tokens, unsigned vocab, unsigned dim) → unsigned {
+    return 4 * tokens * vocab * dim
+}
+
+@ public
+fn embedding_bwd_ad_wasted_bytes(unsigned tokens, unsigned vocab, unsigned dim) → unsigned {
+    return 2 * tokens * vocab * F32_BYTES + vocab * dim * F32_BYTES
+}
+
+@ public
+fn chunked_distill_matmul_flops(unsigned num_chunks, unsigned chunk_tokens, unsigned dim, unsigned vocab) → unsigned {
+    # Per chunk: student proj, teacher proj, dH = dz * W^T, dW = H^T * dz (4 matmuls).
+    return num_chunks * 4 * gemm_flops(chunk_tokens, dim, vocab)
+}
+
+@ public
+fn validate_declared_fact_non_zero(unsigned ∪ none value, FactStatus status) → bool {
+    if is_fact_status(status, FactStatus.Present) {
+        if value ⊨ none then return false
+        return value ≻ 0
+    }
+
+    return value ⊨ none
+}
+
+fn gap(string code, GapSeverity severity, string detail) → WorkGap {
+    return WorkGap { code ← code, severity ← severity, detail ← detail }
+}
+
+fn classify_fact_status(unsigned ∪ none value, bool excluded) → FactStatus {
+    if excluded then return FactStatus.Excluded
+    if value ⊨ none then return FactStatus.Missing
+    return FactStatus.Present
+}
+
+fn make_declared(string id, string unit_label, unsigned ∪ none flops, unsigned ∪ none bytes, unsigned ∪ none launches, bool excluded coalesce false) → DeclaredFacts {
+    let FactStatus fs ← classify_fact_status(flops, excluded)
+    let FactStatus bs ← classify_fact_status(bytes, excluded)
+    return DeclaredFacts { entry_id ← id, unit_label ← unit_label, flops_per_unit ← flops, bytes_per_unit ← bytes, launches_per_unit ← launches, flops_status ← fs, bytes_status ← bs }
+}
+
+fn opt_eq(unsigned ∪ none a, unsigned ∪ none b) → bool {
+    if a ⊨ none and b ⊨ none then return true
+    if a ⊨ none or b ⊨ none then return false
+    return a ≡ b
+}
+
+fn check_fact_match(bool eligible, unsigned ∪ none declared, unsigned ∪ none derived) → bool {
+    if ¬ eligible then return true
+    if declared ⊨ none then return false
+    return opt_eq(declared, derived)
+}
+
+fn make_entry(string name, string category, CoreFamily family, bool eligible, string excl_reason, DeclaredFacts decl, DerivedWork drv, list<WorkGap> gaps, list<string> assumptions) → AuditEntry {
+    let string id ← "training:§"(name)
+    let bool flops_ok ← check_fact_match(eligible, decl.flops_per_unit, drv.flops_per_unit)
+    let bool bytes_ok ← check_fact_match(eligible, decl.bytes_per_unit, drv.bytes_per_unit)
+    return AuditEntry { id ← id, name ← name, category ← category, family ← family, throughput_eligible ← eligible, exclusion_reason ← excl_reason, clean_room ← name.starts_with("clean-room/"), formula_key ← drv.formula_key, declared ← decl, derived ← drv, flops_match ← flops_ok, bytes_match ← bytes_ok, gaps ← gaps, assumptions ← assumptions }
+}
+
+fn append_gemm_entries(mut list<AuditEntry> out) → void {
+    let list<MatrixShape> shapes ← smollm2_layer_projections()
+    let unsigned fwd_flops ← layer_gemm_fwd_flops(SMOLLM2_TOKENS, shapes)
+    let unsigned bwd_flops ← layer_gemm_bwd_flops(SMOLLM2_TOKENS, shapes)
+    let unsigned bf16_launch ← layer_gemm_fwd_bytes_per_launch(SMOLLM2_TOKENS, shapes, BF16_BYTES)
+    let unsigned bf16_unique ← layer_gemm_fwd_bytes_unique(SMOLLM2_TOKENS, SMOLLM2_DIM, SMOLLM2_FFN, shapes, BF16_BYTES)
+    let unsigned f32_launch ← layer_gemm_fwd_bytes_per_launch(SMOLLM2_TOKENS, shapes, F32_BYTES)
+    let unsigned f32_unique ← layer_gemm_fwd_bytes_unique(SMOLLM2_TOKENS, SMOLLM2_DIM, SMOLLM2_FFN, shapes, F32_BYTES)
+    let unsigned bwd_launch ← layer_gemm_bwd_bytes_per_launch(SMOLLM2_TOKENS, shapes, F32_BYTES)
+    let unsigned bwd_unique ← layer_gemm_bwd_bytes_unique(SMOLLM2_TOKENS, SMOLLM2_DIM, SMOLLM2_FFN, shapes, F32_BYTES)
+
+    let DerivedWork drv_bf16 ← DerivedWork { flops_per_unit ← fwd_flops, bytes_per_unit ← bf16_launch, unique_bytes_per_unit ← bf16_unique, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "gemm-layer-fwd-bf16", precision ← "bf16", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_f32 ← DerivedWork { flops_per_unit ← fwd_flops, bytes_per_unit ← f32_launch, unique_bytes_per_unit ← f32_unique, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "gemm-layer-fwd-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_bwd ← DerivedWork { flops_per_unit ← bwd_flops, bytes_per_unit ← bwd_launch, unique_bytes_per_unit ← bwd_unique, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "gemm-layer-bwd-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+
+    let WorkGap shared_act ← gap("shared-activation-boundary", GapSeverity.Info, "declares per-launch 28344320 B; unique boundary with shared x is 25886720 B")
+    let WorkGap miss_b ← gap("missing-declared-bytes", GapSeverity.Warning, "bytes_per_unit is not printed; derived compulsory traffic is kept separate")
+
+    out.append(make_entry("clean-room/bf16-native-gemm", "gemm", CoreFamily.GemmForward, true, "", make_declared("training:clean-room/bf16-native-gemm", "layer", 5033164800, 28344320, 7), drv_bf16, [shared_act], ["7 SmolLM2-360M projections at T=256, native bf16 storage"]))
+    out.append(make_entry("clean-room/gemm-layer-bf16-expr", "gemm", CoreFamily.GemmForward, true, "", make_declared("training:clean-room/gemm-layer-bf16-expr", "layer", 5033164800, 28344320, 23), drv_bf16, [shared_act, gap("packed-u32-unpack-overhead", GapSeverity.Info, "23 launches include unpack/pack staging; extra f32 traffic belongs in elapsed time only")], ["7 projections packed two bf16 per u32 with f32 matmul staging"]))
+    out.append(make_entry("clean-room/gemm-layer-bf16-lane", "gemm", CoreFamily.GemmForward, true, "", make_declared("training:clean-room/gemm-layer-bf16-lane", "layer", 5033164800, 28344320, 7), drv_bf16, [shared_act, gap("packed-u32-emulation", GapSeverity.Info, "packed u32 representation of bf16 pairs")], ["7 fused lane kernels over packed u32 bf16 pairs"]))
+    out.append(make_entry("clean-room/gemm-layer-expr", "gemm", CoreFamily.GemmForward, true, "", make_declared("training:clean-room/gemm-layer-expr", "layer", 5033164800, null, 7), drv_f32, [miss_b], ["7 f32 projections at T=256 via whole-tensor matmul"]))
+    out.append(make_entry("clean-room/gemm-layer-lane", "gemm", CoreFamily.GemmForward, true, "", make_declared("training:clean-room/gemm-layer-lane", "layer", 5033164800, null, 7), drv_f32, [miss_b], ["7 f32 projections at T=256 via lane kernels"]))
+    out.append(make_entry("clean-room/gemm-layer-reduce", "gemm", CoreFamily.GemmForward, true, "", make_declared("training:clean-room/gemm-layer-reduce", "layer", 5033164800, null, 7), drv_f32, [miss_b], ["7 f32 projections at T=256 via range reduction"]))
+    out.append(make_entry("clean-room/gemm-layer-backward-ad", "gemm", CoreFamily.GemmBackward, true, "", make_declared("training:clean-room/gemm-layer-backward-ad", "layer", 10066329600, null, 7), drv_bwd, [miss_b], ["dX and dW across 7 f32 projections via generated backward companion"]))
+    out.append(make_entry("clean-room/gemm-layer-backward-hand", "gemm", CoreFamily.GemmBackward, true, "", make_declared("training:clean-room/gemm-layer-backward-hand", "layer", 10066329600, null, 14), drv_bwd, [miss_b], ["dX and dW across 7 f32 projections as 14 explicit matmuls"]))
+}
+
+fn append_adamw_sgd_entries(mut list<AuditEntry> out) → void {
+    let unsigned weights ← layer_weight_count(smollm2_layer_projections())
+    let unsigned adamw_b ← optimizer_adamw_f32_bytes(weights)
+    let unsigned mixed_b ← optimizer_adamw_mixed_bytes(weights)
+    let unsigned sgd_b ← optimizer_sgd_f32_bytes(weights)
+    let WorkGap miss_f ← gap("missing-declared-flops", GapSeverity.Info, "flops_per_unit is omitted; optimizer updates are memory-bandwidth bound")
+
+    let DerivedWork drv_adamw ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← adamw_b, unique_bytes_per_unit ← adamw_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "adamw-layer-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_adamw_expr ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← adamw_b, unique_bytes_per_unit ← adamw_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 12 * weights, formula_key ← "adamw-layer-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_mixed ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← mixed_b, unique_bytes_per_unit ← mixed_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "adamw-layer-mixed", precision ← "mixed-bf16-f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_mixed_expr ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← mixed_b, unique_bytes_per_unit ← mixed_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 24 * weights, formula_key ← "adamw-layer-mixed", precision ← "mixed-bf16-f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_mixed_lane ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← mixed_b, unique_bytes_per_unit ← mixed_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 4 * weights, formula_key ← "adamw-layer-mixed", precision ← "mixed-bf16-f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_sgd ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← sgd_b, unique_bytes_per_unit ← sgd_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "sgd-layer-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+
+    out.append(make_entry("adamw-layer-lane", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:adamw-layer-lane", "layer", null, 275251200, 7), drv_adamw, [miss_f], ["out-of-place f32: 4 reads + 3 writes (28 B/weight) across 9830400 weights"]))
+    out.append(make_entry("clean-room/adamw-layer-expr", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:clean-room/adamw-layer-expr", "layer", null, 275251200, 21), drv_adamw_expr, [miss_f, gap("multi-pass-staging", GapSeverity.Info, "3 passes move 40 B/weight actual vs 28 B/weight compulsory")], ["out-of-place f32 across 3 whole-tensor passes"]))
+    out.append(make_entry("bf16-native-adamw", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:bf16-native-adamw", "layer", null, 275251200, 7), drv_mixed, [miss_f], ["mixed precision: 14 B read + 14 B write = 28 B/weight"]))
+    out.append(make_entry("clean-room/adamw-layer-mixed-expr", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:clean-room/adamw-layer-mixed-expr", "layer", null, 275251200, 35), drv_mixed_expr, [miss_f, gap("multi-pass-staging", GapSeverity.Info, "5 passes move 52 B/weight actual vs 28 B/weight compulsory")], ["mixed precision with unpack + 3 f32 passes + pack"]))
+    out.append(make_entry("clean-room/adamw-layer-mixed-lane", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:clean-room/adamw-layer-mixed-lane", "layer", null, 275251200, 14), drv_mixed_lane, [miss_f, gap("multi-pass-staging", GapSeverity.Info, "2 passes move 32 B/weight actual vs 28 B/weight compulsory")], ["mixed precision lane kernel + separate pack pass"]))
+    out.append(make_entry("clean-room/sgd-layer-expr", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:clean-room/sgd-layer-expr", "layer", null, 117964800, 7), drv_sgd, [miss_f], ["out-of-place f32: 2 reads + 1 write (12 B/weight)"]))
+    out.append(make_entry("sgd-layer-lane", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:sgd-layer-lane", "layer", null, 117964800, 7), drv_sgd, [miss_f], ["out-of-place f32: 2 reads + 1 write (12 B/weight)"]))
+}
+
+fn append_clip_muon_entries(mut list<AuditEntry> out) → void {
+    let unsigned weights ← layer_weight_count(smollm2_layer_projections())
+    let unsigned clip_b ← optimizer_grad_clip_bytes(weights)
+    let list<MatrixShape> muon_shapes ← muon_scaled_projections()
+    let unsigned muon_f ← muon_ns_flops(muon_shapes, MUON_NS_ITERS)
+    let unsigned muon_b ← muon_hybrid_bytes(muon_shapes, MUON_NORM_VECS, MUON_NORM_DIM)
+
+    let WorkGap miss_f ← gap("missing-declared-flops", GapSeverity.Info, "flops_per_unit is omitted; clipping is memory-bandwidth bound")
+    let WorkGap miss_l ← gap("missing-declared-launches", GapSeverity.Info, "launches_per_unit is not printed in stdout")
+    let WorkGap muon_elem ← gap("elementwise-flops-omitted", GapSeverity.Info, "counts 5-step Newton-Schulz matmuls only; omits momentum, norm, poly-add, update, and 1D AdamW FLOPs")
+
+    let DerivedWork drv_clip ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← clip_b, unique_bytes_per_unit ← clip_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "grad-clip-f32", precision ← "f32", accumulation ← "f32", required_serial ← true }
+    let DerivedWork drv_muon ← DerivedWork { flops_per_unit ← muon_f, bytes_per_unit ← muon_b, unique_bytes_per_unit ← muon_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "muon-hybrid-layer-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+
+    out.append(make_entry("clean-room/grad-clip-expr", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:clean-room/grad-clip-expr", "grad-clip", null, 117964800, null), drv_clip, [miss_f, miss_l], ["global L2 norm requires serial phase 1 (sumsq) before phase 2 (scale)"]))
+    out.append(make_entry("grad-clip-lane", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:grad-clip-lane", "grad-clip", null, 117964800, null), drv_clip, [miss_f, miss_l], ["global L2 norm requires serial phase 1 (sumsq) before phase 2 (scale)"]))
+    out.append(make_entry("clean-room/muon-layer-expr", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:clean-room/muon-layer-expr", "muon-hybrid-layer", 58327040, 740864, null), drv_muon, [muon_elem], ["scaled 7 2D Muon projections + 2 1D AdamW vectors"]))
+    out.append(make_entry("muon-layer-lane", "optimizer", CoreFamily.Optimizer, true, "", make_declared("training:muon-layer-lane", "muon-hybrid-layer", 58327040, 740864, null), drv_muon, [muon_elem], ["scaled 7 2D Muon projections + 2 1D AdamW vectors, fused lane kernels"]))
+}
+
+fn append_loss_embedding_entries(mut list<AuditEntry> out) → void {
+    let unsigned sm_b ← softmax_wide_bytes(SMOLLM2_TOKENS, WIDE_VOCAB, F32_BYTES)
+    let unsigned ce_hand_b ← cross_entropy_hand_bytes(SMOLLM2_TOKENS, WIDE_VOCAB)
+    let unsigned ce_ad_b ← cross_entropy_ad_bytes(SMOLLM2_TOKENS, WIDE_VOCAB)
+    let unsigned emb_comp ← embedding_bwd_compulsory_bytes(SMOLLM2_TOKENS, WIDE_VOCAB, SMOLLM2_DIM)
+    let unsigned emb_decl ← embedding_bwd_declared_bytes(SMOLLM2_TOKENS, WIDE_VOCAB, SMOLLM2_DIM)
+    let unsigned emb_w_f ← embedding_bwd_ad_dense_flops(SMOLLM2_TOKENS, WIDE_VOCAB, SMOLLM2_DIM)
+    let unsigned emb_w_b ← embedding_bwd_ad_wasted_bytes(SMOLLM2_TOKENS, WIDE_VOCAB, SMOLLM2_DIM)
+    let unsigned dist_f ← chunked_distill_matmul_flops(DISTILL_CHUNKS, DISTILL_CHUNK_TOKENS, DISTILL_DIM, DISTILL_VOCAB)
+
+    let WorkGap miss_f ← gap("missing-declared-flops", GapSeverity.Info, "flops_per_unit is omitted")
+    let WorkGap miss_f_crit ← gap("missing-declared-flops", GapSeverity.Critical, "flops_per_unit is not printed; do not substitute zero")
+    let WorkGap miss_b_crit ← gap("missing-declared-bytes", GapSeverity.Critical, "bytes_per_unit is not printed; do not substitute zero")
+    let WorkGap dup_de ← gap("duplicate-upstream-byte-convention", GapSeverity.Info, "declared 190710784 B counts dE twice; compulsory minimum is 189727744 B")
+
+    let DerivedWork drv_sm ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← sm_b, unique_bytes_per_unit ← sm_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "softmax-wide-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_sm_lane ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← sm_b, unique_bytes_per_unit ← sm_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← SMOLLM2_TOKENS * WIDE_VOCAB * F32_BYTES, formula_key ← "softmax-wide-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_ce_hand ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← ce_hand_b, unique_bytes_per_unit ← ce_hand_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "cross-entropy-wide-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_ce_ad ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← ce_ad_b, unique_bytes_per_unit ← ce_ad_b, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "cross-entropy-wide-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_emb_h ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← emb_decl, unique_bytes_per_unit ← emb_comp, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "embedding-backward-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_emb_ad ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← emb_decl, unique_bytes_per_unit ← emb_comp, wasted_flops_per_unit ← emb_w_f, wasted_bytes_per_unit ← emb_w_b, formula_key ← "embedding-backward-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_dist ← DerivedWork { flops_per_unit ← dist_f, bytes_per_unit ← null, unique_bytes_per_unit ← null, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "chunked-ce-distill-f32", precision ← "f32", accumulation ← "f32", required_serial ← false }
+    let DerivedWork drv_primal ← DerivedWork { flops_per_unit ← null, bytes_per_unit ← null, unique_bytes_per_unit ← null, wasted_flops_per_unit ← 0, wasted_bytes_per_unit ← 0, formula_key ← "fixed-check-gelu-primal", precision ← "f32", accumulation ← "f32", required_serial ← false }
+
+    out.append(make_entry("clean-room/softmax-wide-expr", "loss", CoreFamily.LossSoftmax, true, "", make_declared("training:clean-room/softmax-wide-expr", "softmax-wide", null, 100663296, null), drv_sm, [miss_f], ["[256, 49152] f32 logits read + probabilities write"]))
+    out.append(make_entry("clean-room/softmax-wide-lane", "loss", CoreFamily.LossSoftmax, true, "", make_declared("training:clean-room/softmax-wide-lane", "softmax-wide", null, 100663296, null), drv_sm_lane, [miss_f, gap("second-pass-logit-read", GapSeverity.Info, "2-pass lane kernel reads logits twice (150 MB actual vs 100 MB compulsory)")], ["[256, 49152] f32 compulsory 2-tensor traffic"]))
+    out.append(make_entry("cross-entropy-hand", "loss", CoreFamily.LossSoftmax, true, "", make_declared("training:cross-entropy-hand", "cross-entropy", null, 100663296, null), drv_ce_hand, [gap("omitted-target-and-loss-bytes", GapSeverity.Warning, "declared 100663296 B omits tg[256] and loss[256] (derived 100665344 B)"), miss_f], ["[256, 49152] f32 logits + i32 targets + f32 loss + f32 logit grad"]))
+    out.append(make_entry("clean-room/cross-entropy-ad", "loss", CoreFamily.LossSoftmax, true, "", make_declared("training:clean-room/cross-entropy-ad", "cross-entropy", null, 100663296, null), drv_ce_ad, [gap("omitted-onehot-bytes", GapSeverity.Critical, "declared 100663296 B omits dense onehot[256, 49152] operand (derived 150994948 B)"), miss_f], ["[256, 49152] f32 logits + dense onehot + f32 loss + f32 logit grad"]))
+    out.append(make_entry("embedding-backward-hand", "embedding", CoreFamily.Embedding, true, "", make_declared("training:embedding-backward-hand", "embedding-backward", null, 190710784, null), drv_emb_h, [dup_de, miss_f], ["[49152, 960] f32 table write + [256, 960] dE + [256] token ids"]))
+    out.append(make_entry("clean-room/embedding-backward-ad", "embedding", CoreFamily.Embedding, true, "", make_declared("training:clean-room/embedding-backward-ad", "embedding-backward", null, 190710784, null), drv_emb_ad, [gap("dense-onehot-ad-overhead", GapSeverity.Warning, "backward companion computes unused d(onehot) = dE * W^T (+48.32 GFLOP, +289.41 MB)"), dup_de, miss_f], ["dense onehot matmul backward kept for parity with gather-based hand kernel"]))
+    out.append(make_entry("chunked-ce-distill-hand", "loss", CoreFamily.LossSoftmax, true, "", make_declared("training:chunked-ce-distill-hand", "chunked-ce-distill", null, null, null), drv_dist, [miss_b_crit, miss_f_crit], ["T=64 in 4 chunks of 16, D=32, V=512; full byte model not yet declared"]))
+    out.append(make_entry("clean-room/chunked-ce-distill-ad", "loss", CoreFamily.LossSoftmax, true, "", make_declared("training:clean-room/chunked-ce-distill-ad", "chunked-ce-distill", null, null, null), drv_dist, [miss_b_crit, miss_f_crit], ["T=64 in 4 chunks of 16, D=32, V=512; full byte model not yet declared"]))
+    out.append(make_entry("clean-room/gelu-loss-primal", "loss", CoreFamily.FixedCheckFixture, false, "fixed 4-element correctness fixture (args = []); excluded from throughput ramps and hardware grading", make_declared(FIXED_PRIMAL_ID, "check", null, null, null, true), drv_primal, [gap("fixed-check-excluded", GapSeverity.Info, "correctness-only primal fixture excluded from throughput grading")], ["4-element GELU loss check fixture"]))
+}
+
+@ public
+fn audit_entries() → list<AuditEntry> {
+    mut list<AuditEntry> out ← empty
+    append_gemm_entries(mut out)
+    append_adamw_sgd_entries(mut out)
+    append_clip_muon_entries(mut out)
+    append_loss_embedding_entries(mut out)
+    return out
+}
+
+@ public
+fn training_core_ids() → list<string> {
+    mut list<string> ids ← empty
+
+    for from audit_entries() let entry {
+        ids.append(entry.id)
+    }
+
+    return ids.sorted()
+}
+
+@ public
+fn find_audit_entry(string id) → AuditEntry ∪ none {
+    for from audit_entries() let entry {
+        if entry.id ≡ id then return entry
+    }
+
+    return null
+}
+
+@ public
+fn matched_group(string formula_key) → list<AuditEntry> {
+    mut list<AuditEntry> out ← empty
+
+    for from audit_entries() let entry {
+        if entry.formula_key ≡ formula_key {
+            out.append(entry)
+        }
+    }
+
+    return out
+}
+
+fn contains_string(list<string> items, string target) → bool {
+    for from items let item {
+        if item ≡ target then return true
+    }
+
+    return false
+}
+
+fn catalog_core_ids(cat.Catalog catalog) → list<string> {
+    let list<string> cats ← core_categories()
+    mut list<string> out ← empty
+
+    for from catalog.entries let entry {
+        if entry.suite ≡ "training" and contains_string(cats, entry.category) {
+            out.append(entry.id)
+        }
+    }
+
+    return out.sorted()
+}
+
+fn bump_category_count(string category, mut unsigned gemm, mut unsigned opt, mut unsigned loss, mut unsigned emb) → void {
+    switch category {
+        case "gemm" {
+            gemm ← gemm + 1
+        }
+        case "optimizer" {
+            opt ← opt + 1
+        }
+        case "loss" {
+            loss ← loss + 1
+        }
+        case "embedding" {
+            emb ← emb + 1
+        }
+        default {
+            pass
+        }
+    }
+}
+
+fn diff_ids(list<string> left, list<string> right) → list<string> {
+    mut list<string> missing ← empty
+
+    for from left let id {
+        if ¬ contains_string(right, id) {
+            missing.append(id)
+        }
+    }
+
+    return missing
+}
+
+fn has_discrepancy(AuditEntry entry) → bool {
+    if ¬ entry.throughput_eligible then return false
+    return ¬ entry.flops_match or ¬ entry.bytes_match
+}
+
+fn to_unsigned(signed n) → unsigned {
+    if n ≼ 0 then return 0
+    return n ↦ unsigned ⊥ 0
+}
+
+@ public
+fn reconcile_with_catalog(cat.Catalog catalog) → ReconciliationReport {
+    let list<AuditEntry> entries ← audit_entries()
+    let list<string> expected_ids ← training_core_ids()
+    let list<string> found_ids ← catalog_core_ids(catalog)
+    let list<string> missing ← diff_ids(expected_ids, found_ids)
+    let list<string> extra ← diff_ids(found_ids, expected_ids)
+    let unsigned matched ← to_unsigned(expected_ids.length() - missing.length())
+    mut unsigned eligible ← 0
+    mut unsigned fixed_checks ← 0
+    mut unsigned gemm ← 0
+    mut unsigned opt ← 0
+    mut unsigned loss ← 0
+    mut unsigned emb ← 0
+    mut unsigned miss_f ← 0
+    mut unsigned miss_b ← 0
+    mut unsigned disc ← 0
+
+    for from entries let entry {
+        bump_category_count(entry.category, mut gemm, mut opt, mut loss, mut emb)
+        if entry.throughput_eligible {
+            eligible ← eligible + 1
+        }
+        else {
+            fixed_checks ← fixed_checks + 1
+        }
+        if is_fact_status(entry.declared.flops_status, FactStatus.Missing) {
+            miss_f ← miss_f + 1
+        }
+        if is_fact_status(entry.declared.bytes_status, FactStatus.Missing) {
+            miss_b ← miss_b + 1
+        }
+        if has_discrepancy(entry) {
+            disc ← disc + 1
+        }
+    }
+
+    return ReconciliationReport { expected_count ← to_unsigned(expected_ids.length()), audited_count ← to_unsigned(entries.length()), catalog_matched_count ← matched, throughput_eligible_count ← eligible, fixed_check_count ← fixed_checks, gemm_count ← gemm, optimizer_count ← opt, loss_count ← loss, embedding_count ← emb, missing_flops_count ← miss_f, missing_bytes_count ← miss_b, discrepancy_count ← disc, missing_from_catalog ← missing, extra_in_catalog ← extra, entries ← entries }
+}
+
+fn build_grad_clip_phases(AuditEntry entry, unsigned units) → list<m.WorkPhase> {
+    let f64 scale ← units ↦ f64
+    let f64 read_bytes ← (layer_weight_count(smollm2_layer_projections()) * F32_BYTES) ↦ f64
+    let m.WorkPhase phase1 ← m.WorkPhase { name ← "global-norm-reduce", demands ← [m.memory_demand("grad-norm-read", "dram", read_bytes * scale, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "pass 1 reads all gradients to compute global L2 norm")], required_serial ← false, dependency_reason ← "", evidence ← m.EvidenceQuality.DerivedExact, assumptions ← entry.assumptions }
+    let m.WorkPhase phase2 ← m.WorkPhase { name ← "grad-scale-write", demands ← [m.memory_demand("grad-scale-read", "dram", read_bytes * scale, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "pass 2 re-reads gradients after global norm completes"), m.memory_demand("grad-scale-write", "dram", read_bytes * scale, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "writes clipped gradients out-of-place")], required_serial ← true, dependency_reason ← "global L2 scale depends on complete sum-of-squares across all 7 tensors", evidence ← m.EvidenceQuality.DerivedExact, assumptions ← entry.assumptions }
+    return [phase1, phase2]
+}
+
+fn build_single_phase_demands(AuditEntry entry, unsigned units) → list<m.WorkDemand> {
+    let f64 scale ← units ↦ f64
+    mut list<m.WorkDemand> demands ← empty
+    let unsigned ∪ none opt_bytes ← entry.derived.bytes_per_unit
+    let unsigned ∪ none opt_flops ← entry.derived.flops_per_unit
+
+    if opt_bytes ⊭ none {
+        let unsigned b_val ← opt_bytes ⁇ 0
+        demands.append(m.memory_demand("compulsory-bytes", "dram", (b_val ↦ f64) * scale, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, entry.formula_key))
+    }
+
+    if opt_flops ⊭ none {
+        let unsigned f_val ← opt_flops ⁇ 0
+        demands.append(m.compute_demand("useful-flops", entry.derived.precision, entry.derived.accumulation, "tensor", false, (f_val ↦ f64) * scale, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, entry.formula_key))
+    }
+
+    if entry.derived.wasted_bytes_per_unit ≻ 0 {
+        demands.append(m.wasted_memory_demand("wasted-bytes", "dram", (entry.derived.wasted_bytes_per_unit ↦ f64) * scale, m.QuantityUnit.Bytes, "avoidable staging/extra-pass traffic excluded from useful bound"))
+    }
+
+    if entry.derived.wasted_flops_per_unit ≻ 0 {
+        demands.append(m.wasted_compute_demand("wasted-flops", entry.derived.precision, entry.derived.accumulation, "tensor", false, (entry.derived.wasted_flops_per_unit ↦ f64) * scale, m.QuantityUnit.Flops, "unused backward gradient excluded from useful bound"))
+    }
+
+    return demands
+}
+
+@ public
+fn build_work_model(AuditEntry entry, unsigned units coalesce 1) → m.WorkModel ⇥ m.ModelError {
+    require entry.throughput_eligible throw variant m.ModelError.InvalidModel { message ← "entry «§» is excluded from throughput modeling: §"(entry.id, entry.exclusion_reason) }
+    require units ≻ 0 throw variant m.ModelError.InvalidModel { message ← "unit count must be positive for «§»"(entry.id) }
+    let bool has_any_fact ← entry.derived.bytes_per_unit ⊭ none or entry.derived.flops_per_unit ⊭ none
+    require has_any_fact throw variant m.ModelError.InvalidModel { message ← "entry «§» has no derived byte or FLOP facts"(entry.id) }
+
+    mut list<m.WorkPhase> phases ← empty
+
+    if entry.derived.required_serial {
+        phases ← build_grad_clip_phases(entry, units)
+    }
+    else {
+        let list<m.WorkDemand> demands ← build_single_phase_demands(entry, units)
+        phases.append(m.WorkPhase { name ← entry.formula_key, demands ← demands, required_serial ← false, dependency_reason ← "", evidence ← m.EvidenceQuality.DerivedExact, assumptions ← entry.assumptions })
+    }
+
+    let m.WorkModel built ← m.WorkModel { name ← entry.name, workload_id ← entry.id, phases ← phases, evidence ← m.EvidenceQuality.DerivedExact, assumptions ← entry.assumptions, uncertainty_note ← "" }
+    m.validate_model(built)
+    return built
+}
+
+@ public
+fn evaluate_entry(AuditEntry entry, hw.HardwareProfile profile, f64 ∪ none elapsed_seconds, g.GradeMode mode, unsigned units coalesce 1, bool correct coalesce true) → m.ModelEvaluation ⇥ m.ModelError {
+    let m.WorkModel built ← build_work_model(entry, units)
+    return m.evaluate_model(built, profile, elapsed_seconds, mode, correct)
+}
+
++++ faber test
+import from "faber:fs"
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+import from "./model_training_core" let tc
+
+fn repo_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+    panic "unable to locate repository root for model_training_core tests"
+}
+
+describe "catalog reconciliation across all 28 training core entries" {
+    test "reconciles all 4 categories with zero missing or extra ids" {
+        do {
+            let cat.Catalog catalog ← cat.load_catalog(repo_root())
+            let tc.ReconciliationReport report ← tc.reconcile_with_catalog(catalog)
+            assert report.expected_count ≡ 28
+            assert report.audited_count ≡ 28
+            assert report.catalog_matched_count ≡ 28
+            assert report.throughput_eligible_count ≡ 27
+            assert report.fixed_check_count ≡ 1
+            assert report.gemm_count ≡ 8
+            assert report.optimizer_count ≡ 11
+            assert report.loss_count ≡ 7
+            assert report.embedding_count ≡ 2
+            assert report.missing_from_catalog.length() ≡ 0
+            assert report.extra_in_catalog.length() ≡ 0
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "verifies gelu-loss-primal is a FixedCheck in the catalog and excluded from throughput" {
+        do {
+            let cat.Catalog catalog ← cat.load_catalog(repo_root())
+            let cat.CatalogEntry ∪ none cat_entry ← cat.find_entry(catalog, tc.FIXED_PRIMAL_ID)
+            assert cat_entry ⊭ none
+            if cat_entry ⊭ none {
+                assert cat.entry_kind_name(cat_entry.kind) ≡ "fixed_check"
+            }
+
+            let tc.AuditEntry ∪ none audit ← tc.find_audit_entry(tc.FIXED_PRIMAL_ID)
+            assert audit ⊭ none
+            if audit ⊭ none {
+                assert ¬ audit.throughput_eligible
+                assert tc.is_core_family(audit.family, tc.CoreFamily.FixedCheckFixture)
+                assert tc.is_fact_status(audit.declared.flops_status, tc.FactStatus.Excluded)
+                assert tc.is_fact_status(audit.declared.bytes_status, tc.FactStatus.Excluded)
+                assert audit.declared.flops_per_unit ⊨ none
+                assert audit.declared.bytes_per_unit ⊨ none
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "independent hand checks of matrix product, optimizer update, and loss reduction" {
+    test "hand-checks gemm-layer forward/backward FLOPs and bf16 bytes" {
+        # q,o: 960x960 (2); k,v: 960x320 (2); gate,up: 960x2560 (2); down: 2560x960 (1)
+        let unsigned w_manual ← 2 * 960 * 960 + 2 * 960 * 320 + 3 * 960 * 2560
+        assert w_manual ≡ 9830400
+        assert tc.layer_weight_count(tc.smollm2_layer_projections()) ≡ w_manual
+        assert tc.layer_gemm_fwd_flops(256, tc.smollm2_layer_projections()) ≡ 5033164800
+        assert tc.layer_gemm_bwd_flops(256, tc.smollm2_layer_projections()) ≡ 10066329600
+        # bf16 per-launch: weights + outputs + 6*x + h
+        let unsigned bf16_manual ← (9830400 + 256 * 8640 + 6 * 256 * 960 + 256 * 2560) * 2
+        assert bf16_manual ≡ 28344320
+        assert tc.layer_gemm_fwd_bytes_per_launch(256, tc.smollm2_layer_projections(), 2) ≡ bf16_manual
+        assert tc.layer_gemm_fwd_bytes_unique(256, 960, 2560, tc.smollm2_layer_projections(), 2) ≡ 25886720
+        assert tc.layer_gemm_fwd_bytes_per_launch(256, tc.smollm2_layer_projections(), 4) ≡ 56688640
+    }
+
+    test "hand-checks adamw-layer f32 and mixed-precision state update bytes" {
+        let unsigned params ← 9830400
+        # f32 out-of-place: read p,g,m,v (16B) + write pn,mn,vn (12B) = 28 B/weight
+        assert tc.optimizer_adamw_f32_bytes(params) ≡ 275251200
+        # mixed bf16/f32: read p(4)+g(2)+m(4)+v(4)=14B + write pn(4)+mn(4)+vn(4)+ph(2)=14B = 28 B/weight
+        assert tc.optimizer_adamw_mixed_bytes(params) ≡ 275251200
+        assert tc.optimizer_sgd_f32_bytes(params) ≡ 117964800
+        assert tc.optimizer_grad_clip_bytes(params) ≡ 117964800
+        # scaled muon hybrid: 36864 2D params * 20B + 2*64 1D params * 28B
+        assert tc.muon_hybrid_bytes(tc.muon_scaled_projections(), 2, 64) ≡ 740864
+        assert tc.muon_ns_flops(tc.muon_scaled_projections(), 5) ≡ 58327040
+    }
+
+    test "hand-checks cross-entropy, wide softmax, and embedding backward bytes" {
+        # softmax [256, 49152] f32: read + write
+        assert tc.softmax_wide_bytes(256, 49152, 4) ≡ 100663296
+        # cross-entropy hand adds tg[256] i32 + loss[256] f32 (+2048 B)
+        assert tc.cross_entropy_hand_bytes(256, 49152) ≡ 100665344
+        # cross-entropy ad adds onehot[256, 49152] f32 + scalar loss (+50331652 B)
+        assert tc.cross_entropy_ad_bytes(256, 49152) ≡ 150994948
+        # embedding backward: table[49152, 960] f32 + dE[256, 960] + tok[256]
+        assert tc.embedding_bwd_compulsory_bytes(256, 49152, 960) ≡ 189727744
+        assert tc.embedding_bwd_declared_bytes(256, 49152, 960) ≡ 190710784
+        assert tc.embedding_bwd_ad_dense_flops(256, 49152, 960) ≡ 48318382080
+        assert tc.embedding_bwd_ad_wasted_bytes(256, 49152, 960) ≡ 289406976
+    }
+
+    test "matched implementations share formula keys" {
+        assert tc.matched_group("gemm-layer-fwd-bf16").length() ≡ 3
+        assert tc.matched_group("gemm-layer-fwd-f32").length() ≡ 3
+        assert tc.matched_group("gemm-layer-bwd-f32").length() ≡ 2
+        assert tc.matched_group("adamw-layer-f32").length() ≡ 2
+        assert tc.matched_group("adamw-layer-mixed").length() ≡ 3
+        assert tc.matched_group("sgd-layer-f32").length() ≡ 2
+        assert tc.matched_group("grad-clip-f32").length() ≡ 2
+        assert tc.matched_group("muon-hybrid-layer-f32").length() ≡ 2
+        assert tc.matched_group("softmax-wide-f32").length() ≡ 2
+        assert tc.matched_group("cross-entropy-wide-f32").length() ≡ 2
+        assert tc.matched_group("embedding-backward-f32").length() ≡ 2
+        assert tc.matched_group("chunked-ce-distill-f32").length() ≡ 2
+    }
+}
+
+describe "missing work facts, exclusions, and model construction" {
+    test "missing work facts never silently become zero" {
+        for from tc.audit_entries() let entry {
+            assert tc.validate_declared_fact_non_zero(entry.declared.flops_per_unit, entry.declared.flops_status)
+            assert tc.validate_declared_fact_non_zero(entry.declared.bytes_per_unit, entry.declared.bytes_status)
+        }
+
+        assert ¬ tc.validate_declared_fact_non_zero(0, tc.FactStatus.Missing)
+        assert ¬ tc.validate_declared_fact_non_zero(0, tc.FactStatus.Excluded)
+        assert ¬ tc.validate_declared_fact_non_zero(0, tc.FactStatus.Present)
+        assert tc.validate_declared_fact_non_zero(null, tc.FactStatus.Missing)
+    }
+
+    test "surfaces discrepancies on cross-entropy and missing facts on chunked distill" {
+        let tc.AuditEntry ∪ none ce_hand ← tc.find_audit_entry("training:cross-entropy-hand")
+        assert ce_hand ⊭ none
+        if ce_hand ⊭ none {
+            assert ¬ ce_hand.bytes_match
+            assert (ce_hand.declared.bytes_per_unit ⁇ 0) ≡ 100663296
+            assert (ce_hand.derived.bytes_per_unit ⁇ 0) ≡ 100665344
+        }
+
+        let tc.AuditEntry ∪ none ce_ad ← tc.find_audit_entry("training:clean-room/cross-entropy-ad")
+        assert ce_ad ⊭ none
+        if ce_ad ⊭ none {
+            assert ¬ ce_ad.bytes_match
+            assert (ce_ad.declared.bytes_per_unit ⁇ 0) ≡ 100663296
+            assert (ce_ad.derived.bytes_per_unit ⁇ 0) ≡ 150994948
+        }
+
+        let tc.AuditEntry ∪ none distill ← tc.find_audit_entry("training:chunked-ce-distill-hand")
+        assert distill ⊭ none
+        if distill ⊭ none {
+            assert distill.declared.bytes_per_unit ⊨ none
+            assert distill.declared.flops_per_unit ⊨ none
+            assert tc.is_fact_status(distill.declared.bytes_status, tc.FactStatus.Missing)
+            assert tc.is_fact_status(distill.declared.flops_status, tc.FactStatus.Missing)
+        }
+    }
+
+    test "build_work_model rejects fixed correctness fixture gelu-loss-primal" {
+        let tc.AuditEntry ∪ none primal ← tc.find_audit_entry(tc.FIXED_PRIMAL_ID)
+        assert primal ⊭ none
+        if primal ⊭ none {
+            mut bool rejected ← false
+
+            do {
+                let m.WorkModel ? ← tc.build_work_model(primal, 1)
+            }
+            catch err {
+                rejected ← true
+            }
+
+            assert rejected
+        }
+    }
+
+    test "build_work_model models grad-clip as two required serial phases and evaluates adamw" {
+        do {
+            let tc.AuditEntry ∪ none clip ← tc.find_audit_entry("training:grad-clip-lane")
+            assert clip ⊭ none
+            if clip ⊭ none {
+                let m.WorkModel clip_model ← tc.build_work_model(clip, 1)
+                assert clip_model.phases.length() ≡ 2
+                assert clip_model.phases[1].required_serial
+            }
+
+            let tc.AuditEntry ∪ none adamw ← tc.find_audit_entry("training:adamw-layer-lane")
+            assert adamw ⊭ none
+            if adamw ⊭ none {
+                let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+                let m.ModelEvaluation eval ← tc.evaluate_entry(adamw, synth, 0.00056, g.GradeMode.Production, 1, true)
+                assert eval.bound.complete
+                assert (eval.bound.useful_bytes_nominal - 275251200.0).abs() ≺ 1.0
+                assert g.band_label(eval.band) ≡ "Green"
+                assert eval.qualifies
+            }
+        }
+        catch err {
+            panic err.message
+        }
+    }
+}
