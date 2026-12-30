@@ -1,0 +1,797 @@
++++ toml
+locale = "en"
+
++++ faber
+# Hardware-efficiency grading and presentation helpers.
+# Compares unrounded useful_rate / theoretical_peak or min_time / elapsed_time.
+# Equality enters the higher band; values above 100% are flagged, never clamped.
+# Failed correctness is always Disqualified regardless of speed.
+
+@ public
+const f64 PROD_ORANGE_CUTOFF = 0.8
+
+@ public
+const f64 PROD_YELLOW_CUTOFF = 0.9
+
+@ public
+const f64 PROD_GREEN_CUTOFF = 0.95
+
+@ public
+const f64 RESEARCH_ORANGE_CUTOFF = 0.6
+
+@ public
+const f64 RESEARCH_YELLOW_CUTOFF = 0.8
+
+@ public
+const f64 RESEARCH_GREEN_CUTOFF = 0.9
+
+@ public
+const f64 PEAK_CUTOFF = 1.0
+
+@ public
+enum GradeMode {
+    Production = 0,
+    Research = 1
+}
+
+@ public
+enum GradeBand {
+    Red = 0,
+    Orange = 1,
+    Yellow = 2,
+    Green = 3,
+    OverPeak = 4,
+    Unrated = 5,
+    Disqualified = 6,
+    Invalid = 7
+}
+
+@ public
+class GradeCutoffs {
+    let f64 orange
+    let f64 yellow
+    let f64 green
+}
+
+@ public
+class GradeResult {
+    let GradeMode mode
+    let GradeBand band
+    let f64 ∪ none ratio
+    let bool qualifies
+    let bool needs_investigation
+    let bool needs_review
+    let bool correctness_passed
+    let string label
+    let string color
+    let string badge
+    let string reason
+}
+
+@ public
+fn mode_label(GradeMode mode) → string {
+    match all mode {
+        case GradeMode.Production then return "production"
+        case GradeMode.Research then return "research"
+    }
+}
+
+@ public
+fn mode_cutoffs(GradeMode mode) → GradeCutoffs {
+    match all mode {
+        case GradeMode.Production then return GradeCutoffs { orange ← PROD_ORANGE_CUTOFF, yellow ← PROD_YELLOW_CUTOFF, green ← PROD_GREEN_CUTOFF }
+        case GradeMode.Research then return GradeCutoffs { orange ← RESEARCH_ORANGE_CUTOFF, yellow ← RESEARCH_YELLOW_CUTOFF, green ← RESEARCH_GREEN_CUTOFF }
+    }
+}
+
+@ public
+fn min_acceptable_efficiency(GradeMode mode) → f64 {
+    return mode_cutoffs(mode).yellow
+}
+
+@ public
+fn band_label(GradeBand band) → string {
+    match all band {
+        case GradeBand.Red then return "Red"
+        case GradeBand.Orange then return "Orange"
+        case GradeBand.Yellow then return "Yellow"
+        case GradeBand.Green then return "Green"
+        case GradeBand.OverPeak then return "Over peak"
+        case GradeBand.Unrated then return "Unrated"
+        case GradeBand.Disqualified then return "Disqualified"
+        case GradeBand.Invalid then return "Invalid"
+    }
+}
+
+@ public
+fn band_color(GradeBand band) → string {
+    match all band {
+        case GradeBand.Red then return "red"
+        case GradeBand.Orange then return "orange"
+        case GradeBand.Yellow then return "yellow"
+        case GradeBand.Green then return "green"
+        case GradeBand.OverPeak then return "magenta"
+        case GradeBand.Unrated then return "gray"
+        case GradeBand.Disqualified then return "red"
+        case GradeBand.Invalid then return "gray"
+    }
+}
+
+@ public
+fn band_badge(GradeBand band) → string {
+    match all band {
+        case GradeBand.Red then return "🔴 Red"
+        case GradeBand.Orange then return "🟠 Orange"
+        case GradeBand.Yellow then return "🟡 Yellow"
+        case GradeBand.Green then return "🟢 Green"
+        case GradeBand.OverPeak then return "⚠ Over peak"
+        case GradeBand.Unrated then return "— Unrated"
+        case GradeBand.Disqualified then return "✗ Disqualified"
+        case GradeBand.Invalid then return "! Invalid"
+    }
+}
+
+fn ansi_prefix(GradeBand band) → string {
+    let string esc ← "\u{001b}"
+
+    match all band {
+        case GradeBand.Red then return "§[31m"(esc)
+        case GradeBand.Orange then return "§[38;5;208m"(esc)
+        case GradeBand.Yellow then return "§[33m"(esc)
+        case GradeBand.Green then return "§[32m"(esc)
+        case GradeBand.OverPeak then return "§[35m"(esc)
+        case GradeBand.Unrated then return "§[90m"(esc)
+        case GradeBand.Disqualified then return "§[1;31m"(esc)
+        case GradeBand.Invalid then return "§[90m"(esc)
+    }
+}
+
+fn make_result(GradeMode mode, GradeBand band, f64 ∪ none ratio, bool qualifies, bool needs_investigation, bool needs_review, bool correctness_passed, string reason) → GradeResult {
+    return GradeResult { mode ← mode, band ← band, ratio ← ratio, qualifies ← qualifies, needs_investigation ← needs_investigation, needs_review ← needs_review, correctness_passed ← correctness_passed, label ← band_label(band), color ← band_color(band), badge ← band_badge(band), reason ← reason }
+}
+
+fn check_units(string ∪ none actual_unit, string ∪ none ceiling_unit) → string ∪ none {
+    if actual_unit ⊨ none and ceiling_unit ⊨ none {
+        return null
+    }
+    if actual_unit ⊨ none then return "incompatible units: actual unit missing"
+    if ceiling_unit ⊨ none then return "incompatible units: ceiling unit missing"
+
+    let string actual_trimmed ← actual_unit.trim()
+    let string ceiling_trimmed ← ceiling_unit.trim()
+
+    if actual_trimmed.length() ≡ 0 or ceiling_trimmed.length() ≡ 0 {
+        return "incompatible units: empty unit"
+    }
+
+    if actual_trimmed ≢ ceiling_trimmed then return "incompatible units: «§» vs «§»"(actual_trimmed, ceiling_trimmed)
+
+    return null
+}
+
+fn missing_inputs_reason(bool has_actual, bool has_ceiling, string actual_name, string ceiling_name) → string {
+    if ¬ has_actual and ¬ has_ceiling {
+        return "missing § and §"(actual_name, ceiling_name)
+    }
+    if ¬ has_ceiling then return "missing §"(ceiling_name)
+
+    return "missing §"(actual_name)
+}
+
+fn classify_ratio(f64 ratio, GradeMode mode) → GradeResult {
+    let f64 clean_ratio ← when ratio ≡ 0.0 then 0.0 else ratio
+
+    if clean_ratio ≻ PEAK_CUTOFF then return make_result(mode, GradeBand.OverPeak, clean_ratio, false, true, true, true, "efficiency exceeds 100% of theoretical peak; recheck units, work count, reuse, timing, and ceiling")
+
+    let GradeCutoffs cutoffs ← mode_cutoffs(mode)
+
+    if clean_ratio ≽ cutoffs.green then return make_result(mode, GradeBand.Green, clean_ratio, true, false, false, true, "")
+
+    if clean_ratio ≽ cutoffs.yellow then return make_result(mode, GradeBand.Yellow, clean_ratio, true, false, false, true, "")
+
+    if clean_ratio ≽ cutoffs.orange then return make_result(mode, GradeBand.Orange, clean_ratio, false, true, false, true, "below yellow threshold; investigate where time went")
+
+    return make_result(mode, GradeBand.Red, clean_ratio, false, true, false, true, "well below yellow threshold; investigate where time went")
+}
+
+@ public
+fn time_budget(f64 theoretical_min_time, GradeMode mode) → f64 ∪ none {
+    if ¬ theoretical_min_time.finite() or theoretical_min_time ≼ 0.0 {
+        return null
+    }
+
+    let f64 budget ← theoretical_min_time ÷ min_acceptable_efficiency(mode)
+
+    if ¬ budget.finite() then return null
+
+    return budget
+}
+
+@ public
+fn rate_budget(f64 theoretical_peak, GradeMode mode) → f64 ∪ none {
+    if ¬ theoretical_peak.finite() or theoretical_peak ≼ 0.0 {
+        return null
+    }
+
+    let f64 budget ← theoretical_peak * min_acceptable_efficiency(mode)
+
+    if ¬ budget.finite() then return null
+
+    return budget
+}
+
+@ public
+fn grade_ratio(f64 ratio, GradeMode mode, bool correct coalesce true) → GradeResult {
+    if ¬ correct then return make_result(mode, GradeBand.Disqualified, null, false, true, true, false, "failed correctness")
+
+    if ¬ ratio.finite() or ratio ≺ 0.0 {
+        return make_result(mode, GradeBand.Invalid, null, false, false, true, true, "invalid ratio: must be non-negative and finite")
+    }
+
+    return classify_ratio(ratio, mode)
+}
+
+@ public
+fn grade_rate(f64 ∪ none useful_rate, f64 ∪ none theoretical_peak, GradeMode mode, bool correct coalesce true, string ∪ none useful_unit coalesce null, string ∪ none peak_unit coalesce null) → GradeResult {
+    if ¬ correct then return make_result(mode, GradeBand.Disqualified, null, false, true, true, false, "failed correctness")
+
+    let string ∪ none unit_error ← check_units(useful_unit, peak_unit)
+
+    if unit_error ⊭ none then return make_result(mode, GradeBand.Invalid, null, false, false, true, true, unit_error)
+
+    if useful_rate ⊨ none or theoretical_peak ⊨ none {
+        let string reason ← missing_inputs_reason(useful_rate ⊭ none, theoretical_peak ⊭ none, "useful rate", "theoretical ceiling")
+
+        return make_result(mode, GradeBand.Unrated, null, false, false, true, true, reason)
+    }
+
+    if ¬ theoretical_peak.finite() or theoretical_peak ≼ 0.0 {
+        return make_result(mode, GradeBand.Invalid, null, false, false, true, true, "invalid theoretical ceiling denominator: must be positive and finite")
+    }
+
+    if ¬ useful_rate.finite() or useful_rate ≺ 0.0 {
+        return make_result(mode, GradeBand.Invalid, null, false, false, true, true, "invalid useful rate: must be non-negative and finite")
+    }
+
+    let f64 ratio ← useful_rate ÷ theoretical_peak
+
+    if ¬ ratio.finite() then return make_result(mode, GradeBand.Invalid, null, false, false, true, true, "ratio overflow: quotient is not finite")
+
+    return classify_ratio(ratio, mode)
+}
+
+@ public
+fn grade_time(f64 ∪ none theoretical_min_time, f64 ∪ none elapsed_time, GradeMode mode, bool correct coalesce true, string ∪ none min_unit coalesce null, string ∪ none elapsed_unit coalesce null) → GradeResult {
+    if ¬ correct then return make_result(mode, GradeBand.Disqualified, null, false, true, true, false, "failed correctness")
+
+    let string ∪ none unit_error ← check_units(min_unit, elapsed_unit)
+
+    if unit_error ⊭ none then return make_result(mode, GradeBand.Invalid, null, false, false, true, true, unit_error)
+
+    if theoretical_min_time ⊨ none or elapsed_time ⊨ none {
+        let string reason ← missing_inputs_reason(theoretical_min_time ⊭ none, elapsed_time ⊭ none, "theoretical minimum time", "elapsed time")
+
+        return make_result(mode, GradeBand.Unrated, null, false, false, true, true, reason)
+    }
+
+    if ¬ elapsed_time.finite() or elapsed_time ≼ 0.0 {
+        return make_result(mode, GradeBand.Invalid, null, false, false, true, true, "invalid elapsed time denominator: must be positive and finite")
+    }
+
+    if ¬ theoretical_min_time.finite() or theoretical_min_time ≼ 0.0 {
+        return make_result(mode, GradeBand.Invalid, null, false, false, true, true, "invalid theoretical minimum time: must be positive and finite")
+    }
+
+    let f64 ratio ← theoretical_min_time ÷ elapsed_time
+
+    if ¬ ratio.finite() then return make_result(mode, GradeBand.Invalid, null, false, false, true, true, "ratio overflow: quotient is not finite")
+
+    return classify_ratio(ratio, mode)
+}
+
+@ public
+fn format_percent(f64 ratio) → string {
+    if ¬ ratio.finite() or ratio ≺ 0.0 {
+        return "invalid"
+    }
+
+    let f64 pct ← ratio * 100.0
+
+    if ¬ pct.finite() then return ">100% (overflow)"
+
+    return "§%"(pct)
+}
+
+fn format_flags(GradeResult result) → string {
+    mut list<string> flags ← empty
+
+    if result.needs_investigation {
+        flags.append("investigate")
+    }
+
+    if result.needs_review {
+        flags.append("review")
+    }
+
+    if flags.length() ≡ 0 then return ""
+
+    return " [§]"(flags.join(", "))
+}
+
+fn format_suffix(GradeResult result) → string {
+    let string flags ← format_flags(result)
+
+    if result.reason.length() ≡ 0 then return flags
+
+    return "§: §"(flags, result.reason)
+}
+
+@ public
+fn format_grade(GradeResult result) → string {
+    let string mode_text ← mode_label(result.mode)
+    let string suffix ← format_suffix(result)
+    let f64 ∪ none ratio ← result.ratio
+
+    if ratio ⊨ none then return "§ [§]§"(result.badge, mode_text, suffix)
+
+    return "§ (§) [§]§"(result.badge, format_percent(ratio), mode_text, suffix)
+}
+
+@ public
+fn format_grade_plain(GradeResult result) → string {
+    let string mode_text ← mode_label(result.mode)
+    let string suffix ← format_suffix(result)
+    let f64 ∪ none ratio ← result.ratio
+
+    if ratio ⊨ none then return "§ [§] [§]§"(result.label, result.color, mode_text, suffix)
+
+    return "§ [§] (§) [§]§"(result.label, result.color, format_percent(ratio), mode_text, suffix)
+}
+
+@ public
+fn format_grade_ansi(GradeResult result) → string {
+    let string esc ← "\u{001b}"
+    let string prefix ← ansi_prefix(result.band)
+    let string reset ← "§[0m"(esc)
+    let string colored_label ← "§§§"(prefix, result.label, reset)
+    let string mode_text ← mode_label(result.mode)
+    let string suffix ← format_suffix(result)
+    let f64 ∪ none ratio ← result.ratio
+
+    if ratio ⊨ none then return "§ [§]§"(colored_label, mode_text, suffix)
+
+    return "§ (§) [§]§"(colored_label, format_percent(ratio), mode_text, suffix)
+}
+
++++ faber test
+import from "./grade" let g
+
+describe "BENCHMARKS.md worked example (400 / 500 GB/s)" {
+    test "production grades 400 / 500 GB/s as Orange (80%, investigate)" {
+        let g.GradeResult res ← g.grade_rate(400.0, 500.0, g.GradeMode.Production, true, "GB/s", "GB/s")
+        assert res.band ≡ g.GradeBand.Orange
+        let f64 ∪ none r ← res.ratio
+        assert r ⊭ none
+        assert r ≡ 0.8
+        assert res.qualifies ≡ false
+        assert res.needs_investigation ≡ true
+        assert res.needs_review ≡ false
+        assert res.correctness_passed ≡ true
+        assert res.label ≡ "Orange"
+        assert res.color ≡ "orange"
+        assert res.badge ≡ "🟠 Orange"
+    }
+
+    test "research grades 400 / 500 GB/s as Yellow (80%, qualifies)" {
+        let g.GradeResult res ← g.grade_rate(400.0, 500.0, g.GradeMode.Research, true, "GB/s", "GB/s")
+        assert res.band ≡ g.GradeBand.Yellow
+        let f64 ∪ none r ← res.ratio
+        assert r ⊭ none
+        assert r ≡ 0.8
+        assert res.qualifies ≡ true
+        assert res.needs_investigation ≡ false
+        assert res.needs_review ≡ false
+        assert res.correctness_passed ≡ true
+        assert res.label ≡ "Yellow"
+        assert res.color ≡ "yellow"
+        assert res.badge ≡ "🟡 Yellow"
+    }
+
+    test "equivalent time formulation (8 / 10 ms) matches rate formulation" {
+        let g.GradeResult prod ← g.grade_time(8.0, 10.0, g.GradeMode.Production, true, "ms", "ms")
+        let g.GradeResult res ← g.grade_time(8.0, 10.0, g.GradeMode.Research, true, "ms", "ms")
+        assert prod.band ≡ g.GradeBand.Orange
+        let f64 ∪ none prod_r ← prod.ratio
+        assert prod_r ⊭ none
+        assert prod_r ≡ 0.8
+        assert res.band ≡ g.GradeBand.Yellow
+        let f64 ∪ none res_r ← res.ratio
+        assert res_r ⊭ none
+        assert res_r ≡ 0.8
+    }
+
+    test "yellow budgets match BENCHMARKS.md" {
+        assert g.rate_budget(500.0, g.GradeMode.Production) ⊭ none
+        assert (g.rate_budget(500.0, g.GradeMode.Production) ⁇ -1.0) ≡ 450.0
+        assert g.rate_budget(500.0, g.GradeMode.Research) ⊭ none
+        assert (g.rate_budget(500.0, g.GradeMode.Research) ⁇ -1.0) ≡ 400.0
+        assert g.time_budget(8.0, g.GradeMode.Research) ⊭ none
+        assert (g.time_budget(8.0, g.GradeMode.Research) ⁇ -1.0) ≡ 10.0
+        assert g.time_budget(8.0, g.GradeMode.Production) ⊭ none
+        assert g.time_budget(0.0, g.GradeMode.Production) ⊨ none
+        assert g.rate_budget(-1.0, g.GradeMode.Research) ⊨ none
+        assert g.time_budget(f64.NAN, g.GradeMode.Production) ⊨ none
+        assert g.rate_budget(f64.INFINITY, g.GradeMode.Production) ⊨ none
+    }
+}
+
+describe "production cutoffs (80%, 90%, 95%) — below, exact, above" {
+    test "80% cutoff (Red <-> Orange)" {
+        let f64 ulp ← 1.12e-16
+        let g.GradeResult below ← g.grade_ratio(0.8 - ulp, g.GradeMode.Production)
+        let g.GradeResult exact ← g.grade_ratio(0.8, g.GradeMode.Production)
+        let g.GradeResult above ← g.grade_ratio(0.8 + ulp, g.GradeMode.Production)
+
+        assert below.band ≡ g.GradeBand.Red
+        assert below.needs_investigation ≡ true
+        assert below.qualifies ≡ false
+
+        assert exact.band ≡ g.GradeBand.Orange
+        assert exact.needs_investigation ≡ true
+        assert exact.qualifies ≡ false
+
+        assert above.band ≡ g.GradeBand.Orange
+        assert above.needs_investigation ≡ true
+        assert above.qualifies ≡ false
+    }
+
+    test "90% cutoff (Orange <-> Yellow)" {
+        let f64 ulp ← 1.12e-16
+        let g.GradeResult below ← g.grade_ratio(0.9 - ulp, g.GradeMode.Production)
+        let g.GradeResult exact ← g.grade_ratio(0.9, g.GradeMode.Production)
+        let g.GradeResult above ← g.grade_ratio(0.9 + ulp, g.GradeMode.Production)
+
+        assert below.band ≡ g.GradeBand.Orange
+        assert below.needs_investigation ≡ true
+        assert below.qualifies ≡ false
+
+        assert exact.band ≡ g.GradeBand.Yellow
+        assert exact.needs_investigation ≡ false
+        assert exact.qualifies ≡ true
+
+        assert above.band ≡ g.GradeBand.Yellow
+        assert above.needs_investigation ≡ false
+        assert above.qualifies ≡ true
+    }
+
+    test "95% cutoff (Yellow <-> Green)" {
+        let f64 ulp ← 1.12e-16
+        let g.GradeResult below ← g.grade_ratio(0.95 - ulp, g.GradeMode.Production)
+        let g.GradeResult exact ← g.grade_ratio(0.95, g.GradeMode.Production)
+        let g.GradeResult above ← g.grade_ratio(0.95 + ulp, g.GradeMode.Production)
+
+        assert below.band ≡ g.GradeBand.Yellow
+        assert below.needs_investigation ≡ false
+        assert below.qualifies ≡ true
+
+        assert exact.band ≡ g.GradeBand.Green
+        assert exact.needs_investigation ≡ false
+        assert exact.qualifies ≡ true
+
+        assert above.band ≡ g.GradeBand.Green
+        assert above.needs_investigation ≡ false
+        assert above.qualifies ≡ true
+    }
+
+    test "exact rational rates hit production cutoffs" {
+        assert g.grade_rate(400.0, 500.0, g.GradeMode.Production).band ≡ g.GradeBand.Orange
+        assert g.grade_rate(450.0, 500.0, g.GradeMode.Production).band ≡ g.GradeBand.Yellow
+        assert g.grade_rate(475.0, 500.0, g.GradeMode.Production).band ≡ g.GradeBand.Green
+        assert g.grade_rate(0.0, 500.0, g.GradeMode.Production).band ≡ g.GradeBand.Red
+    }
+}
+
+describe "research cutoffs (60%, 80%, 90%) — below, exact, above" {
+    test "60% cutoff (Red <-> Orange)" {
+        let f64 ulp ← 1.12e-16
+        let g.GradeResult below ← g.grade_ratio(0.6 - ulp, g.GradeMode.Research)
+        let g.GradeResult exact ← g.grade_ratio(0.6, g.GradeMode.Research)
+        let g.GradeResult above ← g.grade_ratio(0.6 + ulp, g.GradeMode.Research)
+
+        assert below.band ≡ g.GradeBand.Red
+        assert below.needs_investigation ≡ true
+        assert below.qualifies ≡ false
+
+        assert exact.band ≡ g.GradeBand.Orange
+        assert exact.needs_investigation ≡ true
+        assert exact.qualifies ≡ false
+
+        assert above.band ≡ g.GradeBand.Orange
+        assert above.needs_investigation ≡ true
+        assert above.qualifies ≡ false
+    }
+
+    test "80% cutoff (Orange <-> Yellow)" {
+        let f64 ulp ← 1.12e-16
+        let g.GradeResult below ← g.grade_ratio(0.8 - ulp, g.GradeMode.Research)
+        let g.GradeResult exact ← g.grade_ratio(0.8, g.GradeMode.Research)
+        let g.GradeResult above ← g.grade_ratio(0.8 + ulp, g.GradeMode.Research)
+
+        assert below.band ≡ g.GradeBand.Orange
+        assert below.needs_investigation ≡ true
+        assert below.qualifies ≡ false
+
+        assert exact.band ≡ g.GradeBand.Yellow
+        assert exact.needs_investigation ≡ false
+        assert exact.qualifies ≡ true
+
+        assert above.band ≡ g.GradeBand.Yellow
+        assert above.needs_investigation ≡ false
+        assert above.qualifies ≡ true
+    }
+
+    test "90% cutoff (Yellow <-> Green)" {
+        let f64 ulp ← 1.12e-16
+        let g.GradeResult below ← g.grade_ratio(0.9 - ulp, g.GradeMode.Research)
+        let g.GradeResult exact ← g.grade_ratio(0.9, g.GradeMode.Research)
+        let g.GradeResult above ← g.grade_ratio(0.9 + ulp, g.GradeMode.Research)
+
+        assert below.band ≡ g.GradeBand.Yellow
+        assert below.needs_investigation ≡ false
+        assert below.qualifies ≡ true
+
+        assert exact.band ≡ g.GradeBand.Green
+        assert exact.needs_investigation ≡ false
+        assert exact.qualifies ≡ true
+
+        assert above.band ≡ g.GradeBand.Green
+        assert above.needs_investigation ≡ false
+        assert above.qualifies ≡ true
+    }
+
+    test "exact rational rates hit research cutoffs" {
+        assert g.grade_rate(300.0, 500.0, g.GradeMode.Research).band ≡ g.GradeBand.Orange
+        assert g.grade_rate(400.0, 500.0, g.GradeMode.Research).band ≡ g.GradeBand.Yellow
+        assert g.grade_rate(450.0, 500.0, g.GradeMode.Research).band ≡ g.GradeBand.Green
+        assert g.grade_rate(0.0, 500.0, g.GradeMode.Research).band ≡ g.GradeBand.Red
+    }
+}
+
+describe "unrounded comparison prevents rounding up across cutoffs" {
+    test "0.599999, 0.799999, 0.899999, 0.949999 stay in lower band" {
+        assert g.grade_ratio(0.599999, g.GradeMode.Research).band ≡ g.GradeBand.Red
+        assert g.grade_ratio(0.799999, g.GradeMode.Production).band ≡ g.GradeBand.Red
+        assert g.grade_ratio(0.799999, g.GradeMode.Research).band ≡ g.GradeBand.Orange
+        assert g.grade_ratio(0.899999, g.GradeMode.Production).band ≡ g.GradeBand.Orange
+        assert g.grade_ratio(0.899999, g.GradeMode.Research).band ≡ g.GradeBand.Yellow
+        assert g.grade_ratio(0.949999, g.GradeMode.Production).band ≡ g.GradeBand.Yellow
+        assert g.grade_ratio(0.999999, g.GradeMode.Production).band ≡ g.GradeBand.Green
+    }
+
+    test "0.899999 formats without rounding up to 90%" {
+        let string pct ← g.format_percent(0.899999)
+        assert pct ≡ "89.9999%"
+    }
+}
+
+describe "100% and above peak" {
+    test "exact 100% earns Green without review or investigation" {
+        let g.GradeResult prod ← g.grade_rate(500.0, 500.0, g.GradeMode.Production)
+        let g.GradeResult res ← g.grade_time(10.0, 10.0, g.GradeMode.Research)
+
+        assert prod.band ≡ g.GradeBand.Green
+        let f64 ∪ none prod_r ← prod.ratio
+        assert prod_r ⊭ none
+        assert prod_r ≡ 1.0
+        assert prod.qualifies ≡ true
+        assert prod.needs_investigation ≡ false
+        assert prod.needs_review ≡ false
+
+        assert res.band ≡ g.GradeBand.Green
+        let f64 ∪ none res_r ← res.ratio
+        assert res_r ⊭ none
+        assert res_r ≡ 1.0
+        assert res.qualifies ≡ true
+        assert res.needs_investigation ≡ false
+        assert res.needs_review ≡ false
+    }
+
+    test "above 100% is flagged OverPeak for review and never awarded Green" {
+        let f64 ulp ← 2.24e-16
+        let g.GradeResult prod ← g.grade_ratio(1.0 + ulp, g.GradeMode.Production)
+        let g.GradeResult res ← g.grade_rate(505.0, 500.0, g.GradeMode.Research)
+        let g.GradeResult fast_time ← g.grade_time(10.0, 9.5, g.GradeMode.Production)
+
+        assert prod.band ≡ g.GradeBand.OverPeak
+        assert prod.qualifies ≡ false
+        assert prod.needs_review ≡ true
+        assert prod.needs_investigation ≡ true
+        assert prod.label ≡ "Over peak"
+
+        assert res.band ≡ g.GradeBand.OverPeak
+        assert res.qualifies ≡ false
+        assert res.needs_review ≡ true
+        assert res.needs_investigation ≡ true
+
+        assert fast_time.band ≡ g.GradeBand.OverPeak
+        assert fast_time.qualifies ≡ false
+        assert fast_time.needs_review ≡ true
+    }
+}
+
+describe "missing inputs, invalid denominators, incompatible units, overflow" {
+    test "missing ceiling or measurement returns Unrated" {
+        let g.GradeResult no_peak ← g.grade_rate(400.0, null, g.GradeMode.Production)
+        let g.GradeResult no_rate ← g.grade_rate(null, 500.0, g.GradeMode.Production)
+        let g.GradeResult neither ← g.grade_time(null, null, g.GradeMode.Research)
+
+        assert no_peak.band ≡ g.GradeBand.Unrated
+        assert no_peak.qualifies ≡ false
+        assert no_peak.needs_review ≡ true
+        assert no_peak.ratio ⊨ none
+        assert no_peak.reason ≡ "missing theoretical ceiling"
+
+        assert no_rate.band ≡ g.GradeBand.Unrated
+        assert no_rate.qualifies ≡ false
+        assert no_rate.reason ≡ "missing useful rate"
+
+        assert neither.band ≡ g.GradeBand.Unrated
+        assert neither.qualifies ≡ false
+        assert neither.reason ≡ "missing theoretical minimum time and elapsed time"
+    }
+
+    test "invalid denominators and negative/non-finite numerators are rejected" {
+        assert g.grade_rate(400.0, 0.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_rate(400.0, -500.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_rate(400.0, f64.NAN, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_rate(400.0, f64.INFINITY, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_rate(400.0, f64.NEG_INFINITY, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+
+        assert g.grade_rate(-1.0, 500.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_rate(f64.NAN, 500.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_rate(f64.INFINITY, 500.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+
+        assert g.grade_time(8.0, 0.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_time(8.0, -10.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_time(8.0, f64.NAN, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_time(8.0, f64.INFINITY, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_time(0.0, 10.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_time(-1.0, 10.0, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+
+        assert g.grade_ratio(-0.01, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_ratio(f64.NAN, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_ratio(f64.INFINITY, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+        assert g.grade_ratio(f64.NEG_INFINITY, g.GradeMode.Production).band ≡ g.GradeBand.Invalid
+    }
+
+    test "negative zero ratio normalizes to clean 0.0% Red" {
+        let g.GradeResult res ← g.grade_ratio(-0.0, g.GradeMode.Production)
+        assert res.band ≡ g.GradeBand.Red
+        let f64 ∪ none r ← res.ratio
+        assert r ⊭ none
+        assert r ≡ 0.0
+        assert g.format_percent(0.0) ≡ "0.0%"
+    }
+
+    test "incompatible units are rejected without silent conversion" {
+        let g.GradeResult diff ← g.grade_rate(400.0, 500.0, g.GradeMode.Production, true, "GB/s", "GFLOP/s")
+        let g.GradeResult case_diff ← g.grade_rate(400.0, 500.0, g.GradeMode.Production, true, "GB/s", "Gb/s")
+        let g.GradeResult one_missing ← g.grade_rate(400.0, 500.0, g.GradeMode.Production, true, "GB/s", null)
+        let g.GradeResult empty_unit ← g.grade_time(8.0, 10.0, g.GradeMode.Production, true, "", "ms")
+        let g.GradeResult trimmed_ok ← g.grade_rate(400.0, 500.0, g.GradeMode.Production, true, " GB/s ", "GB/s")
+
+        assert diff.band ≡ g.GradeBand.Invalid
+        assert diff.qualifies ≡ false
+        assert case_diff.band ≡ g.GradeBand.Invalid
+        assert one_missing.band ≡ g.GradeBand.Invalid
+        assert empty_unit.band ≡ g.GradeBand.Invalid
+        assert trimmed_ok.band ≡ g.GradeBand.Orange
+    }
+
+    test "overflow and extreme finite values are handled without trapping" {
+        let g.GradeResult div_overflow ← g.grade_rate(1.0e308, 1.0e-308, g.GradeMode.Production)
+        assert div_overflow.band ≡ g.GradeBand.Invalid
+        assert div_overflow.qualifies ≡ false
+        assert div_overflow.needs_review ≡ true
+
+        let g.GradeResult extreme_over ← g.grade_rate(1.0e308, 1.0, g.GradeMode.Production)
+        assert extreme_over.band ≡ g.GradeBand.OverPeak
+        assert extreme_over.qualifies ≡ false
+        assert extreme_over.needs_review ≡ true
+        assert g.format_percent(1.0e308) ≡ ">100% (overflow)"
+
+        let g.GradeResult same_huge ← g.grade_rate(1.0e308, 1.0e308, g.GradeMode.Production)
+        assert same_huge.band ≡ g.GradeBand.Green
+        let f64 ∪ none huge_r ← same_huge.ratio
+        assert huge_r ⊭ none
+        assert huge_r ≡ 1.0
+
+        let g.GradeResult same_tiny ← g.grade_rate(1.0e-308, 1.0e-308, g.GradeMode.Research)
+        assert same_tiny.band ≡ g.GradeBand.Green
+        let f64 ∪ none tiny_r ← same_tiny.ratio
+        assert tiny_r ⊭ none
+        assert tiny_r ≡ 1.0
+
+        let g.GradeResult ieee_below_huge ← g.grade_rate(4.0e307, 5.0e307, g.GradeMode.Production)
+        assert ieee_below_huge.band ≡ g.GradeBand.Red
+        let f64 ∪ none below_huge_r ← ieee_below_huge.ratio
+        assert below_huge_r ⊭ none
+        assert below_huge_r ≺ 0.8
+
+        let g.GradeResult ieee_below_tiny ← g.grade_rate(4.0e-307, 5.0e-307, g.GradeMode.Research)
+        assert ieee_below_tiny.band ≡ g.GradeBand.Orange
+        let f64 ∪ none below_tiny_r ← ieee_below_tiny.ratio
+        assert below_tiny_r ⊭ none
+        assert below_tiny_r ≺ 0.8
+
+        let g.GradeResult underflow ← g.grade_rate(5.0e-324, 1.0e308, g.GradeMode.Production)
+        assert underflow.band ≡ g.GradeBand.Red
+        assert underflow.needs_investigation ≡ true
+        assert underflow.qualifies ≡ false
+    }
+}
+
+describe "failed correctness never qualifies" {
+    test "disqualified regardless of speed, over-peak, or missing ceiling" {
+        let g.GradeResult fast ← g.grade_rate(500.0, 500.0, g.GradeMode.Production, false)
+        let g.GradeResult over ← g.grade_rate(600.0, 500.0, g.GradeMode.Research, false)
+        let g.GradeResult time_fast ← g.grade_time(10.0, 10.0, g.GradeMode.Production, false)
+        let g.GradeResult ratio_ok ← g.grade_ratio(0.99, g.GradeMode.Production, false)
+        let g.GradeResult missing ← g.grade_rate(400.0, null, g.GradeMode.Production, false)
+
+        for from [fast, over, time_fast, ratio_ok, missing] let res {
+            assert res.band ≡ g.GradeBand.Disqualified
+            assert res.qualifies ≡ false
+            assert res.correctness_passed ≡ false
+            assert res.needs_investigation ≡ true
+            assert res.needs_review ≡ true
+            assert res.ratio ⊨ none
+            assert res.label ≡ "Disqualified"
+        }
+    }
+}
+
+describe "text and color presentation" {
+    test "renders text label, color name, badge, and flags" {
+        let g.GradeResult orange ← g.grade_rate(400.0, 500.0, g.GradeMode.Production)
+        let g.GradeResult yellow ← g.grade_rate(400.0, 500.0, g.GradeMode.Research)
+        let g.GradeResult over ← g.grade_rate(550.0, 500.0, g.GradeMode.Production)
+        let g.GradeResult disq ← g.grade_rate(500.0, 500.0, g.GradeMode.Production, false)
+        let g.GradeResult unrated ← g.grade_rate(400.0, null, g.GradeMode.Production)
+
+        let string orange_text ← g.format_grade(orange)
+        assert orange_text.contains("🟠 Orange")
+        assert orange_text.contains("80.0%")
+        assert orange_text.contains("production")
+        assert orange_text.contains("investigate")
+
+        let string orange_plain ← g.format_grade_plain(orange)
+        assert orange_plain.contains("Orange")
+        assert orange_plain.contains("[orange]")
+        assert orange_plain.contains("80.0%")
+
+        let string orange_ansi ← g.format_grade_ansi(orange)
+        assert orange_ansi.contains("\u{001b}[")
+        assert orange_ansi.contains("Orange")
+        assert orange_ansi.contains("\u{001b}[0m")
+
+        let string yellow_text ← g.format_grade(yellow)
+        assert yellow_text.contains("🟡 Yellow")
+        assert yellow_text.contains("80.0%")
+        assert yellow_text.contains("research")
+        assert ¬ yellow_text.contains("investigate")
+
+        let string over_text ← g.format_grade(over)
+        assert over_text.contains("Over peak")
+        assert over_text.contains("investigate")
+        assert over_text.contains("review")
+
+        let string disq_text ← g.format_grade(disq)
+        assert disq_text.contains("Disqualified")
+        assert disq_text.contains("failed correctness")
+
+        let string unrated_text ← g.format_grade(unrated)
+        assert unrated_text.contains("Unrated")
+        assert unrated_text.contains("missing theoretical ceiling")
+    }
+}
