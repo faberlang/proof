@@ -1,0 +1,1200 @@
++++ toml
+locale = "en"
+
++++ faber
+# Offline resume selector and coverage reconciliation report for the ladder.
+# Reuses only validated completions matching logical key, plan digest, exact
+# resume_key, and artifact digests; classifies every planned and unsupported
+# point; keeps failures visible until explicitly retried; preserves full
+# attempt history; rejects unexpected keys and conflicting successes.
+
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+import from "./manifest" let m
+import from "./plan" let p
+import from "./receipt" let r
+
+@ public
+const string RESUME_SCHEMA = "proof.ladder.resume.v1"
+
+@ public
+const unsigned RESUME_VERSION = 1
+
+@ public
+enum PointState {
+    Pending = 0,
+    Interrupted = 1,
+    Failed = 2,
+    Refused = 3,
+    Ineligible = 4,
+    Completed = 5
+}
+
+@ public
+union ResumeError {
+    @ shared
+    string message
+
+    InvalidPlan,
+    UnexpectedKey,
+    ConflictingCompletion,
+    DuplicateAttempt,
+    InvalidRetryKey,
+    ReceiptFailure,
+    ManifestFailure,
+    PlanFailure,
+    IoFailure
+}
+
+@ public
+class RetryPolicy {
+    let bool retry_pending
+    let bool retry_interrupted
+    let bool retry_failed
+    let bool retry_refused
+    let list<string> explicit_retry_keys
+}
+
+@ public
+class ResumeOptions {
+    let string artifact_root
+    let RetryPolicy retry
+    let bool strict_unexpected_keys
+}
+
+@ public
+class ResumeEntry {
+    let string logical_key
+    let string point_key
+    let string case_id
+    let string suite
+    let string domain
+    let string variant
+    let string input_shape
+    let string work_count
+    let string target
+    let string device
+    let unsigned threads
+    let string mode
+    let unsigned repetition_index
+    let PointState state
+    let bool selected
+    let string accepted_attempt_id
+    let string latest_attempt_id
+    let string reason
+    let list<string> attempt_history_ids
+    let unsigned matching_attempt_count
+    let unsigned stale_attempt_count
+    let unsigned warmup_attempt_count
+}
+
+@ public
+class ReconciliationCounts {
+    let unsigned pending
+    let unsigned interrupted
+    let unsigned failed
+    let unsigned refused
+    let unsigned ineligible
+    let unsigned completed
+    let unsigned total_planned_attempts
+    let unsigned total_unsupported_points
+    let unsigned total_reconciled
+    let unsigned selected_count
+    let unsigned preserved_attempts
+    let unsigned stale_attempts
+    let unsigned warmup_attempts
+    let unsigned duplicate_passes
+}
+
+@ public
+class ResumeReport {
+    let string schema
+    let unsigned version
+    let string plan_name
+    let string plan_digest
+    let string resume_key
+    let string comparison_key
+    let ReconciliationCounts counts
+    let list<ResumeEntry> entries
+    let list<ResumeEntry> ineligible_entries
+    let list<string> selected_keys
+    let list<string> skipped_completed_keys
+    let list<string> visible_failure_keys
+}
+
+class ExpectedPlanIndex {
+    let set<string> logical_keys
+    let map<string, string> hash_to_key
+    let map<string, string> key_to_hash
+}
+
+class AttemptClassification {
+    let PointState state
+    let string accepted_attempt_id
+    let string latest_attempt_id
+    let string reason
+    let unsigned duplicate_passes
+}
+
+class Tally {
+    mut unsigned pending
+    mut unsigned interrupted
+    mut unsigned failed
+    mut unsigned refused
+    mut unsigned completed
+    mut unsigned selected
+    mut unsigned preserved
+    mut unsigned stale
+    mut unsigned warmup
+    mut unsigned duplicate_passes
+}
+
+class KeyLists {
+    let list<string> selected
+    let list<string> skipped
+    let list<string> failures
+}
+
+fn err_plan(string msg) → ResumeError {
+    return variant InvalidPlan { message ← msg }
+}
+
+fn err_unexpected(string msg) → ResumeError {
+    return variant UnexpectedKey { message ← msg }
+}
+
+fn err_conflict(string msg) → ResumeError {
+    return variant ConflictingCompletion { message ← msg }
+}
+
+fn err_retry(string msg) → ResumeError {
+    return variant InvalidRetryKey { message ← msg }
+}
+
+fn err_io(string msg) → ResumeError {
+    return variant IoFailure { message ← msg }
+}
+
+@ public
+@ conversion
+fn from_manifest_error(m.ManifestError err) → ResumeError {
+    return variant ManifestFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_receipt_error(r.ReceiptError err) → ResumeError {
+    return variant ReceiptFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_plan_error(p.PlanError err) → ResumeError {
+    return variant PlanFailure { message ← "§"(err) }
+}
+
+@ public
+fn point_state_name(PointState state) → string {
+    match all state {
+        case PointState.Pending then return "pending"
+        case PointState.Interrupted then return "interrupted"
+        case PointState.Failed then return "failed"
+        case PointState.Refused then return "refused"
+        case PointState.Ineligible then return "ineligible"
+        case PointState.Completed then return "completed"
+    }
+}
+
+@ public
+fn parse_point_state(string raw) → PointState ∪ none {
+    switch raw.trim() {
+        case "pending" then return PointState.Pending
+        case "interrupted" then return PointState.Interrupted
+        case "failed" then return PointState.Failed
+        case "refused" then return PointState.Refused
+        case "ineligible" then return PointState.Ineligible
+        case "completed" then return PointState.Completed
+        default then return null
+    }
+}
+
+@ public
+fn resume_error_tag(ResumeError err) → string {
+    match all err {
+        case InvalidPlan let ? then return "invalid_plan"
+        case UnexpectedKey let ? then return "unexpected_key"
+        case ConflictingCompletion let ? then return "conflicting_completion"
+        case DuplicateAttempt let ? then return "duplicate_attempt"
+        case InvalidRetryKey let ? then return "invalid_retry_key"
+        case ReceiptFailure let ? then return "receipt_failure"
+        case ManifestFailure let ? then return "manifest_failure"
+        case PlanFailure let ? then return "plan_failure"
+        case IoFailure let ? then return "io_failure"
+    }
+}
+
+@ public
+fn default_retry_policy() → RetryPolicy {
+    return RetryPolicy { retry_pending ← true, retry_interrupted ← true, retry_failed ← false, retry_refused ← false, explicit_retry_keys ← empty }
+}
+
+@ public
+fn retry_all_failures_policy() → RetryPolicy {
+    return RetryPolicy { retry_pending ← true, retry_interrupted ← true, retry_failed ← true, retry_refused ← true, explicit_retry_keys ← empty }
+}
+
+@ public
+fn retry_keys_policy(list<string> keys) → RetryPolicy {
+    return RetryPolicy { retry_pending ← true, retry_interrupted ← true, retry_failed ← false, retry_refused ← false, explicit_retry_keys ← keys }
+}
+
+@ public
+fn default_resume_options(string artifact_root coalesce "") → ResumeOptions {
+    return ResumeOptions { artifact_root ← artifact_root, retry ← default_retry_policy(), strict_unexpected_keys ← true }
+}
+
+@ public
+fn verify_reconciliation(ReconciliationCounts counts) → bool {
+    let unsigned planned_sum ← counts.pending + counts.interrupted + counts.failed + counts.refused + counts.completed
+    if planned_sum ≢ counts.total_planned_attempts then return false
+    if counts.ineligible ≢ counts.total_unsupported_points then return false
+
+    return planned_sum + counts.ineligible ≡ counts.total_reconciled
+}
+
+fn validate_plan_and_index(p.BenchmarkPlan plan) → ExpectedPlanIndex ⇥ ResumeError {
+    let bool valid ← p.verify_plan_digest(plan)
+    require valid throw err_plan("plan digest verification failed")
+    mut set<string> logical_keys ← empty
+    mut map<string, string> hash_to_key ← empty
+    mut map<string, string> key_to_hash ← empty
+
+    for from plan.attempts let attempt {
+        let string key ← attempt.logical_key.trim()
+        require key.length() ≻ 0 throw err_plan("planned attempt has empty logical_key")
+        reject key ∈ logical_keys throw err_plan("duplicate planned logical_key: §"(key))
+        let string bucket_hash ← m.sha256_text(key)
+        reject hash_to_key.has(bucket_hash) throw err_plan("logical_key hash collision in plan")
+        logical_keys.add(key)
+        hash_to_key[bucket_hash] ← key
+        key_to_hash[key] ← bucket_hash
+    }
+
+    return ExpectedPlanIndex { logical_keys ← logical_keys, hash_to_key ← hash_to_key, key_to_hash ← key_to_hash }
+}
+
+fn validate_explicit_retry_keys(RetryPolicy retry, set<string> logical_keys) → set<string> ⇥ ResumeError {
+    mut set<string> out ← empty
+
+    for from retry.explicit_retry_keys let raw {
+        let string key ← raw.trim()
+        require key.length() ≻ 0 throw err_retry("explicit retry key must not be empty")
+        require key ∈ logical_keys throw err_retry("explicit retry key not in plan: §"(key))
+        out.add(key)
+    }
+
+    return out
+}
+
+fn list_dir_safe(string dir_path, string err_msg) → list<string> ⇥ ResumeError {
+    do {
+        return fs.list_dir(dir_path)
+    }
+    catch err {
+        throw err_io(err_msg)
+    }
+}
+
+fn check_unexpected_store_keys(r.ReceiptStore store, ExpectedPlanIndex index, bool strict) → void ⇥ ResumeError {
+    if ¬ strict then return
+
+    let string attempts_root ← path.join([store.root, "attempts"])
+    if ¬ fs.exists(attempts_root) then return
+
+    let list<string> entries ← list_dir_safe(attempts_root, "failed to list store attempts directory").sorted()
+
+    for from entries let name {
+        if name ∈ [".", ".."] then continue
+
+        let string full ← path.join([attempts_root, name])
+        if fs.is_directory(full) {
+            require index.hash_to_key.has(name) throw err_unexpected("unexpected key bucket in store: §"(name))
+        }
+        elif name.ends_with(".json") {
+            throw err_unexpected("unexpected receipt file in attempts root: §"(name))
+        }
+    }
+}
+
+fn same_exit_status(signed ∪ none a, signed ∪ none b) → bool {
+    if a ⊨ none and b ⊨ none {
+        return true
+    }
+    if a ⊨ none or b ⊨ none {
+        return false
+    }
+
+    let signed va ← a
+    let signed vb ← b
+    return va ≡ vb
+}
+
+fn same_duration(r.Duration a, r.Duration b) → bool {
+    if r.time_unit_name(a.unit) ≢ r.time_unit_name(b.unit) then return false
+
+    return a.value ≡ b.value
+}
+
+fn same_counters(list<r.WorkCounter> a, list<r.WorkCounter> b) → bool {
+    if a.length() ≢ b.length() then return false
+
+    for from a with b let ca with cb {
+        if ca.name ≢ cb.name then return false
+        if ca.unit ≢ cb.unit then return false
+        if ca.value ≢ cb.value then return false
+    }
+
+    return true
+}
+
+fn same_artifacts(list<m.DigestEntry> a, list<m.DigestEntry> b) → bool {
+    if a.length() ≢ b.length() then return false
+
+    for from a with b let ea with eb {
+        if ea.rel_path ≢ eb.rel_path then return false
+        if ea.sha256 ≢ eb.sha256 then return false
+    }
+
+    return true
+}
+
+fn same_pass_result(r.AttemptReceipt a, r.AttemptReceipt b) → bool {
+    if a.identity.env_id ≢ b.identity.env_id then return false
+    if a.identity.manifest_digest ≢ b.identity.manifest_digest then return false
+    if a.identity.comparison_key ≢ b.identity.comparison_key then return false
+    if a.identity.plan_digest ≢ b.identity.plan_digest then return false
+    if a.identity.resume_key ≢ b.identity.resume_key then return false
+    if ¬ same_duration(a.duration, b.duration) then return false
+    if ¬ same_exit_status(a.exit_status, b.exit_status) then return false
+    if ¬ same_counters(a.work_counters, b.work_counters) then return false
+
+    return same_artifacts(a.artifact_digests, b.artifact_digests)
+}
+
+fn receipt_matches_resume(r.AttemptReceipt rec, string logical_key, string plan_digest, string target_resume_key) → bool {
+    if rec.identity.logical_key ≢ logical_key then return false
+    if rec.identity.plan_digest ≢ plan_digest then return false
+
+    return rec.identity.resume_key ≡ target_resume_key
+}
+
+fn state_for_non_pass(r.AttemptReceipt rec) → PointState {
+    switch r.attempt_status_name(rec.status) {
+        case "refused" then return PointState.Refused
+        case "interrupted", "timed_out" then return PointState.Interrupted
+        default then return PointState.Failed
+    }
+}
+
+fn verify_matching_artifacts(r.AttemptReceipt rec, string artifact_root) → void ⇥ ResumeError {
+    if artifact_root.trim().length() ≡ 0 then return
+
+    r.verify_artifacts(artifact_root, rec.artifact_digests)
+}
+
+fn classify_matching_attempts(string logical_key, list<r.AttemptReceipt> matching, string artifact_root) → AttemptClassification ⇥ ResumeError {
+    if matching.length() ≡ 0 then return AttemptClassification { state ← PointState.Pending, accepted_attempt_id ← "", latest_attempt_id ← "", reason ← "", duplicate_passes ← 0 }
+
+    let r.AttemptReceipt latest ← matching[matching.length() - 1]
+    mut list<r.AttemptReceipt> passes ← empty
+
+    for from matching let rec {
+        if r.is_qualifying_pass(rec) {
+            passes.append(rec)
+        }
+    }
+
+    if passes.length() ≡ 0 then return AttemptClassification { state ← state_for_non_pass(latest), accepted_attempt_id ← "", latest_attempt_id ← latest.attempt_id, reason ← latest.reason, duplicate_passes ← 0 }
+
+    let r.AttemptReceipt primary ← passes[0]
+    verify_matching_artifacts(primary, artifact_root)
+
+    for exclusive passes.length() let i {
+        if i ≡ 0 then continue
+
+        let r.AttemptReceipt other ← passes[i]
+        verify_matching_artifacts(other, artifact_root)
+        require same_pass_result(primary, other) throw err_conflict("conflicting qualifying passes for §: § vs §"(logical_key, primary.attempt_id, other.attempt_id))
+    }
+
+    let unsigned dup_count ← when passes.length() ≻ 1 then passes.length() - 1 else 0
+    return AttemptClassification { state ← PointState.Completed, accepted_attempt_id ← primary.attempt_id, latest_attempt_id ← latest.attempt_id, reason ← "", duplicate_passes ← dup_count }
+}
+
+fn should_select_state(PointState state, string logical_key, RetryPolicy retry, set<string> explicit_keys) → bool {
+    let string tag ← point_state_name(state)
+    if tag ≡ "completed" then return false
+    if tag ≡ "ineligible" then return false
+    if logical_key ∈ explicit_keys then return true
+
+    switch tag {
+        case "pending" then return retry.retry_pending
+        case "interrupted" then return retry.retry_interrupted
+        case "failed" then return retry.retry_failed
+        case "refused" then return retry.retry_refused
+        default then return false
+    }
+}
+
+fn record_tally(mut Tally tally, PointState state, bool selected, unsigned preserved, unsigned stale, unsigned warmup, unsigned dups) → void {
+    switch point_state_name(state) {
+        case "pending" then tally.pending ↑
+        case "interrupted" then tally.interrupted ↑
+        case "failed" then tally.failed ↑
+        case "refused" then tally.refused ↑
+        case "completed" then tally.completed ↑
+        default {}
+    }
+
+    if selected {
+        tally.selected ↑
+    }
+
+    tally.preserved ← tally.preserved + preserved
+    tally.stale ← tally.stale + stale
+    tally.warmup ← tally.warmup + warmup
+    tally.duplicate_passes ← tally.duplicate_passes + dups
+}
+
+fn classify_planned_attempt(p.PlannedAttempt attempt, r.ReceiptStore store, string plan_digest, string target_resume_key, ResumeOptions options, set<string> explicit_keys, mut Tally tally) → ResumeEntry ⇥ ResumeError {
+    let string key ← attempt.logical_key.trim()
+    let list<r.AttemptReceipt> all_attempts ← r.list_attempts(store, key, "")
+    mut list<string> history_ids ← empty
+    mut list<r.AttemptReceipt> matching ← empty
+    mut unsigned stale_count ← 0
+    mut unsigned warmup_count ← 0
+
+    for from all_attempts let rec {
+        require rec.identity.logical_key ≡ key throw err_unexpected("mismatched logical_key inside bucket for §: got §"(key, rec.identity.logical_key))
+        history_ids.append(rec.attempt_id)
+        if r.attempt_kind_name(rec.kind) ≡ "warmup" {
+            warmup_count ↑
+            continue
+        }
+        if receipt_matches_resume(rec, key, plan_digest, target_resume_key) {
+            matching.append(rec)
+        }
+        else {
+            stale_count ↑
+        }
+    }
+
+    let AttemptClassification cls ← classify_matching_attempts(key, matching, options.artifact_root)
+    let bool selected ← should_select_state(cls.state, key, options.retry, explicit_keys)
+    record_tally(mut tally, cls.state, selected, history_ids.length(), stale_count, warmup_count, cls.duplicate_passes)
+    return ResumeEntry { logical_key ← key, point_key ← attempt.point_key, case_id ← attempt.case_id, suite ← attempt.suite, domain ← attempt.domain, variant ← attempt.variant, input_shape ← attempt.input_shape, work_count ← attempt.work_count, target ← attempt.target, device ← attempt.device, threads ← attempt.threads, mode ← p.plan_mode_name(attempt.mode), repetition_index ← attempt.repetition_index, state ← cls.state, selected ← selected, accepted_attempt_id ← cls.accepted_attempt_id, latest_attempt_id ← cls.latest_attempt_id, reason ← cls.reason, attempt_history_ids ← history_ids, matching_attempt_count ← matching.length(), stale_attempt_count ← stale_count, warmup_attempt_count ← warmup_count }
+}
+
+fn build_ineligible_entries(p.BenchmarkPlan plan) → list<ResumeEntry> {
+    mut list<ResumeEntry> out ← empty
+
+    for from plan.coverage.unsupported let u {
+        let string reason ← "§: §"(p.unsupported_reason_name(u.reason), u.detail)
+        let string synth_key ← "ineligible|case=§|variant=§|shape=§|work=§|target=§|device=§|threads=§"(u.case_id, u.variant, u.input_shape, u.work_count, u.target, u.device, u.threads)
+        out.append(ResumeEntry { logical_key ← synth_key, point_key ← "", case_id ← u.case_id, suite ← u.suite, domain ← u.domain, variant ← u.variant, input_shape ← u.input_shape, work_count ← u.work_count, target ← u.target, device ← u.device, threads ← u.threads, mode ← p.plan_mode_name(plan.mode), repetition_index ← 0, state ← PointState.Ineligible, selected ← false, accepted_attempt_id ← "", latest_attempt_id ← "", reason ← reason, attempt_history_ids ← empty, matching_attempt_count ← 0, stale_attempt_count ← 0, warmup_attempt_count ← 0 })
+    }
+
+    return sort via asc from out let e {
+        return e.logical_key
+    }
+}
+
+fn collect_key_lists(list<ResumeEntry> entries) → KeyLists {
+    mut list<string> selected ← empty
+    mut list<string> skipped ← empty
+    mut list<string> failures ← empty
+
+    for from entries let e {
+        let string tag ← point_state_name(e.state)
+        if e.selected {
+            selected.append(e.logical_key)
+        }
+        if tag ≡ "completed" {
+            skipped.append(e.logical_key)
+        }
+        if tag ∈ ["failed", "refused"] {
+            failures.append(e.logical_key)
+        }
+    }
+
+    return KeyLists { selected ← selected.sorted(), skipped ← skipped.sorted(), failures ← failures.sorted() }
+}
+
+@ public
+fn plan_resume(p.BenchmarkPlan plan, r.ReceiptStore store, m.RunManifest manifest, ResumeOptions options) → ResumeReport ⇥ ResumeError {
+    let ExpectedPlanIndex index ← validate_plan_and_index(plan)
+    let set<string> explicit_keys ← validate_explicit_retry_keys(options.retry, index.logical_keys)
+    let m.RunManifest canon_manifest ← m.canonical_manifest(manifest)
+    let string target_resume_key ← m.resume_key(canon_manifest)
+    let string target_comparison_key ← m.comparison_key(canon_manifest)
+    check_unexpected_store_keys(store, index, options.strict_unexpected_keys)
+    let list<p.PlannedAttempt> ordered_attempts ← sort via asc from plan.attempts let a {
+        return a.logical_key
+    }
+    mut Tally tally ← Tally { pending ← 0, interrupted ← 0, failed ← 0, refused ← 0, completed ← 0, selected ← 0, preserved ← 0, stale ← 0, warmup ← 0, duplicate_passes ← 0 }
+    mut list<ResumeEntry> entries ← empty
+
+    for from ordered_attempts let attempt {
+        entries.append(classify_planned_attempt(attempt, store, plan.plan_digest, target_resume_key, options, explicit_keys, mut tally))
+    }
+
+    let list<ResumeEntry> ineligible ← build_ineligible_entries(plan)
+    let unsigned total_planned ← ordered_attempts.length()
+    let unsigned total_unsup ← ineligible.length()
+    let ReconciliationCounts counts ← ReconciliationCounts { pending ← tally.pending, interrupted ← tally.interrupted, failed ← tally.failed, refused ← tally.refused, ineligible ← total_unsup, completed ← tally.completed, total_planned_attempts ← total_planned, total_unsupported_points ← total_unsup, total_reconciled ← total_planned + total_unsup, selected_count ← tally.selected, preserved_attempts ← tally.preserved, stale_attempts ← tally.stale, warmup_attempts ← tally.warmup, duplicate_passes ← tally.duplicate_passes }
+    require verify_reconciliation(counts) throw err_plan("reconciliation totals mismatch")
+    let KeyLists lists ← collect_key_lists(entries)
+    return ResumeReport { schema ← RESUME_SCHEMA, version ← RESUME_VERSION, plan_name ← plan.name, plan_digest ← plan.plan_digest, resume_key ← target_resume_key, comparison_key ← target_comparison_key, counts ← counts, entries ← entries, ineligible_entries ← ineligible, selected_keys ← lists.selected, skipped_completed_keys ← lists.skipped, visible_failure_keys ← lists.failures }
+}
+
+fn strings_to_value(list<string> items) → value {
+    mut list<value> out ← empty
+
+    for from items let s {
+        out.append(s ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn entry_to_value(ResumeEntry e) → value {
+    mut map<string, value> obj ← empty
+    obj["logical_key"] ↤ e.logical_key
+    obj["point_key"] ↤ e.point_key
+    obj["case_id"] ↤ e.case_id
+    obj["suite"] ↤ e.suite
+    obj["domain"] ↤ e.domain
+    obj["variant"] ↤ e.variant
+    obj["input_shape"] ↤ e.input_shape
+    obj["work_count"] ↤ e.work_count
+    obj["target"] ↤ e.target
+    obj["device"] ↤ e.device
+    obj["threads"] ↤ e.threads ↦ signed ⊥ 0
+    obj["mode"] ↤ e.mode
+    obj["repetition_index"] ↤ e.repetition_index ↦ signed ⊥ 0
+    obj["state"] ↤ point_state_name(e.state)
+    obj["selected"] ↤ e.selected
+    obj["accepted_attempt_id"] ↤ e.accepted_attempt_id
+    obj["latest_attempt_id"] ↤ e.latest_attempt_id
+    obj["reason"] ↤ e.reason
+    obj["attempt_history_ids"] ← strings_to_value(e.attempt_history_ids)
+    obj["matching_attempt_count"] ↤ e.matching_attempt_count ↦ signed ⊥ 0
+    obj["stale_attempt_count"] ↤ e.stale_attempt_count ↦ signed ⊥ 0
+    obj["warmup_attempt_count"] ↤ e.warmup_attempt_count ↦ signed ⊥ 0
+    return obj ↦ value
+}
+
+fn entries_to_value(list<ResumeEntry> items) → value {
+    mut list<value> out ← empty
+
+    for from items let e {
+        out.append(entry_to_value(e))
+    }
+
+    return out ↦ value
+}
+
+fn counts_to_value(ReconciliationCounts c) → value {
+    mut map<string, value> obj ← empty
+    obj["pending"] ↤ c.pending ↦ signed ⊥ 0
+    obj["interrupted"] ↤ c.interrupted ↦ signed ⊥ 0
+    obj["failed"] ↤ c.failed ↦ signed ⊥ 0
+    obj["refused"] ↤ c.refused ↦ signed ⊥ 0
+    obj["ineligible"] ↤ c.ineligible ↦ signed ⊥ 0
+    obj["completed"] ↤ c.completed ↦ signed ⊥ 0
+    obj["total_planned_attempts"] ↤ c.total_planned_attempts ↦ signed ⊥ 0
+    obj["total_unsupported_points"] ↤ c.total_unsupported_points ↦ signed ⊥ 0
+    obj["total_reconciled"] ↤ c.total_reconciled ↦ signed ⊥ 0
+    obj["selected_count"] ↤ c.selected_count ↦ signed ⊥ 0
+    obj["preserved_attempts"] ↤ c.preserved_attempts ↦ signed ⊥ 0
+    obj["stale_attempts"] ↤ c.stale_attempts ↦ signed ⊥ 0
+    obj["warmup_attempts"] ↤ c.warmup_attempts ↦ signed ⊥ 0
+    obj["duplicate_passes"] ↤ c.duplicate_passes ↦ signed ⊥ 0
+    return obj ↦ value
+}
+
+@ public
+fn resume_to_json(ResumeReport report) → json ⇥ ResumeError {
+    mut map<string, value> root ← empty
+    root["schema"] ↤ report.schema
+    root["version"] ↤ report.version ↦ signed ⊥ 0
+    root["plan_name"] ↤ report.plan_name
+    root["plan_digest"] ↤ report.plan_digest
+    root["resume_key"] ↤ report.resume_key
+    root["comparison_key"] ↤ report.comparison_key
+    root["counts"] ← counts_to_value(report.counts)
+    root["entries"] ← entries_to_value(report.entries)
+    root["ineligible_entries"] ← entries_to_value(report.ineligible_entries)
+    root["selected_keys"] ← strings_to_value(report.selected_keys)
+    root["skipped_completed_keys"] ← strings_to_value(report.skipped_completed_keys)
+    root["visible_failure_keys"] ← strings_to_value(report.visible_failure_keys)
+    do {
+        return (root ↦ value) ↦ json
+    }
+    catch err {
+        throw err_plan("failed to encode resume report json: §"(err))
+    }
+}
+
+@ public
+fn resume_to_string(ResumeReport report) → string ⇥ ResumeError {
+    return json.stringify(resume_to_json(report))
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "./catalog" let cat
+import from "./manifest" let m
+import from "./plan" let p
+import from "./receipt" let r
+import from "./resume" let res
+
+fn fixture_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+
+    panic "unable to locate repository root for resume tests"
+}
+
+fn make_manifest(string compiler_seed, string oracle_seed, string device_variant, string os_version) → m.RunManifest {
+    let string comp_sha ← m.sha256_text(compiler_seed) ⊥ ""
+    let string oracle_sha ← m.sha256_text(oracle_seed) ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← comp_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            m.ProviderIdentity { name ← "clif", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "bench/sample.fab", sha256 ← "1111111111111111111111111111111111111111111111111111111111111111" }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "bench/oracle.json", sha256 ← oracle_sha }
+        ],
+        effective_flags ← ["--device=cpu", "--threads=1"],
+        repo ← m.RepoState { revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← device_variant,
+            os_name ← "linux",
+            os_version ← os_version,
+            arch ← "x86_64",
+            allocation ← "dedicated",
+            thread_budget ← 1,
+            limits ← limits
+        }
+    }
+}
+
+fn make_plan(string shape, unsigned reps) → p.BenchmarkPlan {
+    do {
+        let cat.Catalog catalog ← cat.load_catalog(fixture_root())
+        let p.PlanSpec spec ← p.PlanSpec {
+            name ← "resume-test-plan",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector {
+                suites ← empty,
+                domains ← empty,
+                case_ids ← ["bench:float-mandelbrot", "bench:closure-pipeline"],
+                variants ← empty
+            },
+            input_shapes ← [shape],
+            work_counts ← ["100"],
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← reps,
+            catalog_digest ← ""
+        }
+        return p.expand_plan(catalog, spec)
+    }
+    catch err {
+        panic "§"(err)
+    }
+}
+
+fn make_plan_with_unsupported() → p.BenchmarkPlan {
+    do {
+        let cat.Catalog catalog ← cat.load_catalog(fixture_root())
+        let p.PlanSpec spec ← p.PlanSpec {
+            name ← "resume-unsup-plan",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector {
+                suites ← empty,
+                domains ← empty,
+                case_ids ← ["bench:float-mandelbrot", "training:clean-room/record-gradient-sparse-ad"],
+                variants ← empty
+            },
+            input_shapes ← ["default"],
+            work_counts ← ["100"],
+            targets ← ["clif"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← 2,
+            catalog_digest ← ""
+        }
+        return p.expand_plan(catalog, spec)
+    }
+    catch err {
+        panic "§"(err)
+    }
+}
+
+fn build_receipt(string logical_key, string plan_digest, m.RunManifest manifest, string attempt_id, r.AttemptKind kind, r.AttemptStatus status, r.CorrectnessVerdict correctness, f64 ms, signed ∪ none exit_code, string reason, list<m.DigestEntry> artifacts) → r.AttemptReceipt ⇥ r.ReceiptError {
+    let r.ReceiptIdentity id ← r.bind_receipt_identity(logical_key, plan_digest, manifest)
+    return r.AttemptReceipt {
+        schema ← r.RECEIPT_SCHEMA,
+        identity ← id,
+        attempt_id ← attempt_id,
+        kind ← kind,
+        status ← status,
+        correctness ← correctness,
+        duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms },
+        work_counters ← [r.WorkCounter { name ← "ops", value ← 1024.0, unit ← "flop" }],
+        exit_status ← exit_code,
+        reason ← reason,
+        artifact_digests ← artifacts,
+        record_sha256 ← ""
+    }
+}
+
+fn publish_pass(r.ReceiptStore store, string logical_key, string plan_digest, m.RunManifest manifest, string attempt_id, f64 ms, list<m.DigestEntry> artifacts, string art_root) → void ⇥ r.ReceiptError {
+    let r.AttemptReceipt rec ← build_receipt(logical_key, plan_digest, manifest, attempt_id, r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, ms, 0, "", artifacts)
+    let r.AttemptReceipt ? ← r.publish_receipt(store, rec, art_root)
+}
+
+fn find_entry(res.ResumeReport report, string logical_key) → res.ResumeEntry ∪ none {
+    for from report.entries let e {
+        if e.logical_key ≡ logical_key then return e
+    }
+
+    return null
+}
+
+fn unique_count(list<string> keys) → unsigned {
+    mut set<string> seen ← empty
+
+    for from keys let k {
+        seen.add(k)
+    }
+
+    return seen.length()
+}
+
+describe "resume selection and reconciliation" {
+    test "stops midway and resumes twice skipping completed subset" {
+        let string base ← fs.create_temp_dir("", "proof-resume-mid-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan("square", 2)
+            assert plan.attempts.length() ≡ 4
+            let m.RunManifest manifest ← make_manifest("bin-v1", "oracle-v1", "cpu-x86_64", "6.8")
+            let r.ReceiptStore store ← r.open_store(base)
+            let string k0 ← plan.attempts[0].logical_key
+            let string k1 ← plan.attempts[1].logical_key
+            let string k2 ← plan.attempts[2].logical_key
+            let string k3 ← plan.attempts[3].logical_key
+            publish_pass(store, k0, plan.plan_digest, manifest, "att-1", 10.0, empty, "")
+            publish_pass(store, k1, plan.plan_digest, manifest, "att-1", 11.0, empty, "")
+            let res.ResumeReport r1 ← res.plan_resume(plan, store, manifest, res.default_resume_options())
+            assert res.verify_reconciliation(r1.counts)
+            assert r1.counts.completed ≡ 2
+            assert r1.counts.pending ≡ 2
+            assert r1.counts.total_planned_attempts ≡ 4
+            assert r1.selected_keys.length() ≡ 2
+            assert unique_count(r1.selected_keys) ≡ 2
+            assert k0 ∈ r1.skipped_completed_keys
+            assert k1 ∈ r1.skipped_completed_keys
+            assert k2 ∈ r1.selected_keys
+            assert k3 ∈ r1.selected_keys
+            publish_pass(store, k2, plan.plan_digest, manifest, "att-1", 12.0, empty, "")
+            let res.ResumeReport r2 ← res.plan_resume(plan, store, manifest, res.default_resume_options())
+            assert res.verify_reconciliation(r2.counts)
+            assert r2.counts.completed ≡ 3
+            assert r2.counts.pending ≡ 1
+            assert r2.selected_keys.length() ≡ 1
+            assert r2.selected_keys[0] ≡ k3
+            publish_pass(store, k3, plan.plan_digest, manifest, "att-1", 13.0, empty, "")
+            let res.ResumeReport r3 ← res.plan_resume(plan, store, manifest, res.default_resume_options())
+            assert res.verify_reconciliation(r3.counts)
+            assert r3.counts.completed ≡ 4
+            assert r3.counts.pending ≡ 0
+            assert r3.selected_keys.length() ≡ 0
+            assert (res.resume_to_string(r3)).length() ≻ 0
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "does not reuse stale completions when shape, binary, oracle, or hardware changes" {
+        let string base ← fs.create_temp_dir("", "proof-resume-stale-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan("square", 1)
+            let p.BenchmarkPlan other_shape_plan ← make_plan("wide", 1)
+            let m.RunManifest base_man ← make_manifest("bin-v1", "oracle-v1", "cpu-x86_64", "6.8")
+            let m.RunManifest diff_bin ← make_manifest("bin-v2", "oracle-v1", "cpu-x86_64", "6.8")
+            let m.RunManifest diff_oracle ← make_manifest("bin-v1", "oracle-v2", "cpu-x86_64", "6.8")
+            let m.RunManifest diff_hw ← make_manifest("bin-v1", "oracle-v1", "cpu-arm64", "6.8")
+            let r.ReceiptStore store ← r.open_store(base)
+            for from plan.attempts let a {
+                publish_pass(store, a.logical_key, plan.plan_digest, base_man, "att-base", 9.0, empty, "")
+            }
+
+            let res.ResumeReport bin_rep ← res.plan_resume(plan, store, diff_bin, res.default_resume_options())
+            assert bin_rep.counts.completed ≡ 0
+            assert bin_rep.counts.pending ≡ 2
+            assert bin_rep.counts.stale_attempts ≡ 2
+            assert bin_rep.selected_keys.length() ≡ 2
+
+            let res.ResumeReport oracle_rep ← res.plan_resume(plan, store, diff_oracle, res.default_resume_options())
+            assert oracle_rep.counts.completed ≡ 0
+            assert oracle_rep.counts.pending ≡ 2
+            assert oracle_rep.counts.stale_attempts ≡ 2
+
+            let res.ResumeReport hw_rep ← res.plan_resume(plan, store, diff_hw, res.default_resume_options())
+            assert hw_rep.counts.completed ≡ 0
+            assert hw_rep.counts.pending ≡ 2
+            assert hw_rep.counts.stale_attempts ≡ 2
+
+            mut bool shape_rejected_strict ← false
+            do {
+                let res.ResumeReport ? ← res.plan_resume(other_shape_plan, store, base_man, res.default_resume_options())
+            }
+            catch err {
+                shape_rejected_strict ← res.resume_error_tag(err) ≡ "unexpected_key"
+            }
+
+            assert shape_rejected_strict
+            let res.ResumeOptions non_strict ← res.ResumeOptions {
+                artifact_root ← "",
+                retry ← res.default_retry_policy(),
+                strict_unexpected_keys ← false
+            }
+            let res.ResumeReport shape_rep ← res.plan_resume(other_shape_plan, store, base_man, non_strict)
+            assert shape_rep.counts.completed ≡ 0
+            assert shape_rep.counts.pending ≡ 2
+            assert shape_rep.selected_keys.length() ≡ 2
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "rejects unexpected keys in store and conflicting successful completions" {
+        let string base_unexp ← fs.create_temp_dir("", "proof-resume-unexp-") ⊥ ""
+        let string base_conf ← fs.create_temp_dir("", "proof-resume-conf-") ⊥ ""
+        assert base_unexp.length() ≻ 0 and base_conf.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan("square", 1)
+            let m.RunManifest manifest ← make_manifest("bin-v1", "oracle-v1", "cpu-x86_64", "6.8")
+            let r.ReceiptStore store_u ← r.open_store(base_unexp)
+            publish_pass(store_u, "mode=production|case=bench:unknown|rep=0", plan.plan_digest, manifest, "att-stray", 5.0, empty, "")
+            mut bool unexp_caught ← false
+            do {
+                let res.ResumeReport ? ← res.plan_resume(plan, store_u, manifest, res.default_resume_options())
+            }
+            catch err {
+                unexp_caught ← res.resume_error_tag(err) ≡ "unexpected_key"
+            }
+
+            assert unexp_caught
+            let r.ReceiptStore store_c ← r.open_store(base_conf)
+            let string k0 ← plan.attempts[0].logical_key
+            publish_pass(store_c, k0, plan.plan_digest, manifest, "att-1", 10.0, empty, "")
+            publish_pass(store_c, k0, plan.plan_digest, manifest, "att-2", 25.0, empty, "")
+            mut bool conflict_caught ← false
+            do {
+                let res.ResumeReport ? ← res.plan_resume(plan, store_c, manifest, res.default_resume_options())
+            }
+            catch err {
+                conflict_caught ← res.resume_error_tag(err) ≡ "conflicting_completion"
+            }
+
+            assert conflict_caught
+        }
+        catch err {
+            fs.remove_tree(base_unexp) ⊥ pass
+            fs.remove_tree(base_conf) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base_unexp) ⊥ pass
+        fs.remove_tree(base_conf) ⊥ pass
+    }
+
+    test "keeps identical duplicate passes from double counting and validates artifact digests" {
+        let string base ← fs.create_temp_dir("", "proof-resume-dup-art-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan("square", 1)
+            let m.RunManifest manifest ← make_manifest("bin-v1", "oracle-v1", "cpu-x86_64", "6.8")
+            let r.ReceiptStore store ← r.open_store(base)
+            let string art_path ← path.join([base, "output.bin"])
+            fs.write_file(art_path, "valid-artifact-bytes") ⊥ pass
+            let string art_sha ← m.sha256_file(art_path)
+            let list<m.DigestEntry> arts ← [m.DigestEntry { rel_path ← "output.bin", sha256 ← art_sha }]
+            let string k0 ← plan.attempts[0].logical_key
+            publish_pass(store, k0, plan.plan_digest, manifest, "att-1", 10.0, arts, base)
+            publish_pass(store, k0, plan.plan_digest, manifest, "att-2", 10.0, arts, base)
+            let res.ResumeReport rep ← res.plan_resume(plan, store, manifest, res.default_resume_options(base))
+            assert res.verify_reconciliation(rep.counts)
+            assert rep.counts.completed ≡ 1
+            assert rep.counts.pending ≡ 1
+            assert rep.counts.duplicate_passes ≡ 1
+            assert rep.counts.preserved_attempts ≡ 2
+            fs.write_file(art_path, "tampered-artifact-bytes") ⊥ pass
+            mut bool tamper_caught ← false
+            do {
+                let res.ResumeReport ? ← res.plan_resume(plan, store, manifest, res.default_resume_options(base))
+            }
+            catch err {
+                tamper_caught ← res.resume_error_tag(err) ≡ "receipt_failure"
+            }
+
+            assert tamper_caught
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "keeps failures visible and requires explicit retry while reconciling all states" {
+        let string base ← fs.create_temp_dir("", "proof-resume-states-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan_with_unsupported()
+            assert plan.attempts.length() ≡ 2
+            assert plan.coverage.unsupported_points ≡ 1
+            let m.RunManifest manifest ← make_manifest("bin-v1", "oracle-v1", "cpu-x86_64", "6.8")
+            let r.ReceiptStore store ← r.open_store(base)
+            let string k0 ← plan.attempts[0].logical_key
+            let string k1 ← plan.attempts[1].logical_key
+            let r.AttemptReceipt warm ← build_receipt(k0, plan.plan_digest, manifest, "att-0-warm", r.AttemptKind.Warmup, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 3.0, 0, "", empty)
+            let r.AttemptReceipt fail ← build_receipt(k0, plan.plan_digest, manifest, "att-1-fail", r.AttemptKind.Measured, r.AttemptStatus.Failed, r.CorrectnessVerdict.Failed, 5.0, 1, "oracle mismatch", empty)
+            let r.AttemptReceipt refu ← build_receipt(k1, plan.plan_digest, manifest, "att-1-refu", r.AttemptKind.Measured, r.AttemptStatus.Refused, r.CorrectnessVerdict.NotRun, 0.0, null, "backend disabled", empty)
+            let r.AttemptReceipt ? ← r.publish_receipt(store, warm)
+            let r.AttemptReceipt ? ← r.publish_receipt(store, fail)
+            let r.AttemptReceipt ? ← r.publish_receipt(store, refu)
+            let res.ResumeReport def_rep ← res.plan_resume(plan, store, manifest, res.default_resume_options())
+            assert res.verify_reconciliation(def_rep.counts)
+            assert def_rep.counts.failed ≡ 1
+            assert def_rep.counts.refused ≡ 1
+            assert def_rep.counts.ineligible ≡ 1
+            assert def_rep.counts.completed ≡ 0
+            assert def_rep.counts.pending ≡ 0
+            assert def_rep.counts.interrupted ≡ 0
+            assert def_rep.counts.total_planned_attempts ≡ 2
+            assert def_rep.counts.total_unsupported_points ≡ 1
+            assert def_rep.counts.total_reconciled ≡ 3
+            assert def_rep.counts.warmup_attempts ≡ 1
+            assert def_rep.counts.preserved_attempts ≡ 3
+            assert def_rep.selected_keys.length() ≡ 0
+            assert def_rep.visible_failure_keys.length() ≡ 2
+            let res.ResumeEntry ∪ none e0 ← find_entry(def_rep, k0)
+            assert e0 ⊭ none
+            if e0 ⊭ none {
+                assert res.point_state_name(e0.state) ≡ "failed"
+                assert e0.attempt_history_ids.length() ≡ 2
+                assert ¬ e0.selected
+            }
+
+            let res.ResumeOptions explicit_opt ← res.ResumeOptions {
+                artifact_root ← "",
+                retry ← res.retry_keys_policy([k0]),
+                strict_unexpected_keys ← true
+            }
+            let res.ResumeReport exp_rep ← res.plan_resume(plan, store, manifest, explicit_opt)
+            assert exp_rep.selected_keys.length() ≡ 1
+            assert exp_rep.selected_keys[0] ≡ k0
+            let res.ResumeOptions all_opt ← res.ResumeOptions {
+                artifact_root ← "",
+                retry ← res.retry_all_failures_policy(),
+                strict_unexpected_keys ← true
+            }
+            let res.ResumeReport all_rep ← res.plan_resume(plan, store, manifest, all_opt)
+            assert all_rep.selected_keys.length() ≡ 2
+            let res.ResumeOptions bad_retry ← res.ResumeOptions {
+                artifact_root ← "",
+                retry ← res.retry_keys_policy(["mode=production|case=missing|rep=0"]),
+                strict_unexpected_keys ← true
+            }
+            mut bool bad_retry_caught ← false
+            do {
+                let res.ResumeReport ? ← res.plan_resume(plan, store, manifest, bad_retry)
+            }
+            catch err {
+                bad_retry_caught ← res.resume_error_tag(err) ≡ "invalid_retry_key"
+            }
+
+            assert bad_retry_caught
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "classifies interrupted and timed_out work and preserves history across retry to pass" {
+        let string base ← fs.create_temp_dir("", "proof-resume-intr-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan("square", 1)
+            let m.RunManifest manifest ← make_manifest("bin-v1", "oracle-v1", "cpu-x86_64", "6.8")
+            let r.ReceiptStore store ← r.open_store(base)
+            let string k0 ← plan.attempts[0].logical_key
+            let string k1 ← plan.attempts[1].logical_key
+            let r.AttemptReceipt intr ← build_receipt(k0, plan.plan_digest, manifest, "att-1", r.AttemptKind.Measured, r.AttemptStatus.Interrupted, r.CorrectnessVerdict.NotRun, 50.0, 130, "sigint", empty)
+            let r.AttemptReceipt tout ← build_receipt(k1, plan.plan_digest, manifest, "att-1", r.AttemptKind.Measured, r.AttemptStatus.TimedOut, r.CorrectnessVerdict.NotRun, 30000.0, null, "deadline", empty)
+            let r.AttemptReceipt ? ← r.publish_receipt(store, intr)
+            let r.AttemptReceipt ? ← r.publish_receipt(store, tout)
+            let res.ResumeReport rep1 ← res.plan_resume(plan, store, manifest, res.default_resume_options())
+            assert res.verify_reconciliation(rep1.counts)
+            assert rep1.counts.interrupted ≡ 2
+            assert rep1.selected_keys.length() ≡ 2
+            publish_pass(store, k0, plan.plan_digest, manifest, "att-2", 9.5, empty, "")
+            let res.ResumeReport rep2 ← res.plan_resume(plan, store, manifest, res.default_resume_options())
+            assert res.verify_reconciliation(rep2.counts)
+            assert rep2.counts.completed ≡ 1
+            assert rep2.counts.interrupted ≡ 1
+            assert rep2.counts.preserved_attempts ≡ 3
+            assert rep2.selected_keys.length() ≡ 1
+            assert rep2.selected_keys[0] ≡ k1
+            let res.ResumeEntry ∪ none e0 ← find_entry(rep2, k0)
+            assert e0 ⊭ none
+            if e0 ⊭ none {
+                assert e0.attempt_history_ids.length() ≡ 2
+                assert e0.accepted_attempt_id ≡ "att-2"
+            }
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "rejects stale plan digest, mismatched bucket key, tampered plan, and counter conflicts" {
+        let string base_stale ← fs.create_temp_dir("", "proof-resume-plan-dig-") ⊥ ""
+        let string base_bkt ← fs.create_temp_dir("", "proof-resume-bucket-") ⊥ ""
+        let string base_cnt ← fs.create_temp_dir("", "proof-resume-cnt-") ⊥ ""
+        assert base_stale.length() ≻ 0 and base_bkt.length() ≻ 0 and base_cnt.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan("square", 1)
+            let m.RunManifest manifest ← make_manifest("bin-v1", "oracle-v1", "cpu-x86_64", "6.8")
+            let string k0 ← plan.attempts[0].logical_key
+            let string other_plan_sha ← m.sha256_text("older-plan-digest")
+            let r.ReceiptStore store_s ← r.open_store(base_stale)
+            publish_pass(store_s, k0, other_plan_sha, manifest, "att-old-plan", 8.0, empty, "")
+            let res.ResumeReport stale_rep ← res.plan_resume(plan, store_s, manifest, res.default_resume_options())
+            assert res.verify_reconciliation(stale_rep.counts)
+            assert stale_rep.counts.completed ≡ 0
+            assert stale_rep.counts.pending ≡ 2
+            assert stale_rep.counts.stale_attempts ≡ 1
+            mut bool tampered_plan_caught ← false
+            let p.BenchmarkPlan bad_plan ← p.BenchmarkPlan { plan_digest ← other_plan_sha } from plan
+            do {
+                let res.ResumeReport ? ← res.plan_resume(bad_plan, store_s, manifest, res.default_resume_options())
+            }
+            catch err {
+                tampered_plan_caught ← res.resume_error_tag(err) ≡ "invalid_plan"
+            }
+
+            assert tampered_plan_caught
+            let r.ReceiptStore store_b ← r.open_store(base_bkt)
+            let r.AttemptReceipt wrong_rec ← build_receipt("mode=production|case=other|rep=0", plan.plan_digest, manifest, "att-wrong", r.AttemptKind.Measured, r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 5.0, 0, "", empty)
+            let r.AttemptReceipt sealed_wrong ← r.seal_receipt(wrong_rec)
+            let string target_path ← r.receipt_path(store_b, k0, "att-wrong")
+            fs.create_dir(path.parent(target_path)) ⊥ pass
+            let string wrong_wire ← r.receipt_to_string(sealed_wrong)
+            fs.write_file(target_path, wrong_wire) ⊥ pass
+            mut bool bucket_caught ← false
+            do {
+                let res.ResumeReport ? ← res.plan_resume(plan, store_b, manifest, res.default_resume_options())
+            }
+            catch err {
+                bucket_caught ← res.resume_error_tag(err) ≡ "unexpected_key"
+            }
+
+            assert bucket_caught
+            let r.ReceiptStore store_c ← r.open_store(base_cnt)
+            let r.ReceiptIdentity id ← r.bind_receipt_identity(k0, plan.plan_digest, manifest)
+            let r.AttemptReceipt c1 ← r.AttemptReceipt {
+                schema ← r.RECEIPT_SCHEMA,
+                identity ← id,
+                attempt_id ← "att-1",
+                kind ← r.AttemptKind.Measured,
+                status ← r.AttemptStatus.Passed,
+                correctness ← r.CorrectnessVerdict.Passed,
+                duration ← r.Duration { value ← 10.0, unit ← r.TimeUnit.Ms },
+                work_counters ← [r.WorkCounter { name ← "ops", value ← 1024.0, unit ← "flop" }],
+                exit_status ← 0,
+                reason ← "",
+                artifact_digests ← empty,
+                record_sha256 ← ""
+            }
+            let r.AttemptReceipt c2 ← r.AttemptReceipt {
+                attempt_id ← "att-2",
+                work_counters ← [r.WorkCounter { name ← "ops", value ← 2048.0, unit ← "flop" }]
+            } from c1
+            let r.AttemptReceipt ? ← r.publish_receipt(store_c, c1)
+            let r.AttemptReceipt ? ← r.publish_receipt(store_c, c2)
+            mut bool cnt_conflict_caught ← false
+            do {
+                let res.ResumeReport ? ← res.plan_resume(plan, store_c, manifest, res.default_resume_options())
+            }
+            catch err {
+                cnt_conflict_caught ← res.resume_error_tag(err) ≡ "conflicting_completion"
+            }
+
+            assert cnt_conflict_caught
+        }
+        catch err {
+            fs.remove_tree(base_stale) ⊥ pass
+            fs.remove_tree(base_bkt) ⊥ pass
+            fs.remove_tree(base_cnt) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base_stale) ⊥ pass
+        fs.remove_tree(base_bkt) ⊥ pass
+        fs.remove_tree(base_cnt) ⊥ pass
+    }
+}
