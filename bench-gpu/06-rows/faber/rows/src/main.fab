@@ -11,8 +11,8 @@ the scale is a multiple of $1/8$, ensuring squares and row sums are exact in
 \texttt{f32}.
 
 +++ faber
+import from "norma:console"
 import from "norma:fs"
-
 import from "norma:time"
 
 @ public
@@ -28,7 +28,7 @@ kernel fill_x<size T, size D>(tensor<f32, [T, D]> dom, mut tensor<f32, [T, D]> x
 kernel fill_w<size D>(tensor<f32, [D]> dom, mut tensor<f32, [D]> w) → void {
     for from dom at [j] thread lane let z {
         let i32 jj ← j
-        w[[j]] ← (jj * 5 % 9 ↦ f32) * 0.125 + 0.5
+        w[[j]] ← ((jj * 5) % 9 ↦ f32) * 0.125 + 0.5
     }
 }
 
@@ -55,35 +55,35 @@ kernel probe<size T, size D>(tensor<f32, [T, D]> sp, tensor<f32, [T, D]> ro, mut
 
 @ cli { name = "gpu-perf-rows" }
 @ operand { type = string, binding = out }
-@ operand { type = int, binding = reps }
-@ operand { type = int, binding = windows }
-@ operand { type = int, binding = warmup }
-@ operand { type = int, binding = t }
-@ operand { type = int, binding = d }
+@ operand { type = signed, binding = reps }
+@ operand { type = signed, binding = windows }
+@ operand { type = signed, binding = warmup }
+@ operand { type = signed, binding = t }
+@ operand { type = signed, binding = d }
 main args args {
-    let int t ← args.t
-    let int d ← args.d
+    let signed t ← args.t
+    let signed d ← args.d
     let size T ← t
     let size D ← d
-    let tensor<f32, [size T, size D]> xdom ← tf32[size T, size D] {}
-    let tensor<f32, [size D]> wdom ← tf32[size D] {}
-    mut tensor<f32, [size T, size D]> x ← tf32[size T, size D] {}
-    mut tensor<f32, [size D]> w ← tf32[size D] {}
-    mut tensor<f32, [size T, size D]> sp ← tf32[size T, size D] {}
-    mut tensor<f32, [size T, size D]> ro ← tf32[size T, size D] {}
-    mut tensor<f32, [2]> r ← tf32[2] {}
+    let tensor<f32, [size T, size D]> xdom ← tensor<f32, [size T, size D]> {}
+    let tensor<f32, [size D]> wdom ← tensor<f32, [size D]> {}
+    mut tensor<f32, [size T, size D]> x ← tensor<f32, [size T, size D]> {}
+    mut tensor<f32, [size D]> w ← tensor<f32, [size D]> {}
+    mut tensor<f32, [size T, size D]> sp ← tensor<f32, [size T, size D]> {}
+    mut tensor<f32, [size T, size D]> ro ← tensor<f32, [size T, size D]> {}
+    mut tensor<f32, [2]> r ← tensor<f32, [2]> {}
     fill_x(xdom, mut x)
     fill_w(wdom, mut w)
 
-    let int first_start ← time.monotonic()
+    let signed first_start ← time.monotonic()
     row_softmax(x, mut sp)
     row_rmsnorm(x, w, mut ro)
     probe(sp, ro, mut r)
     mut f32 sentinel ← r[0] + r[1]
-    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+    console.out ⇇ "gpu-perf: first_rep_ns §\n"(time.monotonic() - first_start)
 
-    let int warmup ← args.warmup
-    let int reps ← args.reps
+    let signed warmup ← args.warmup
+    let signed reps ← args.reps
 
     do device {
         for exclusive warmup let q {
@@ -94,13 +94,13 @@ main args args {
         probe(sp, ro, mut r)
     }
     catch err {
-        print "gpu-perf: kernel failure during warmup"
+        console.out ⇇ "gpu-perf: kernel failure during warmup\n"
     }
 
     sentinel ← sentinel + r[0] + r[1]
 
     for exclusive args.windows let q {
-        let int start ← time.monotonic()
+        let signed start ← time.monotonic()
 
         do device {
             for exclusive reps let u {
@@ -111,14 +111,14 @@ main args args {
             probe(sp, ro, mut r)
         }
         catch err {
-            print "gpu-perf: kernel failure during a window"
+            console.out ⇇ "gpu-perf: kernel failure during a window\n"
         }
 
         sentinel ← sentinel + r[0] + r[1]
-        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+        console.out ⇇ "gpu-perf: window_ns §\n"(time.monotonic() - start)
     }
 
-    print "rows: sentinel " + (sentinel ↦ string)
+    console.out ⇇ "rows: sentinel §\n"(sentinel)
 
     if args.out ≢ "-" {
         mut list<f32> both ← sp.flatten()
