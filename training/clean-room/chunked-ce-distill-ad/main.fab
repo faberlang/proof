@@ -24,25 +24,21 @@ const size D = 32
 
 const size V = 512
 
-@ radix { lane = "air" }
-@ radix backward "chunk_ce_probs_backward"
+@ faber { lane = "air" }
+@ faber backward "chunk_ce_probs_backward"
 @ public
 kernel chunk_ce_probs(tensor<f32, [16, 32]> hc, tensor<f32, [32, 512]> ws) → tensor<f32, [16, 512]> {
     let _ zs ← hc ⋅ ws
     return zs.softmax()
 }
 
-@ radix { lane = "air" }
-@ radix backward "chunk_kl_probs_backward"
+@ faber { lane = "air" }
+@ faber backward "chunk_kl_probs_backward"
 @ public
 kernel chunk_kl_probs(tensor<f32, [16, 32]> hc, tensor<f32, [32, 512]> ws, tensor<f32, [16, 512]> inv_tau_t) → tensor<f32, [16, 512]> {
     let _ zs ← hc ⋅ ws
     let _ zs_tau ← zs ⊙ inv_tau_t
     return zs_tau.softmax()
-}
-
-fn nil() → void {
-    pass
 }
 
 @ public
@@ -232,33 +228,33 @@ kernel accum_dw_sum(tensor<f32, [32, 512]> dw_ce, tensor<f32, [32, 512]> dw_kl, 
     }
 }
 
-fn hs_ref(int t, int d) → f64 {
+fn hs_ref(signed t, signed d) → f64 {
     return (((t * 3 + d * 5 + 1) % 13 - 6) ↦ f64) * 0.0625
 }
 
-fn ht_ref(int t, int d) → f64 {
+fn ht_ref(signed t, signed d) → f64 {
     return (((t * 5 + d * 3 + 2) % 11 - 5) ↦ f64) * 0.0625
 }
 
-fn ws_ref(int d, int v) → f64 {
+fn ws_ref(signed d, signed v) → f64 {
     return (((d * 7 + v * 3 + 1) % 11 - 5) ↦ f64) * 0.0625
 }
 
-fn wt_ref(int d, int v) → f64 {
+fn wt_ref(signed d, signed v) → f64 {
     return (((d * 5 + v * 7 + 3) % 11 - 5) ↦ f64) * 0.0625
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor) → int {
+fn outside(f64 got, f64 want, f64 floor) → signed {
     if ¬ ((got - want).abs() ≼ floor + 0.0005 * want.abs()) then return 1
 
     return 0
 }
 
 @ cli { name = "chunked-ce-distill-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let f32 alpha ← 0.5
     let f32 inv_tau ← 0.5
     let f32 inv_valid ← 1.0 / 48.0
@@ -302,9 +298,9 @@ main args args {
             teacher_lse_and_loss(ps, qs, zt, tg, mask, mut lse_tt, mut chunk_loss, chunk_id, alpha, inv_tau, inv_valid)
             scatter_loss_chunk(chunk_loss, mut row_loss, chunk_id)
             build_prob_cotangents(ps, qs, zt, lse_tt, tg, mask, mut d_ps, mut d_qs, chunk_id, alpha, inv_tau, inv_valid)
-            let _ g_ce ← chunk_ce_probs_backward(hsc, ws, nil(), d_ps)
+            let _ g_ce ← chunk_ce_probs_backward(hsc, ws, null, d_ps)
             let [dh_ce, dw_ce] ← g_ce
-            let _ g_kl ← chunk_kl_probs_backward(hsc, ws, inv_tau_t, nil(), d_qs)
+            let _ g_kl ← chunk_kl_probs_backward(hsc, ws, inv_tau_t, null, d_qs)
             let [dh_kl, dw_kl, ?] ← g_kl
             scatter_dh_sum(dh_ce, dh_kl, mut dh, chunk_id)
             accum_dw_sum(dw_ce, dw_kl, mut dw)
@@ -322,8 +318,8 @@ main args args {
 
     # Host f64 recompute of loss, dH, and dW_lm_head.
     mut f64 want_loss ← 0.0
-    mut int bad_dh ← 0
-    mut int masked_nonzero ← 0
+    mut signed bad_dh ← 0
+    mut signed masked_nonzero ← 0
     mut list<f64> dw_ref ← []
 
     for exclusive 32 * 512 {
@@ -383,7 +379,7 @@ main args args {
             let f64 ls ← ms + ss.ln()
             let f64 lst ← mst + sst.ln()
             let f64 ltt ← mtt + stt.ln()
-            let int target ← (t * 37 + 13) % 512
+            let signed target ← (t * 37 + 13) % 512
             let f64 ce ← ls - zs_row[target]
             mut f64 kl ← 0.0
             mut list<f64> dz_row ← []
@@ -421,7 +417,7 @@ main args args {
         }
     }
 
-    mut int bad_dw ← 0
+    mut signed bad_dw ← 0
 
     for exclusive 32 * 512 let i {
         bad_dw ← bad_dw + outside(dw_flat[i] ↦ f64, dw_ref[i], 1.0e-6)
@@ -429,7 +425,7 @@ main args args {
 
     print "unit chunked-ce-distill"
     print "chunks 4"
-    print "loss_e4 §"(got_loss * 10000.0 ↦ int via half_even ⊥ 0)
+    print "loss_e4 §"(got_loss * 10000.0 ↦ signed via half_even ⊥ 0)
     print "loss_outside_tolerance §"(outside(got_loss, want_loss, 1.0e-4))
     print "dh_outside_tolerance §"(bad_dh)
     print "dw_outside_tolerance §"(bad_dw)

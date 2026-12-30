@@ -75,12 +75,12 @@ kernel probs(tensor<f32, [256, 49152]> lg, tensor<f32, [256]> lse, mut tensor<f3
     }
 }
 
-fn logit_value(int k) → f64 {
+fn logit_value(signed k) → f64 {
     return (k ↦ f64) * 0.25 - 1.25
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -93,7 +93,7 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
     return 0
 }
 
-fn check(tensor<f32, [256, 49152]> pr) → list<int> {
+fn check(tensor<f32, [256, 49152]> pr) → list<signed> {
     let list<f32> flat ← pr.flatten()
     mut list<f64> shifted ← []
 
@@ -101,8 +101,8 @@ fn check(tensor<f32, [256, 49152]> pr) → list<int> {
         shifted.append((logit_value(k) - 1.25).exp())
     }
 
-    mut int bad ← 0
-    mut int bad_rows ← 0
+    mut signed bad ← 0
+    mut signed bad_rows ← 0
 
     for exclusive 256 let t {
         mut f64 total ← 0.0
@@ -127,9 +127,9 @@ fn check(tensor<f32, [256, 49152]> pr) → list<int> {
 }
 
 @ cli { name = "softmax-wide-lane" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [256, 49152]> lg ← tf32[256, 49152] {}
     mut tensor<f32, [256, 49152]> pr ← tf32[256, 49152] {}
     let tensor<f32, [256, 256]> pdom ← tf32[256, 256] {}
@@ -150,7 +150,7 @@ main args args {
         panic err
     }
 
-    let list<int> bad ← check(pr)
+    let list<signed> bad ← check(pr)
     print "unit softmax-wide"
     print "bytes_per_unit 100663296"
     print "probabilities_outside_tolerance §"(bad[0])
