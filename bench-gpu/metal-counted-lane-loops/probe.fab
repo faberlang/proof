@@ -4,7 +4,8 @@ locale = "en"
 +++ faber
 # Two ordered reductions over the same 64 values in each lane.
 # Run without arguments for output comparison; pass `bench` for dispatch timing.
-import from "norma:time"
+import from "faber:console"
+import from "faber:time"
 
 @ public
 kernel combine_range(tensor<f32, [2048, 64]> parts, tensor<i32, [2048]> dom, mut tensor<f32, [2048]> out) → void {
@@ -185,10 +186,10 @@ fn run_all(tensor<f32, [2048, 64]> parts, tensor<i32, [2048]> dom, mut tensor<f3
 const bool BENCH = false
 
 main {
-    mut tensor<f32, [2048, 64]> parts ← tf32[2048, 64] {}
-    mut tensor<i32, [2048]> dom ← ti32[2048] {}
-    mut tensor<f32, [2048]> a ← tf32[2048] {}
-    mut tensor<f32, [2048]> c ← tf32[2048] {}
+    mut tensor<f32, [2048, 64]> parts ← tensor<f32, [2048, 64]> {}
+    mut tensor<i32, [2048]> dom ← tensor<i32, [2048]> {}
+    mut tensor<f32, [2048]> a ← tensor<f32, [2048]> {}
+    mut tensor<f32, [2048]> c ← tensor<f32, [2048]> {}
     initialize(mut parts, mut dom)
 
     if BENCH {
@@ -196,34 +197,34 @@ main {
         run_all(parts, dom, mut a, mut c)
 
         for exclusive 7 let sample {
-            let int range_start ← time.monotonic()
+            let signed range_start ← time.monotonic()
 
             for exclusive 24 {
                 combine_range(parts, dom, mut a)
             }
 
-            let int range_ns ← (time.monotonic() - range_start) / 24
+            let signed range_ns ← (time.monotonic() - range_start) / 24
 
-            let int unrolled_start ← time.monotonic()
+            let signed unrolled_start ← time.monotonic()
 
             for exclusive 24 {
                 combine_unrolled(parts, dom, mut c)
             }
 
-            let int unrolled_ns ← (time.monotonic() - unrolled_start) / 24
-            print "SAMPLE,range," + "§"(range_ns)
-            print "SAMPLE,unrolled," + "§"(unrolled_ns)
+            let signed unrolled_ns ← (time.monotonic() - unrolled_start) / 24
+            console.out ⇇ "SAMPLE,range,§\n"(range_ns)
+            console.out ⇇ "SAMPLE,unrolled,§\n"(unrolled_ns)
         }
 
-        print a[[0]]
-        print c[[0]]
+        console.out ⇇ "§\n"(a[[0]])
+        console.out ⇇ "§\n"(c[[0]])
     }
     else {
         run_all(parts, dom, mut a, mut c)
 
         for exclusive 2048 let i {
-            print a[[i]]
-            print c[[i]]
+            console.out ⇇ "§\n"(a[[i]])
+            console.out ⇇ "§\n"(c[[i]])
         }
     }
 }

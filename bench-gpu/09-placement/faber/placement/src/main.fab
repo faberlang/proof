@@ -11,9 +11,9 @@ one allocation owner and one queue, no speedup is expected; the regression gate
 checks for zero overhead relative to $P = 1$.
 
 +++ faber
-import from "norma:fs"
-
-import from "norma:time"
+import from "faber:console"
+import from "faber:fs"
+import from "faber:time"
 
 @ public
 kernel fill<size N>(tensor<f32, [N]> dom, mut tensor<f32, [N]> src) → void {
@@ -32,8 +32,8 @@ kernel copy<size N>(tensor<f32, [N]> src, mut tensor<f32, [N]> dst) → void {
 
 @ public
 kernel stencil<size N>(tensor<f32, [N]> src, mut tensor<f32, [N]> dst) → void {
-    let tensor<f32, [N]> left ← src.shift([-1]).edge<clamp>()
-    let tensor<f32, [N]> right ← src.shift([1]).edge<clamp>()
+    let tensor<f32, [N]> left ← src.shift([-1]).edge<via clamp>()
+    let tensor<f32, [N]> right ← src.shift([1]).edge<via clamp>()
 
     for from src at [i] thread lane let center {
         dst[[i]] ← left[[i]] + center + right[[i]]
@@ -52,12 +52,12 @@ kernel probe<size N>(tensor<f32, [N]> a, tensor<f32, [N]> b, mut tensor<f32, [2]
 
 @ cli { name = "gpu-perf-placement" }
 @ operand { type = string, binding = out }
-@ operand { type = int, binding = reps }
-@ operand { type = int, binding = windows }
-@ operand { type = int, binding = warmup }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = reps }
+@ operand { type = signed, binding = windows }
+@ operand { type = signed, binding = warmup }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let size N ← n
     let tensor<f32, [size N]> dom ← tf32[size N] {}
     mut tensor<f32, [size N]> src ← tf32[size N] {}
@@ -66,15 +66,15 @@ main args args {
     mut tensor<f32, [2]> r ← tf32[2] {}
     fill(dom, mut src)
 
-    let int first_start ← time.monotonic()
+    let signed first_start ← time.monotonic()
     copy(src, mut dup)
     stencil(dup, mut dst)
     probe(dup, dst, mut r)
     mut f32 sentinel ← r[0] + r[1]
-    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+    console.out ⇇ "gpu-perf: first_rep_ns §\n"(time.monotonic() - first_start)
 
-    let int warmup ← args.warmup
-    let int reps ← args.reps
+    let signed warmup ← args.warmup
+    let signed reps ← args.reps
 
     do device {
         for exclusive warmup let q {
@@ -85,13 +85,13 @@ main args args {
         probe(dup, dst, mut r)
     }
     catch err {
-        print "gpu-perf: kernel failure during warmup"
+        console.out ⇇ "gpu-perf: kernel failure during warmup\n"
     }
 
     sentinel ← sentinel + r[0] + r[1]
 
     for exclusive args.windows let q {
-        let int start ← time.monotonic()
+        let signed start ← time.monotonic()
 
         do device {
             for exclusive reps let t {
@@ -102,14 +102,14 @@ main args args {
             probe(dup, dst, mut r)
         }
         catch err {
-            print "gpu-perf: kernel failure during a window"
+            console.out ⇇ "gpu-perf: kernel failure during a window\n"
         }
 
         sentinel ← sentinel + r[0] + r[1]
-        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+        console.out ⇇ "gpu-perf: window_ns §\n"(time.monotonic() - start)
     }
 
-    print "placement: sentinel " + (sentinel ↦ string)
+    console.out ⇇ "placement: sentinel §\n"(sentinel)
 
     if args.out ≢ "-" {
         let list<f32> flat ← dst.flatten()
