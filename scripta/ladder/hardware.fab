@@ -1,0 +1,1237 @@
++++ toml
+locale = "en"
+
++++ faber
+# Versioned hardware peak profiles with strictly separated empirical controls.
+# Theoretical peaks record sourced vendor rates, precision, accumulation mode,
+# explicit byte/compute units, and public citations or revisions.
+# OS quotas, sustained copy calibrations, vendor libraries, and prior runs live
+# in separate empirical fields and never substitute for missing theoretical peaks.
+
+import from "faber:json"
+import from "faber:value"
+import from "./manifest" let m
+
+@ public
+const string HARDWARE_PROFILE_SCHEMA = "proof.ladder.hardware.v1"
+
+const f64 BYTES_PER_GB = 1.0e9
+const f64 BYTES_PER_TB = 1.0e12
+const f64 BYTES_PER_GIB = 1073741824.0
+const f64 BYTES_PER_TIB = 1099511627776.0
+const f64 OPS_PER_GIGA = 1.0e9
+const f64 OPS_PER_TERA = 1.0e12
+
+@ public
+enum UnitFamily {
+    MemoryDecimal = 0,
+    MemoryBinary = 1,
+    ComputeFloat = 2,
+    ComputeInt = 3
+}
+
+@ public
+enum RateUnit {
+    BytesPerSec = 0,
+    GBPerSec = 1,
+    TBPerSec = 2,
+    GiBPerSec = 3,
+    TiBPerSec = 4,
+    FlopPerSec = 5,
+    GFlopPerSec = 6,
+    TFlopPerSec = 7,
+    OpPerSec = 8,
+    GOpPerSec = 9,
+    TOpPerSec = 10
+}
+
+@ public
+enum NumericMode {
+    StrictIeee = 0,
+    Default = 1,
+    Relaxed = 2,
+    Deterministic = 3,
+    Unsafe = 4
+}
+
+@ public
+enum CitationKind {
+    VendorUrl = 0,
+    Revision = 1,
+    Datasheet = 2
+}
+
+@ public
+enum EmpiricalKind {
+    OsQuota = 0,
+    SustainedCopy = 1,
+    VendorLibrary = 2,
+    PriorImpl = 3
+}
+
+@ public
+union HardwareError {
+    @ shared
+    string message
+
+    InvalidProfile,
+    InvalidRate,
+    MissingCitation,
+    UnitMismatch,
+    VariantMismatch,
+    PrecisionMismatch,
+    EmpiricalSubstitutionForbidden,
+    UnsafeField,
+    JsonFailure
+}
+
+@ public
+class SourceCitation {
+    let CitationKind kind
+    let string reference
+    let string title
+    let string note
+}
+
+@ public
+class ProfileKey {
+    let string device_variant
+    let string allocation
+    let NumericMode numeric_mode
+}
+
+@ public
+class MemoryPeak {
+    let string boundary
+    let f64 rate
+    let RateUnit unit
+    let SourceCitation citation
+}
+
+@ public
+class ComputePeak {
+    let string precision
+    let string accumulation
+    let string unit_kind
+    let bool sparse
+    let f64 rate
+    let RateUnit unit
+    let SourceCitation citation
+}
+
+@ public
+class TheoreticalPeaks {
+    let list<MemoryPeak> memory
+    let list<ComputePeak> compute
+    let list<string> missing
+}
+
+@ public
+class EmpiricalControl {
+    let string name
+    let EmpiricalKind kind
+    let f64 value
+    let string unit
+    let string boundary
+    let string source
+    let string note
+}
+
+@ public
+class EmpiricalControls {
+    let list<EmpiricalControl> os_quotas
+    let list<EmpiricalControl> sustained_copy_rates
+    let list<EmpiricalControl> vendor_libraries
+    let list<EmpiricalControl> prior_implementations
+}
+
+@ public
+class HardwareProfile {
+    let string schema
+    let string profile_id
+    let ProfileKey key
+    let string vendor
+    let string architecture
+    let TheoreticalPeaks theoretical
+    let EmpiricalControls empirical
+    let string notes
+}
+
+fn err_profile(string msg) → HardwareError {
+    return variant InvalidProfile { message ← msg }
+}
+
+fn err_rate(string msg) → HardwareError {
+    return variant InvalidRate { message ← msg }
+}
+
+fn err_citation(string msg) → HardwareError {
+    return variant MissingCitation { message ← msg }
+}
+
+fn err_unit(string msg) → HardwareError {
+    return variant UnitMismatch { message ← msg }
+}
+
+fn err_variant(string msg) → HardwareError {
+    return variant VariantMismatch { message ← msg }
+}
+
+fn err_precision(string msg) → HardwareError {
+    return variant PrecisionMismatch { message ← msg }
+}
+
+fn err_empirical(string msg) → HardwareError {
+    return variant EmpiricalSubstitutionForbidden { message ← msg }
+}
+
+fn err_unsafe(string msg) → HardwareError {
+    return variant UnsafeField { message ← msg }
+}
+
+fn err_json(string msg) → HardwareError {
+    return variant JsonFailure { message ← msg }
+}
+
+@ public
+fn unit_family_name(UnitFamily family) → string {
+    match all family {
+        case UnitFamily.MemoryDecimal then return "memory_decimal"
+        case UnitFamily.MemoryBinary then return "memory_binary"
+        case UnitFamily.ComputeFloat then return "compute_float"
+        case UnitFamily.ComputeInt then return "compute_int"
+    }
+}
+
+@ public
+fn rate_unit_name(RateUnit unit) → string {
+    match all unit {
+        case RateUnit.BytesPerSec then return "B/s"
+        case RateUnit.GBPerSec then return "GB/s"
+        case RateUnit.TBPerSec then return "TB/s"
+        case RateUnit.GiBPerSec then return "GiB/s"
+        case RateUnit.TiBPerSec then return "TiB/s"
+        case RateUnit.FlopPerSec then return "FLOP/s"
+        case RateUnit.GFlopPerSec then return "GFLOP/s"
+        case RateUnit.TFlopPerSec then return "TFLOP/s"
+        case RateUnit.OpPerSec then return "OP/s"
+        case RateUnit.GOpPerSec then return "GOP/s"
+        case RateUnit.TOpPerSec then return "TOP/s"
+    }
+}
+
+@ public
+fn parse_rate_unit(string raw) → RateUnit ⇥ HardwareError {
+    switch raw.trim() {
+        case "B/s" then return RateUnit.BytesPerSec
+        case "GB/s" then return RateUnit.GBPerSec
+        case "TB/s" then return RateUnit.TBPerSec
+        case "GiB/s" then return RateUnit.GiBPerSec
+        case "TiB/s" then return RateUnit.TiBPerSec
+        case "FLOP/s" then return RateUnit.FlopPerSec
+        case "GFLOP/s" then return RateUnit.GFlopPerSec
+        case "TFLOP/s" then return RateUnit.TFlopPerSec
+        case "OP/s" then return RateUnit.OpPerSec
+        case "GOP/s" then return RateUnit.GOpPerSec
+        case "TOP/s" then return RateUnit.TOpPerSec
+        default then throw err_unit("unknown rate unit: «§»"(raw))
+    }
+}
+
+@ public
+fn rate_unit_family(RateUnit unit) → UnitFamily {
+    match all unit {
+        case RateUnit.BytesPerSec then return UnitFamily.MemoryDecimal
+        case RateUnit.GBPerSec then return UnitFamily.MemoryDecimal
+        case RateUnit.TBPerSec then return UnitFamily.MemoryDecimal
+        case RateUnit.GiBPerSec then return UnitFamily.MemoryBinary
+        case RateUnit.TiBPerSec then return UnitFamily.MemoryBinary
+        case RateUnit.FlopPerSec then return UnitFamily.ComputeFloat
+        case RateUnit.GFlopPerSec then return UnitFamily.ComputeFloat
+        case RateUnit.TFlopPerSec then return UnitFamily.ComputeFloat
+        case RateUnit.OpPerSec then return UnitFamily.ComputeInt
+        case RateUnit.GOpPerSec then return UnitFamily.ComputeInt
+        case RateUnit.TOpPerSec then return UnitFamily.ComputeInt
+    }
+}
+
+@ public
+fn is_memory_unit(RateUnit unit) → bool {
+    let UnitFamily fam ← rate_unit_family(unit)
+    return fam ∈ [UnitFamily.MemoryDecimal, UnitFamily.MemoryBinary]
+}
+
+@ public
+fn is_compute_unit(RateUnit unit) → bool {
+    let UnitFamily fam ← rate_unit_family(unit)
+    return fam ∈ [UnitFamily.ComputeFloat, UnitFamily.ComputeInt]
+}
+
+@ public
+fn units_compatible(RateUnit a, RateUnit b) → bool {
+    return rate_unit_family(a) ≡ rate_unit_family(b)
+}
+
+fn unit_scale(RateUnit unit) → f64 {
+    match all unit {
+        case RateUnit.BytesPerSec then return 1.0
+        case RateUnit.GBPerSec then return BYTES_PER_GB
+        case RateUnit.TBPerSec then return BYTES_PER_TB
+        case RateUnit.GiBPerSec then return BYTES_PER_GIB
+        case RateUnit.TiBPerSec then return BYTES_PER_TIB
+        case RateUnit.FlopPerSec then return 1.0
+        case RateUnit.GFlopPerSec then return OPS_PER_GIGA
+        case RateUnit.TFlopPerSec then return OPS_PER_TERA
+        case RateUnit.OpPerSec then return 1.0
+        case RateUnit.GOpPerSec then return OPS_PER_GIGA
+        case RateUnit.TOpPerSec then return OPS_PER_TERA
+    }
+}
+
+@ public
+fn convert_rate_same_family(f64 value, RateUnit from_unit, RateUnit to_unit) → f64 ⇥ HardwareError {
+    require value.finite() and value ≻ 0.0 throw err_rate("rate must be positive and finite")
+    require units_compatible(from_unit, to_unit) throw err_unit("incompatible rate units: § vs §"(rate_unit_name(from_unit), rate_unit_name(to_unit)))
+    if from_unit ≡ to_unit then return value
+
+    let f64 base ← value * unit_scale(from_unit)
+    let f64 out ← base ÷ unit_scale(to_unit)
+    require out.finite() and out ≻ 0.0 throw err_rate("converted rate is not positive and finite")
+    return out
+}
+
+@ public
+fn convert_memory_rate(f64 value, RateUnit from_unit, RateUnit to_unit) → f64 ⇥ HardwareError {
+    require value.finite() and value ≻ 0.0 throw err_rate("rate must be positive and finite")
+    require is_memory_unit(from_unit) and is_memory_unit(to_unit) throw err_unit("expected memory rate units: § vs §"(rate_unit_name(from_unit), rate_unit_name(to_unit)))
+    if from_unit ≡ to_unit then return value
+
+    let f64 bytes_per_sec ← value * unit_scale(from_unit)
+    let f64 out ← bytes_per_sec ÷ unit_scale(to_unit)
+    require out.finite() and out ≻ 0.0 throw err_rate("converted memory rate is not positive and finite")
+    return out
+}
+
+@ public
+fn numeric_mode_name(NumericMode mode) → string {
+    match all mode {
+        case NumericMode.StrictIeee then return "strict_ieee"
+        case NumericMode.Default then return "default"
+        case NumericMode.Relaxed then return "relaxed"
+        case NumericMode.Deterministic then return "deterministic"
+        case NumericMode.Unsafe then return "unsafe"
+    }
+}
+
+@ public
+fn parse_numeric_mode(string raw) → NumericMode ⇥ HardwareError {
+    switch raw.trim().lowercase() {
+        case "strict_ieee" then return NumericMode.StrictIeee
+        case "default" then return NumericMode.Default
+        case "relaxed" then return NumericMode.Relaxed
+        case "deterministic" then return NumericMode.Deterministic
+        case "unsafe" then return NumericMode.Unsafe
+        default then throw err_profile("unknown numeric mode: «§»"(raw))
+    }
+}
+
+@ public
+fn citation_kind_name(CitationKind kind) → string {
+    match all kind {
+        case CitationKind.VendorUrl then return "vendor_url"
+        case CitationKind.Revision then return "revision"
+        case CitationKind.Datasheet then return "datasheet"
+    }
+}
+
+@ public
+fn parse_citation_kind(string raw) → CitationKind ⇥ HardwareError {
+    switch raw.trim().lowercase() {
+        case "vendor_url" then return CitationKind.VendorUrl
+        case "revision" then return CitationKind.Revision
+        case "datasheet" then return CitationKind.Datasheet
+        default then throw err_citation("unknown citation kind: «§»"(raw))
+    }
+}
+
+@ public
+fn empirical_kind_name(EmpiricalKind kind) → string {
+    match all kind {
+        case EmpiricalKind.OsQuota then return "os_quota"
+        case EmpiricalKind.SustainedCopy then return "sustained_copy"
+        case EmpiricalKind.VendorLibrary then return "vendor_library"
+        case EmpiricalKind.PriorImpl then return "prior_impl"
+    }
+}
+
+@ public
+fn parse_empirical_kind(string raw) → EmpiricalKind ⇥ HardwareError {
+    switch raw.trim().lowercase() {
+        case "os_quota" then return EmpiricalKind.OsQuota
+        case "sustained_copy" then return EmpiricalKind.SustainedCopy
+        case "vendor_library" then return EmpiricalKind.VendorLibrary
+        case "prior_impl" then return EmpiricalKind.PriorImpl
+        default then throw err_profile("unknown empirical kind: «§»"(raw))
+    }
+}
+
+fn check_safe_text(string label, string text) → void ⇥ HardwareError {
+    reject m.looks_like_absolute_path(text) throw err_unsafe("§ contains absolute path"(label))
+}
+
+fn check_non_empty(string label, string text) → string ⇥ HardwareError {
+    let string trimmed ← text.trim()
+    require trimmed.length() ≻ 0 throw err_profile("§ must not be empty"(label))
+    check_safe_text(label, trimmed)
+    return trimmed
+}
+
+fn check_positive_finite(string label, f64 num) → void ⇥ HardwareError {
+    require num.finite() and num ≻ 0.0 throw err_rate("§ must be positive and finite"(label))
+}
+
+@ public
+fn validate_citation(SourceCitation citation, string context) → SourceCitation ⇥ HardwareError {
+    let string reference ← citation.reference.trim()
+    require reference.length() ≻ 0 throw err_citation("§ missing source citation reference"(context))
+    check_safe_text("§.citation.reference"(context), reference)
+
+    if citation.kind ≡ CitationKind.VendorUrl {
+        let bool ok_scheme ← reference.starts_with("https://") or reference.starts_with("http://")
+        require ok_scheme throw err_citation("§ vendor_url citation must use http(s)://"(context))
+    }
+
+    let string title ← citation.title.trim()
+    let string note ← citation.note.trim()
+    check_safe_text("§.citation.title"(context), title)
+    check_safe_text("§.citation.note"(context), note)
+    return SourceCitation { kind ← citation.kind, reference ← reference, title ← title, note ← note }
+}
+
+fn canonicalize_key(ProfileKey key) → ProfileKey ⇥ HardwareError {
+    let string variant_id ← check_non_empty("key.device_variant", key.device_variant).lowercase()
+    let string alloc ← check_non_empty("key.allocation", key.allocation).lowercase()
+    return ProfileKey { device_variant ← variant_id, allocation ← alloc, numeric_mode ← key.numeric_mode }
+}
+
+fn canonicalize_memory_peak(MemoryPeak peak) → MemoryPeak ⇥ HardwareError {
+    let string boundary ← check_non_empty("theoretical.memory.boundary", peak.boundary).lowercase()
+    require is_memory_unit(peak.unit) throw err_unit("memory peak «§» requires memory unit, got §"(boundary, rate_unit_name(peak.unit)))
+    check_positive_finite("theoretical.memory.§.rate"(boundary), peak.rate)
+    let SourceCitation cite ← validate_citation(peak.citation, "theoretical.memory.§"(boundary))
+    return MemoryPeak { boundary ← boundary, rate ← peak.rate, unit ← peak.unit, citation ← cite }
+}
+
+fn compute_entry_id(ComputePeak peak) → string {
+    let string sparse_tag ← when peak.sparse then "sparse" else "dense"
+    return "§\u{0}§\u{0}§\u{0}§"(peak.precision, peak.accumulation, peak.unit_kind, sparse_tag)
+}
+
+fn canonicalize_compute_peak(ComputePeak peak) → ComputePeak ⇥ HardwareError {
+    let string prec ← check_non_empty("theoretical.compute.precision", peak.precision).lowercase()
+    let string accum ← check_non_empty("theoretical.compute.accumulation", peak.accumulation).lowercase()
+    let string unit_kind ← check_non_empty("theoretical.compute.unit_kind", peak.unit_kind).lowercase()
+    require is_compute_unit(peak.unit) throw err_unit("compute peak «§» requires compute unit, got §"(prec, rate_unit_name(peak.unit)))
+    check_positive_finite("theoretical.compute.§.rate"(prec), peak.rate)
+    let SourceCitation cite ← validate_citation(peak.citation, "theoretical.compute.§"(prec))
+    return ComputePeak { precision ← prec, accumulation ← accum, unit_kind ← unit_kind, sparse ← peak.sparse, rate ← peak.rate, unit ← peak.unit, citation ← cite }
+}
+
+fn canonicalize_memory_list(list<MemoryPeak> items) → list<MemoryPeak> ⇥ HardwareError {
+    mut list<MemoryPeak> norm ← []
+
+    for from items let item {
+        norm.append(canonicalize_memory_peak(item))
+    }
+
+    let list<MemoryPeak> ordered ← sort via asc from norm let p {
+        return p.boundary
+    }
+
+    for exclusive ordered.length() let i {
+        if i ≻ 0 and ordered[i].boundary ≡ ordered[i - 1].boundary {
+            throw err_profile("duplicate memory boundary: «§»"(ordered[i].boundary))
+        }
+    }
+
+    return ordered
+}
+
+fn canonicalize_compute_list(list<ComputePeak> items) → list<ComputePeak> ⇥ HardwareError {
+    mut list<ComputePeak> norm ← []
+
+    for from items let item {
+        norm.append(canonicalize_compute_peak(item))
+    }
+
+    let list<ComputePeak> ordered ← sort via asc from norm let p {
+        return compute_entry_id(p)
+    }
+
+    for exclusive ordered.length() let i {
+        if i ≻ 0 and compute_entry_id(ordered[i]) ≡ compute_entry_id(ordered[i - 1]) {
+            throw err_profile("duplicate compute peak entry: «§»"(ordered[i].precision))
+        }
+    }
+
+    return ordered
+}
+
+fn canonicalize_missing_list(list<string> items) → list<string> ⇥ HardwareError {
+    mut list<string> cleaned ← []
+
+    for from items let item {
+        let string t ← item.trim().lowercase()
+        if t.length() ≻ 0 {
+            check_safe_text("theoretical.missing", t)
+            cleaned.append(t)
+        }
+    }
+
+    return cleaned.sorted()
+}
+
+fn canonicalize_empirical_list(list<EmpiricalControl> items, EmpiricalKind expected_kind, string bucket) → list<EmpiricalControl> ⇥ HardwareError {
+    mut list<EmpiricalControl> norm ← []
+
+    for from items let item {
+        require item.kind ≡ expected_kind throw err_profile("empirical control «§» in § must have kind §"(item.name, bucket, empirical_kind_name(expected_kind)))
+        let string name ← check_non_empty("§.name"(bucket), item.name).lowercase()
+        let string unit ← check_non_empty("§.§.unit"(bucket, name), item.unit)
+        check_positive_finite("§.§.value"(bucket, name), item.value)
+        let string boundary ← item.boundary.trim().lowercase()
+        let string source ← check_non_empty("§.§.source"(bucket, name), item.source)
+        let string note ← item.note.trim()
+        check_safe_text("§.§.boundary"(bucket, name), boundary)
+        check_safe_text("§.§.note"(bucket, name), note)
+        norm.append(EmpiricalControl { name ← name, kind ← item.kind, value ← item.value, unit ← unit, boundary ← boundary, source ← source, note ← note })
+    }
+
+    return sort via asc from norm let c {
+        return "§\u{0}§"(c.boundary, c.name)
+    }
+}
+
+@ public
+fn validate_profile(HardwareProfile profile) → HardwareProfile ⇥ HardwareError {
+    require profile.schema ≡ HARDWARE_PROFILE_SCHEMA throw err_profile("unsupported hardware profile schema: «§»"(profile.schema))
+    let string profile_id ← check_non_empty("profile_id", profile.profile_id)
+    let ProfileKey key ← canonicalize_key(profile.key)
+    let string vendor ← check_non_empty("vendor", profile.vendor)
+    let string architecture ← check_non_empty("architecture", profile.architecture)
+    let string notes ← profile.notes.trim()
+    check_safe_text("notes", notes)
+    let TheoreticalPeaks theoretical ← TheoreticalPeaks { memory ← canonicalize_memory_list(profile.theoretical.memory), compute ← canonicalize_compute_list(profile.theoretical.compute), missing ← canonicalize_missing_list(profile.theoretical.missing) }
+    let EmpiricalControls empirical ← EmpiricalControls { os_quotas ← canonicalize_empirical_list(profile.empirical.os_quotas, EmpiricalKind.OsQuota, "empirical.os_quotas"), sustained_copy_rates ← canonicalize_empirical_list(profile.empirical.sustained_copy_rates, EmpiricalKind.SustainedCopy, "empirical.sustained_copy_rates"), vendor_libraries ← canonicalize_empirical_list(profile.empirical.vendor_libraries, EmpiricalKind.VendorLibrary, "empirical.vendor_libraries"), prior_implementations ← canonicalize_empirical_list(profile.empirical.prior_implementations, EmpiricalKind.PriorImpl, "empirical.prior_implementations") }
+    return HardwareProfile { schema ← profile.schema, profile_id ← profile_id, key ← key, vendor ← vendor, architecture ← architecture, theoretical ← theoretical, empirical ← empirical, notes ← notes }
+}
+
+@ public
+fn profile_matches_key(HardwareProfile profile, ProfileKey expected) → bool {
+    let string p_var ← profile.key.device_variant.trim().lowercase()
+    let string e_var ← expected.device_variant.trim().lowercase()
+    let string p_alloc ← profile.key.allocation.trim().lowercase()
+    let string e_alloc ← expected.allocation.trim().lowercase()
+    return p_var ≡ e_var and p_alloc ≡ e_alloc and profile.key.numeric_mode ≡ expected.numeric_mode
+}
+
+@ public
+fn require_matching_key(HardwareProfile profile, ProfileKey expected) → void ⇥ HardwareError {
+    reject profile.key.device_variant.trim().lowercase() ≢ expected.device_variant.trim().lowercase() throw err_variant("hardware variant mismatch: «§» vs «§»"(profile.key.device_variant, expected.device_variant))
+    reject profile.key.allocation.trim().lowercase() ≢ expected.allocation.trim().lowercase() throw err_variant("allocation mismatch: «§» vs «§»"(profile.key.allocation, expected.allocation))
+    reject profile.key.numeric_mode ≢ expected.numeric_mode throw err_variant("numeric mode mismatch: «§» vs «§»"(numeric_mode_name(profile.key.numeric_mode), numeric_mode_name(expected.numeric_mode)))
+}
+
+@ public
+fn matches_environment(HardwareProfile profile, m.EnvironmentProfile env, NumericMode mode) → bool {
+    let ProfileKey key ← ProfileKey { device_variant ← env.device_variant, allocation ← env.allocation, numeric_mode ← mode }
+    return profile_matches_key(profile, key)
+}
+
+@ public
+fn require_matching_environment(HardwareProfile profile, m.EnvironmentProfile env, NumericMode mode) → void ⇥ HardwareError {
+    let ProfileKey key ← ProfileKey { device_variant ← env.device_variant, allocation ← env.allocation, numeric_mode ← mode }
+    require_matching_key(profile, key)
+}
+
+@ public
+fn lookup_sustained_copy_control(HardwareProfile profile, string boundary) → EmpiricalControl ∪ none {
+    let string target ← boundary.trim().lowercase()
+
+    for from profile.empirical.sustained_copy_rates let ctrl {
+        if ctrl.boundary ≡ target or ctrl.name ≡ target {
+            return ctrl
+        }
+    }
+
+    return null
+}
+
+@ public
+fn lookup_memory_peak(HardwareProfile profile, string boundary, RateUnit expected_unit, ProfileKey ∪ none expected_key coalesce null) → MemoryPeak ∪ none ⇥ HardwareError {
+    if expected_key ⊭ none {
+        require_matching_key(profile, expected_key)
+    }
+
+    require is_memory_unit(expected_unit) throw err_unit("memory lookup requires a memory unit, got §"(rate_unit_name(expected_unit)))
+    let string target ← boundary.trim().lowercase()
+
+    for from profile.theoretical.memory let peak {
+        if peak.boundary.trim().lowercase() ≡ target {
+            require units_compatible(peak.unit, expected_unit) throw err_unit("memory boundary «§» unit mismatch: stored § vs requested §"(target, rate_unit_name(peak.unit), rate_unit_name(expected_unit)))
+            return peak
+        }
+    }
+
+    # Empirical sustained copy rates must NEVER substitute for a missing theoretical peak.
+    return null
+}
+
+@ public
+fn require_memory_peak(HardwareProfile profile, string boundary, RateUnit expected_unit, ProfileKey ∪ none expected_key coalesce null) → MemoryPeak ⇥ HardwareError {
+    let MemoryPeak ∪ none found ← lookup_memory_peak(profile, boundary, expected_unit, expected_key)
+    if found ⊭ none then return found
+
+    let EmpiricalControl ∪ none ctrl ← lookup_sustained_copy_control(profile, boundary)
+    if ctrl ⊭ none then throw err_empirical("missing theoretical peak for «§»; empirical sustained copy control «§» cannot substitute"(boundary, ctrl.name))
+
+    throw err_rate("missing theoretical memory peak for boundary «§»"(boundary))
+}
+
+@ public
+fn lookup_compute_peak(HardwareProfile profile, string precision, string accumulation, string unit_kind, bool sparse, RateUnit expected_unit, ProfileKey ∪ none expected_key coalesce null) → ComputePeak ∪ none ⇥ HardwareError {
+    if expected_key ⊭ none {
+        require_matching_key(profile, expected_key)
+    }
+
+    require is_compute_unit(expected_unit) throw err_unit("compute lookup requires a compute unit, got §"(rate_unit_name(expected_unit)))
+    let string want_prec ← precision.trim().lowercase()
+    let string want_accum ← accumulation.trim().lowercase()
+    let string want_kind ← unit_kind.trim().lowercase()
+
+    for from profile.theoretical.compute let peak {
+        let bool same_prec ← peak.precision.trim().lowercase() ≡ want_prec
+        let bool same_accum ← peak.accumulation.trim().lowercase() ≡ want_accum
+        let bool same_kind ← peak.unit_kind.trim().lowercase() ≡ want_kind
+        if same_prec and same_accum and same_kind and peak.sparse ≡ sparse {
+            require units_compatible(peak.unit, expected_unit) throw err_unit("compute peak «§» unit mismatch: stored § vs requested §"(want_prec, rate_unit_name(peak.unit), rate_unit_name(expected_unit)))
+            return peak
+        }
+    }
+
+    return null
+}
+
+@ public
+fn require_compute_peak(HardwareProfile profile, string precision, string accumulation, string unit_kind, bool sparse, RateUnit expected_unit, ProfileKey ∪ none expected_key coalesce null) → ComputePeak ⇥ HardwareError {
+    let ComputePeak ∪ none found ← lookup_compute_peak(profile, precision, accumulation, unit_kind, sparse, expected_unit, expected_key)
+    if found ⊭ none then return found
+
+    let string sparse_tag ← when sparse then "sparse" else "dense"
+    throw err_precision("missing theoretical compute peak for precision=§ accumulation=§ unit_kind=§ mode=§"(precision, accumulation, unit_kind, sparse_tag))
+}
+
+fn citation_to_value(SourceCitation c) → value {
+    mut map<string, value> obj ← empty
+    obj["kind"] ↤ citation_kind_name(c.kind)
+    obj["reference"] ↤ c.reference
+    obj["title"] ↤ c.title
+    obj["note"] ↤ c.note
+    return obj ↦ value
+}
+
+fn key_to_value(ProfileKey k) → value {
+    mut map<string, value> obj ← empty
+    obj["device_variant"] ↤ k.device_variant
+    obj["allocation"] ↤ k.allocation
+    obj["numeric_mode"] ↤ numeric_mode_name(k.numeric_mode)
+    return obj ↦ value
+}
+
+fn memory_list_to_value(list<MemoryPeak> items) → value {
+    mut list<value> out ← []
+
+    for from items let p {
+        mut map<string, value> obj ← empty
+        obj["boundary"] ↤ p.boundary
+        obj["rate"] ↤ p.rate
+        obj["unit"] ↤ rate_unit_name(p.unit)
+        obj["citation"] ← citation_to_value(p.citation)
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn compute_list_to_value(list<ComputePeak> items) → value {
+    mut list<value> out ← []
+
+    for from items let p {
+        mut map<string, value> obj ← empty
+        obj["precision"] ↤ p.precision
+        obj["accumulation"] ↤ p.accumulation
+        obj["unit_kind"] ↤ p.unit_kind
+        obj["sparse"] ↤ p.sparse
+        obj["rate"] ↤ p.rate
+        obj["unit"] ↤ rate_unit_name(p.unit)
+        obj["citation"] ← citation_to_value(p.citation)
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn strings_to_value(list<string> items) → value {
+    mut list<value> out ← []
+
+    for from items let s {
+        out.append(s ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn empirical_list_to_value(list<EmpiricalControl> items) → value {
+    mut list<value> out ← []
+
+    for from items let c {
+        mut map<string, value> obj ← empty
+        obj["name"] ↤ c.name
+        obj["kind"] ↤ empirical_kind_name(c.kind)
+        obj["value"] ↤ c.value
+        obj["unit"] ↤ c.unit
+        obj["boundary"] ↤ c.boundary
+        obj["source"] ↤ c.source
+        obj["note"] ↤ c.note
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn map_to_json(map<string, value> root) → json ⇥ HardwareError {
+    do {
+        return (root ↦ value) ↦ json
+    }
+    catch err {
+        throw err_json("failed to convert hardware profile to json: §"(err))
+    }
+}
+
+@ public
+fn profile_to_json(HardwareProfile profile) → json ⇥ HardwareError {
+    let HardwareProfile c ← validate_profile(profile)
+    mut map<string, value> theo ← empty
+    theo["memory"] ← memory_list_to_value(c.theoretical.memory)
+    theo["compute"] ← compute_list_to_value(c.theoretical.compute)
+    theo["missing"] ← strings_to_value(c.theoretical.missing)
+    mut map<string, value> emp ← empty
+    emp["os_quotas"] ← empirical_list_to_value(c.empirical.os_quotas)
+    emp["sustained_copy_rates"] ← empirical_list_to_value(c.empirical.sustained_copy_rates)
+    emp["vendor_libraries"] ← empirical_list_to_value(c.empirical.vendor_libraries)
+    emp["prior_implementations"] ← empirical_list_to_value(c.empirical.prior_implementations)
+    mut map<string, value> root ← empty
+    root["schema"] ↤ c.schema
+    root["profile_id"] ↤ c.profile_id
+    root["key"] ← key_to_value(c.key)
+    root["vendor"] ↤ c.vendor
+    root["architecture"] ↤ c.architecture
+    root["theoretical"] ↤ theo
+    root["empirical"] ↤ emp
+    root["notes"] ↤ c.notes
+    return map_to_json(root)
+}
+
+@ public
+fn profile_to_string(HardwareProfile profile) → string ⇥ HardwareError {
+    return json.stringify(profile_to_json(profile))
+}
+
+@ public
+fn profile_digest(HardwareProfile profile) → string ⇥ HardwareError {
+    let string encoded ← profile_to_string(profile)
+    do {
+        return m.sha256_text(encoded)
+    }
+    catch err {
+        throw err_profile("failed to digest hardware profile: §"(err.message))
+    }
+}
+
+fn req_str(value obj, string key) → string ⇥ HardwareError {
+    let value v ← value.get(obj, key)
+    require value.is_string(v) throw err_json("missing or non-string field: §"(key))
+    return v ↦ string ⊥ ""
+}
+
+fn opt_str(value obj, string key) → string ⇥ HardwareError {
+    let value v ← value.get(obj, key)
+    if value.is_null(v) then return ""
+
+    require value.is_string(v) throw err_json("non-string field: §"(key))
+    return v ↦ string ⊥ ""
+}
+
+fn req_bool(value obj, string key) → bool ⇥ HardwareError {
+    let value v ← value.get(obj, key)
+    require value.is_bool(v) throw err_json("missing or non-bool field: §"(key))
+    return v ↦ bool ⊥ false
+}
+
+fn req_f64(value obj, string key) → f64 ⇥ HardwareError {
+    let value v ← value.get(obj, key)
+    if value.is_float(v) {
+        do {
+            let float n ↤ v
+            let f64 out ↤ n
+            require out.finite() throw err_rate("non-finite float field: §"(key))
+            return out
+        }
+        catch err {
+            match err {
+                case HardwareError then throw err
+                default then throw err_rate("invalid float field: §"(key))
+            }
+        }
+    }
+
+    if value.is_int(v) {
+        let signed n ↤ v ⊥ 0
+        return n ↦ f64
+    }
+
+    throw err_json("missing or non-numeric field: §"(key))
+}
+
+fn read_citation(value obj) → SourceCitation ⇥ HardwareError {
+    let value cv ← value.get(obj, "citation")
+    require value.is_map(cv) throw err_citation("missing or non-object citation field")
+    return SourceCitation { kind ← parse_citation_kind(req_str(cv, "kind")), reference ← req_str(cv, "reference"), title ← opt_str(cv, "title"), note ← opt_str(cv, "note") }
+}
+
+fn read_key(value root) → ProfileKey ⇥ HardwareError {
+    let value kv ← value.get(root, "key")
+    require value.is_map(kv) throw err_json("missing or non-object key field")
+    return ProfileKey { device_variant ← req_str(kv, "device_variant"), allocation ← req_str(kv, "allocation"), numeric_mode ← parse_numeric_mode(req_str(kv, "numeric_mode")) }
+}
+
+fn read_memory_peaks(value theo) → list<MemoryPeak> ⇥ HardwareError {
+    let value arr_v ← value.get(theo, "memory")
+    require value.is_list(arr_v) throw err_json("missing or non-list theoretical.memory")
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<MemoryPeak> out ← []
+
+    for from items let item {
+        require value.is_map(item) throw err_json("memory peak entry must be an object")
+        out.append(MemoryPeak { boundary ← req_str(item, "boundary"), rate ← req_f64(item, "rate"), unit ← parse_rate_unit(req_str(item, "unit")), citation ← read_citation(item) })
+    }
+
+    return out
+}
+
+fn read_compute_peaks(value theo) → list<ComputePeak> ⇥ HardwareError {
+    let value arr_v ← value.get(theo, "compute")
+    require value.is_list(arr_v) throw err_json("missing or non-list theoretical.compute")
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<ComputePeak> out ← []
+
+    for from items let item {
+        require value.is_map(item) throw err_json("compute peak entry must be an object")
+        out.append(ComputePeak { precision ← req_str(item, "precision"), accumulation ← req_str(item, "accumulation"), unit_kind ← req_str(item, "unit_kind"), sparse ← req_bool(item, "sparse"), rate ← req_f64(item, "rate"), unit ← parse_rate_unit(req_str(item, "unit")), citation ← read_citation(item) })
+    }
+
+    return out
+}
+
+fn read_strings(value obj, string key) → list<string> ⇥ HardwareError {
+    let value arr_v ← value.get(obj, key)
+    if value.is_null(arr_v) then return []
+
+    require value.is_list(arr_v) throw err_json("non-list field: §"(key))
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<string> out ← []
+
+    for from items let item {
+        require value.is_string(item) throw err_json("expected string element in §"(key))
+        out.append(item ↦ string ⊥ "")
+    }
+
+    return out
+}
+
+fn read_empirical_bucket(value emp, string key) → list<EmpiricalControl> ⇥ HardwareError {
+    let value arr_v ← value.get(emp, key)
+    require value.is_list(arr_v) throw err_json("missing or non-list empirical.§"(key))
+    let list<value> items ↤ arr_v ⊥ []
+    mut list<EmpiricalControl> out ← []
+
+    for from items let item {
+        require value.is_map(item) throw err_json("empirical entry must be an object")
+        out.append(EmpiricalControl { name ← req_str(item, "name"), kind ← parse_empirical_kind(req_str(item, "kind")), value ← req_f64(item, "value"), unit ← req_str(item, "unit"), boundary ← opt_str(item, "boundary"), source ← req_str(item, "source"), note ← opt_str(item, "note") })
+    }
+
+    return out
+}
+
+@ public
+fn profile_from_json(json doc) → HardwareProfile ⇥ HardwareError {
+    let value root ↤ doc
+    require value.is_map(root) throw err_json("hardware profile must be a JSON object")
+    let value theo_v ← value.get(root, "theoretical")
+    let value emp_v ← value.get(root, "empirical")
+    require value.is_map(theo_v) throw err_json("missing or non-object theoretical field")
+    require value.is_map(emp_v) throw err_json("missing or non-object empirical field")
+    let TheoreticalPeaks theoretical ← TheoreticalPeaks { memory ← read_memory_peaks(theo_v), compute ← read_compute_peaks(theo_v), missing ← read_strings(theo_v, "missing") }
+    let EmpiricalControls empirical ← EmpiricalControls { os_quotas ← read_empirical_bucket(emp_v, "os_quotas"), sustained_copy_rates ← read_empirical_bucket(emp_v, "sustained_copy_rates"), vendor_libraries ← read_empirical_bucket(emp_v, "vendor_libraries"), prior_implementations ← read_empirical_bucket(emp_v, "prior_implementations") }
+    let HardwareProfile parsed ← HardwareProfile { schema ← req_str(root, "schema"), profile_id ← req_str(root, "profile_id"), key ← read_key(root), vendor ← req_str(root, "vendor"), architecture ← req_str(root, "architecture"), theoretical ← theoretical, empirical ← empirical, notes ← opt_str(root, "notes") }
+    return validate_profile(parsed)
+}
+
+@ public
+fn profile_from_string(string raw) → HardwareProfile ⇥ HardwareError {
+    do {
+        let json doc ← json.parse(raw)
+        return profile_from_json(doc)
+    }
+    catch err {
+        match err {
+            case HardwareError then throw err
+            case string then throw err_json("invalid hardware profile json: §"(err))
+        }
+    }
+}
+
+@ public
+fn nvidia_h100_sxm_80gb_profile(NumericMode ∪ none mode coalesce null) → HardwareProfile {
+    let NumericMode resolved_mode ← mode ⁇ NumericMode.Default
+    let SourceCitation cite ← SourceCitation { kind ← CitationKind.VendorUrl, reference ← "https://www.nvidia.com/en-us/data-center/h100/", title ← "NVIDIA H100 Tensor Core GPU Specifications (SXM 80 GB)", note ← "Decimal SI units; dense (non-sparse) theoretical peak ratings." }
+    return HardwareProfile { schema ← HARDWARE_PROFILE_SCHEMA, profile_id ← "nvidia-h100-sxm-80gb-v1", key ← ProfileKey { device_variant ← "nvidia-h100-sxm-80gb", allocation ← "dedicated", numeric_mode ← resolved_mode }, vendor ← "NVIDIA", architecture ← "Hopper", theoretical ← TheoreticalPeaks { memory ← [MemoryPeak { boundary ← "hbm3", rate ← 3350.0, unit ← RateUnit.GBPerSec, citation ← cite }, MemoryPeak { boundary ← "nvlink", rate ← 900.0, unit ← RateUnit.GBPerSec, citation ← cite }], compute ← [ComputePeak { precision ← "fp64", accumulation ← "fp64", unit_kind ← "cuda_core", sparse ← false, rate ← 34.0, unit ← RateUnit.TFlopPerSec, citation ← cite }, ComputePeak { precision ← "fp64", accumulation ← "fp64", unit_kind ← "tensor_core", sparse ← false, rate ← 67.0, unit ← RateUnit.TFlopPerSec, citation ← cite }, ComputePeak { precision ← "fp32", accumulation ← "fp32", unit_kind ← "cuda_core", sparse ← false, rate ← 67.0, unit ← RateUnit.TFlopPerSec, citation ← cite }, ComputePeak { precision ← "tf32", accumulation ← "fp32", unit_kind ← "tensor_core", sparse ← false, rate ← 494.5, unit ← RateUnit.TFlopPerSec, citation ← cite }, ComputePeak { precision ← "fp16", accumulation ← "fp32", unit_kind ← "tensor_core", sparse ← false, rate ← 989.0, unit ← RateUnit.TFlopPerSec, citation ← cite }, ComputePeak { precision ← "bf16", accumulation ← "fp32", unit_kind ← "tensor_core", sparse ← false, rate ← 989.0, unit ← RateUnit.TFlopPerSec, citation ← cite }, ComputePeak { precision ← "fp8", accumulation ← "fp32", unit_kind ← "tensor_core", sparse ← false, rate ← 1979.0, unit ← RateUnit.TFlopPerSec, citation ← cite }], missing ← ["int8_dense_tops", "l2_cache_bandwidth"] }, empirical ← EmpiricalControls { os_quotas ← [], sustained_copy_rates ← [], vendor_libraries ← [], prior_implementations ← [] }, notes ← "Public worked profile using official NVIDIA H100 SXM datasheet ratings. Unlisted precisions and L2 bandwidth remain explicitly unrated." }
+}
+
+@ public
+fn synthetic_accel_fixture(NumericMode ∪ none mode coalesce null) → HardwareProfile {
+    let NumericMode resolved_mode ← mode ⁇ NumericMode.Default
+    let SourceCitation cite ← SourceCitation { kind ← CitationKind.Revision, reference ← "fixture-spec-v1", title ← "Synthetic benchmark ladder hardware fixture", note ← "Deterministic non-production fixture for testing validation rules." }
+    return HardwareProfile { schema ← HARDWARE_PROFILE_SCHEMA, profile_id ← "synthetic-accel-a-v1", key ← ProfileKey { device_variant ← "synthetic-accel-a", allocation ← "shared-4-slice", numeric_mode ← resolved_mode }, vendor ← "Synthetic", architecture ← "ExampleArch", theoretical ← TheoreticalPeaks { memory ← [MemoryPeak { boundary ← "dram", rate ← 500.0, unit ← RateUnit.GBPerSec, citation ← cite }], compute ← [ComputePeak { precision ← "fp32", accumulation ← "fp32", unit_kind ← "simd", sparse ← false, rate ← 20.0, unit ← RateUnit.TFlopPerSec, citation ← cite }], missing ← ["fp16_tensor_core", "l2_cache_bandwidth"] }, empirical ← EmpiricalControls { os_quotas ← [EmpiricalControl { name ← "open_files_soft", kind ← EmpiricalKind.OsQuota, value ← 65536.0, unit ← "handles", boundary ← "process", source ← "fixture-spec-v1", note ← "OS capacity limit, not a throughput peak." }], sustained_copy_rates ← [EmpiricalControl { name ← "dram_copy_control", kind ← EmpiricalKind.SustainedCopy, value ← 420.0, unit ← "GB/s", boundary ← "dram", source ← "fixture-spec-v1", note ← "Measured copy control; must not replace theoretical dram peak." }, EmpiricalControl { name ← "l2_copy_control", kind ← EmpiricalKind.SustainedCopy, value ← 950.0, unit ← "GB/s", boundary ← "l2", source ← "fixture-spec-v1", note ← "Theoretical l2 peak is missing; control must never satisfy lookup." }], vendor_libraries ← [EmpiricalControl { name ← "ref_blas_fp32", kind ← EmpiricalKind.VendorLibrary, value ← 16.5, unit ← "TFLOP/s", boundary ← "fp32->fp32", source ← "fixture-spec-v1", note ← "Vendor library comparison baseline." }], prior_implementations ← [EmpiricalControl { name ← "baseline_v0", kind ← EmpiricalKind.PriorImpl, value ← 310.0, unit ← "GB/s", boundary ← "dram", source ← "fixture-spec-v1", note ← "Earlier implementation comparison." }] }, notes ← "Synthetic fixture matching the BENCHMARKS.md 500 GB/s theoretical / 420 GB/s sustained copy example." }
+}
+
++++ faber test
+import from "./grade" let g
+import from "./hardware" let h
+import from "./manifest" let m
+
+fn make_bad_profile(list<h.MemoryPeak> mem, list<h.ComputePeak> comp, list<h.EmpiricalControl> copy_ctrls) → h.HardwareProfile {
+    return h.HardwareProfile {
+        schema ← h.HARDWARE_PROFILE_SCHEMA,
+        profile_id ← "bad-fixture",
+        key ← h.ProfileKey { device_variant ← "synthetic-bad", allocation ← "dedicated", numeric_mode ← h.NumericMode.Default },
+        vendor ← "Synthetic",
+        architecture ← "TestArch",
+        theoretical ← h.TheoreticalPeaks { memory ← mem, compute ← comp, missing ← [] },
+        empirical ← h.EmpiricalControls {
+            os_quotas ← [],
+            sustained_copy_rates ← copy_ctrls,
+            vendor_libraries ← [],
+            prior_implementations ← []
+        },
+        notes ← ""
+    }
+}
+
+describe "hardware profile round-trip and distinct variants" {
+    test "round-trips public NVIDIA H100 SXM profile and synthetic fixture deterministically" {
+        do {
+            let h.HardwareProfile h100 ← h.nvidia_h100_sxm_80gb_profile()
+            let h.HardwareProfile synth ← h.synthetic_accel_fixture()
+            let string h100_json ← h.profile_to_string(h100)
+            let string synth_json ← h.profile_to_string(synth)
+            let h.HardwareProfile h100_back ← h.profile_from_string(h100_json)
+            let h.HardwareProfile synth_back ← h.profile_from_string(synth_json)
+            assert h.profile_to_string(h100_back) ≡ h100_json
+            assert h.profile_to_string(synth_back) ≡ synth_json
+            assert h.profile_digest(h100_back) ≡ h.profile_digest(h100)
+            assert h.profile_digest(synth_back) ≡ h.profile_digest(synth)
+            assert h.profile_digest(h100) ≢ h.profile_digest(synth)
+            let h.MemoryPeak ∪ none hbm ← h.lookup_memory_peak(h100_back, "hbm3", h.RateUnit.GBPerSec)
+            let h.MemoryPeak ∪ none dram ← h.lookup_memory_peak(synth_back, "dram", h.RateUnit.GBPerSec)
+            assert hbm ⊭ none
+            assert dram ⊭ none
+            if hbm ⊭ none {
+                assert hbm.rate ≡ 3350.0
+                assert hbm.citation.reference ≡ "https://www.nvidia.com/en-us/data-center/h100/"
+            }
+
+            if dram ⊭ none {
+                assert dram.rate ≡ 500.0
+            }
+
+            let h.ComputePeak ∪ none fp64_cuda ← h.lookup_compute_peak(h100_back, "fp64", "fp64", "cuda_core", false, h.RateUnit.TFlopPerSec)
+            let h.ComputePeak ∪ none fp64_tc ← h.lookup_compute_peak(h100_back, "fp64", "fp64", "tensor_core", false, h.RateUnit.TFlopPerSec)
+            assert fp64_cuda ⊭ none
+            assert fp64_tc ⊭ none
+            if fp64_cuda ⊭ none {
+                assert fp64_cuda.rate ≡ 34.0
+            }
+
+            if fp64_tc ⊭ none {
+                assert fp64_tc.rate ≡ 67.0
+            }
+
+            assert synth_back.empirical.os_quotas.length() ≡ 1
+            assert synth_back.empirical.sustained_copy_rates.length() ≡ 2
+            assert synth_back.empirical.vendor_libraries.length() ≡ 1
+            assert synth_back.empirical.prior_implementations.length() ≡ 1
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "matches manifest EnvironmentProfile key fields" {
+        mut map<string, string> limits ← empty
+        limits["memory_gib"] ← "80"
+        let m.EnvironmentProfile good_env ← m.EnvironmentProfile {
+            device_variant ← "nvidia-h100-sxm-80gb",
+            os_name ← "linux",
+            os_version ← "6.8",
+            arch ← "x86_64",
+            allocation ← "dedicated",
+            thread_budget ← 16,
+            limits ← limits
+        }
+        let m.EnvironmentProfile bad_env ← m.EnvironmentProfile {
+            device_variant ← "synthetic-accel-a",
+            os_name ← "linux",
+            os_version ← "6.8",
+            arch ← "x86_64",
+            allocation ← "dedicated",
+            thread_budget ← 16,
+            limits ← limits
+        }
+        let h.HardwareProfile h100 ← h.nvidia_h100_sxm_80gb_profile()
+        assert h.matches_environment(h100, good_env, h.NumericMode.Default)
+        assert ¬ h.matches_environment(h100, good_env, h.NumericMode.Relaxed)
+        assert ¬ h.matches_environment(h100, bad_env, h.NumericMode.Default)
+    }
+}
+
+describe "empirical controls never substitute for missing theoretical peaks" {
+    test "sustained copy control cannot satisfy missing theoretical peak lookup" {
+        let h.HardwareProfile synth ← h.synthetic_accel_fixture()
+        let h.EmpiricalControl ∪ none ctrl ← h.lookup_sustained_copy_control(synth, "l2")
+        assert ctrl ⊭ none
+        if ctrl ⊭ none {
+            assert ctrl.value ≡ 950.0
+            assert ctrl.kind ≡ h.EmpiricalKind.SustainedCopy
+        }
+
+        do {
+            let h.MemoryPeak ∪ none l2_peak ← h.lookup_memory_peak(synth, "l2", h.RateUnit.GBPerSec)
+            assert l2_peak ⊨ none
+            let g.GradeResult graded ← g.grade_rate(400.0, null, g.GradeMode.Production, true, "GB/s", "GB/s")
+            assert graded.band ≡ g.GradeBand.Unrated
+        }
+        catch err {
+            assert false
+        }
+
+        mut bool blocked ← false
+        do {
+            let h.MemoryPeak ? ← h.require_memory_peak(synth, "l2", h.RateUnit.GBPerSec)
+        }
+        catch err {
+            match err {
+                case EmpiricalSubstitutionForbidden let ? then blocked ← true
+                default then blocked ← false
+            }
+        }
+
+        assert blocked
+    }
+
+    test "grades 400 GB/s against theoretical 500 GB/s, not empirical 420 GB/s copy" {
+        let h.HardwareProfile synth ← h.synthetic_accel_fixture()
+        do {
+            let h.MemoryPeak dram ← h.require_memory_peak(synth, "dram", h.RateUnit.GBPerSec)
+            let g.GradeResult prod ← g.grade_rate(400.0, dram.rate, g.GradeMode.Production, true, "GB/s", h.rate_unit_name(dram.unit))
+            let g.GradeResult res ← g.grade_rate(400.0, dram.rate, g.GradeMode.Research, true, "GB/s", h.rate_unit_name(dram.unit))
+            assert prod.band ≡ g.GradeBand.Orange
+            assert res.band ≡ g.GradeBand.Yellow
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "strict rejection rules" {
+    test "rejects wrong precision, accumulation, unit_kind, and sparsity lookups" {
+        let h.HardwareProfile synth ← h.synthetic_accel_fixture()
+        do {
+            assert (h.lookup_compute_peak(synth, "fp16", "fp32", "simd", false, h.RateUnit.TFlopPerSec)) ⊨ none
+            assert (h.lookup_compute_peak(synth, "fp32", "fp64", "simd", false, h.RateUnit.TFlopPerSec)) ⊨ none
+            assert (h.lookup_compute_peak(synth, "fp32", "fp32", "tensor_core", false, h.RateUnit.TFlopPerSec)) ⊨ none
+            assert (h.lookup_compute_peak(synth, "fp32", "fp32", "simd", true, h.RateUnit.TFlopPerSec)) ⊨ none
+        }
+        catch err {
+            assert false
+        }
+
+        mut bool rejected ← false
+        do {
+            let h.ComputePeak ? ← h.require_compute_peak(synth, "fp16", "fp32", "tensor_core", false, h.RateUnit.TFlopPerSec)
+        }
+        catch err {
+            match err {
+                case PrecisionMismatch let ? then rejected ← true
+                default then rejected ← false
+            }
+        }
+
+        assert rejected
+    }
+
+    test "rejects mismatched hardware variant, allocation, and numeric mode" {
+        let h.HardwareProfile h100 ← h.nvidia_h100_sxm_80gb_profile()
+        let h.ProfileKey wrong_variant ← h.ProfileKey { device_variant ← "synthetic-accel-a", allocation ← "dedicated", numeric_mode ← h.NumericMode.Default }
+        let h.ProfileKey wrong_alloc ← h.ProfileKey { device_variant ← "nvidia-h100-sxm-80gb", allocation ← "mig-1g.10gb", numeric_mode ← h.NumericMode.Default }
+        let h.ProfileKey wrong_mode ← h.ProfileKey { device_variant ← "nvidia-h100-sxm-80gb", allocation ← "dedicated", numeric_mode ← h.NumericMode.Relaxed }
+
+        for from [wrong_variant, wrong_alloc, wrong_mode] let bad_key {
+            mut bool rejected ← false
+            do {
+                let h.MemoryPeak ∪ none ? ← h.lookup_memory_peak(h100, "hbm3", h.RateUnit.GBPerSec, bad_key)
+            }
+            catch err {
+                match err {
+                    case VariantMismatch let ? then rejected ← true
+                    default then rejected ← false
+                }
+            }
+
+            assert rejected
+        }
+    }
+
+    test "rejects mixed decimal vs binary byte units and compute vs memory units" {
+        let h.HardwareProfile h100 ← h.nvidia_h100_sxm_80gb_profile()
+        mut bool decimal_vs_binary ← false
+        do {
+            let h.MemoryPeak ∪ none ? ← h.lookup_memory_peak(h100, "hbm3", h.RateUnit.GiBPerSec)
+        }
+        catch err {
+            match err {
+                case UnitMismatch let ? then decimal_vs_binary ← true
+                default then decimal_vs_binary ← false
+            }
+        }
+
+        assert decimal_vs_binary
+        mut bool mem_vs_compute ← false
+        do {
+            let h.MemoryPeak ∪ none ? ← h.lookup_memory_peak(h100, "hbm3", h.RateUnit.TFlopPerSec)
+        }
+        catch err {
+            match err {
+                case UnitMismatch let ? then mem_vs_compute ← true
+                default then mem_vs_compute ← false
+            }
+        }
+
+        assert mem_vs_compute
+        mut bool conv_rejected ← false
+        do {
+            let f64 ? ← h.convert_rate_same_family(500.0, h.RateUnit.GBPerSec, h.RateUnit.GiBPerSec)
+        }
+        catch err {
+            match err {
+                case UnitMismatch let ? then conv_rejected ← true
+                default then conv_rejected ← false
+            }
+        }
+
+        assert conv_rejected
+        do {
+            let f64 tb ← h.convert_rate_same_family(3350.0, h.RateUnit.GBPerSec, h.RateUnit.TBPerSec)
+            assert tb ≈ 3.35
+            let f64 gib ← h.convert_memory_rate(1073741824.0, h.RateUnit.BytesPerSec, h.RateUnit.GiBPerSec)
+            assert gib ≡ 1.0
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects missing or invalid citations on claimed theoretical peaks" {
+        let h.SourceCitation empty_cite ← h.SourceCitation { kind ← h.CitationKind.Revision, reference ← "   ", title ← "Missing", note ← "" }
+        let h.SourceCitation bad_url ← h.SourceCitation { kind ← h.CitationKind.VendorUrl, reference ← "ftp://example.com/spec", title ← "Bad scheme", note ← "" }
+        let h.HardwareProfile p_empty ← make_bad_profile([h.MemoryPeak { boundary ← "dram", rate ← 500.0, unit ← h.RateUnit.GBPerSec, citation ← empty_cite }], [], [])
+        let h.HardwareProfile p_url ← make_bad_profile([h.MemoryPeak { boundary ← "dram", rate ← 500.0, unit ← h.RateUnit.GBPerSec, citation ← bad_url }], [], [])
+
+        for from [p_empty, p_url] let bad {
+            mut bool rejected ← false
+            do {
+                let h.HardwareProfile ? ← h.validate_profile(bad)
+            }
+            catch err {
+                match err {
+                    case MissingCitation let ? then rejected ← true
+                    default then rejected ← false
+                }
+            }
+
+            assert rejected
+        }
+    }
+
+    test "rejects non-positive, NaN, and infinite rates" {
+        let h.SourceCitation cite ← h.SourceCitation { kind ← h.CitationKind.Revision, reference ← "spec-rev-1", title ← "Spec", note ← "" }
+        let list<f64> bad_rates ← [0.0, -10.0, f64.NAN, f64.INFINITY, f64.NEG_INFINITY]
+
+        for from bad_rates let r {
+            let h.HardwareProfile bad ← make_bad_profile([h.MemoryPeak { boundary ← "dram", rate ← r, unit ← h.RateUnit.GBPerSec, citation ← cite }], [], [])
+            mut bool rejected ← false
+            do {
+                let h.HardwareProfile ? ← h.validate_profile(bad)
+            }
+            catch err {
+                match err {
+                    case InvalidRate let ? then rejected ← true
+                    default then rejected ← false
+                }
+            }
+
+            assert rejected
+        }
+    }
+
+    test "rejects empirical control placed in wrong bucket or wrong unit family on peak" {
+        let h.SourceCitation cite ← h.SourceCitation { kind ← h.CitationKind.Revision, reference ← "spec-rev-1", title ← "Spec", note ← "" }
+        let h.HardwareProfile wrong_bucket ← make_bad_profile([], [], [h.EmpiricalControl { name ← "quota", kind ← h.EmpiricalKind.OsQuota, value ← 1024.0, unit ← "handles", boundary ← "process", source ← "spec-rev-1", note ← "" }])
+        let h.HardwareProfile wrong_unit ← make_bad_profile([h.MemoryPeak { boundary ← "dram", rate ← 500.0, unit ← h.RateUnit.TFlopPerSec, citation ← cite }], [], [])
+        mut bool bucket_rejected ← false
+        do {
+            let h.HardwareProfile ? ← h.validate_profile(wrong_bucket)
+        }
+        catch err {
+            match err {
+                case InvalidProfile let ? then bucket_rejected ← true
+                default then bucket_rejected ← false
+            }
+        }
+
+        assert bucket_rejected
+        mut bool unit_rejected ← false
+        do {
+            let h.HardwareProfile ? ← h.validate_profile(wrong_unit)
+        }
+        catch err {
+            match err {
+                case UnitMismatch let ? then unit_rejected ← true
+                default then unit_rejected ← false
+            }
+        }
+
+        assert unit_rejected
+    }
+}
