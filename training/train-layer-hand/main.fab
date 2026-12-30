@@ -37,7 +37,7 @@ const size KV = 32
 
 const size F = 256
 
-fn theta(int t, int p) → f64 {
+fn theta(signed t, signed p) → f64 {
     return (t ↦ f64) * (-((p ↦ f64) / 8.0) * 11.512925464970229).exp()
 }
 
@@ -134,11 +134,11 @@ kernel fill_v2<size R, size C>(mut tensor<f32, [R, C]> v, i32 seed) → void {
     }
 }
 
-fn dir_1d(int j, int seed) → f64 {
+fn dir_1d(signed j, signed seed) → f64 {
     return (((j * 3 + seed * 7 + 1) % 7 ↦ f64) - 3.0) * 0.25
 }
 
-fn dir_2d(int r, int c, int seed) → f64 {
+fn dir_2d(signed r, signed c, signed seed) → f64 {
     return (((r * 5 + c * 7 + seed * 3 + 1) % 9 ↦ f64) - 4.0) * 0.25
 }
 
@@ -163,7 +163,7 @@ fn host_rmsnorm(list<f64> x, list<f64> g) → list<f64> {
     return out
 }
 
-fn host_mm(list<f64> a, list<f64> b, int M, int K, int N) → list<f64> {
+fn host_mm(list<f64> a, list<f64> b, signed M, signed K, signed N) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive M let r {
@@ -181,13 +181,13 @@ fn host_mm(list<f64> a, list<f64> b, int M, int K, int N) → list<f64> {
     return out
 }
 
-fn host_rope(list<f64> x, int C) → list<f64> {
+fn host_rope(list<f64> x, signed C) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive 16 let t {
         for exclusive C let c {
-            let int j ← c % 16
-            let int p ← j % 8
+            let signed j ← c % 16
+            let signed p ← j % 8
             let f64 a ← theta(t, p)
 
             if j ≺ 8 {
@@ -211,8 +211,8 @@ fn host_gqa(list<f64> qr, list<f64> kr, list<f64> v) → list<f64> {
 
     for exclusive 2 let g {
         for exclusive 3 let h {
-            let int qbase ← (g * 3 + h) * 16
-            let int kbase ← g * 16
+            let signed qbase ← (g * 3 + h) * 16
+            let signed kbase ← g * 16
 
             for exclusive 16 let i {
                 mut list<f64> sc ← []
@@ -257,7 +257,7 @@ fn host_gqa(list<f64> qr, list<f64> kr, list<f64> v) → list<f64> {
     return out
 }
 
-fn host_build_gamma(int seed, f64 eps) → list<f64> {
+fn host_build_gamma(signed seed, f64 eps) → list<f64> {
     mut list<f64> g ← []
 
     for exclusive 96 let j {
@@ -268,7 +268,7 @@ fn host_build_gamma(int seed, f64 eps) → list<f64> {
     return g
 }
 
-fn host_build_mat(int R, int C, int seed, f64 eps) → list<f64> {
+fn host_build_mat(signed R, signed C, signed seed, f64 eps) → list<f64> {
     mut list<f64> w ← []
 
     for exclusive R let r {
@@ -335,7 +335,7 @@ fn host_layer_loss(f64 eps) → f64 {
     return 0.5 * sq / 1536.0
 }
 
-fn dot_1d(list<f32> grad, int seed) → f64 {
+fn dot_1d(list<f32> grad, signed seed) → f64 {
     mut f64 acc ← 0.0
 
     for exclusive 96 let j {
@@ -345,7 +345,7 @@ fn dot_1d(list<f32> grad, int seed) → f64 {
     return acc
 }
 
-fn dot_2d(list<f32> grad, int R, int C, int seed) → f64 {
+fn dot_2d(list<f32> grad, signed R, signed C, signed seed) → f64 {
     mut f64 acc ← 0.0
 
     for exclusive R let r {
@@ -358,7 +358,7 @@ fn dot_2d(list<f32> grad, int R, int C, int seed) → f64 {
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
+fn outside(f64 got, f64 want, f64 floor, f64 rel) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -371,8 +371,8 @@ fn outside(f64 got, f64 want, f64 floor, f64 rel) → int {
     return 0
 }
 
-fn check_adamw_1d(list<f32> g, list<f32> pn, int seed) → int {
-    mut int bad ← 0
+fn check_adamw_1d(list<f32> g, list<f32> pn, signed seed) → signed {
+    mut signed bad ← 0
 
     for exclusive 96 let j {
         let f64 p ← 1.0 + (((j * 5 + seed * 3 + 1) % 7 ↦ f64) - 3.0) * 0.0625
@@ -388,12 +388,12 @@ fn check_adamw_1d(list<f32> g, list<f32> pn, int seed) → int {
     return bad
 }
 
-fn check_adamw_2d(list<f32> g, list<f32> pn, int R, int C, int seed) → int {
-    mut int bad ← 0
+fn check_adamw_2d(list<f32> g, list<f32> pn, signed R, signed C, signed seed) → signed {
+    mut signed bad ← 0
 
     for exclusive R let r {
         for exclusive C let c {
-            let int idx ← r * C + c
+            let signed idx ← r * C + c
             let f64 p ← (((r * 7 + c * 3 + seed * 5 + 1) % 11 ↦ f64) - 5.0) * 0.03125
             let f64 m ← (((r * 3 + c * 7 + seed) % 5 ↦ f64) - 2.0) * 0.015625
             let f64 v ← (((r * 11 + c + seed * 2) % 7 + 1) ↦ f64) * 0.0078125
@@ -409,9 +409,9 @@ fn check_adamw_2d(list<f32> g, list<f32> pn, int R, int C, int seed) → int {
 }
 
 @ cli { name = "train-layer-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     let f32 lr ← 0.001
     let f32 decay ← 0.99999
     let f32 b1 ← 0.9
@@ -680,11 +680,11 @@ main args args {
     let list<f32> fwu ← dwu.flatten()
     let list<f32> fwd ← dwd.flatten()
     let f64 dev_dir ← dot_1d(fg1, 1) + dot_2d(fwq, 96, 96, 1) + dot_2d(fwk, 96, 32, 2) + dot_2d(fwv, 96, 32, 3) + dot_2d(fwo, 96, 96, 4) + dot_1d(fg2, 2) + dot_2d(fwg, 96, 256, 5) + dot_2d(fwu, 96, 256, 6) + dot_2d(fwd, 256, 96, 7)
-    let int bad_adamw ← check_adamw_1d(fg1, pn_g1.flatten(), 1) + check_adamw_2d(fwq, pn_wq.flatten(), 96, 96, 1) + check_adamw_2d(fwk, pn_wk.flatten(), 96, 32, 2) + check_adamw_2d(fwv, pn_wv.flatten(), 96, 32, 3) + check_adamw_2d(fwo, pn_wo.flatten(), 96, 96, 4) + check_adamw_1d(fg2, pn_g2.flatten(), 2) + check_adamw_2d(fwg, pn_wg.flatten(), 96, 256, 5) + check_adamw_2d(fwu, pn_wu.flatten(), 96, 256, 6) + check_adamw_2d(fwd, pn_wd.flatten(), 256, 96, 7)
+    let signed bad_adamw ← check_adamw_1d(fg1, pn_g1.flatten(), 1) + check_adamw_2d(fwq, pn_wq.flatten(), 96, 96, 1) + check_adamw_2d(fwk, pn_wk.flatten(), 96, 32, 2) + check_adamw_2d(fwv, pn_wv.flatten(), 96, 32, 3) + check_adamw_2d(fwo, pn_wo.flatten(), 96, 96, 4) + check_adamw_1d(fg2, pn_g2.flatten(), 2) + check_adamw_2d(fwg, pn_wg.flatten(), 96, 256, 5) + check_adamw_2d(fwu, pn_wu.flatten(), 96, 256, 6) + check_adamw_2d(fwd, pn_wd.flatten(), 256, 96, 7)
     print "unit train-layer"
     print "flops_per_unit 9619968"
-    print "loss_e4 §"(dev_loss * 10000.0 ↦ int via half_even ⊥ 0)
-    print "dir_grad_e4 §"(dev_dir * 10000.0 ↦ int via half_even ⊥ 0)
+    print "loss_e4 §"(dev_loss * 10000.0 ↦ signed via half_even ⊥ 0)
+    print "dir_grad_e4 §"(dev_dir * 10000.0 ↦ signed via half_even ⊥ 0)
     print "loss_outside_tolerance §"(outside(dev_loss, ref_loss, 0.0001, 0.0001))
     print "fd_grad_outside_tolerance §"(outside(dev_dir, fd_grad, 0.0001, 0.0005))
     print "adamw_outside_tolerance §"(bad_adamw)

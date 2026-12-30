@@ -64,50 +64,50 @@ class PassCache {
 
 # --- Differentiable AIR primitives and their compiler-generated backward companions ---
 
-@ radix { lane = "air" }
-@ radix backward "rmsnorm_backward"
+@ faber { lane = "air" }
+@ faber backward "rmsnorm_backward"
 @ public
 kernel rmsnorm_fwd(tensor<f32, [16, 32]> x, tensor<f32, [32]> gamma) → tensor<f32, [16, 32]> {
     return x.rms_norm(axis 1, 1e-5, gamma)
 }
 
-@ radix { lane = "air" }
-@ radix backward "score3_backward"
+@ faber { lane = "air" }
+@ faber backward "score3_backward"
 @ public
 kernel score3_fwd(tensor<f32, [16, 32]> rn, tensor<f32, [32, 3]> q) → tensor<f32, [16, 3]> {
     return rn ⋅ q
 }
 
-@ radix { lane = "air" }
-@ radix backward "softmax3_backward"
+@ faber { lane = "air" }
+@ faber backward "softmax3_backward"
 @ public
 kernel softmax3_fwd(tensor<f32, [16, 3]> logits) → tensor<f32, [16, 3]> {
     return logits.softmax()
 }
 
-@ radix { lane = "air" }
-@ radix backward "bcast3_backward"
+@ faber { lane = "air" }
+@ faber backward "bcast3_backward"
 @ public
 kernel bcast3_fwd(tensor<f32, [16, 3]> alpha, tensor<f32, [3, 32]> p) → tensor<f32, [16, 32]> {
     return alpha ⋅ p
 }
 
-@ radix { lane = "air" }
-@ radix backward "attnres_mix_backward"
+@ faber { lane = "air" }
+@ faber backward "attnres_mix_backward"
 @ public
 kernel attnres_mix_fwd(tensor<f32, [16, 32]> a0, tensor<f32, [16, 32]> a1, tensor<f32, [16, 32]> a2, tensor<f32, [16, 32]> b0, tensor<f32, [16, 32]> b1, tensor<f32, [16, 32]> b2) → tensor<f32, [16, 32]> {
     return a0 ⊙ b0 + a1 ⊙ b1 + a2 ⊙ b2
 }
 
-@ radix { lane = "air" }
-@ radix backward "proj32_backward"
+@ faber { lane = "air" }
+@ faber backward "proj32_backward"
 @ public
 kernel proj32_fwd(tensor<f32, [16, 32]> x, tensor<f32, [32, 32]> w) → tensor<f32, [16, 32]> {
     return x ⋅ w
 }
 
-@ radix { lane = "air" }
-@ radix backward "ctrl_blend_backward"
+@ faber { lane = "air" }
+@ faber backward "ctrl_blend_backward"
 @ public
 kernel ctrl_blend_fwd(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> fz, tensor<f32, [16, 32]> gz, tensor<f32, [16, 32]> zeros) → tensor<f32, [16, 32]> {
     let _ fep ← fz.exp()
@@ -119,23 +119,20 @@ kernel ctrl_blend_fwd(tensor<f32, [16, 32]> cur, tensor<f32, [16, 32]> msg, tens
     return cur - fg ⊙ cur + gg ⊙ msg
 }
 
-@ radix { lane = "air" }
-@ radix backward "mlp_fc1_silu_backward"
+@ faber { lane = "air" }
+@ faber backward "mlp_fc1_silu_backward"
 @ public
 kernel mlp_fc1_silu_fwd(tensor<f32, [16, 32]> nh, tensor<f32, [32, 64]> w1) → tensor<f32, [16, 64]> {
     return (nh ⋅ w1).silu()
 }
 
-@ radix { lane = "air" }
-@ radix backward "mlp_fc2_backward"
+@ faber { lane = "air" }
+@ faber backward "mlp_fc2_backward"
 @ public
 kernel mlp_fc2_fwd(tensor<f32, [16, 64]> h, tensor<f32, [64, 32]> w2) → tensor<f32, [16, 32]> {
     return h ⋅ w2
 }
 
-fn nil() → void {
-    pass
-}
 
 # --- Simple device utility kernels (initialization, masking, accumulation) ---
 
@@ -278,20 +275,20 @@ fn forward_pass_ad(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, ten
 
 fn backward_pass_ad(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, tensor<f32, [16, 32]> bk1, tensor<f32, [16, 32]> msg, tensor<f32, [16, 32]> d_out, SharedWeights w, DepthBasis db, PassCache c, mut SharedGrads g, mut tensor<f32, [16, 32]> d_prelude_acc, mut tensor<f32, [16, 32]> d_bk0_acc, mut tensor<f32, [16, 32]> d_bk1_acc, mut tensor<f32, [16, 32]> d_msg_acc) → void {
     # 3. Residual + MLP backward (all via generated @ radix backward companions)
-    let [dh, dw2] ← mlp_fc2_backward(c.h, w.w2, nil(), d_out)
+    let [dh, dw2] ← mlp_fc2_backward(c.h, w.w2, null, d_out)
     add_into_2d(mut g.d_w2, dw2)
-    let [dnh, dw1] ← mlp_fc1_silu_backward(c.nh, w.w1, nil(), dh)
+    let [dnh, dw1] ← mlp_fc1_silu_backward(c.nh, w.w1, null, dh)
     add_into_2d(mut g.d_w1, dw1)
-    let [d_state_rms, dg_mlp] ← rmsnorm_backward(c.state, w.gamma, nil(), dnh)
+    let [d_state_rms, dg_mlp] ← rmsnorm_backward(c.state, w.gamma, null, dnh)
     add_into_1d_32(mut g.d_gamma, dg_mlp)
     mut tensor<f32, [16, 32]> d_state ← tf32[16, 32] {}
     add_two_2d(d_out, d_state_rms, mut d_state)
 
     # 2. Cross-pass tanh forget/gain controller backward
-    let [d_cur_blend, d_msg_blend, d_fz, d_gz, ?] ← ctrl_blend_backward(c.cur, msg, c.fz, c.gz, db.zeros, nil(), d_state)
-    let [d_cur_wf, dwf] ← proj32_backward(c.cur, w.w_forget, nil(), d_fz)
+    let [d_cur_blend, d_msg_blend, d_fz, d_gz, ?] ← ctrl_blend_backward(c.cur, msg, c.fz, c.gz, db.zeros, null, d_state)
+    let [d_cur_wf, dwf] ← proj32_backward(c.cur, w.w_forget, null, d_fz)
     add_into_2d(mut g.d_w_forget, dwf)
-    let [d_msg_wg, dwg] ← proj32_backward(msg, w.w_gain, nil(), d_gz)
+    let [d_msg_wg, dwg] ← proj32_backward(msg, w.w_gain, null, d_gz)
     add_into_2d(mut g.d_w_gain, dwg)
     mut tensor<f32, [16, 32]> d_cur ← tf32[16, 32] {}
     add_two_2d(d_cur_blend, d_cur_wf, mut d_cur)
@@ -299,33 +296,33 @@ fn backward_pass_ad(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, te
     add_into_2d(mut d_msg_acc, d_msg_wg)
 
     # 1. Depthwise AttnRes backward
-    let [da0, da1, da2, d_pre_mix, d_bk0_mix, d_bk1_mix] ← attnres_mix_backward(c.a0, c.a1, c.a2, prelude, bk0, bk1, nil(), d_cur)
+    let [da0, da1, da2, d_pre_mix, d_bk0_mix, d_bk1_mix] ← attnres_mix_backward(c.a0, c.a1, c.a2, prelude, bk0, bk1, null, d_cur)
     add_into_2d(mut d_prelude_acc, d_pre_mix)
     add_into_2d(mut d_bk0_acc, d_bk0_mix)
     add_into_2d(mut d_bk1_acc, d_bk1_mix)
-    let [d_alpha0, ?] ← bcast3_backward(c.alpha, db.p0, nil(), da0)
-    let [d_alpha1, ?] ← bcast3_backward(c.alpha, db.p1, nil(), da1)
-    let [d_alpha2, ?] ← bcast3_backward(c.alpha, db.p2, nil(), da2)
+    let [d_alpha0, ?] ← bcast3_backward(c.alpha, db.p0, null, da0)
+    let [d_alpha1, ?] ← bcast3_backward(c.alpha, db.p1, null, da1)
+    let [d_alpha2, ?] ← bcast3_backward(c.alpha, db.p2, null, da2)
     mut tensor<f32, [16, 3]> d_alpha ← tf32[16, 3] {}
     add_into_2d(mut d_alpha, d_alpha0)
     add_into_2d(mut d_alpha, d_alpha1)
     add_into_2d(mut d_alpha, d_alpha2)
-    let [d_logits] ← softmax3_backward(c.logits, nil(), d_alpha)
+    let [d_logits] ← softmax3_backward(c.logits, null, d_alpha)
     mut tensor<f32, [16, 3]> dl0 ← tf32[16, 3] {}
     mut tensor<f32, [16, 3]> dl1 ← tf32[16, 3] {}
     mut tensor<f32, [16, 3]> dl2 ← tf32[16, 3] {}
     mul_mask3(d_logits, db.m0, mut dl0)
     mul_mask3(d_logits, db.m1, mut dl1)
     mul_mask3(d_logits, db.m2, mut dl2)
-    let [d_rn0, dq0] ← score3_backward(c.rn0, w.q_res, nil(), dl0)
-    let [d_rn1, dq1] ← score3_backward(c.rn1, w.q_res, nil(), dl1)
-    let [d_rn2, dq2] ← score3_backward(c.rn2, w.q_res, nil(), dl2)
+    let [d_rn0, dq0] ← score3_backward(c.rn0, w.q_res, null, dl0)
+    let [d_rn1, dq1] ← score3_backward(c.rn1, w.q_res, null, dl1)
+    let [d_rn2, dq2] ← score3_backward(c.rn2, w.q_res, null, dl2)
     add_into_2d(mut g.d_q_res, dq0)
     add_into_2d(mut g.d_q_res, dq1)
     add_into_2d(mut g.d_q_res, dq2)
-    let [d_pre_rms, dg0] ← rmsnorm_backward(prelude, w.gamma, nil(), d_rn0)
-    let [d_bk0_rms, dg1] ← rmsnorm_backward(bk0, w.gamma, nil(), d_rn1)
-    let [d_bk1_rms, dg2] ← rmsnorm_backward(bk1, w.gamma, nil(), d_rn2)
+    let [d_pre_rms, dg0] ← rmsnorm_backward(prelude, w.gamma, null, d_rn0)
+    let [d_bk0_rms, dg1] ← rmsnorm_backward(bk0, w.gamma, null, d_rn1)
+    let [d_bk1_rms, dg2] ← rmsnorm_backward(bk1, w.gamma, null, d_rn2)
     add_into_1d_32(mut g.d_gamma, dg0)
     add_into_1d_32(mut g.d_gamma, dg1)
     add_into_1d_32(mut g.d_gamma, dg2)
@@ -337,7 +334,7 @@ fn backward_pass_ad(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> bk0, te
 # --- Independent host f64 analytic BPTT oracle (plus finite-difference self-test) ---
 
 @ public
-fn outside(f64 got, f64 want, f64 atol, f64 rtol) → int {
+fn outside(f64 got, f64 want, f64 atol, f64 rtol) → signed {
     let _ got_bits ← (got ↦ b64) ↦ u64
     let _ got_exponent ← got_bits ⇒ 52 ∧ 2047 ∷ u64
     let _ want_bits ← (want ↦ b64) ↦ u64
@@ -350,7 +347,7 @@ fn outside(f64 got, f64 want, f64 atol, f64 rtol) → int {
     return 0
 }
 
-fn zeros_f64(int count) → list<f64> {
+fn zeros_f64(signed count) → list<f64> {
     mut list<f64> xs ← []
 
     for exclusive count {
@@ -360,7 +357,7 @@ fn zeros_f64(int count) → list<f64> {
     return xs
 }
 
-fn matmul_f64(list<f64> a, list<f64> b, int m, int k, int n) → list<f64> {
+fn matmul_f64(list<f64> a, list<f64> b, signed m, signed k, signed n) → list<f64> {
     mut list<f64> c ← []
 
     for exclusive m let i {
@@ -378,7 +375,7 @@ fn matmul_f64(list<f64> a, list<f64> b, int m, int k, int n) → list<f64> {
     return c
 }
 
-fn matmul_bwd_f64(list<f64> x, list<f64> w, list<f64> dy, int m, int k, int n, mut list<f64> dx, mut list<f64> dw) → void {
+fn matmul_bwd_f64(list<f64> x, list<f64> w, list<f64> dy, signed m, signed k, signed n, mut list<f64> dx, mut list<f64> dw) → void {
     for exclusive m let i {
         for exclusive k let p {
             mut f64 s ← 0.0
@@ -404,7 +401,7 @@ fn matmul_bwd_f64(list<f64> x, list<f64> w, list<f64> dy, int m, int k, int n, m
     }
 }
 
-fn rmsnorm_f64(list<f64> x, list<f64> gamma, int rows, int cols) → list<f64> {
+fn rmsnorm_f64(list<f64> x, list<f64> gamma, signed rows, signed cols) → list<f64> {
     mut list<f64> out ← []
 
     for exclusive rows let t {
@@ -425,7 +422,7 @@ fn rmsnorm_f64(list<f64> x, list<f64> gamma, int rows, int cols) → list<f64> {
     return out
 }
 
-fn rmsnorm_bwd_f64(list<f64> x, list<f64> gamma, list<f64> dy, int rows, int cols, mut list<f64> dx, mut list<f64> dg) → void {
+fn rmsnorm_bwd_f64(list<f64> x, list<f64> gamma, list<f64> dy, signed rows, signed cols, mut list<f64> dx, mut list<f64> dg) → void {
     for exclusive rows let t {
         mut f64 ss ← 0.0
         mut f64 dot ← 0.0
@@ -440,7 +437,7 @@ fn rmsnorm_bwd_f64(list<f64> x, list<f64> gamma, list<f64> dy, int rows, int col
         let f64 coeff ← r * r * r * dot / (cols ↦ f64)
 
         for exclusive cols let d {
-            let int idx ← t * cols + d
+            let signed idx ← t * cols + d
             dx[idx] ← dx[idx] + dy[idx] * gamma[d] * r - x[idx] * coeff
             dg[d] ← dg[d] + dy[idx] * x[idx] * r
         }
@@ -522,7 +519,7 @@ fn host_forward_pass(list<f64> prelude, list<f64> bk0, list<f64> bk1, list<f64> 
         alpha.append(a2)
 
         for exclusive 32 let d {
-            let int idx ← t * 32 + d
+            let signed idx ← t * 32 + d
             cur.append(a0 * prelude[idx] + a1 * bk0[idx] + a2 * bk1[idx])
         }
     }
@@ -571,7 +568,7 @@ fn host_bwd_attnres(list<f64> prelude, list<f64> bk0, list<f64> bk1, list<f64> d
         mut f64 da2 ← 0.0
 
         for exclusive 32 let d {
-            let int idx ← t * 32 + d
+            let signed idx ← t * 32 + d
             let f64 dc ← d_cur[idx]
             da0 ← da0 + dc * prelude[idx]
             da1 ← da1 + dc * bk0[idx]
@@ -587,7 +584,7 @@ fn host_bwd_attnres(list<f64> prelude, list<f64> bk0, list<f64> bk1, list<f64> d
         let f64 ds2 ← a2 * (da2 - dot)
 
         for exclusive 32 let d {
-            let int idx ← t * 32 + d
+            let signed idx ← t * 32 + d
             d_rn0[idx] ← ds0 * w.q_res[d * 3 + 0]
             d_rn1[idx] ← ds1 * w.q_res[d * 3 + 1]
             d_rn2[idx] ← ds2 * w.q_res[d * 3 + 2]
@@ -755,7 +752,7 @@ fn host_bptt_oracle(list<f64> prelude, list<f64> b0, list<f64> dy, HostWeights w
 }
 
 @ public
-fn oracle_fd_check() → int {
+fn oracle_fd_check() → signed {
     let list<list<f64>> ins ← make_host_inputs()
     let list<f64> prelude ← ins[0]
     let list<f64> b0 ← ins[1]
@@ -763,7 +760,7 @@ fn oracle_fd_check() → int {
     mut HostWeights w ← make_host_weights()
     let HostGrads g ← host_bptt_oracle(prelude, b0, dy, w)
     let f64 eps ← 0.00001
-    mut int bad ← 0
+    mut signed bad ← 0
 
     let f64 orig_g ← w.gamma[5]
     w.gamma[5] ← orig_g + eps
@@ -816,8 +813,8 @@ fn oracle_fd_check() → int {
     return bad
 }
 
-fn check_vec(list<f32> got, list<f64> want) → int {
-    mut int bad ← 0
+fn check_vec(list<f32> got, list<f64> want) → signed {
+    mut signed bad ← 0
 
     for exclusive want.length() let i {
         bad ← bad + outside(got[i] ↦ f64, want[i], 0.0001, 0.001)
@@ -866,9 +863,9 @@ fn run_step_ad(tensor<f32, [16, 32]> prelude, tensor<f32, [16, 32]> b0, tensor<f
 }
 
 @ cli { name = "looped-layer-backward-ad" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [16, 32]> prelude ← tf32[16, 32] {}
     mut tensor<f32, [16, 32]> b0 ← tf32[16, 32] {}
     mut tensor<f32, [16, 32]> dy ← tf32[16, 32] {}
