@@ -1,0 +1,1488 @@
+#!/usr/bin/env fsh
++++ toml
+locale = "en"
+
++++ faber
+# Bounded local benchmark queue runner with cancellation and safe restart.
+# Subcommands: plan | run | status | resume [--repo DIR] [--store DIR]
+#   [--suite S] [--case ID] [--shape S] [--work W] [--target T] [--device D]
+#   [--threads N] [--reps N] [--warmups N] [--point-timeout-ms MS]
+#   [--wall-budget-ms MS] [--cancel-file PATH] [--build-lock PATH]
+#   [--retry-failed] [--fixture-mode pass|hang|fail|cancel-after-1]
+# Exit codes: 0 ok, 1 failed/refused, 2 timed-out/budget, 64 bad args,
+#   65 validation error, 73 lock/io error, 130 interrupted/cancelled.
+
+import from "faber:console"
+import from "faber:fs"
+import from "faber:fs/lock" let flock
+import from "faber:fs/path"
+import from "faber:json"
+import from "faber:process"
+import from "faber:time"
+import from "./catalog" let cat
+import from "./manifest" let m
+import from "./plan" let p
+import from "./receipt" let r
+import from "./resume" let res
+
+@ public
+const string QUEUE_SCHEMA = "proof.ladder.queue.v1"
+
+@ public
+const unsigned QUEUE_VERSION = 1
+
+@ public
+const signed EXIT_OK = 0
+
+@ public
+const signed EXIT_FAILED = 1
+
+@ public
+const signed EXIT_TIMED_OUT = 2
+
+@ public
+const signed EXIT_USAGE = 64
+
+@ public
+const signed EXIT_VALIDATION = 65
+
+@ public
+const signed EXIT_IO = 73
+
+@ public
+const signed EXIT_INTERRUPTED = 130
+
+@ public
+enum QueueCommand {
+    Plan = 0,
+    Run = 1,
+    Status = 2,
+    Resume = 3
+}
+
+@ public
+enum StopReason {
+    Completed = 0,
+    NothingToRun = 1,
+    Cancelled = 2,
+    WallBudgetExhausted = 3,
+    FailedStop = 4
+}
+
+@ public
+enum ChildOutcome {
+    Exited = 0,
+    TimedOut = 1,
+    Cancelled = 2,
+    SpawnFailed = 3
+}
+
+@ public
+union QueueError {
+    @ shared
+    string message
+
+    InvalidConfig,
+    InvalidArgs,
+    QueueBusy,
+    BuildBusy,
+    SetupFailed,
+    ExecutionFailed,
+    PlanFailure,
+    ManifestFailure,
+    ReceiptFailure,
+    ResumeFailure,
+    CatalogFailure,
+    IoFailure
+}
+
+@ public
+class QueueConfig {
+    let signed point_timeout_ms
+    let signed wall_budget_ms
+    let signed poll_interval_ms
+    let signed kill_grace_ms
+    let signed lock_timeout_ms
+    let string cancel_file
+    let string build_lock_path
+    let string work_root
+    let string artifact_root
+    let bool stop_on_failure
+    let bool strict_unexpected_keys
+    let string attempt_id_prefix
+    let res.RetryPolicy retry
+}
+
+@ public
+class WorkloadCommand {
+    let list<string> argv
+    let string cwd
+    let map<string, string> env
+    let list<string> env_remove
+}
+
+@ public
+class ChildExecution {
+    let ChildOutcome outcome
+    let signed exit_code
+    let signed pid
+    let f64 wall_ms
+    let f64 setup_ms
+    let string stdout_text
+    let string stderr_text
+    let string detail
+}
+
+@ public
+class WorkloadResult {
+    let r.AttemptStatus status
+    let r.CorrectnessVerdict correctness
+    let r.Duration duration
+    let list<r.WorkCounter> work_counters
+    let list<m.DigestEntry> artifact_digests
+    let string reason
+}
+
+@ public
+interface WorkloadAdapter {
+    fn prepare(p.PlannedAttempt attempt, string work_dir) → void ⇥ QueueError
+    fn build_command(p.PlannedAttempt attempt, string work_dir) → WorkloadCommand ⇥ QueueError
+    fn interpret(p.PlannedAttempt attempt, ChildExecution exec, string work_dir) → WorkloadResult ⇥ QueueError
+}
+
+@ public
+class DispatchedAttempt {
+    let string logical_key
+    let string attempt_id
+    let r.AttemptStatus status
+    let signed child_pid
+    let f64 setup_ms
+    let f64 wall_ms
+    let string reason
+    let string record_sha256
+}
+
+@ public
+class QueueRunReport {
+    let string schema
+    let unsigned version
+    let string plan_name
+    let string plan_digest
+    let string resume_key
+    let StopReason stop_reason
+    let signed exit_code
+    let f64 total_wall_ms
+    let unsigned launched_count
+    let unsigned passed_count
+    let unsigned failed_count
+    let unsigned timed_out_count
+    let unsigned interrupted_count
+    let unsigned skipped_completed_count
+    let list<DispatchedAttempt> dispatched
+    let res.ResumeReport after_resume
+}
+
+@ public
+class FixtureAdapter implements WorkloadAdapter {
+    let string default_mode
+    let map<string, string> mode_by_key
+    let string cancel_file
+    let string pid_record_dir
+    let signed hang_seconds
+    mut signed calls
+
+    fn resolve_mode(string logical_key) → string {
+        let string ∪ none exact ← self.mode_by_key.get(logical_key)
+        if exact ⊭ none then return exact
+
+        return self.default_mode
+    }
+
+    fn prepare(p.PlannedAttempt attempt, string work_dir) → void ⇥ QueueError {
+        let string mode ← self.resolve_mode(attempt.logical_key)
+        if mode ≡ "setup-fail" then throw err_setup("fixture setup failed")
+
+        let string marker ← path.join([work_dir, "prepared.txt"])
+        do {
+            fs.write_file(marker, "mode=§\n"(mode))
+        }
+        catch err {
+            throw err_io("failed to write fixture marker")
+        }
+    }
+
+    fn build_command(p.PlannedAttempt attempt, string work_dir) → WorkloadCommand ⇥ QueueError {
+        let signed seq ← self.calls
+        self.calls ← seq + 1
+        let string mode ← self.resolve_mode(attempt.logical_key)
+        let string script ← fixture_shell_script(mode, seq, self.cancel_file, self.pid_record_dir, "att-§"(seq), self.hang_seconds)
+        let map<string, string> env ← empty
+        return WorkloadCommand { argv ← ["/bin/sh", "-c", script], cwd ← work_dir, env ← env, env_remove ← empty }
+    }
+
+    fn interpret(p.PlannedAttempt ?, ChildExecution exec, string ?) → WorkloadResult ⇥ QueueError {
+        let f64 ms ← when exec.wall_ms ≻ 0.0 then exec.wall_ms else 0.001
+        let list<r.WorkCounter> counters ← [r.WorkCounter { name ← "ops", value ← 1.0, unit ← "unit" }]
+        if self.default_mode ≡ "cancel-after-1" and self.calls ≡ 1 and self.cancel_file.length() ≻ 0 {
+            fs.write_file(self.cancel_file, "cancel\n") ⊥ pass
+        }
+        if exec.exit_code ≡ 0 {
+            return WorkloadResult { status ← r.AttemptStatus.Passed, correctness ← r.CorrectnessVerdict.Passed, duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms }, work_counters ← counters, artifact_digests ← empty, reason ← "" }
+        }
+
+        let string msg ← fixture_fail_reason(exec.exit_code)
+        return WorkloadResult { status ← r.AttemptStatus.Failed, correctness ← r.CorrectnessVerdict.Failed, duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms }, work_counters ← counters, artifact_digests ← empty, reason ← msg }
+    }
+}
+
+class CliArgs {
+    mut string command
+    mut string repo_root
+    mut string store_root
+    mut string suite
+    mut string case_id
+    mut string shape
+    mut string work_count
+    mut string target
+    mut string device
+    mut unsigned threads
+    mut unsigned reps
+    mut unsigned warmups
+    mut signed point_timeout_ms
+    mut signed wall_budget_ms
+    mut string cancel_file
+    mut string build_lock_path
+    mut string fixture_mode
+    mut bool retry_failed
+    mut bool json_output
+    mut bool help
+}
+
+class RunTally {
+    mut unsigned launched
+    mut unsigned passed
+    mut unsigned failed
+    mut unsigned timed_out
+    mut unsigned interrupted
+    mut StopReason stop_reason
+}
+
+class LockPair {
+    let signed queue_guard
+    let signed build_guard
+}
+
+class WaitState {
+    let ChildOutcome outcome
+    let signed exit_code
+    let string detail
+}
+
+fn err_config(string msg) → QueueError {
+    return variant InvalidConfig { message ← msg }
+}
+
+fn err_args(string msg) → QueueError {
+    return variant InvalidArgs { message ← msg }
+}
+
+fn err_queue_busy(string msg) → QueueError {
+    return variant QueueBusy { message ← msg }
+}
+
+fn err_build_busy(string msg) → QueueError {
+    return variant BuildBusy { message ← msg }
+}
+
+fn err_setup(string msg) → QueueError {
+    return variant SetupFailed { message ← msg }
+}
+
+fn err_exec(string msg) → QueueError {
+    return variant ExecutionFailed { message ← msg }
+}
+
+fn err_io(string msg) → QueueError {
+    return variant IoFailure { message ← msg }
+}
+
+@ public
+@ conversion
+fn from_catalog_error(cat.CatalogError err) → QueueError {
+    return variant CatalogFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_manifest_error(m.ManifestError err) → QueueError {
+    return variant ManifestFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_plan_error(p.PlanError err) → QueueError {
+    return variant PlanFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_receipt_error(r.ReceiptError err) → QueueError {
+    return variant ReceiptFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_resume_error(res.ResumeError err) → QueueError {
+    return variant ResumeFailure { message ← "§"(err) }
+}
+
+@ public
+fn queue_error_tag(QueueError err) → string {
+    match all err {
+        case InvalidConfig let ? then return "invalid_config"
+        case InvalidArgs let ? then return "invalid_args"
+        case QueueBusy let ? then return "queue_busy"
+        case BuildBusy let ? then return "build_busy"
+        case SetupFailed let ? then return "setup_failed"
+        case ExecutionFailed let ? then return "execution_failed"
+        case PlanFailure let ? then return "plan_failure"
+        case ManifestFailure let ? then return "manifest_failure"
+        case ReceiptFailure let ? then return "receipt_failure"
+        case ResumeFailure let ? then return "resume_failure"
+        case CatalogFailure let ? then return "catalog_failure"
+        case IoFailure let ? then return "io_failure"
+    }
+}
+
+@ public
+fn queue_command_name(QueueCommand cmd) → string {
+    match all cmd {
+        case QueueCommand.Plan then return "plan"
+        case QueueCommand.Run then return "run"
+        case QueueCommand.Status then return "status"
+        case QueueCommand.Resume then return "resume"
+    }
+}
+
+@ public
+fn parse_queue_command(string raw) → QueueCommand ∪ none {
+    switch raw.trim() {
+        case "plan" then return QueueCommand.Plan
+        case "run" then return QueueCommand.Run
+        case "status" then return QueueCommand.Status
+        case "resume" then return QueueCommand.Resume
+        default then return null
+    }
+}
+
+@ public
+fn stop_reason_name(StopReason reason) → string {
+    match all reason {
+        case StopReason.Completed then return "completed"
+        case StopReason.NothingToRun then return "nothing_to_run"
+        case StopReason.Cancelled then return "cancelled"
+        case StopReason.WallBudgetExhausted then return "wall_budget_exhausted"
+        case StopReason.FailedStop then return "failed_stop"
+    }
+}
+
+@ public
+fn child_outcome_name(ChildOutcome outcome) → string {
+    match all outcome {
+        case ChildOutcome.Exited then return "exited"
+        case ChildOutcome.TimedOut then return "timed_out"
+        case ChildOutcome.Cancelled then return "cancelled"
+        case ChildOutcome.SpawnFailed then return "spawn_failed"
+    }
+}
+
+fn fixture_fail_reason(signed exit_code) → string {
+    return "child exited with status §"(exit_code)
+}
+
+fn fixture_shell_script(string mode, signed seq, string cancel_file, string pid_dir, string hint, signed hang_secs) → string {
+    let string secs ← "§"(hang_secs ⊔ 1)
+    let string pid_part ← when pid_dir.length() ≻ 0 then "echo $! > '§/§.pid'; "(pid_dir, hint) else ""
+    if mode ≡ "hang" then return "sleep § & §wait"(secs, pid_part)
+    if mode ≡ "fail" then return "printf 'fixture-fail\\n' >&2; exit 7"
+    if mode ≡ "cancel-after-1" and seq ≡ 0 then return "printf 'ok\\n'"
+    if mode ≡ "self-cancel" and cancel_file.length() ≻ 0 {
+        return ": > '§'; sleep § & §wait"(cancel_file, secs, pid_part)
+    }
+
+    return "printf 'fixture-ok\\n'"
+}
+
+@ public
+fn default_fixture_adapter(string mode coalesce "pass", string cancel_file coalesce "", string pid_record_dir coalesce "", signed hang_seconds coalesce 20) → FixtureAdapter {
+    let map<string, string> overrides ← empty
+    return FixtureAdapter { default_mode ← mode, mode_by_key ← overrides, cancel_file ← cancel_file, pid_record_dir ← pid_record_dir, hang_seconds ← hang_seconds, calls ← 0 }
+}
+
+@ public
+fn fixture_adapter_with_overrides(string default_mode, map<string, string> overrides, string cancel_file coalesce "", string pid_record_dir coalesce "", signed hang_seconds coalesce 20) → FixtureAdapter {
+    return FixtureAdapter { default_mode ← default_mode, mode_by_key ← overrides, cancel_file ← cancel_file, pid_record_dir ← pid_record_dir, hang_seconds ← hang_seconds, calls ← 0 }
+}
+
+@ public
+fn default_queue_config(string cancel_file coalesce "", string build_lock_path coalesce "") → QueueConfig {
+    return QueueConfig { point_timeout_ms ← 5000, wall_budget_ms ← 60000, poll_interval_ms ← 15, kill_grace_ms ← 120, lock_timeout_ms ← 0, cancel_file ← cancel_file, build_lock_path ← build_lock_path, work_root ← "", artifact_root ← "", stop_on_failure ← false, strict_unexpected_keys ← true, attempt_id_prefix ← "att", retry ← res.default_retry_policy() }
+}
+
+@ public
+fn validate_queue_config(QueueConfig cfg) → void ⇥ QueueError {
+    require cfg.point_timeout_ms ≻ 0 throw err_config("point_timeout_ms must be positive")
+    require cfg.wall_budget_ms ≻ 0 throw err_config("wall_budget_ms must be positive")
+    require cfg.poll_interval_ms ≻ 0 throw err_config("poll_interval_ms must be positive")
+    require cfg.kill_grace_ms ≽ 0 throw err_config("kill_grace_ms must be non-negative")
+    require cfg.lock_timeout_ms ≽ 0 throw err_config("lock_timeout_ms must be non-negative")
+    require cfg.attempt_id_prefix.trim().length() ≻ 0 throw err_config("attempt_id_prefix must not be empty")
+}
+
+fn elapsed_ms(signed start_ns) → f64 {
+    let signed delta ← time.monotonic() - start_ns
+    if delta ≼ 0 then return 0.0
+
+    return (delta ↦ f64) ÷ 1.0e6
+}
+
+fn remaining_ms(signed start_ns, signed budget_ms) → signed {
+    let signed used ← (time.monotonic() - start_ns) / 1000000
+    let signed left ← budget_ms - used
+    if left ≼ 0 then return 0
+
+    return left
+}
+
+fn is_cancelled(string cancel_file) → bool {
+    if cancel_file.trim().length() ≡ 0 then return false
+
+    return fs.exists(cancel_file)
+}
+
+fn make_scratch_dir(string work_root) → string ⇥ QueueError {
+    do {
+        return fs.create_temp_dir(work_root, "proof-queue-work-")
+    }
+    catch err {
+        throw err_io("failed to create isolated scratch directory")
+    }
+}
+
+fn read_text_lossy(string file_path) → string {
+    if ¬ fs.exists(file_path) then return ""
+
+    return fs.read_file<string>(file_path) ⊥ ""
+}
+
+fn parse_exit_file(string done_path) → signed {
+    let string raw ← read_text_lossy(done_path).trim()
+    if raw.length() ≡ 0 then return -1
+
+    return raw ↦ signed ⊥ -1
+}
+
+fn send_group_signal(signed pid, string sig_flag) → void {
+    if pid ≼ 0 then return
+
+    let list<string> cmd ← ["/bin/kill", sig_flag, "--", "-§"(pid)]
+    let value ? ← process.capture(cmd) ⊥ null
+}
+
+fn reap_process_group(process.Subprocess child, string done_path, signed poll_ms, signed grace_ms) → void {
+    send_group_signal(child.pid, "-TERM")
+    let signed grace_start ← time.monotonic()
+
+    for ∞ while grace_ms ≻ 0 and remaining_ms(grace_start, grace_ms) ≻ 0 {
+        if fs.exists(done_path) then break
+
+        time.sleep(poll_ms ⊓ remaining_ms(grace_start, grace_ms))
+    }
+
+    if ¬ fs.exists(done_path) {
+        send_group_signal(child.pid, "-KILL")
+        process.kill(child) ⊥ pass
+    }
+
+    let signed ? ← process.wait(child) ⊥ -1
+}
+
+fn wait_for_child(process.Subprocess child, string done_path, signed deadline_ms, bool budget_limited, signed poll_ms, signed grace_ms, string cancel_file) → WaitState {
+    let signed wait_start ← time.monotonic()
+
+    for ∞ {
+        if fs.exists(done_path) {
+            let signed code ← parse_exit_file(done_path)
+            let signed ? ← process.wait(child) ⊥ code
+            return WaitState { outcome ← ChildOutcome.Exited, exit_code ← code, detail ← "" }
+        }
+        if is_cancelled(cancel_file) {
+            reap_process_group(child, done_path, poll_ms, grace_ms)
+            return WaitState { outcome ← ChildOutcome.Cancelled, exit_code ← -1, detail ← "cancelled during execution" }
+        }
+
+        let signed left ← remaining_ms(wait_start, deadline_ms)
+        if left ≼ 0 {
+            reap_process_group(child, done_path, poll_ms, grace_ms)
+            if budget_limited {
+                return WaitState { outcome ← ChildOutcome.Cancelled, exit_code ← -1, detail ← "wall budget exhausted" }
+            }
+
+            return WaitState { outcome ← ChildOutcome.TimedOut, exit_code ← -1, detail ← "per-point deadline exceeded" }
+        }
+
+        time.sleep(poll_ms ⊓ left)
+    }
+}
+
+fn wrap_argv(WorkloadCommand cmd, string out_path, string err_path, string tmp_path, string done_path) → list<string> {
+    let string wrapper ← «out="$1"; err="$2"; tmp="$3"; done="$4"; shift 4; "$@" >"$out" 2>"$err"; rc=$?; printf "%d" "$rc" >"$tmp" && mv "$tmp" "$done"; exit "$rc"»
+    mut list<string> full ← ["/bin/sh", "-c", wrapper, "--", out_path, err_path, tmp_path, done_path]
+    full.extend(cmd.argv)
+    return full
+}
+
+@ public
+fn run_supervised_command(WorkloadCommand cmd, string work_dir, signed timeout_ms, signed budget_remaining_ms, signed poll_ms, signed grace_ms, string cancel_file, f64 setup_ms) → ChildExecution ⇥ QueueError {
+    require cmd.argv.length() ≻ 0 throw err_config("workload command argv must not be empty")
+    let bool budget_limited ← budget_remaining_ms ≺ timeout_ms
+    let signed effective_ms ← timeout_ms ⊓ budget_remaining_ms
+    if effective_ms ≼ 0 {
+        return ChildExecution { outcome ← ChildOutcome.Cancelled, exit_code ← -1, pid ← 0, wall_ms ← 0.0, setup_ms ← setup_ms, stdout_text ← "", stderr_text ← "", detail ← "wall budget exhausted" }
+    }
+
+    let string out_path ← path.join([work_dir, "child.out"])
+    let string err_path ← path.join([work_dir, "child.err"])
+    let string tmp_path ← path.join([work_dir, "child.rc.tmp"])
+    let string done_path ← path.join([work_dir, "child.rc"])
+    let list<string> wrapped ← wrap_argv(cmd, out_path, err_path, tmp_path, done_path)
+    let process.SpawnOptions opts ← process.SpawnOptions { cwd ← cmd.cwd, env ← cmd.env, new_process_group ← true, env_remove ← cmd.env_remove }
+    let signed t0 ← time.monotonic()
+    mut process.Subprocess child ← process.Subprocess { pid ← 0 }
+    do {
+        child ← process.spawn_with(wrapped, opts)
+    }
+    catch err {
+        return ChildExecution { outcome ← ChildOutcome.SpawnFailed, exit_code ← -1, pid ← 0, wall_ms ← elapsed_ms(t0), setup_ms ← setup_ms, stdout_text ← "", stderr_text ← "", detail ← "failed to spawn child process" }
+    }
+
+    let WaitState state ← wait_for_child(child, done_path, effective_ms, budget_limited, poll_ms, grace_ms, cancel_file)
+    let f64 wall ← elapsed_ms(t0)
+    return ChildExecution { outcome ← state.outcome, exit_code ← state.exit_code, pid ← child.pid, wall_ms ← wall, setup_ms ← setup_ms, stdout_text ← read_text_lossy(out_path), stderr_text ← read_text_lossy(err_path), detail ← state.detail }
+}
+
+fn acquire_locks(r.ReceiptStore store, QueueConfig cfg) → LockPair ⇥ QueueError {
+    let string q_lock ← path.join([store.root, "locks", "queue.lock"])
+    mut signed q_guard ← -1
+    do {
+        q_guard ← flock.acquire(q_lock, false, cfg.lock_timeout_ms)
+    }
+    catch err {
+        throw err_queue_busy("queue lock is busy")
+    }
+
+    mut signed b_guard ← -1
+    if cfg.build_lock_path.trim().length() ≻ 0 {
+        do {
+            b_guard ← flock.acquire(cfg.build_lock_path, false, 0)
+        }
+        catch err {
+            flock.release(q_guard) ⊥ pass
+            throw err_build_busy("concurrent build lock is busy")
+        }
+    }
+
+    return LockPair { queue_guard ← q_guard, build_guard ← b_guard }
+}
+
+fn release_locks(LockPair locks) → void {
+    if locks.build_guard ≽ 0 {
+        flock.release(locks.build_guard) ⊥ pass
+    }
+    if locks.queue_guard ≽ 0 {
+        flock.release(locks.queue_guard) ⊥ pass
+    }
+}
+
+fn resume_options_for(QueueConfig cfg) → res.ResumeOptions {
+    return res.ResumeOptions { artifact_root ← cfg.artifact_root, retry ← cfg.retry, strict_unexpected_keys ← cfg.strict_unexpected_keys }
+}
+
+fn index_planned_attempts(p.BenchmarkPlan plan) → map<string, p.PlannedAttempt> {
+    mut map<string, p.PlannedAttempt> idx ← empty
+
+    for from plan.attempts let a {
+        idx[a.logical_key] ← a
+    }
+
+    return idx
+}
+
+fn index_resume_entries(res.ResumeReport report) → map<string, res.ResumeEntry> {
+    mut map<string, res.ResumeEntry> idx ← empty
+
+    for from report.entries let e {
+        idx[e.logical_key] ← e
+    }
+
+    return idx
+}
+
+fn next_attempt_id(string prefix, list<string> history_ids) → string {
+    mut set<string> used ← empty
+
+    for from history_ids let id {
+        used.add(id)
+    }
+
+    mut signed n ← history_ids.length() + 1
+
+    for ∞ {
+        let string candidate ← "§-§"(prefix, n)
+        if candidate ∉ used then return candidate
+
+        n ↑
+    }
+}
+
+fn non_pass_result(r.AttemptStatus status, f64 ms, string reason) → WorkloadResult {
+    let f64 safe_ms ← when ms ≻ 0.0 then ms else 0.0
+    return WorkloadResult { status ← status, correctness ← r.CorrectnessVerdict.NotRun, duration ← r.Duration { value ← safe_ms, unit ← r.TimeUnit.Ms }, work_counters ← empty, artifact_digests ← empty, reason ← reason }
+}
+
+fn result_for_execution(WorkloadAdapter adapter, p.PlannedAttempt attempt, ChildExecution exec, string work_dir) → WorkloadResult {
+    let string tag ← child_outcome_name(exec.outcome)
+    if tag ≡ "timed_out" then return non_pass_result(r.AttemptStatus.TimedOut, exec.wall_ms, "per-point deadline exceeded")
+    if tag ≡ "cancelled" then return non_pass_result(r.AttemptStatus.Interrupted, exec.wall_ms, exec.detail)
+    if tag ≡ "spawn_failed" then return non_pass_result(r.AttemptStatus.Failed, exec.wall_ms, exec.detail)
+
+    do {
+        return adapter.interpret(attempt, exec, work_dir)
+    }
+    catch err {
+        return non_pass_result(r.AttemptStatus.Failed, exec.wall_ms, "adapter interpret failed")
+    }
+}
+
+fn publish_outcome(r.ReceiptStore store, p.PlannedAttempt attempt, p.BenchmarkPlan plan, m.RunManifest manifest, string attempt_id, signed ∪ none exit_code, WorkloadResult result, QueueConfig cfg) → r.AttemptReceipt ⇥ QueueError {
+    let r.ReceiptIdentity id ← r.bind_receipt_identity(attempt.logical_key, plan.plan_digest, manifest)
+    let r.AttemptReceipt draft ← r.AttemptReceipt { schema ← r.RECEIPT_SCHEMA, identity ← id, attempt_id ← attempt_id, kind ← r.AttemptKind.Measured, status ← result.status, correctness ← result.correctness, duration ← result.duration, work_counters ← result.work_counters, exit_status ← exit_code, reason ← result.reason, artifact_digests ← result.artifact_digests, record_sha256 ← "" }
+    return r.publish_receipt(store, draft, cfg.artifact_root, cfg.lock_timeout_ms)
+}
+
+fn record_status_tally(mut RunTally tally, r.AttemptStatus status) → void {
+    switch r.attempt_status_name(status) {
+        case "passed" then tally.passed ↑
+        case "timed_out" then tally.timed_out ↑
+        case "interrupted" then tally.interrupted ↑
+        default then tally.failed ↑
+    }
+}
+
+@ public
+fn compute_exit_code(StopReason reason, unsigned failed, unsigned timed_out, unsigned interrupted, unsigned visible_failures) → signed {
+    let string rtag ← stop_reason_name(reason)
+    if rtag ≡ "cancelled" then return EXIT_INTERRUPTED
+    if rtag ≡ "wall_budget_exhausted" then return EXIT_TIMED_OUT
+    if interrupted ≻ 0 then return EXIT_INTERRUPTED
+    if timed_out ≻ 0 then return EXIT_TIMED_OUT
+    if failed ≻ 0 or visible_failures ≻ 0 then return EXIT_FAILED
+
+    return EXIT_OK
+}
+
+fn run_single_attempt(p.PlannedAttempt attempt, string attempt_id, p.BenchmarkPlan plan, r.ReceiptStore store, m.RunManifest manifest, WorkloadAdapter adapter, QueueConfig cfg, signed run_start_ns) → DispatchedAttempt ⇥ QueueError {
+    let string work_dir ← make_scratch_dir(cfg.work_root)
+    let signed setup_t0 ← time.monotonic()
+    mut WorkloadCommand cmd ← WorkloadCommand { argv ← empty, cwd ← work_dir, env ← empty, env_remove ← empty }
+    do {
+        adapter.prepare(attempt, work_dir)
+        cmd ← adapter.build_command(attempt, work_dir)
+    }
+    catch err {
+        let f64 setup_ms ← elapsed_ms(setup_t0)
+        let WorkloadResult fail_res ← non_pass_result(r.AttemptStatus.Failed, 0.0, "setup failed")
+        let r.AttemptReceipt pub ← publish_outcome(store, attempt, plan, manifest, attempt_id, null, fail_res, cfg)
+        fs.remove_tree(work_dir) ⊥ pass
+        return DispatchedAttempt { logical_key ← attempt.logical_key, attempt_id ← attempt_id, status ← pub.status, child_pid ← 0, setup_ms ← setup_ms, wall_ms ← 0.0, reason ← pub.reason, record_sha256 ← pub.record_sha256 }
+    }
+
+    let f64 setup_ms ← elapsed_ms(setup_t0)
+    if is_cancelled(cfg.cancel_file) {
+        let WorkloadResult int_res ← non_pass_result(r.AttemptStatus.Interrupted, 0.0, "cancelled before launch")
+        let r.AttemptReceipt pub ← publish_outcome(store, attempt, plan, manifest, attempt_id, null, int_res, cfg)
+        fs.remove_tree(work_dir) ⊥ pass
+        return DispatchedAttempt { logical_key ← attempt.logical_key, attempt_id ← attempt_id, status ← pub.status, child_pid ← 0, setup_ms ← setup_ms, wall_ms ← 0.0, reason ← pub.reason, record_sha256 ← pub.record_sha256 }
+    }
+
+    let signed left_ms ← remaining_ms(run_start_ns, cfg.wall_budget_ms)
+    let ChildExecution exec ← run_supervised_command(cmd, work_dir, cfg.point_timeout_ms, left_ms, cfg.poll_interval_ms, cfg.kill_grace_ms, cfg.cancel_file, setup_ms)
+    let WorkloadResult outcome ← result_for_execution(adapter, attempt, exec, work_dir)
+    let signed ∪ none exit_opt ← when child_outcome_name(exec.outcome) ≡ "exited" then exec.exit_code else null
+    let r.AttemptReceipt pub ← publish_outcome(store, attempt, plan, manifest, attempt_id, exit_opt, outcome, cfg)
+    fs.remove_tree(work_dir) ⊥ pass
+    return DispatchedAttempt { logical_key ← attempt.logical_key, attempt_id ← attempt_id, status ← pub.status, child_pid ← exec.pid, setup_ms ← setup_ms, wall_ms ← exec.wall_ms, reason ← pub.reason, record_sha256 ← pub.record_sha256 }
+}
+
+fn should_stop_after(DispatchedAttempt rec, QueueConfig cfg) → StopReason ∪ none {
+    let string status_tag ← r.attempt_status_name(rec.status)
+    if status_tag ≡ "interrupted" {
+        if rec.reason.contains("budget") then return StopReason.WallBudgetExhausted
+
+        return StopReason.Cancelled
+    }
+    if cfg.stop_on_failure and status_tag ∈ ["failed", "refused"] {
+        return StopReason.FailedStop
+    }
+
+    return null
+}
+
+fn run_selected_loop(p.BenchmarkPlan plan, r.ReceiptStore store, m.RunManifest manifest, WorkloadAdapter adapter, QueueConfig cfg, res.ResumeReport before, signed run_start_ns, mut RunTally tally) → list<DispatchedAttempt> ⇥ QueueError {
+    let map<string, p.PlannedAttempt> attempt_idx ← index_planned_attempts(plan)
+    let map<string, res.ResumeEntry> entry_idx ← index_resume_entries(before)
+    mut list<DispatchedAttempt> dispatched ← empty
+
+    for from before.selected_keys let key {
+        if is_cancelled(cfg.cancel_file) {
+            tally.stop_reason ← StopReason.Cancelled
+            break
+        }
+        if remaining_ms(run_start_ns, cfg.wall_budget_ms) ≼ 0 {
+            tally.stop_reason ← StopReason.WallBudgetExhausted
+            break
+        }
+
+        let p.PlannedAttempt ∪ none maybe_attempt ← attempt_idx.get(key)
+        let res.ResumeEntry ∪ none maybe_entry ← entry_idx.get(key)
+        if maybe_attempt ⊨ none or maybe_entry ⊨ none then continue
+
+        let string att_id ← next_attempt_id(cfg.attempt_id_prefix, maybe_entry.attempt_history_ids)
+        let DispatchedAttempt rec ← run_single_attempt(maybe_attempt, att_id, plan, store, manifest, adapter, cfg, run_start_ns)
+        dispatched.append(rec)
+        tally.launched ↑
+        record_status_tally(mut tally, rec.status)
+        let StopReason ∪ none maybe_stop ← should_stop_after(rec, cfg)
+        if maybe_stop ⊭ none {
+            tally.stop_reason ← maybe_stop
+            break
+        }
+    }
+
+    return dispatched
+}
+
+@ public
+fn queue_status(p.BenchmarkPlan plan, r.ReceiptStore store, m.RunManifest manifest, QueueConfig config) → res.ResumeReport ⇥ QueueError {
+    validate_queue_config(config)
+    return res.plan_resume(plan, store, manifest, resume_options_for(config))
+}
+
+@ public
+fn run_queue(p.BenchmarkPlan plan, r.ReceiptStore store, m.RunManifest manifest, WorkloadAdapter adapter, QueueConfig config) → QueueRunReport ⇥ QueueError {
+    validate_queue_config(config)
+    let LockPair locks ← acquire_locks(store, config)
+    let signed run_start_ns ← time.monotonic()
+    mut QueueRunReport ∪ none out_report ← null
+    do {
+        let res.ResumeReport before ← res.plan_resume(plan, store, manifest, resume_options_for(config))
+        mut RunTally tally ← RunTally { launched ← 0, passed ← 0, failed ← 0, timed_out ← 0, interrupted ← 0, stop_reason ← StopReason.Completed }
+        mut list<DispatchedAttempt> dispatched ← empty
+        if before.selected_keys.length() ≡ 0 {
+            tally.stop_reason ← StopReason.NothingToRun
+        }
+        else {
+            dispatched ← run_selected_loop(plan, store, manifest, adapter, config, before, run_start_ns, mut tally)
+        }
+
+        let res.ResumeReport after ← res.plan_resume(plan, store, manifest, resume_options_for(config))
+        let signed code ← compute_exit_code(tally.stop_reason, tally.failed, tally.timed_out, tally.interrupted, after.visible_failure_keys.length())
+        out_report ← QueueRunReport { schema ← QUEUE_SCHEMA, version ← QUEUE_VERSION, plan_name ← plan.name, plan_digest ← plan.plan_digest, resume_key ← after.resume_key, stop_reason ← tally.stop_reason, exit_code ← code, total_wall_ms ← elapsed_ms(run_start_ns), launched_count ← tally.launched, passed_count ← tally.passed, failed_count ← tally.failed, timed_out_count ← tally.timed_out, interrupted_count ← tally.interrupted, skipped_completed_count ← before.skipped_completed_keys.length(), dispatched ← dispatched, after_resume ← after }
+    }
+    catch err {
+        release_locks(locks)
+        match err {
+            case QueueError then throw err
+            case res.ResumeError then throw from_resume_error(err)
+        }
+    }
+
+    release_locks(locks)
+    if out_report ⊨ none then throw err_exec("queue execution produced no report")
+
+    return out_report
+}
+
+@ public
+fn resume_queue(p.BenchmarkPlan plan, r.ReceiptStore store, m.RunManifest manifest, WorkloadAdapter adapter, QueueConfig config) → QueueRunReport ⇥ QueueError {
+    return run_queue(plan, store, manifest, adapter, config)
+}
+
+fn dispatched_to_value(list<DispatchedAttempt> items) → value {
+    mut list<value> out ← empty
+
+    for from items let d {
+        mut map<string, value> obj ← empty
+        obj["logical_key"] ↤ d.logical_key
+        obj["attempt_id"] ↤ d.attempt_id
+        obj["status"] ↤ r.attempt_status_name(d.status)
+        obj["child_pid"] ↤ d.child_pid
+        obj["setup_ms"] ↤ d.setup_ms
+        obj["wall_ms"] ↤ d.wall_ms
+        obj["reason"] ↤ d.reason
+        obj["record_sha256"] ↤ d.record_sha256
+        out.append(obj ↦ value)
+    }
+
+    return out ↦ value
+}
+
+@ public
+fn queue_report_to_string(QueueRunReport report) → string ⇥ QueueError {
+    mut map<string, value> root ← empty
+    root["schema"] ↤ report.schema
+    root["version"] ↤ report.version ↦ signed ⊥ 0
+    root["plan_name"] ↤ report.plan_name
+    root["plan_digest"] ↤ report.plan_digest
+    root["resume_key"] ↤ report.resume_key
+    root["stop_reason"] ↤ stop_reason_name(report.stop_reason)
+    root["exit_code"] ↤ report.exit_code
+    root["total_wall_ms"] ↤ report.total_wall_ms
+    root["launched_count"] ↤ report.launched_count ↦ signed ⊥ 0
+    root["passed_count"] ↤ report.passed_count ↦ signed ⊥ 0
+    root["failed_count"] ↤ report.failed_count ↦ signed ⊥ 0
+    root["timed_out_count"] ↤ report.timed_out_count ↦ signed ⊥ 0
+    root["interrupted_count"] ↤ report.interrupted_count ↦ signed ⊥ 0
+    root["skipped_completed_count"] ↤ report.skipped_completed_count ↦ signed ⊥ 0
+    root["dispatched"] ← dispatched_to_value(report.dispatched)
+    do {
+        let json doc ← (root ↦ value) ↦ json
+        return json.stringify(doc)
+    }
+    catch err {
+        throw err_exec("failed to encode queue report")
+    }
+}
+
+@ public
+fn format_queue_summary(QueueRunReport report) → string {
+    return "plan=§ stop=§ exit=§ launched=§ passed=§ failed=§ timed_out=§ interrupted=§ skipped=§ pending=§ completed=§"(report.plan_name, stop_reason_name(report.stop_reason), report.exit_code, report.launched_count, report.passed_count, report.failed_count, report.timed_out_count, report.interrupted_count, report.skipped_completed_count, report.after_resume.counts.pending, report.after_resume.counts.completed)
+}
+
+fn default_cli_args() → CliArgs {
+    return CliArgs { command ← "", repo_root ← ".", store_root ← "", suite ← "", case_id ← "", shape ← "default", work_count ← "1", target ← "clif-jit", device ← "cpu", threads ← 1, reps ← 1, warmups ← 0, point_timeout_ms ← 5000, wall_budget_ms ← 60000, cancel_file ← "", build_lock_path ← "", fixture_mode ← "pass", retry_failed ← false, json_output ← false, help ← false }
+}
+
+fn parse_uint_flag(string flag, string raw) → unsigned ⇥ QueueError {
+    let signed n ↤ raw ⊥ -1
+    require n ≽ 0 throw err_args("§ must be a non-negative integer"(flag))
+    return n ↦ unsigned ⊥ 0
+}
+
+fn parse_pos_signed_flag(string flag, string raw) → signed ⇥ QueueError {
+    let signed n ↤ raw ⊥ -1
+    require n ≻ 0 throw err_args("§ must be a positive integer"(flag))
+    return n
+}
+
+fn apply_string_flag(mut CliArgs parsed, string flag, string val) → bool ⇥ QueueError {
+    switch flag {
+        case "--repo" then parsed.repo_root ← val
+        case "--store" then parsed.store_root ← val
+        case "--suite" then parsed.suite ← val
+        case "--case" then parsed.case_id ← val
+        case "--shape" then parsed.shape ← val
+        case "--work" then parsed.work_count ← val
+        case "--target" then parsed.target ← val
+        case "--device" then parsed.device ← val
+        case "--cancel-file" then parsed.cancel_file ← val
+        case "--build-lock" then parsed.build_lock_path ← val
+        case "--fixture-mode" then parsed.fixture_mode ← val
+        default then return false
+    }
+
+    return true
+}
+
+fn apply_numeric_flag(mut CliArgs parsed, string flag, string val) → bool ⇥ QueueError {
+    switch flag {
+        case "--threads" then parsed.threads ← parse_uint_flag(flag, val)
+        case "--reps" then parsed.reps ← parse_uint_flag(flag, val)
+        case "--warmups" then parsed.warmups ← parse_uint_flag(flag, val)
+        case "--point-timeout-ms" then parsed.point_timeout_ms ← parse_pos_signed_flag(flag, val)
+        case "--wall-budget-ms" then parsed.wall_budget_ms ← parse_pos_signed_flag(flag, val)
+        default then return false
+    }
+
+    return true
+}
+
+fn parse_cli_args(list<string> argv) → CliArgs ⇥ QueueError {
+    mut CliArgs parsed ← default_cli_args()
+    mut signed i ← 0
+
+    for ∞ while i ≺ argv.length() {
+        let string tok ← argv[i]
+        if tok ∈ ["-h", "--help"] {
+            parsed.help ← true
+            return parsed
+        }
+        if tok ≡ "--retry-failed" {
+            parsed.retry_failed ← true
+            i ↑
+            continue
+        }
+        if tok ≡ "--json" {
+            parsed.json_output ← true
+            i ↑
+            continue
+        }
+        if ¬ tok.starts_with("-") and parsed.command.length() ≡ 0 {
+            parsed.command ← tok
+            i ↑
+            continue
+        }
+
+        require i + 1 ≺ argv.length() throw err_args("missing value for flag: §"(tok))
+        let string val ← argv[i + 1]
+        let bool handled_s ← apply_string_flag(mut parsed, tok, val)
+        if ¬ handled_s {
+            let bool handled_n ← apply_numeric_flag(mut parsed, tok, val)
+            require handled_n throw err_args("unknown argument: §"(tok))
+        }
+
+        i ← i + 2
+    }
+
+    require parsed.command.length() ≻ 0 throw err_args("missing subcommand (expected plan|run|status|resume)")
+    return parsed
+}
+
+fn build_cli_plan(CliArgs args) → p.BenchmarkPlan ⇥ QueueError {
+    let cat.Catalog catalog ← cat.load_catalog(args.repo_root)
+    let list<string> suites ← when args.suite.length() ≻ 0 then [args.suite] else empty
+    let list<string> cases ← when args.case_id.length() ≻ 0 then [args.case_id] else empty
+    let p.PlanSpec spec ← p.PlanSpec { name ← "queue-cli", mode ← p.PlanMode.Check, selector ← p.PlanSelector { suites ← suites, domains ← empty, case_ids ← cases, variants ← empty }, input_shapes ← [args.shape], work_counts ← [args.work_count], targets ← [args.target], devices ← [args.device], threads ← [args.threads], warmups ← args.warmups, repetitions ← args.reps, catalog_digest ← "" }
+    return p.expand_plan(catalog, spec)
+}
+
+fn build_cli_manifest() → m.RunManifest ⇥ QueueError {
+    let string comp_sha ← m.sha256_text("fixture-compiler-1.44.0")
+    let string oracle_sha ← m.sha256_text("fixture-oracle-v1")
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "16"
+    return m.RunManifest { schema ← m.MANIFEST_SCHEMA, compiler ← m.CompilerIdentity { release_channel ← "stable", release_tag ← "faber-v1.44.0", version ← "1.44.0", sha256 ← comp_sha, source_commit ← "0123456789abcdef0123456789abcdef01234567", archive_sha256 ← "" }, target_provider ← "clif-jit", providers ← [m.ProviderIdentity { name ← "clif-jit", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }], workload_digests ← [m.DigestEntry { rel_path ← "fixture/workload.fab", sha256 ← m.sha256_text("fixture-workload-v1") }], oracle_digests ← [m.DigestEntry { rel_path ← "fixture/oracle.json", sha256 ← oracle_sha }], effective_flags ← ["--device=cpu"], repo ← m.RepoState { revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dirty ← false, dirty_digest ← "" }, env ← m.EnvironmentProfile { device_variant ← "cpu-local", os_name ← "portable", os_version ← "1.0", arch ← "portable", allocation ← "dedicated", thread_budget ← 1, limits ← limits } }
+}
+
+fn usage_text() → string {
+    return "usage: queue.fab <plan|run|status|resume> [--repo DIR] [--store DIR] [--case ID] [--suite S] [--reps N] [--point-timeout-ms MS] [--wall-budget-ms MS] [--cancel-file PATH] [--build-lock PATH] [--retry-failed] [--fixture-mode pass|hang|fail|cancel-after-1] [--json]\n"
+}
+
+fn emit_plan(p.BenchmarkPlan plan, bool as_json) → signed {
+    if as_json {
+        console.out ⇇ "§\n"(p.plan_to_json_text(plan))
+    }
+    else {
+        console.out ⇇ "plan=§ points=§ attempts=§ unsupported=§\n"(plan.name, plan.coverage.planned_points, plan.coverage.planned_attempts, plan.coverage.unsupported_points)
+    }
+
+    return EXIT_OK
+}
+
+fn emit_status(res.ResumeReport rep, bool as_json) → signed {
+    if as_json {
+        console.out ⇇ "§\n"(res.resume_to_string(rep) ⊥ "{}")
+    }
+    else {
+        console.out ⇇ "plan=§ pending=§ completed=§ failed=§ refused=§ interrupted=§ selected=§\n"(rep.plan_name, rep.counts.pending, rep.counts.completed, rep.counts.failed, rep.counts.refused, rep.counts.interrupted, rep.counts.selected_count)
+    }
+
+    if rep.visible_failure_keys.length() ≻ 0 then return EXIT_FAILED
+
+    return EXIT_OK
+}
+
+fn emit_run_report(QueueRunReport rep, bool as_json) → signed {
+    if as_json {
+        console.out ⇇ "§\n"(queue_report_to_string(rep) ⊥ "{}")
+    }
+    else {
+        console.out ⇇ "§\n"(format_queue_summary(rep))
+    }
+
+    return rep.exit_code
+}
+
+fn execute_cli(CliArgs args) → signed ⇥ QueueError {
+    let QueueCommand ∪ none cmd ← parse_queue_command(args.command)
+    require cmd ⊭ none throw err_args("unknown subcommand: §"(args.command))
+    let p.BenchmarkPlan plan ← build_cli_plan(args)
+    let string ctag ← queue_command_name(cmd)
+    if ctag ≡ "plan" then return emit_plan(plan, args.json_output)
+
+    require args.store_root.trim().length() ≻ 0 throw err_args("--store is required for §"(ctag))
+    let r.ReceiptStore store ← r.open_store(args.store_root)
+    let m.RunManifest manifest ← build_cli_manifest()
+    let res.RetryPolicy retry ← when args.retry_failed then res.retry_all_failures_policy() else res.default_retry_policy()
+    let QueueConfig cfg ← QueueConfig { point_timeout_ms ← args.point_timeout_ms, wall_budget_ms ← args.wall_budget_ms, poll_interval_ms ← 15, kill_grace_ms ← 120, lock_timeout_ms ← 0, cancel_file ← args.cancel_file, build_lock_path ← args.build_lock_path, work_root ← "", artifact_root ← "", stop_on_failure ← false, strict_unexpected_keys ← true, attempt_id_prefix ← "att", retry ← retry }
+    if ctag ≡ "status" then return emit_status(queue_status(plan, store, manifest, cfg), args.json_output)
+
+    let FixtureAdapter adapter ← default_fixture_adapter(args.fixture_mode, args.cancel_file)
+    let QueueRunReport rep ← when ctag ≡ "resume" then resume_queue(plan, store, manifest, adapter, cfg) else run_queue(plan, store, manifest, adapter, cfg)
+    return emit_run_report(rep, args.json_output)
+}
+
+@ public
+fn run_cli(list<string> argv) → signed {
+    do {
+        let CliArgs args ← parse_cli_args(argv)
+        if args.help {
+            console.out ⇇ usage_text()
+            return EXIT_OK
+        }
+
+        return execute_cli(args)
+    }
+    catch err {
+        let string tag ← queue_error_tag(err)
+        console.err ⇇ "error[§]: §\n"(tag, err.message)
+        if tag ≡ "invalid_args" then return EXIT_USAGE
+        if tag ∈ ["queue_busy", "build_busy", "io_failure"] then return EXIT_IO
+
+        return EXIT_VALIDATION
+    }
+}
+
+main {
+    let list<string> argv ← process.argv()
+    if argv.length() ≡ 0 {
+        console.out ⇇ usage_text()
+        process.exit_process(EXIT_USAGE)
+    }
+
+    let signed code ← run_cli(argv)
+    process.exit_process(code)
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/lock" let flock
+import from "faber:fs/path"
+import from "faber:process"
+import from "faber:time"
+import from "faber:value" let val
+import from "./catalog" let cat
+import from "./manifest" let m
+import from "./plan" let p
+import from "./queue" let q
+import from "./receipt" let r
+import from "./resume" let res
+
+fn fixture_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+
+    panic "unable to locate repository root for queue tests"
+}
+
+fn make_manifest() → m.RunManifest {
+    let string comp_sha ← m.sha256_text("queue-fixture-1.44.0") ⊥ ""
+    let string oracle_sha ← m.sha256_text("queue-oracle-v1") ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "32"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← comp_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif-jit",
+        providers ← [
+            m.ProviderIdentity { name ← "clif-jit", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "bench/sample.fab", sha256 ← "1111111111111111111111111111111111111111111111111111111111111111" }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "bench/oracle.json", sha256 ← oracle_sha }
+        ],
+        effective_flags ← ["--device=cpu", "--threads=1"],
+        repo ← m.RepoState { revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← "cpu-local",
+            os_name ← "portable",
+            os_version ← "1.0",
+            arch ← "portable",
+            allocation ← "dedicated",
+            thread_budget ← 1,
+            limits ← limits
+        }
+    }
+}
+
+fn make_plan(unsigned reps) → p.BenchmarkPlan {
+    do {
+        let cat.Catalog catalog ← cat.load_catalog(fixture_root())
+        let p.PlanSpec spec ← p.PlanSpec {
+            name ← "queue-test-plan",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector {
+                suites ← empty,
+                domains ← empty,
+                case_ids ← ["bench:float-mandelbrot", "bench:closure-pipeline"],
+                variants ← empty
+            },
+            input_shapes ← ["small"],
+            work_counts ← ["1"],
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← reps,
+            catalog_digest ← ""
+        }
+        return p.expand_plan(catalog, spec)
+    }
+    catch err {
+        panic "§"(err)
+    }
+}
+
+fn sorted_keys(p.BenchmarkPlan plan) → list<string> {
+    mut list<string> out ← empty
+
+    for from plan.attempts let a {
+        out.append(a.logical_key)
+    }
+
+    return out.sorted()
+}
+
+fn pid_alive(string pid_text) → bool {
+    let string clean ← pid_text.trim()
+    if clean.length() ≡ 0 then return false
+
+    do {
+        let value res ← process.capture(["/bin/kill", "-0", clean])
+        let value st_v ← val.get(res, "status")
+        let signed st ↤ st_v ⊥ -1
+        return st ≡ 0
+    }
+    catch err {
+        return false
+    }
+}
+
+describe "bounded local benchmark queue" {
+    test "runs successful points and publishes validated receipts; resume launches zero" {
+        let string base ← fs.create_temp_dir("", "proof-queue-pass-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan(1)
+            assert plan.attempts.length() ≡ 2
+            let m.RunManifest manifest ← make_manifest()
+            let r.ReceiptStore store ← r.open_store(base)
+            let q.QueueConfig cfg ← q.default_queue_config()
+            let q.FixtureAdapter adapter ← q.default_fixture_adapter("pass")
+            let q.QueueRunReport rep ← q.run_queue(plan, store, manifest, adapter, cfg)
+            assert q.stop_reason_name(rep.stop_reason) ≡ "completed"
+            assert rep.exit_code ≡ q.EXIT_OK
+            assert rep.launched_count ≡ 2
+            assert rep.passed_count ≡ 2
+            assert rep.failed_count ≡ 0
+            assert rep.timed_out_count ≡ 0
+            assert rep.interrupted_count ≡ 0
+            assert rep.after_resume.counts.completed ≡ 2
+            assert rep.after_resume.counts.pending ≡ 0
+            assert (q.queue_report_to_string(rep)).length() ≻ 0
+            assert (q.format_queue_summary(rep)).contains("launched=2")
+
+            for from plan.attempts let a {
+                let list<r.AttemptReceipt> recs ← r.list_qualifying_passes(store, a.logical_key)
+                assert recs.length() ≡ 1
+                assert recs[0].duration.value ≻ 0.0
+                r.validate_public_safe_receipt(recs[0])
+            }
+
+            let q.FixtureAdapter adapter2 ← q.default_fixture_adapter("pass")
+            let q.QueueRunReport rep2 ← q.resume_queue(plan, store, manifest, adapter2, cfg)
+            assert q.stop_reason_name(rep2.stop_reason) ≡ "nothing_to_run"
+            assert rep2.exit_code ≡ q.EXIT_OK
+            assert rep2.launched_count ≡ 0
+            assert rep2.skipped_completed_count ≡ 2
+            assert adapter2.calls ≡ 0
+
+            for from plan.attempts let a {
+                assert (r.list_attempts(store, a.logical_key)).length() ≡ 1
+            }
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "kills hung child and grandchild at per-point deadline and publishes TimedOut receipt" {
+        let string base ← fs.create_temp_dir("", "proof-queue-hang-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan(1)
+            let m.RunManifest manifest ← make_manifest()
+            let r.ReceiptStore store ← r.open_store(path.join([base, "store"]))
+            let string pid_dir ← path.join([base, "pids"])
+            fs.create_dir(pid_dir)
+            let list<string> keys ← sorted_keys(plan)
+            mut map<string, string> overrides ← empty
+            overrides[keys[0]] ← "hang"
+            overrides[keys[1]] ← "pass"
+            let q.QueueConfig cfg ← q.QueueConfig {
+                point_timeout_ms ← 180,
+                wall_budget_ms ← 10000,
+                poll_interval_ms ← 15,
+                kill_grace_ms ← 100,
+                lock_timeout_ms ← 0,
+                cancel_file ← "",
+                build_lock_path ← "",
+                work_root ← "",
+                artifact_root ← "",
+                stop_on_failure ← false,
+                strict_unexpected_keys ← true,
+                attempt_id_prefix ← "att",
+                retry ← res.default_retry_policy()
+            }
+            let q.FixtureAdapter adapter ← q.fixture_adapter_with_overrides("pass", overrides, "", pid_dir, 20)
+            let q.QueueRunReport rep ← q.run_queue(plan, store, manifest, adapter, cfg)
+            assert rep.exit_code ≡ q.EXIT_TIMED_OUT
+            assert rep.launched_count ≡ 2
+            assert rep.timed_out_count ≡ 1
+            assert rep.passed_count ≡ 1
+
+            let list<r.AttemptReceipt> recs0 ← r.list_attempts(store, keys[0])
+            assert recs0.length() ≡ 1
+            assert r.attempt_status_name(recs0[0].status) ≡ "timed_out"
+            assert recs0[0].reason.contains("deadline")
+
+            let list<string> pid_files ← fs.list_dir(pid_dir)
+            assert pid_files.length() ≡ 1
+            let string grandchild_pid ← fs.read_file<string>(path.join([pid_dir, pid_files[0]]))
+            time.sleep(50)
+            assert ¬ pid_alive(grandchild_pid)
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "interrupted active child stops new dispatches and publishes Interrupted receipt" {
+        let string base ← fs.create_temp_dir("", "proof-queue-cancel-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan(1)
+            let m.RunManifest manifest ← make_manifest()
+            let r.ReceiptStore store ← r.open_store(path.join([base, "store"]))
+            let string cancel_file ← path.join([base, "cancel.flag"])
+            let string pid_dir ← path.join([base, "pids"])
+            fs.create_dir(pid_dir)
+            let list<string> keys ← sorted_keys(plan)
+            mut map<string, string> overrides ← empty
+            overrides[keys[0]] ← "self-cancel"
+            overrides[keys[1]] ← "pass"
+            let q.QueueConfig cfg ← q.QueueConfig {
+                point_timeout_ms ← 5000,
+                wall_budget_ms ← 10000,
+                poll_interval_ms ← 15,
+                kill_grace_ms ← 100,
+                lock_timeout_ms ← 0,
+                cancel_file ← cancel_file,
+                build_lock_path ← "",
+                work_root ← "",
+                artifact_root ← "",
+                stop_on_failure ← false,
+                strict_unexpected_keys ← true,
+                attempt_id_prefix ← "att",
+                retry ← res.default_retry_policy()
+            }
+            let q.FixtureAdapter adapter ← q.fixture_adapter_with_overrides("pass", overrides, cancel_file, pid_dir, 20)
+            let q.QueueRunReport rep ← q.run_queue(plan, store, manifest, adapter, cfg)
+            assert q.stop_reason_name(rep.stop_reason) ≡ "cancelled"
+            assert rep.exit_code ≡ q.EXIT_INTERRUPTED
+            assert rep.launched_count ≡ 1
+            assert rep.interrupted_count ≡ 1
+            assert rep.after_resume.counts.interrupted ≡ 1
+            assert rep.after_resume.counts.pending ≡ 1
+
+            let list<r.AttemptReceipt> recs0 ← r.list_attempts(store, keys[0])
+            assert recs0.length() ≡ 1
+            assert r.attempt_status_name(recs0[0].status) ≡ "interrupted"
+            assert (r.list_attempts(store, keys[1])).length() ≡ 0
+
+            let list<string> pid_files ← fs.list_dir(pid_dir)
+            if pid_files.length() ≻ 0 {
+                let string grandchild_pid ← fs.read_file<string>(path.join([pid_dir, pid_files[0]]))
+                time.sleep(50)
+                assert ¬ pid_alive(grandchild_pid)
+            }
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "cancels between points and safely restarts without duplicate completed records" {
+        let string base ← fs.create_temp_dir("", "proof-queue-restart-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan(1)
+            let m.RunManifest manifest ← make_manifest()
+            let r.ReceiptStore store ← r.open_store(path.join([base, "store"]))
+            let string cancel_file ← path.join([base, "cancel.flag"])
+            let list<string> keys ← sorted_keys(plan)
+            let q.QueueConfig cfg1 ← q.default_queue_config(cancel_file)
+            let q.FixtureAdapter adapter1 ← q.default_fixture_adapter("cancel-after-1", cancel_file)
+            let q.QueueRunReport rep1 ← q.run_queue(plan, store, manifest, adapter1, cfg1)
+            assert q.stop_reason_name(rep1.stop_reason) ≡ "cancelled"
+            assert rep1.exit_code ≡ q.EXIT_INTERRUPTED
+            assert rep1.launched_count ≡ 1
+            assert rep1.passed_count ≡ 1
+            assert rep1.after_resume.counts.completed ≡ 1
+            assert rep1.after_resume.counts.pending ≡ 1
+
+            fs.delete(cancel_file) ⊥ pass
+            let q.QueueConfig cfg2 ← q.default_queue_config()
+            let q.FixtureAdapter adapter2 ← q.default_fixture_adapter("pass")
+            let q.QueueRunReport rep2 ← q.resume_queue(plan, store, manifest, adapter2, cfg2)
+            assert q.stop_reason_name(rep2.stop_reason) ≡ "completed"
+            assert rep2.exit_code ≡ q.EXIT_OK
+            assert rep2.launched_count ≡ 1
+            assert rep2.passed_count ≡ 1
+            assert rep2.skipped_completed_count ≡ 1
+            assert rep2.after_resume.counts.completed ≡ 2
+            assert (r.list_qualifying_passes(store, keys[0])).length() ≡ 1
+            assert (r.list_qualifying_passes(store, keys[1])).length() ≡ 1
+
+            let q.FixtureAdapter adapter3 ← q.default_fixture_adapter("pass")
+            let q.QueueRunReport rep3 ← q.resume_queue(plan, store, manifest, adapter3, cfg2)
+            assert q.stop_reason_name(rep3.stop_reason) ≡ "nothing_to_run"
+            assert rep3.launched_count ≡ 0
+            assert adapter3.calls ≡ 0
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "refuses to run while concurrent build lock is held" {
+        let string base ← fs.create_temp_dir("", "proof-queue-lock-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan(1)
+            let m.RunManifest manifest ← make_manifest()
+            let r.ReceiptStore store ← r.open_store(path.join([base, "store"]))
+            let string build_lock ← path.join([base, "build.lock"])
+            let signed guard ← flock.acquire(build_lock, false, 0)
+            let q.QueueConfig cfg ← q.default_queue_config("", build_lock)
+            let q.FixtureAdapter adapter ← q.default_fixture_adapter("pass")
+            mut bool saw_busy ← false
+            do {
+                let q.QueueRunReport ? ← q.run_queue(plan, store, manifest, adapter, cfg)
+            }
+            catch err {
+                saw_busy ← q.queue_error_tag(err) ≡ "build_busy"
+            }
+
+            flock.release(guard) ⊥ pass
+            assert saw_busy
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "stops at run wall budget without dispatching remaining points" {
+        let string base ← fs.create_temp_dir("", "proof-queue-budget-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let p.BenchmarkPlan plan ← make_plan(1)
+            let m.RunManifest manifest ← make_manifest()
+            let r.ReceiptStore store ← r.open_store(path.join([base, "store"]))
+            let string pid_dir ← path.join([base, "pids"])
+            fs.create_dir(pid_dir)
+            let list<string> keys ← sorted_keys(plan)
+            mut map<string, string> overrides ← empty
+            overrides[keys[0]] ← "hang"
+            overrides[keys[1]] ← "pass"
+            let q.QueueConfig cfg ← q.QueueConfig {
+                point_timeout_ms ← 5000,
+                wall_budget_ms ← 160,
+                poll_interval_ms ← 15,
+                kill_grace_ms ← 100,
+                lock_timeout_ms ← 0,
+                cancel_file ← "",
+                build_lock_path ← "",
+                work_root ← "",
+                artifact_root ← "",
+                stop_on_failure ← false,
+                strict_unexpected_keys ← true,
+                attempt_id_prefix ← "att",
+                retry ← res.default_retry_policy()
+            }
+            let q.FixtureAdapter adapter ← q.fixture_adapter_with_overrides("pass", overrides, "", pid_dir, 20)
+            let q.QueueRunReport rep ← q.run_queue(plan, store, manifest, adapter, cfg)
+            assert q.stop_reason_name(rep.stop_reason) ≡ "wall_budget_exhausted"
+            assert rep.exit_code ≡ q.EXIT_TIMED_OUT
+            assert rep.launched_count ≡ 1
+            assert rep.interrupted_count ≡ 1
+            assert rep.after_resume.counts.interrupted ≡ 1
+            assert rep.after_resume.counts.pending ≡ 1
+
+            let list<r.AttemptReceipt> recs0 ← r.list_attempts(store, keys[0])
+            assert recs0.length() ≡ 1
+            assert r.attempt_status_name(recs0[0].status) ≡ "interrupted"
+            assert recs0[0].reason.contains("budget")
+            assert (r.list_attempts(store, keys[1])).length() ≡ 0
+
+            let list<string> pid_files ← fs.list_dir(pid_dir)
+            assert pid_files.length() ≡ 1
+            let string grandchild_pid ← fs.read_file<string>(path.join([pid_dir, pid_files[0]]))
+            time.sleep(50)
+            assert ¬ pid_alive(grandchild_pid)
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "cli plan run status resume exit semantics" {
+        let string base ← fs.create_temp_dir("", "proof-queue-cli-") ⊥ ""
+        assert base.length() ≻ 0
+        let string root ← fixture_root()
+        let string store_dir ← path.join([base, "store"])
+        assert q.run_cli(["plan", "--repo", root, "--case", "bench:float-mandelbrot", "--shape", "small", "--reps", "1"]) ≡ q.EXIT_OK
+        assert q.run_cli(["run", "--repo", root, "--store", store_dir, "--case", "bench:float-mandelbrot", "--shape", "small", "--reps", "1"]) ≡ q.EXIT_OK
+        assert q.run_cli(["status", "--repo", root, "--store", store_dir, "--case", "bench:float-mandelbrot", "--shape", "small", "--reps", "1"]) ≡ q.EXIT_OK
+        assert q.run_cli(["resume", "--repo", root, "--store", store_dir, "--case", "bench:float-mandelbrot", "--shape", "small", "--reps", "1"]) ≡ q.EXIT_OK
+        assert q.run_cli(["bogus"]) ≡ q.EXIT_USAGE
+        fs.remove_tree(base) ⊥ pass
+    }
+}
