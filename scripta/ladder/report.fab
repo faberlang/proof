@@ -591,9 +591,9 @@ fn build_rate_summary(md.TimeBound bound, f64 ∪ none elapsed_seconds, md.Cross
     if rb ⊨ none then return null
 
     let f64 q_base ← rb.useful_nominal
-    let string unit_name ← hw.rate_unit_name(rb.peak_unit)
     let f64 ∪ none peak_base ← rb.peak_rate_base
     let f64 ∪ none peak_raw ← rb.peak_rate_raw
+    mut string unit_name ← "§/s"(rb.base_unit)
     mut f64 ∪ none ach_base ← null
     mut f64 ∪ none ach_disp ← null
     mut f64 ∪ none theo_disp ← null
@@ -601,6 +601,7 @@ fn build_rate_summary(md.TimeBound bound, f64 ∪ none elapsed_seconds, md.Cross
     if peak_base ⊭ none and peak_raw ⊭ none and peak_raw ≻ 0.0 {
         scale ← peak_base ÷ peak_raw
         theo_disp ← peak_raw
+        unit_name ← hw.rate_unit_name(rb.peak_unit)
     }
 
     if elapsed_seconds ⊭ none and elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 {
@@ -714,13 +715,13 @@ fn evaluate_sample(pl.PlannedPoint point, list<rc.AttemptReceipt> receipts, hw.H
     let RawSampleInput raw ← make_raw_input(point, profile, expected_key, model, matched)
     if point.mode ≡ pl.PlanMode.Check then return make_non_graded_sample(SampleStatus.Invalid, mode, g.GradeBand.Invalid, true, timing, "check mode plans are not graded", raw, hint)
 
+    let bool any_failed_correct ← timing.failed_correctness_count ≻ 0
+    if timing.sample_count ≡ 0 and any_failed_correct then return make_non_graded_sample(SampleStatus.Disqualified, mode, g.GradeBand.Disqualified, false, timing, "failed correctness (§ failed attempt(s))"(timing.failed_correctness_count), raw, hint)
+
     let string ∪ none profile_err ← check_profile_key(profile, expected_key)
     if profile_err ⊭ none then return make_non_graded_sample(SampleStatus.RejectedProfile, mode, g.GradeBand.Invalid, true, timing, profile_err, raw, hint)
 
     if binding ⊨ none then return make_non_graded_sample(SampleStatus.MissingModel, mode, g.GradeBand.Unrated, true, timing, "missing WorkModel for case=§ shape=§"(point.case_id, point.input_shape), raw, "")
-
-    let bool any_failed_correct ← timing.failed_correctness_count ≻ 0
-    if timing.sample_count ≡ 0 and any_failed_correct then return make_non_graded_sample(SampleStatus.Disqualified, mode, g.GradeBand.Disqualified, false, timing, "failed correctness (§ failed attempt(s))"(timing.failed_correctness_count), raw, hint)
 
     if timing.sample_count ≡ 0 then return make_non_graded_sample(SampleStatus.NoSamples, mode, g.GradeBand.Unrated, true, timing, "no qualifying measured samples", raw, hint)
 
@@ -1714,6 +1715,13 @@ describe "single-sample hardware efficiency grading" {
         assert rep.grade_withheld
         assert rep.next_diagnostic.contains("mem:l2")
         assert rep.next_diagnostic.contains("l2_copy_control")
+        let rp.RateSummary ∪ none rate ← rep.rate
+        assert rate ⊭ none
+        if rate ⊭ none {
+            assert rate.rate_unit ≡ "B/s"
+            assert (rate.achieved_rate_display ⁇ -1.0) ≈ 8.0e11
+            assert rate.theoretical_rate_display ⊨ none
+        }
     }
 }
 
@@ -1783,6 +1791,27 @@ describe "profile and correctness rejection" {
         assert rep.status ≡ rp.SampleStatus.MissingModel
         assert ¬ rep.qualifies
         assert rep.next_diagnostic.contains("WorkModel")
+    }
+
+    test "all-failed correctness stays Disqualified even with wrong profile or missing binding" {
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let hw.HardwareProfile h100 ← hw.nvidia_h100_sxm_80gb_profile()
+        let pl.PlannedPoint pt ← make_point("bench:all-failed-masked", "default", pl.PlanMode.Production)
+        let list<rc.AttemptReceipt> failed_recs ← [
+            make_receipt(pt, "fail-0", 0, 8.0, rc.AttemptKind.Measured, rc.AttemptStatus.Failed, rc.CorrectnessVerdict.Failed, "oracle mismatch")
+        ]
+        let list<rp.ModelBinding> bindings ← [rp.model_binding(pt.case_id, dram_model("all-failed", 4.0))]
+        let rp.SampleReport wrong_prof ← rp.evaluate_sample(pt, failed_recs, synth, bindings, h100.key)
+        assert wrong_prof.status ≡ rp.SampleStatus.Disqualified
+        assert wrong_prof.band ≡ g.GradeBand.Disqualified
+        assert ¬ wrong_prof.correctness_passed
+        assert ¬ wrong_prof.qualifies
+
+        let rp.SampleReport no_binding ← rp.evaluate_sample(pt, failed_recs, synth, empty, synth.key)
+        assert no_binding.status ≡ rp.SampleStatus.Disqualified
+        assert no_binding.band ≡ g.GradeBand.Disqualified
+        assert ¬ no_binding.correctness_passed
+        assert ¬ no_binding.qualifies
     }
 }
 
