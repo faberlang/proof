@@ -1,0 +1,1323 @@
++++ toml
+locale = "en"
+
++++ faber
+# Versioned benchmark plan schema and deterministic dry-run expansion.
+# Separates input shape, work count, variant, target, device, threads, mode,
+# warmup count, and repetition count; assigns each attempt a stable logical
+# key and binds the plan to an immutable SHA-256 digest.
+
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+import from "faber:toml"
+import from "faber:value"
+import from "./catalog" let cat
+import from "./manifest" let man
+
+@ public
+const string PLAN_SCHEMA = "proof.ladder.plan.v1"
+
+@ public
+const unsigned PLAN_VERSION = 1
+
+@ public
+enum PlanMode {
+    Check = 0,
+    Production = 1,
+    Research = 2
+}
+
+@ public
+enum UnsupportedReason {
+    TargetRestricted = 0,
+    TargetSkipped = 1,
+    DeviceMismatch = 2,
+    ExpectedFailure = 3
+}
+
+@ public
+union PlanError {
+    @ shared
+    string message
+
+    UnknownSelector,
+    IllegalCombination,
+    DuplicateId,
+    InvalidConfig,
+    IoFailure
+}
+
+@ public
+class PlanSelector {
+    let list<string> suites
+    let list<string> domains
+    let list<string> case_ids
+    let list<string> variants
+}
+
+@ public
+class PlanSpec {
+    let string name
+    let PlanMode mode
+    let PlanSelector selector
+    let list<string> input_shapes
+    let list<string> work_counts
+    let list<string> targets
+    let list<string> devices
+    let list<unsigned> threads
+    let unsigned warmups
+    let unsigned repetitions
+    let string catalog_digest
+}
+
+@ public
+class PlannedPoint {
+    let string point_key
+    let string case_id
+    let string suite
+    let string domain
+    let string category
+    let string source_path
+    let string variant
+    let string input_shape
+    let string work_count
+    let string target
+    let string device
+    let unsigned threads
+    let PlanMode mode
+    let unsigned warmups
+    let unsigned repetitions
+}
+
+@ public
+class PlannedAttempt {
+    let string logical_key
+    let string point_key
+    let string case_id
+    let string suite
+    let string domain
+    let string variant
+    let string input_shape
+    let string work_count
+    let string target
+    let string device
+    let unsigned threads
+    let PlanMode mode
+    let unsigned warmups
+    let unsigned repetition_index
+    let unsigned repetition_count
+}
+
+@ public
+class UnsupportedPoint {
+    let string case_id
+    let string suite
+    let string domain
+    let string variant
+    let string input_shape
+    let string work_count
+    let string target
+    let string device
+    let unsigned threads
+    let UnsupportedReason reason
+    let string detail
+}
+
+@ public
+class PlanCoverage {
+    let unsigned selected_cases
+    let unsigned planned_points
+    let unsigned planned_attempts
+    let unsigned unsupported_points
+    let list<string> domains
+    let list<string> suites
+    let list<string> targets
+    let list<string> devices
+    let list<UnsupportedPoint> unsupported
+}
+
+@ public
+class SuiteDefaults {
+    let string suite
+    let unsigned warmups
+    let unsigned repetitions
+    let list<string> targets
+    let list<unsigned> threads
+}
+
+@ public
+class BenchmarkPlan {
+    let string schema
+    let unsigned version
+    let string name
+    let PlanMode mode
+    let string catalog_digest
+    let string plan_digest
+    let list<PlannedPoint> points
+    let list<PlannedAttempt> attempts
+    let PlanCoverage coverage
+}
+
+class VariantSlot {
+    let string name
+    let string device
+    let string mode
+}
+
+fn err_unknown(string msg) → PlanError {
+    return variant UnknownSelector { message ← msg }
+}
+
+fn err_illegal(string msg) → PlanError {
+    return variant IllegalCombination { message ← msg }
+}
+
+fn err_dup(string msg) → PlanError {
+    return variant DuplicateId { message ← msg }
+}
+
+fn err_config(string msg) → PlanError {
+    return variant InvalidConfig { message ← msg }
+}
+
+fn err_io(string msg) → PlanError {
+    return variant IoFailure { message ← msg }
+}
+
+@ public
+fn plan_mode_name(PlanMode mode) → string {
+    match all mode {
+        case PlanMode.Check then return "check"
+        case PlanMode.Production then return "production"
+        case PlanMode.Research then return "research"
+    }
+}
+
+@ public
+fn parse_plan_mode(string raw) → PlanMode ∪ none {
+    switch raw.trim() {
+        case "check" then return PlanMode.Check
+        case "production" then return PlanMode.Production
+        case "research" then return PlanMode.Research
+        default then return null
+    }
+}
+
+@ public
+fn unsupported_reason_name(UnsupportedReason reason) → string {
+    match all reason {
+        case UnsupportedReason.TargetRestricted then return "target_restricted"
+        case UnsupportedReason.TargetSkipped then return "target_skipped"
+        case UnsupportedReason.DeviceMismatch then return "device_mismatch"
+        case UnsupportedReason.ExpectedFailure then return "expected_failure"
+    }
+}
+
+@ public
+fn plan_error_tag(PlanError err) → string {
+    match all err {
+        case UnknownSelector let ? then return "unknown"
+        case IllegalCombination let ? then return "illegal"
+        case DuplicateId let ? then return "duplicate"
+        case InvalidConfig let ? then return "config"
+        case IoFailure let ? then return "io"
+    }
+}
+
+@ public
+fn known_targets() → list<string> {
+    return ["build-rust", "c", "check", "clif", "clif-jit", "go", "isa", "llvm", "python", "run-device", "rust", "swift", "ts"]
+}
+
+@ public
+fn known_devices() → list<string> {
+    return ["amd", "cpu", "cuda", "gpu", "metal"]
+}
+
+fn is_host_only_target(string target) → bool {
+    return target ∈ ["go", "python", "swift", "ts"]
+}
+
+fn is_gpu_device(string device) → bool {
+    return device ∈ ["amd", "cuda", "gpu", "metal"]
+}
+
+@ public
+fn default_selector() → PlanSelector {
+    return PlanSelector { suites ← empty, domains ← empty, case_ids ← empty, variants ← empty }
+}
+
+fn escape_key_part(string raw) → string {
+    return raw.replace("\\", "\\\\").replace("|", "\\|")
+}
+
+@ public
+fn make_point_key(PlanMode mode, string case_id, string variant_name, string input_shape, string work_count, string target, string device, unsigned threads, unsigned warmups) → string {
+    let list<string> parts ← ["mode=§"(plan_mode_name(mode)), "case=§"(escape_key_part(case_id)), "variant=§"(escape_key_part(variant_name)), "shape=§"(escape_key_part(input_shape)), "work=§"(escape_key_part(work_count)), "target=§"(escape_key_part(target)), "device=§"(escape_key_part(device)), "threads=§"(threads), "warmups=§"(warmups)]
+    return parts.join("|")
+}
+
+@ public
+fn make_logical_key(string point_key, unsigned repetition_index) → string {
+    return "§|rep=§"(point_key, repetition_index)
+}
+
+fn unique_sorted_strings(list<string> items) → list<string> {
+    if items.length() ≡ 0 then return empty
+
+    let list<string> ordered ← items.sorted()
+    mut list<string> out ← empty
+
+    for from ordered let item {
+        if out.length() ≡ 0 or out[out.length() - 1] ≢ item {
+            out.append(item)
+        }
+    }
+
+    return out
+}
+
+fn check_unique_nonempty_strings(list<string> items, string label) → list<string> ⇥ PlanError {
+    mut set<string> seen ← empty
+    mut list<string> cleaned ← empty
+
+    for from items let raw {
+        let string t ← raw.trim()
+        require t.length() ≻ 0 throw err_config("§ contains empty value"(label))
+        reject t ∈ seen throw err_dup("duplicate value '§' in §"(t, label))
+        seen.add(t)
+        cleaned.append(t)
+    }
+
+    return cleaned.sorted()
+}
+
+fn check_unique_positive_threads(list<unsigned> items) → list<unsigned> ⇥ PlanError {
+    mut set<unsigned> seen ← empty
+    mut list<unsigned> cleaned ← empty
+
+    for from items let t {
+        require t ≻ 0 throw err_illegal("thread count must be at least 1")
+        reject t ∈ seen throw err_dup("duplicate thread count §"(t))
+        seen.add(t)
+        cleaned.append(t)
+    }
+
+    return sort via asc from cleaned let t {
+        return t
+    }
+}
+
+fn value_uint_default(value tbl, string key, unsigned fallback) → unsigned ⇥ PlanError {
+    let value v ← value.get(tbl, key)
+    if value.is_null(v) then return fallback
+
+    require value.is_int(v) throw err_config("§ must be an integer"(key))
+    let signed n ↤ v ⊥ -1
+    require n ≽ 0 throw err_config("§ must be non-negative"(key))
+    return n ↦ unsigned ⊥ fallback
+}
+
+fn value_string_list_strict(value tbl, string key) → list<string> ⇥ PlanError {
+    let value v ← value.get(tbl, key)
+    if value.is_null(v) then return empty
+
+    require value.is_list(v) throw err_config("§ must be a list"(key))
+    mut list<string> out ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value item ← value.get_index(v, i)
+        if value.is_null(item) then break
+
+        require value.is_string(item) throw err_config("§[§] must be a string"(key, i))
+        let string s ↤ item ⊥ ""
+        out.append(s)
+        i ↑
+    }
+
+    return out
+}
+
+fn value_uint_list_strict(value tbl, string key) → list<unsigned> ⇥ PlanError {
+    let value v ← value.get(tbl, key)
+    if value.is_null(v) then return empty
+
+    require value.is_list(v) throw err_config("§ must be a list"(key))
+    mut list<unsigned> out ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value item ← value.get_index(v, i)
+        if value.is_null(item) then break
+
+        require value.is_int(item) throw err_config("§[§] must be an integer"(key, i))
+        let signed n ↤ item ⊥ -1
+        require n ≻ 0 throw err_illegal("§[§] must be positive"(key, i))
+        out.append(n ↦ unsigned ⊥ 1)
+        i ↑
+    }
+
+    return out
+}
+
+fn read_manifest_text(string file_path) → string ⇥ PlanError {
+    do {
+        return fs.read_file<string>(file_path)
+    }
+    catch err {
+        throw err_io("failed to read §: §"(file_path, err))
+    }
+}
+
+fn parse_manifest_toml(string text, string file_path) → value ⇥ PlanError {
+    do {
+        return toml.parse(text)
+    }
+    catch err {
+        throw err_config("invalid TOML in §: §"(file_path, err))
+    }
+}
+
+@ public
+fn load_suite_defaults(string repo_root, string suite_name) → SuiteDefaults ⇥ PlanError {
+    let string manifest_path ← path.join([repo_root, suite_name, "corpus.toml"])
+    require fs.is_regular(manifest_path) throw err_unknown("missing corpus manifest for suite '§'"(suite_name))
+    let value doc ← parse_manifest_toml(read_manifest_text(manifest_path), manifest_path)
+    let value perf ← value.get(doc, "perf")
+    if value.is_null(perf) then return SuiteDefaults { suite ← suite_name, warmups ← 0, repetitions ← 1, targets ← empty, threads ← [1] }
+
+    let unsigned warmups ← value_uint_default(perf, "warmups", 0)
+    let unsigned reps ← value_uint_default(perf, "repetitions", 1)
+    require reps ≻ 0 throw err_illegal("repetitions must be at least 1 in §"(manifest_path))
+    let list<string> targets ← check_unique_nonempty_strings(value_string_list_strict(perf, "targets"), "perf.targets")
+    let list<unsigned> threads ← check_unique_positive_threads(value_uint_list_strict(perf, "threads"))
+    let list<unsigned> final_threads ← when threads.length() ≡ 0 then [1] else threads
+    return SuiteDefaults { suite ← suite_name, warmups ← warmups, repetitions ← reps, targets ← targets, threads ← final_threads }
+}
+
+fn validate_catalog_entries(cat.Catalog catalog) → list<cat.CatalogEntry> ⇥ PlanError {
+    mut set<string> seen_ids ← empty
+
+    for from catalog.entries let entry {
+        require entry.id.trim().length() ≻ 0 throw err_config("catalog entry has empty id")
+        reject entry.id ∈ seen_ids throw err_dup("duplicate catalog id '§'"(entry.id))
+        seen_ids.add(entry.id)
+        mut set<string> seen_vars ← empty
+
+        for from entry.variants let v {
+            require v.name.trim().length() ≻ 0 throw err_config("variant has empty name in '§'"(entry.id))
+            reject v.name ∈ seen_vars throw err_dup("duplicate variant '§' in '§'"(v.name, entry.id))
+            seen_vars.add(v.name)
+        }
+    }
+
+    return sort via asc from catalog.entries let e {
+        return e.id
+    }
+}
+
+fn check_selector_values_known(PlanSelector sel, set<string> available_suites, set<string> available_domains, set<string> available_ids) → void ⇥ PlanError {
+    for from sel.suites let s {
+        require s ∈ available_suites throw err_unknown("unknown suite selector '§'"(s))
+    }
+
+    for from sel.domains let d {
+        require d ∈ available_domains throw err_unknown("unknown domain selector '§'"(d))
+    }
+
+    for from sel.case_ids let cid {
+        require cid ∈ available_ids throw err_unknown("unknown case id selector '§'"(cid))
+    }
+}
+
+fn canonicalize_selector(PlanSelector raw, list<cat.CatalogEntry> entries) → PlanSelector ⇥ PlanError {
+    let list<string> suites ← check_unique_nonempty_strings(raw.suites, "selector.suites")
+    let list<string> domains ← check_unique_nonempty_strings(raw.domains, "selector.domains")
+    let list<string> case_ids ← check_unique_nonempty_strings(raw.case_ids, "selector.case_ids")
+    let list<string> variants ← check_unique_nonempty_strings(raw.variants, "selector.variants")
+    mut set<string> avail_suites ← empty
+    mut set<string> avail_domains ← empty
+    mut set<string> avail_ids ← empty
+
+    for from cat.suite_names() let s {
+        avail_suites.add(s)
+    }
+
+    for from entries let e {
+        avail_suites.add(e.suite)
+        if e.domain.length() ≻ 0 {
+            avail_domains.add(e.domain)
+        }
+
+        avail_ids.add(e.id)
+    }
+
+    let PlanSelector sel ← PlanSelector { suites ← suites, domains ← domains, case_ids ← case_ids, variants ← variants }
+    check_selector_values_known(sel, avail_suites, avail_domains, avail_ids)
+    return sel
+}
+
+fn entry_matches_selector(cat.CatalogEntry entry, PlanSelector sel) → bool {
+    if sel.suites.length() ≻ 0 and entry.suite ∉ sel.suites {
+        return false
+    }
+
+    if sel.domains.length() ≻ 0 and entry.domain ∉ sel.domains {
+        return false
+    }
+
+    if sel.case_ids.length() ≻ 0 and entry.id ∉ sel.case_ids {
+        return false
+    }
+
+    return true
+}
+
+fn select_entries(list<cat.CatalogEntry> entries, PlanSelector sel) → list<cat.CatalogEntry> ⇥ PlanError {
+    mut list<cat.CatalogEntry> matched ← empty
+
+    for from entries let entry {
+        if entry_matches_selector(entry, sel) {
+            matched.append(entry)
+        }
+    }
+
+    require matched.length() ≻ 0 throw err_unknown("selector matched zero catalog entries")
+    return matched
+}
+
+fn validate_variant_selectors(list<cat.CatalogEntry> selected, list<string> variant_names) → void ⇥ PlanError {
+    if variant_names.length() ≡ 0 then return
+
+    mut set<string> available ← empty
+
+    for from selected let entry {
+        if entry.variants.length() ≡ 0 {
+            available.add("default")
+        }
+        else {
+            for from entry.variants let v {
+                available.add(v.name)
+            }
+        }
+    }
+
+    for from variant_names let vname {
+        require vname ∈ available throw err_unknown("unknown variant selector '§'"(vname))
+    }
+}
+
+fn validate_spec_dimensions(PlanSpec spec) → PlanSpec ⇥ PlanError {
+    let string name ← spec.name.trim()
+    require name.length() ≻ 0 throw err_config("plan name must not be empty")
+    require spec.repetitions ≻ 0 throw err_illegal("repetitions must be at least 1")
+    if spec.mode ≡ PlanMode.Check {
+        reject spec.warmups ≻ 0 throw err_illegal("check mode requires warmups = 0")
+    }
+
+    let list<string> shapes ← check_unique_nonempty_strings(spec.input_shapes, "input_shapes")
+    let list<string> works ← check_unique_nonempty_strings(spec.work_counts, "work_counts")
+    let list<string> targets ← check_unique_nonempty_strings(spec.targets, "targets")
+    let list<string> devices ← check_unique_nonempty_strings(spec.devices, "devices")
+    let list<unsigned> threads ← check_unique_positive_threads(spec.threads)
+    validate_targets_and_devices(targets, devices)
+    return PlanSpec { name ← name, mode ← spec.mode, selector ← spec.selector, input_shapes ← when shapes.length() ≡ 0 then ["default"] else shapes, work_counts ← when works.length() ≡ 0 then ["default"] else works, targets ← targets, devices ← devices, threads ← when threads.length() ≡ 0 then [1] else threads, warmups ← spec.warmups, repetitions ← spec.repetitions, catalog_digest ← spec.catalog_digest.trim() }
+}
+
+fn validate_targets_and_devices(list<string> targets, list<string> devices) → void ⇥ PlanError {
+    let list<string> valid_targets ← known_targets()
+    let list<string> valid_devices ← known_devices()
+
+    for from targets let t {
+        require t ∈ valid_targets throw err_illegal("unknown target '§'"(t))
+    }
+
+    for from devices let d {
+        require d ∈ valid_devices throw err_illegal("unknown device '§'"(d))
+    }
+
+    for from targets let t {
+        for from devices let d {
+            if is_host_only_target(t) and is_gpu_device(d) {
+                throw err_illegal("host-only target '§' cannot run on device '§'"(t, d))
+            }
+        }
+    }
+}
+
+fn canonical_variant_slots(cat.CatalogEntry entry, list<string> variant_filter) → list<VariantSlot> {
+    if entry.variants.length() ≡ 0 {
+        if variant_filter.length() ≻ 0 and "default" ∉ variant_filter {
+            return empty
+        }
+
+        return [VariantSlot { name ← "default", device ← "", mode ← "" }]
+    }
+
+    mut list<VariantSlot> slots ← empty
+    let list<cat.ComparisonVariant> ordered ← sort via asc from entry.variants let v {
+        return v.name
+    }
+
+    for from ordered let v {
+        if variant_filter.length() ≡ 0 or v.name ∈ variant_filter {
+            slots.append(VariantSlot { name ← v.name, device ← v.device, mode ← v.mode })
+        }
+    }
+
+    return slots
+}
+
+fn resolve_slot_targets(list<string> requested, VariantSlot slot) → list<string> {
+    if requested.length() ≻ 0 then return requested
+
+    if slot.mode.length() ≻ 0 then return [slot.mode]
+
+    return ["clif-jit"]
+}
+
+fn resolve_slot_devices(list<string> requested, VariantSlot slot) → list<string> {
+    if requested.length() ≻ 0 then return requested
+
+    if slot.device.length() ≻ 0 then return [slot.device]
+
+    return ["cpu"]
+}
+
+fn check_point_support(cat.CatalogEntry entry, VariantSlot slot, PlanMode mode, string target, string device, bool explicit_targets) → UnsupportedPoint ∪ none {
+    if cat.entry_kind_name(entry.kind) ≡ "expected_failure" and mode ≢ PlanMode.Check {
+        return make_unsupported(entry, slot.name, "", "", target, device, 0, UnsupportedReason.ExpectedFailure, "expected failure case is not measurable")
+    }
+
+    if target ∈ entry.skip_targets then return make_unsupported(entry, slot.name, "", "", target, device, 0, UnsupportedReason.TargetSkipped, "target '§' is skipped by case manifest"(target))
+
+    if entry.variants.length() ≡ 0 and entry.target_restrictions.length() ≻ 0 and target ∉ entry.target_restrictions {
+        return make_unsupported(entry, slot.name, "", "", target, device, 0, UnsupportedReason.TargetRestricted, "case restricts targets to [§]"(entry.target_restrictions.join(",")))
+    }
+
+    if entry.variants.length() ≻ 0 and slot.device.length() ≻ 0 and device ≢ slot.device {
+        return make_unsupported(entry, slot.name, "", "", target, device, 0, UnsupportedReason.DeviceMismatch, "variant '§' requires device '§'"(slot.name, slot.device))
+    }
+
+    if explicit_targets and entry.variants.length() ≻ 0 and slot.mode.length() ≻ 0 and target ≢ slot.mode {
+        return make_unsupported(entry, slot.name, "", "", target, device, 0, UnsupportedReason.TargetRestricted, "variant '§' uses mode '§'"(slot.name, slot.mode))
+    }
+
+    return null
+}
+
+fn make_unsupported(cat.CatalogEntry entry, string variant_name, string input_shape, string work_count, string target, string device, unsigned threads, UnsupportedReason reason, string detail) → UnsupportedPoint {
+    return UnsupportedPoint { case_id ← entry.id, suite ← entry.suite, domain ← entry.domain, variant ← variant_name, input_shape ← input_shape, work_count ← work_count, target ← target, device ← device, threads ← threads, reason ← reason, detail ← detail }
+}
+
+fn record_point(cat.CatalogEntry entry, VariantSlot slot, PlanSpec spec, string shape, string work, string target, string device, unsigned thread_count, mut list<PlannedPoint> points, mut list<PlannedAttempt> attempts) → void {
+    let string pkey ← make_point_key(spec.mode, entry.id, slot.name, shape, work, target, device, thread_count, spec.warmups)
+    points.append(PlannedPoint { point_key ← pkey, case_id ← entry.id, suite ← entry.suite, domain ← entry.domain, category ← entry.category, source_path ← entry.source_path, variant ← slot.name, input_shape ← shape, work_count ← work, target ← target, device ← device, threads ← thread_count, mode ← spec.mode, warmups ← spec.warmups, repetitions ← spec.repetitions })
+
+    for exclusive spec.repetitions let rep {
+        attempts.append(PlannedAttempt { logical_key ← make_logical_key(pkey, rep), point_key ← pkey, case_id ← entry.id, suite ← entry.suite, domain ← entry.domain, variant ← slot.name, input_shape ← shape, work_count ← work, target ← target, device ← device, threads ← thread_count, mode ← spec.mode, warmups ← spec.warmups, repetition_index ← rep, repetition_count ← spec.repetitions })
+    }
+}
+
+fn expand_entry_combo(cat.CatalogEntry entry, VariantSlot slot, PlanSpec spec, string shape, string work, string target, string device, unsigned thread_count, bool explicit_targets, mut list<PlannedPoint> points, mut list<PlannedAttempt> attempts, mut list<UnsupportedPoint> unsupported) → void {
+    let UnsupportedPoint ∪ none blocked ← check_point_support(entry, slot, spec.mode, target, device, explicit_targets)
+    if blocked ⊭ none {
+        unsupported.append(UnsupportedPoint { case_id ← blocked.case_id, suite ← blocked.suite, domain ← blocked.domain, variant ← blocked.variant, input_shape ← shape, work_count ← work, target ← target, device ← device, threads ← thread_count, reason ← blocked.reason, detail ← blocked.detail })
+        return
+    }
+
+    record_point(entry, slot, spec, shape, work, target, device, thread_count, mut points, mut attempts)
+}
+
+fn expand_entry_targets(cat.CatalogEntry entry, VariantSlot slot, PlanSpec spec, string shape, string work, list<string> targets, list<string> devices, bool explicit_targets, mut list<PlannedPoint> points, mut list<PlannedAttempt> attempts, mut list<UnsupportedPoint> unsupported) → void {
+    for from targets let target {
+        for from devices let device {
+            for from spec.threads let thread_count {
+                expand_entry_combo(entry, slot, spec, shape, work, target, device, thread_count, explicit_targets, mut points, mut attempts, mut unsupported)
+            }
+        }
+    }
+}
+
+fn expand_entry_slot(cat.CatalogEntry entry, VariantSlot slot, PlanSpec spec, bool explicit_targets, mut list<PlannedPoint> points, mut list<PlannedAttempt> attempts, mut list<UnsupportedPoint> unsupported) → void {
+    let list<string> targets ← resolve_slot_targets(spec.targets, slot)
+    let list<string> devices ← resolve_slot_devices(spec.devices, slot)
+
+    for from spec.input_shapes let shape {
+        for from spec.work_counts let work {
+            expand_entry_targets(entry, slot, spec, shape, work, targets, devices, explicit_targets, mut points, mut attempts, mut unsupported)
+        }
+    }
+}
+
+fn build_coverage(unsigned selected_count, list<PlannedPoint> points, list<PlannedAttempt> attempts, list<UnsupportedPoint> unsupported) → PlanCoverage {
+    mut list<string> doms ← empty
+    mut list<string> suites ← empty
+    mut list<string> targets ← empty
+    mut list<string> devices ← empty
+
+    for from points let p {
+        if p.domain.length() ≻ 0 {
+            doms.append(p.domain)
+        }
+
+        suites.append(p.suite)
+        targets.append(p.target)
+        devices.append(p.device)
+    }
+
+    return PlanCoverage { selected_cases ← selected_count, planned_points ← points.length(), planned_attempts ← attempts.length(), unsupported_points ← unsupported.length(), domains ← unique_sorted_strings(doms), suites ← unique_sorted_strings(suites), targets ← unique_sorted_strings(targets), devices ← unique_sorted_strings(devices), unsupported ← unsupported }
+}
+
+fn sha256_text_plan(string text) → string ⇥ PlanError {
+    do {
+        return man.sha256_text(text)
+    }
+    catch err {
+        throw err_io("sha256 failed: §"(err.message))
+    }
+}
+
+fn canonical_catalog_digest(cat.Catalog catalog, list<cat.CatalogEntry> ordered_entries) → string ⇥ PlanError {
+    mut list<string> entry_keys ← empty
+
+    for from ordered_entries let e {
+        let list<cat.ComparisonVariant> vars ← sort via asc from e.variants let v {
+            return v.name
+        }
+        mut list<string> vnames ← empty
+
+        for from vars let v {
+            vnames.append("§:§:§"(v.name, v.device, v.mode))
+        }
+
+        let list<string> restricted ← e.target_restrictions.sorted()
+        let list<string> skipped ← e.skip_targets.sorted()
+        let list<string> parts ← [e.id, e.suite, e.domain, e.category, cat.entry_kind_name(e.kind), e.source_path, vnames.join(","), restricted.join(","), skipped.join(",")]
+        entry_keys.append(parts.join(";"))
+    }
+
+    return sha256_text_plan("§|§"(catalog.version, entry_keys.join("\n")))
+}
+
+fn json_quote(string raw) → string {
+    let string escaped ← raw.replace("\\", "\\\\").replace(«"», «\"»).replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    return «"§"»(escaped)
+}
+
+fn json_kv(string key, string encoded_value) → string {
+    return "§:§"(json_quote(key), encoded_value)
+}
+
+fn json_string_array(list<string> items) → string {
+    mut list<string> parts ← empty
+
+    for from items let item {
+        parts.append(json_quote(item))
+    }
+
+    return "[§]"(parts.join(","))
+}
+
+fn point_to_json_text(PlannedPoint p) → string {
+    let list<string> fields ← [json_kv("case_id", json_quote(p.case_id)), json_kv("category", json_quote(p.category)), json_kv("device", json_quote(p.device)), json_kv("domain", json_quote(p.domain)), json_kv("input_shape", json_quote(p.input_shape)), json_kv("mode", json_quote(plan_mode_name(p.mode))), json_kv("point_key", json_quote(p.point_key)), json_kv("repetitions", "§"(p.repetitions)), json_kv("source_path", json_quote(p.source_path)), json_kv("suite", json_quote(p.suite)), json_kv("target", json_quote(p.target)), json_kv("threads", "§"(p.threads)), json_kv("variant", json_quote(p.variant)), json_kv("warmups", "§"(p.warmups)), json_kv("work_count", json_quote(p.work_count))]
+    return "{§}"(fields.join(","))
+}
+
+fn attempt_to_json_text(PlannedAttempt a) → string {
+    let list<string> fields ← [json_kv("case_id", json_quote(a.case_id)), json_kv("device", json_quote(a.device)), json_kv("domain", json_quote(a.domain)), json_kv("input_shape", json_quote(a.input_shape)), json_kv("logical_key", json_quote(a.logical_key)), json_kv("mode", json_quote(plan_mode_name(a.mode))), json_kv("point_key", json_quote(a.point_key)), json_kv("repetition_count", "§"(a.repetition_count)), json_kv("repetition_index", "§"(a.repetition_index)), json_kv("suite", json_quote(a.suite)), json_kv("target", json_quote(a.target)), json_kv("threads", "§"(a.threads)), json_kv("variant", json_quote(a.variant)), json_kv("warmups", "§"(a.warmups)), json_kv("work_count", json_quote(a.work_count))]
+    return "{§}"(fields.join(","))
+}
+
+fn unsupported_to_json_text(UnsupportedPoint u) → string {
+    let list<string> fields ← [json_kv("case_id", json_quote(u.case_id)), json_kv("detail", json_quote(u.detail)), json_kv("device", json_quote(u.device)), json_kv("domain", json_quote(u.domain)), json_kv("input_shape", json_quote(u.input_shape)), json_kv("reason", json_quote(unsupported_reason_name(u.reason))), json_kv("suite", json_quote(u.suite)), json_kv("target", json_quote(u.target)), json_kv("threads", "§"(u.threads)), json_kv("variant", json_quote(u.variant)), json_kv("work_count", json_quote(u.work_count))]
+    return "{§}"(fields.join(","))
+}
+
+fn coverage_to_json_text(PlanCoverage c) → string {
+    mut list<string> unsup ← empty
+
+    for from c.unsupported let u {
+        unsup.append(unsupported_to_json_text(u))
+    }
+
+    let list<string> fields ← [json_kv("devices", json_string_array(c.devices)), json_kv("domains", json_string_array(c.domains)), json_kv("planned_attempts", "§"(c.planned_attempts)), json_kv("planned_points", "§"(c.planned_points)), json_kv("selected_cases", "§"(c.selected_cases)), json_kv("suites", json_string_array(c.suites)), json_kv("targets", json_string_array(c.targets)), json_kv("unsupported", "[§]"(unsup.join(","))), json_kv("unsupported_points", "§"(c.unsupported_points))]
+    return "{§}"(fields.join(","))
+}
+
+fn plan_body_json_text(string schema, unsigned version, string name, PlanMode mode, string catalog_digest, list<PlannedPoint> points, list<PlannedAttempt> attempts, PlanCoverage coverage, string include_digest) → string {
+    mut list<string> p_docs ← empty
+
+    for from points let p {
+        p_docs.append(point_to_json_text(p))
+    }
+
+    mut list<string> a_docs ← empty
+
+    for from attempts let a {
+        a_docs.append(attempt_to_json_text(a))
+    }
+
+    mut list<string> fields ← [json_kv("attempts", "[§]"(a_docs.join(","))), json_kv("catalog_digest", json_quote(catalog_digest)), json_kv("coverage", coverage_to_json_text(coverage)), json_kv("mode", json_quote(plan_mode_name(mode))), json_kv("name", json_quote(name))]
+    if include_digest.length() ≻ 0 {
+        fields.append(json_kv("plan_digest", json_quote(include_digest)))
+    }
+
+    fields.append(json_kv("points", "[§]"(p_docs.join(","))))
+    fields.append(json_kv("schema", json_quote(schema)))
+    fields.append(json_kv("version", "§"(version)))
+    return "{§}"(fields.join(","))
+}
+
+fn sort_unsupported(list<UnsupportedPoint> items) → list<UnsupportedPoint> {
+    return sort via asc from items let u {
+        return "§|§|§|§|§|§|§|§"(escape_key_part(u.case_id), escape_key_part(u.variant), escape_key_part(u.input_shape), escape_key_part(u.work_count), escape_key_part(u.target), escape_key_part(u.device), u.threads, unsupported_reason_name(u.reason))
+    }
+}
+
+fn normalize_catalog_digest(cat.Catalog catalog, list<cat.CatalogEntry> ordered, string raw_digest) → string ⇥ PlanError {
+    if raw_digest.length() ≡ 0 then return canonical_catalog_digest(catalog, ordered)
+
+    do {
+        return man.normalize_sha256(raw_digest)
+    }
+    catch err {
+        throw err_config("invalid catalog_digest: §"(err.message))
+    }
+}
+
+@ public
+fn expand_plan(cat.Catalog catalog, PlanSpec raw_spec) → BenchmarkPlan ⇥ PlanError {
+    let list<cat.CatalogEntry> ordered_entries ← validate_catalog_entries(catalog)
+    let PlanSpec spec ← validate_spec_dimensions(raw_spec)
+    let PlanSelector sel ← canonicalize_selector(spec.selector, ordered_entries)
+    let list<cat.CatalogEntry> selected ← select_entries(ordered_entries, sel)
+    validate_variant_selectors(selected, sel.variants)
+    let bool explicit_targets ← raw_spec.targets.length() ≻ 0
+    mut list<PlannedPoint> points ← empty
+    mut list<PlannedAttempt> attempts ← empty
+    mut list<UnsupportedPoint> unsupported ← empty
+
+    for from selected let entry {
+        for from canonical_variant_slots(entry, sel.variants) let slot {
+            expand_entry_slot(entry, slot, spec, explicit_targets, mut points, mut attempts, mut unsupported)
+        }
+    }
+
+    let list<PlannedPoint> sorted_points ← sort via asc from points let p {
+        return p.point_key
+    }
+    let list<PlannedAttempt> sorted_attempts ← sort via asc from attempts let a {
+        return "§|§"(a.point_key, a.repetition_index)
+    }
+    let list<UnsupportedPoint> sorted_unsup ← sort_unsupported(unsupported)
+    let PlanCoverage cov ← build_coverage(selected.length(), sorted_points, sorted_attempts, sorted_unsup)
+    let string cat_digest ← normalize_catalog_digest(catalog, ordered_entries, spec.catalog_digest)
+    let string digest_payload ← plan_body_json_text(PLAN_SCHEMA, PLAN_VERSION, spec.name, spec.mode, cat_digest, sorted_points, sorted_attempts, cov, "")
+    let string digest ← sha256_text_plan(digest_payload)
+    return BenchmarkPlan { schema ← PLAN_SCHEMA, version ← PLAN_VERSION, name ← spec.name, mode ← spec.mode, catalog_digest ← cat_digest, plan_digest ← digest, points ← sorted_points, attempts ← sorted_attempts, coverage ← cov }
+}
+
+@ public
+fn plan_to_json_text(BenchmarkPlan plan) → string {
+    return plan_body_json_text(plan.schema, plan.version, plan.name, plan.mode, plan.catalog_digest, plan.points, plan.attempts, plan.coverage, plan.plan_digest)
+}
+
+@ public
+fn plan_to_json(BenchmarkPlan plan) → json ⇥ PlanError {
+    do {
+        return json.parse(plan_to_json_text(plan))
+    }
+    catch err {
+        throw err_config("invalid plan json: §"(err))
+    }
+}
+
+@ public
+fn verify_plan_digest(BenchmarkPlan plan) → bool ⇥ PlanError {
+    let string payload ← plan_body_json_text(plan.schema, plan.version, plan.name, plan.mode, plan.catalog_digest, plan.points, plan.attempts, plan.coverage, "")
+    let string actual ← sha256_text_plan(payload)
+    return actual ≡ plan.plan_digest
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:json"
+import from "./catalog" let cat
+import from "./plan" let p
+
+fn fixture_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+
+    panic "unable to locate repository root for plan tests"
+}
+
+fn must_load_catalog(string root) → cat.Catalog {
+    do {
+        return cat.load_catalog(root)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_defaults(string root, string suite_name) → p.SuiteDefaults {
+    do {
+        return p.load_suite_defaults(root, suite_name)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_expand(cat.Catalog catalog, p.PlanSpec spec) → p.BenchmarkPlan {
+    do {
+        return p.expand_plan(catalog, spec)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn reverse_entries(list<cat.CatalogEntry> entries) → list<cat.CatalogEntry> {
+    mut list<cat.CatalogEntry> out ← empty
+
+    for reverse 0 ‥ entries.length() let i {
+        out.append(entries[i])
+    }
+
+    return out
+}
+
+fn expect_error_tag(cat.Catalog catalog, p.PlanSpec spec, string expected_tag) → bool {
+    do {
+        let p.BenchmarkPlan ? ← p.expand_plan(catalog, spec)
+        return false
+    }
+    catch err {
+        return p.plan_error_tag(err) ≡ expected_tag
+    }
+}
+
+describe "plan expansion" {
+    test "is deterministic across catalog and selector enumeration orders" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog_a ← must_load_catalog(root)
+        let cat.Catalog catalog_b ← cat.Catalog {
+            version ← catalog_a.version,
+            repo_root ← catalog_a.repo_root,
+            entries ← reverse_entries(catalog_a.entries)
+        }
+        let p.PlanSpec spec_a ← p.PlanSpec {
+            name ← "det-subset",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector {
+                suites ← empty,
+                domains ← empty,
+                case_ids ← ["bench:float-mandelbrot", "bench:closure-pipeline", "bench-gpu:01-saxpy"],
+                variants ← empty
+            },
+            input_shapes ← ["tall", "default"],
+            work_counts ← ["4096", "1024"],
+            targets ← empty,
+            devices ← empty,
+            threads ← [8, 1],
+            warmups ← 1,
+            repetitions ← 3,
+            catalog_digest ← ""
+        }
+        let p.PlanSpec spec_b ← p.PlanSpec {
+            name ← "det-subset",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector {
+                suites ← empty,
+                domains ← empty,
+                case_ids ← ["bench-gpu:01-saxpy", "bench:float-mandelbrot", "bench:closure-pipeline"],
+                variants ← empty
+            },
+            input_shapes ← ["default", "tall"],
+            work_counts ← ["1024", "4096"],
+            targets ← empty,
+            devices ← empty,
+            threads ← [1, 8],
+            warmups ← 1,
+            repetitions ← 3,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan plan_a ← must_expand(catalog_a, spec_a)
+        let p.BenchmarkPlan plan_b ← must_expand(catalog_b, spec_b)
+        assert plan_a.plan_digest ≡ plan_b.plan_digest
+        assert plan_a.catalog_digest ≡ plan_b.catalog_digest
+        assert plan_a.attempts.length() ≡ plan_b.attempts.length()
+        assert p.plan_to_json_text(plan_a) ≡ p.plan_to_json_text(plan_b)
+
+        for exclusive plan_a.attempts.length() let i {
+            assert plan_a.attempts[i].logical_key ≡ plan_b.attempts[i].logical_key
+        }
+
+        do {
+            assert p.verify_plan_digest(plan_a)
+            let json doc ← p.plan_to_json(plan_a)
+            assert json.stringify(doc).length() ≻ 0
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "expands all nine host domains and declared targets with unsupported points surfaced" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.SuiteDefaults defs ← must_defaults(root, "bench")
+        assert defs.targets.length() ≡ 8
+        assert defs.threads.length() ≡ 2
+        let p.PlanSpec spec ← p.PlanSpec {
+            name ← "host-all",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector { suites ← ["bench"], domains ← empty, case_ids ← empty, variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← defs.targets,
+            devices ← ["cpu"],
+            threads ← defs.threads,
+            warmups ← defs.warmups,
+            repetitions ← defs.repetitions,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan plan ← must_expand(catalog, spec)
+        assert plan.coverage.selected_cases ≡ 62
+        assert plan.coverage.domains.length() ≡ 9
+        assert plan.coverage.targets.length() ≡ 8
+        assert plan.coverage.unsupported_points ≡ 84
+        assert plan.coverage.planned_points ≡ 908
+        assert plan.coverage.planned_attempts ≡ 4540
+        assert plan.coverage.planned_points + plan.coverage.unsupported_points ≡ 992
+
+        for from plan.coverage.unsupported let u {
+            assert u.reason ≡ p.UnsupportedReason.TargetRestricted
+            assert u.target ≢ "clif-jit"
+        }
+    }
+
+    test "expands three sizes across 32 bench-gpu variants into 96 points" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.PlanSpec spec ← p.PlanSpec {
+            name ← "gpu-matrix",
+            mode ← p.PlanMode.Research,
+            selector ← p.PlanSelector { suites ← ["bench-gpu"], domains ← empty, case_ids ← empty, variants ← empty },
+            input_shapes ← ["default"],
+            work_counts ← ["small", "medium", "large"],
+            targets ← empty,
+            devices ← empty,
+            threads ← [1],
+            warmups ← 2,
+            repetitions ← 4,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan plan ← must_expand(catalog, spec)
+        assert plan.coverage.selected_cases ≡ 23
+        assert plan.coverage.planned_points ≡ 96
+        assert plan.coverage.planned_attempts ≡ 384
+        assert plan.coverage.unsupported_points ≡ 0
+    }
+
+    test "separates alternate input shapes from repetitions" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.PlanSpec spec ← p.PlanSpec {
+            name ← "shape-vs-rep",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench:float-mandelbrot"], variants ← empty },
+            input_shapes ← ["square", "wide"],
+            work_counts ← ["1000"],
+            targets ← ["clif"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← 3,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan plan ← must_expand(catalog, spec)
+        assert plan.points.length() ≡ 2
+        assert plan.attempts.length() ≡ 6
+        assert plan.points[0].point_key ≢ plan.points[1].point_key
+        assert plan.points[0].input_shape ≢ plan.points[1].input_shape
+        assert plan.attempts[0].point_key ≡ plan.attempts[1].point_key
+        assert plan.attempts[0].point_key ≡ plan.attempts[2].point_key
+        assert plan.attempts[0].logical_key ≢ plan.attempts[1].logical_key
+        assert plan.attempts[0].repetition_index ≡ 0
+        assert plan.attempts[1].repetition_index ≡ 1
+        assert plan.attempts[2].repetition_index ≡ 2
+    }
+
+    test "selects a small explicit subset by domain and exact case" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.PlanSpec by_domain ← p.PlanSpec {
+            name ← "subset-domain",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector { suites ← ["bench"], domains ← ["tensors"], case_ids ← empty, variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan dom_plan ← must_expand(catalog, by_domain)
+        assert dom_plan.coverage.domains.length() ≡ 1
+        assert dom_plan.coverage.domains[0] ≡ "tensors"
+        assert dom_plan.coverage.planned_points ≡ dom_plan.coverage.selected_cases
+        assert dom_plan.coverage.planned_attempts ≡ dom_plan.coverage.selected_cases
+
+        let p.PlanSpec by_case ← p.PlanSpec {
+            name ← "subset-case",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["stencil:copy-state"], variants ← empty },
+            input_shapes ← ["grid"],
+            work_counts ← ["2"],
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan case_plan ← must_expand(catalog, by_case)
+        assert case_plan.coverage.selected_cases ≡ 1
+        assert case_plan.coverage.planned_points ≡ 1
+        assert case_plan.points[0].case_id ≡ "stencil:copy-state"
+    }
+
+    test "surfaces expected-failure and device-mismatch points in coverage" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.PlanSpec exp_fail_spec ← p.PlanSpec {
+            name ← "exp-fail-cov",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector {
+                suites ← empty,
+                domains ← empty,
+                case_ids ← ["training:clean-room/record-gradient-sparse-ad"],
+                variants ← empty
+            },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan exp_plan ← must_expand(catalog, exp_fail_spec)
+        assert exp_plan.coverage.planned_points ≡ 0
+        assert exp_plan.coverage.unsupported_points ≡ 1
+        assert exp_plan.coverage.unsupported[0].reason ≡ p.UnsupportedReason.ExpectedFailure
+
+        let p.PlanSpec dev_spec ← p.PlanSpec {
+            name ← "dev-mismatch",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench-gpu:01-saxpy"], variants ← empty },
+            input_shapes ← empty,
+            work_counts ← ["1024"],
+            targets ← empty,
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.BenchmarkPlan dev_plan ← must_expand(catalog, dev_spec)
+        assert dev_plan.coverage.planned_points ≡ 0
+        assert dev_plan.coverage.unsupported_points ≡ 1
+        assert dev_plan.coverage.unsupported[0].reason ≡ p.UnsupportedReason.DeviceMismatch
+    }
+}
+
+describe "plan validation" {
+    test "rejects unknown suite, domain, case, and variant selectors" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.PlanSpec bad_suite ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector { suites ← ["nope"], domains ← empty, case_ids ← empty, variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.PlanSpec bad_domain ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector { suites ← empty, domains ← ["unknown-dom"], case_ids ← empty, variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.PlanSpec bad_case ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench:missing"], variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.PlanSpec bad_var ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench-gpu:01-saxpy"], variants ← ["phantom"] },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← empty,
+            devices ← empty,
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        assert expect_error_tag(catalog, bad_suite, "unknown")
+        assert expect_error_tag(catalog, bad_domain, "unknown")
+        assert expect_error_tag(catalog, bad_case, "unknown")
+        assert expect_error_tag(catalog, bad_var, "unknown")
+    }
+
+    test "rejects illegal combinations" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.PlanSpec zero_reps ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench:float-mandelbrot"], variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← 0,
+            catalog_digest ← ""
+        }
+        let p.PlanSpec zero_threads ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench:float-mandelbrot"], variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif"],
+            devices ← ["cpu"],
+            threads ← [0],
+            warmups ← 1,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.PlanSpec check_warmup ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench:float-mandelbrot"], variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        let p.PlanSpec py_metal ← p.PlanSpec {
+            name ← "bad",
+            mode ← p.PlanMode.Production,
+            selector ← p.PlanSelector { suites ← empty, domains ← empty, case_ids ← ["bench:float-mandelbrot"], variants ← empty },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["python"],
+            devices ← ["metal"],
+            threads ← [1],
+            warmups ← 1,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        assert expect_error_tag(catalog, zero_reps, "illegal")
+        assert expect_error_tag(catalog, zero_threads, "illegal")
+        assert expect_error_tag(catalog, check_warmup, "illegal")
+        assert expect_error_tag(catalog, py_metal, "illegal")
+    }
+
+    test "rejects duplicate selector IDs and duplicate catalog IDs" {
+        let string root ← fixture_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let p.PlanSpec dup_sel ← p.PlanSpec {
+            name ← "dup-sel",
+            mode ← p.PlanMode.Check,
+            selector ← p.PlanSelector {
+                suites ← empty,
+                domains ← empty,
+                case_ids ← ["bench:float-mandelbrot", "bench:float-mandelbrot"],
+                variants ← empty
+            },
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        assert expect_error_tag(catalog, dup_sel, "duplicate")
+
+        let cat.CatalogEntry first ← catalog.entries[0]
+        let cat.Catalog dup_cat ← cat.Catalog { version ← catalog.version, repo_root ← catalog.repo_root, entries ← [first, first] }
+        let p.PlanSpec valid_spec ← p.PlanSpec {
+            name ← "dup-cat",
+            mode ← p.PlanMode.Check,
+            selector ← p.default_selector(),
+            input_shapes ← empty,
+            work_counts ← empty,
+            targets ← ["clif-jit"],
+            devices ← ["cpu"],
+            threads ← [1],
+            warmups ← 0,
+            repetitions ← 1,
+            catalog_digest ← ""
+        }
+        assert expect_error_tag(dup_cat, valid_spec, "duplicate")
+    }
+
+    test "parses mode names and escapes delimiter characters in logical keys" {
+        assert p.plan_mode_name(p.PlanMode.Check) ≡ "check"
+        assert p.plan_mode_name(p.PlanMode.Production) ≡ "production"
+        assert p.plan_mode_name(p.PlanMode.Research) ≡ "research"
+        let p.PlanMode ∪ none parsed ← p.parse_plan_mode("production")
+        assert parsed ⊭ none
+        assert p.plan_mode_name(parsed) ≡ "production"
+        assert p.parse_plan_mode("invalid") ⊨ none
+
+        let string k1 ← p.make_point_key(p.PlanMode.Production, "bench:a", "v|1", "s1", "10", "clif", "cpu", 1, 1)
+        let string k2 ← p.make_point_key(p.PlanMode.Production, "bench:a", "v", "1|s1", "10", "clif", "cpu", 1, 1)
+        assert k1 ≢ k2
+        assert p.make_logical_key(k1, 0) ≢ p.make_logical_key(k1, 1)
+    }
+}
