@@ -13,6 +13,7 @@ args = ["1"]
 Hand-written twin of \texttt{record-step-device-ad}: forward, backward, and out-of-place AdamW for $z_1 = X W_1$, $h = z_1 \odot z_1$, $y = h W_2$, $\mathcal{L} = \operatorname{mean}((y - y^*)^2)$ exercising flattened \texttt{class} kernel parameter bundles (\texttt{MlpWeights}, \texttt{MlpHidden}, \texttt{MlpOut}, \texttt{MlpGrads}, \texttt{MlpAdamOut}, sibling \texttt{AdamCfg}) on both CPU and Metal. Run with \texttt{faber run --device metal training/clean-room/record-step-device-hand/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
 import from "norma:kernel"
 
 @ public
@@ -196,40 +197,40 @@ kernel adamw_w2(MlpAdamState state, MlpGrads grads, AdamCfg cfg, mut MlpAdamOut 
 }
 
 @ public
-fn outside(f64 got, f64 want, f64 floor) → int {
+fn outside(f64 got, f64 want, f64 floor) → signed {
     if ¬ ((got - want).abs() ≼ floor + 0.0001 * want.abs()) then return 1
 
     return 0
 }
 
-fn w1_ref(int r, int c) → f64 {
+fn w1_ref(signed r, signed c) → f64 {
     return (((r * 7 + c * 3 + 1) % 11 - 5) ↦ f64) * 0.0625
 }
 
-fn w2_ref(int r, int c) → f64 {
+fn w2_ref(signed r, signed c) → f64 {
     return (((r * 5 + c * 7 + 2) % 11 - 5) ↦ f64) * 0.0625
 }
 
-fn x_ref(int r, int c) → f64 {
+fn x_ref(signed r, signed c) → f64 {
     return (((r * 3 + c * 5 + 1) % 13 - 6) ↦ f64) * 0.0625
 }
 
-fn target_ref(int r, int c) → f64 {
+fn target_ref(signed r, signed c) → f64 {
     return (((r * 11 + c * 3 + 2) % 9 - 4) ↦ f64) * 0.125
 }
 
-fn m_ref(int r, int c, int layer) → f64 {
+fn m_ref(signed r, signed c, signed layer) → f64 {
     return (((r * 3 + c * 7 + layer) % 5 - 2) ↦ f64) * 0.03125
 }
 
-fn v_ref(int r, int c, int layer) → f64 {
+fn v_ref(signed r, signed c, signed layer) → f64 {
     return (((r * 11 + c + layer * 2) % 7 + 1) ↦ f64) * 0.015625
 }
 
 @ cli { name = "record-step-device-hand" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [32, 64]> w1 ← empty
     mut tensor<f32, [64, 32]> w2 ← empty
     mut tensor<f32, [16, 32]> x ← empty
@@ -342,8 +343,8 @@ main args args {
         }
     }
 
-    mut int bad_grad ← 0
-    mut int bad_opt ← 0
+    mut signed bad_grad ← 0
+    mut signed bad_opt ← 0
 
     for exclusive 32 let d {
         for exclusive 64 let h {
@@ -353,7 +354,7 @@ main args args {
                 g ← g + x_ref(t, d) * dz1_ref[t * 64 + h]
             }
 
-            let int idx ← d * 64 + h
+            let signed idx ← d * 64 + h
             bad_grad ← bad_grad + outside(dw1_flat[idx] ↦ f64, g, 1.0e-5)
             let f64 m ← 0.9 * m_ref(d, h, 0) + 0.1 * g
             let f64 v ← 0.999 * v_ref(d, h, 0) + 0.001 * g * g
@@ -372,7 +373,7 @@ main args args {
                 g ← g + h_ref[t * 64 + h] * dy_ref[t * 32 + d]
             }
 
-            let int idx ← h * 32 + d
+            let signed idx ← h * 32 + d
             bad_grad ← bad_grad + outside(dw2_flat[idx] ↦ f64, g, 1.0e-5)
             let f64 m ← 0.9 * m_ref(h, d, 1) + 0.1 * g
             let f64 v ← 0.999 * v_ref(h, d, 1) + 0.001 * g * g
@@ -383,12 +384,12 @@ main args args {
         }
     }
 
-    print "unit record-step-device"
-    print "step §"(weights.step)
-    print "loss_e4 §"(got_loss * 10000.0 ↦ int via half_even ⊥ 0)
-    print "loss_outside_tolerance §"(outside(got_loss, want_loss, 1.0e-5))
-    print "grad_outside_tolerance §"(bad_grad)
-    print "opt_outside_tolerance §"(bad_opt)
+    console.out ⇇ "unit record-step-device\n"
+    console.out ⇇ "step §\n"(weights.step)
+    console.out ⇇ "loss_e4 §\n"(got_loss * 10000.0 ↦ signed via half_even ⊥ 0)
+    console.out ⇇ "loss_outside_tolerance §\n"(outside(got_loss, want_loss, 1.0e-5))
+    console.out ⇇ "grad_outside_tolerance §\n"(bad_grad)
+    console.out ⇇ "opt_outside_tolerance §\n"(bad_opt)
 }
 
 +++ faber test
