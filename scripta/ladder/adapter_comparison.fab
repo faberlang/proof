@@ -1,0 +1,1748 @@
++++ toml
+locale = "en"
+
++++ faber
+# Comparison scenario adapter and JSONL receipt importer for the ladder.
+# Maps bench-gpu case.toml [perf] manifests (sizes, active variants, external
+# twins, warmups, and kernel window samples) to stable plan.fab logical keys.
+# Keeps compile, setup, validation, kernel-window, and whole-process durations
+# strictly distinct, records hardware refusals and missing twins without
+# switching devices, and supports idempotent offline continuation over stored receipts.
+
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:json"
+import from "faber:toml"
+import from "faber:value"
+import from "./catalog" let cat
+import from "./manifest" let m
+import from "./plan" let p
+import from "./queue" let q
+import from "./receipt" let rc
+import from "./resume" let res
+
+@ public
+const string COMPARISON_ADAPTER_SCHEMA = "proof.ladder.comparison_adapter.v1"
+
+@ public
+const unsigned COMPARISON_ADAPTER_VERSION = 1
+
+@ public
+enum TimingProtocol {
+    Wall = 0,
+    WindowNs = 1
+}
+
+@ public
+enum ParticipantKind {
+    Variant = 0,
+    Baseline = 1,
+    Twin = 2
+}
+
+@ public
+enum RefusalKind {
+    None = 0,
+    DeviceUnavailable = 1,
+    DeviceNoneAdmitted = 2,
+    HostPreflight = 3,
+    ToolMissing = 4,
+    TwinMissing = 5,
+    Other = 6
+}
+
+@ public
+enum RowDisposition {
+    Imported = 0,
+    Disqualified = 1,
+    Refused = 2,
+    SkippedDuplicate = 3,
+    Rejected = 4,
+    Conflict = 5
+}
+
+@ public
+union ComparisonError {
+    @ shared
+    string message
+
+    InvalidManifest,
+    InvalidReceipt,
+    PartialInput,
+    DuplicateConflict,
+    DeviceRefused,
+    MissingProvider,
+    PlanFailure,
+    ManifestFailure,
+    ReceiptFailure,
+    ResumeFailure,
+    CatalogFailure,
+    IoFailure
+}
+
+@ public
+class SizeSpec {
+    let string name
+    let string parameters
+    let string work_count
+}
+
+@ public
+class VariantSpec {
+    let string name
+    let string directory
+    let string device
+    let string mode
+    let list<string> build_flags
+}
+
+@ public
+class TwinSpec {
+    let string name
+    let string run_command
+}
+
+@ public
+class ComparisonScenario {
+    let string id
+    let string case_id
+    let TimingProtocol protocol
+    let string baseline_setup
+    let string baseline_run
+    let list<VariantSpec> variants
+    let list<TwinSpec> twins
+    let list<SizeSpec> sizes
+    let unsigned warmups
+    let unsigned repetitions
+}
+
+@ public
+class PhaseTimings {
+    let TimingProtocol protocol
+    let f64 ∪ none compile_s
+    let f64 ∪ none setup_s
+    let f64 ∪ none validation_s
+    let f64 ∪ none kernel_window_s
+    let f64 ∪ none whole_process_s
+    let f64 ∪ none first_rep_s
+    let list<f64> windows_s
+}
+
+@ public
+class ImportedSample {
+    let string logical_key
+    let string point_key
+    let string case_id
+    let ParticipantKind participant
+    let string participant_name
+    let string size_name
+    let string work_count
+    let string device
+    let string target
+    let unsigned threads
+    let unsigned warmups
+    let unsigned repetition_index
+    let unsigned repetition_count
+    let RowDisposition disposition
+    let RefusalKind refusal
+    let string reason
+    let bool correctness_passed
+    let PhaseTimings phases
+    let list<m.ProviderIdentity> provider_states
+    let rc.AttemptReceipt receipt
+    let unsigned source_line
+}
+
+@ public
+class RejectedLine {
+    let unsigned line_number
+    let string code
+    let string message
+    let string raw_preview
+}
+
+@ public
+class ImportSummary {
+    let unsigned total_lines
+    let unsigned imported_count
+    let unsigned disqualified_count
+    let unsigned refused_count
+    let unsigned duplicate_count
+    let unsigned rejected_count
+    let unsigned conflict_count
+    let unsigned missing_provider_count
+}
+
+@ public
+class ImportReport {
+    let string schema
+    let unsigned version
+    let list<string> scenario_ids
+    let list<ImportedSample> samples
+    let list<RejectedLine> rejected
+    let list<string> duplicate_keys
+    let list<string> conflict_keys
+    let list<m.ProviderIdentity> missing_providers
+    let ImportSummary summary
+}
+
+@ public
+class ContinuationReport {
+    let ImportReport import_report
+    let res.ResumeReport resume_report
+    let list<string> newly_published_ids
+    let list<string> preserved_completed_keys
+}
+
+class ImportContext {
+    let string plan_digest
+    let m.RunManifest manifest
+    let p.PlanMode mode
+    let string env_id
+    let ComparisonScenario ∪ none scenario
+    let map<string, m.ProviderIdentity> provider_map
+    let unsigned default_threads
+}
+
+class ImportAccum {
+    mut list<string> scenario_ids
+    mut list<ImportedSample> samples
+    mut list<RejectedLine> rejected
+    mut list<string> duplicate_keys
+    mut list<string> conflict_keys
+    mut list<m.ProviderIdentity> missing_providers
+    mut map<string, string> seen_fingerprints
+    mut set<string> seen_scenarios
+    mut set<string> seen_missing_names
+    mut unsigned total_lines
+    mut unsigned imported_count
+    mut unsigned disqualified_count
+    mut unsigned refused_count
+    mut unsigned duplicate_count
+    mut unsigned rejected_count
+    mut unsigned conflict_count
+}
+
+class RowMeta {
+    let string scenario_id
+    let string case_id
+    let string size_name
+    let string work_count
+    let string device
+    let unsigned warmups
+    let unsigned threads
+    let TimingProtocol protocol
+    let bool is_pass
+    let string check_str
+    let string host
+}
+
+fn err_manifest(string msg) → ComparisonError {
+    return variant InvalidManifest { message ← msg }
+}
+
+fn err_receipt(string msg) → ComparisonError {
+    return variant InvalidReceipt { message ← msg }
+}
+
+fn err_io(string msg) → ComparisonError {
+    return variant IoFailure { message ← msg }
+}
+
+@ public
+@ conversion
+fn from_plan_error(p.PlanError err) → ComparisonError {
+    return variant PlanFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_manifest_error(m.ManifestError err) → ComparisonError {
+    return variant ManifestFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_receipt_error(rc.ReceiptError err) → ComparisonError {
+    return variant ReceiptFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_resume_error(res.ResumeError err) → ComparisonError {
+    return variant ResumeFailure { message ← "§"(err) }
+}
+
+@ public
+@ conversion
+fn from_catalog_error(cat.CatalogError err) → ComparisonError {
+    return variant CatalogFailure { message ← "§"(err) }
+}
+
+@ public
+fn timing_protocol_name(TimingProtocol proto) → string {
+    match all proto {
+        case TimingProtocol.Wall then return "wall"
+        case TimingProtocol.WindowNs then return "window_ns"
+    }
+}
+
+@ public
+fn parse_timing_protocol(string raw) → TimingProtocol ∪ none {
+    switch raw.trim() {
+        case "wall" then return TimingProtocol.Wall
+        case "window_ns" then return TimingProtocol.WindowNs
+        default then return null
+    }
+}
+
+@ public
+fn participant_kind_name(ParticipantKind kind) → string {
+    match all kind {
+        case ParticipantKind.Variant then return "variant"
+        case ParticipantKind.Baseline then return "baseline"
+        case ParticipantKind.Twin then return "twin"
+    }
+}
+
+@ public
+fn refusal_kind_name(RefusalKind kind) → string {
+    match all kind {
+        case RefusalKind.None then return "none"
+        case RefusalKind.DeviceUnavailable then return "device_unavailable"
+        case RefusalKind.DeviceNoneAdmitted then return "device_none_admitted"
+        case RefusalKind.HostPreflight then return "host_preflight"
+        case RefusalKind.ToolMissing then return "tool_missing"
+        case RefusalKind.TwinMissing then return "twin_missing"
+        case RefusalKind.Other then return "other"
+    }
+}
+
+@ public
+fn row_disposition_name(RowDisposition disp) → string {
+    match all disp {
+        case RowDisposition.Imported then return "imported"
+        case RowDisposition.Disqualified then return "disqualified"
+        case RowDisposition.Refused then return "refused"
+        case RowDisposition.SkippedDuplicate then return "skipped_duplicate"
+        case RowDisposition.Rejected then return "rejected"
+        case RowDisposition.Conflict then return "conflict"
+    }
+}
+
+@ public
+fn comparison_error_tag(ComparisonError err) → string {
+    match all err {
+        case InvalidManifest let ? then return "invalid_manifest"
+        case InvalidReceipt let ? then return "invalid_receipt"
+        case PartialInput let ? then return "partial_input"
+        case DuplicateConflict let ? then return "duplicate_conflict"
+        case DeviceRefused let ? then return "device_refused"
+        case MissingProvider let ? then return "missing_provider"
+        case PlanFailure let ? then return "plan_failure"
+        case ManifestFailure let ? then return "manifest_failure"
+        case ReceiptFailure let ? then return "receipt_failure"
+        case ResumeFailure let ? then return "resume_failure"
+        case CatalogFailure let ? then return "catalog_failure"
+        case IoFailure let ? then return "io_failure"
+    }
+}
+
+@ public
+fn canonical_size_name(string raw) → string {
+    let string trimmed ← raw.trim().lowercase()
+    if trimmed ≡ "small" then return "smoke"
+
+    return trimmed
+}
+
+@ public
+fn normalize_case_id(string raw) → string {
+    let string trimmed ← raw.trim()
+    if trimmed.starts_with("bench-gpu:") then return trimmed
+
+    return "bench-gpu:§"(trimmed)
+}
+
+@ public
+fn make_comparison_point_key(p.PlanMode mode, string case_id, string participant_name, string size_name, string work_count, string target, string device, unsigned threads, unsigned warmups) → string {
+    return p.make_point_key(mode, normalize_case_id(case_id), participant_name.trim(), canonical_size_name(size_name), work_count.trim(), target.trim(), device.trim(), threads, warmups)
+}
+
+@ public
+fn make_comparison_logical_key(string point_key, unsigned repetition_index) → string {
+    return p.make_logical_key(point_key, repetition_index)
+}
+
+fn value_string(value tbl, string key, string fallback) → string {
+    let value v ← value.get(tbl, key)
+    if ¬ value.is_string(v) then return fallback
+
+    return v ↦ string ⊥ fallback
+}
+
+fn value_uint(value tbl, string key, unsigned fallback) → unsigned ⇥ ComparisonError {
+    let value v ← value.get(tbl, key)
+    if value.is_null(v) then return fallback
+
+    require value.is_int(v) throw err_manifest("field '§' must be an integer"(key))
+    let signed n ↤ v ⊥ 0
+    require n ≽ 0 throw err_manifest("field '§' must be non-negative"(key))
+    return n ↦ unsigned ⊥ 0
+}
+
+fn value_string_list(value v) → list<string> {
+    if ¬ value.is_list(v) then return empty
+
+    mut list<string> out ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value item ← value.get_index(v, i)
+        if value.is_null(item) then break
+        if value.is_string(item) {
+            let string s ↤ item ⊥ ""
+            out.append(s)
+        }
+        i ↑
+    }
+
+    return out
+}
+
+fn opt_f64_field(value obj, string key) → f64 ∪ none {
+    let value v ← value.get(obj, key)
+    if value.is_null(v) then return null
+
+    if value.is_float(v) {
+        let float f ↤ v ⊥ 0.0
+        return f ↦ f64
+    }
+    if value.is_int(v) {
+        let signed n ↤ v ⊥ 0
+        return n ↦ f64
+    }
+
+    return null
+}
+
+fn opt_f64_from_list(value arr, signed index) → f64 ∪ none {
+    if ¬ value.is_list(arr) then return null
+
+    let value v ← value.get_index(arr, index)
+    if value.is_null(v) then return null
+
+    if value.is_float(v) {
+        let float f ↤ v ⊥ 0.0
+        return f ↦ f64
+    }
+    if value.is_int(v) {
+        let signed n ↤ v ⊥ 0
+        return n ↦ f64
+    }
+
+    return null
+}
+
+fn read_f64_list(value arr) → list<f64> ⇥ ComparisonError {
+    if value.is_null(arr) then return empty
+
+    require value.is_list(arr) throw err_receipt("expected JSON array of numbers")
+    let list<value> items ↤ arr ⊥ []
+    mut list<f64> out ← empty
+
+    for from items let item {
+        if value.is_float(item) {
+            let float f ↤ item ⊥ 0.0
+            let f64 val ← f ↦ f64
+            require val.finite() throw err_receipt("non-finite numeric sample")
+            out.append(val)
+        }
+        elif value.is_int(item) {
+            let signed n ↤ item ⊥ 0
+            out.append(n ↦ f64)
+        }
+        else {
+            throw err_receipt("sample entry must be numeric")
+        }
+    }
+
+    return out
+}
+
+fn read_nested_f64_lists(value arr) → list<list<f64>> ⇥ ComparisonError {
+    if value.is_null(arr) then return empty
+
+    require value.is_list(arr) throw err_receipt("expected JSON array of window arrays")
+    let list<value> items ↤ arr ⊥ []
+    mut list<list<f64>> out ← empty
+
+    for from items let item {
+        out.append(read_f64_list(item))
+    }
+
+    return out
+}
+
+fn parse_variants_from_perf(string id, value perf_doc) → list<VariantSpec> ⇥ ComparisonError {
+    let value vars_v ← value.get(perf_doc, "variant")
+    require value.is_list(vars_v) throw err_manifest("§ missing [[perf.variant]]"(id))
+    mut list<VariantSpec> out ← empty
+    mut set<string> seen ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value item ← value.get_index(vars_v, i)
+        if value.is_null(item) then break
+        let string vname ← value_string(item, "name", "").trim()
+        require vname.length() ≻ 0 throw err_manifest("§ variant[§] missing name"(id, i))
+        reject vname ∈ seen throw err_manifest("duplicate variant '§' in §"(vname, id))
+        seen.add(vname)
+        let string vdir ← value_string(item, "directory", "").trim()
+        require vdir.length() ≻ 0 throw err_manifest("§ variant '§' missing directory"(id, vname))
+        let string device ← value_string(item, "device", "cpu").trim()
+        let string mode ← value_string(item, "mode", "build-rust").trim()
+        let list<string> flags ← value_string_list(value.get(item, "build_flags"))
+        out.append(VariantSpec { name ← vname, directory ← vdir, device ← device, mode ← mode, build_flags ← flags })
+        i ↑
+    }
+
+    require out.length() ≻ 0 throw err_manifest("§ requires at least one variant"(id))
+    return out
+}
+
+fn parse_twins_from_perf(string id, value perf_doc, list<VariantSpec> variants) → list<TwinSpec> ⇥ ComparisonError {
+    let value twins_v ← value.get(perf_doc, "twin")
+    if ¬ value.is_list(twins_v) then return empty
+
+    mut set<string> reserved ← empty
+    reserved.add("baseline")
+    for from variants let v {
+        reserved.add(v.name)
+    }
+
+    mut list<TwinSpec> out ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value item ← value.get_index(twins_v, i)
+        if value.is_null(item) then break
+        let string tname ← value_string(item, "name", "").trim()
+        require tname.length() ≻ 0 throw err_manifest("§ twin[§] missing name"(id, i))
+        reject tname ∈ reserved throw err_manifest("duplicate or colliding twin '§' in §"(tname, id))
+        reserved.add(tname)
+        let string run_cmd ← value_string(item, "run", "").trim()
+        require run_cmd.length() ≻ 0 throw err_manifest("§ twin '§' missing run"(id, tname))
+        out.append(TwinSpec { name ← tname, run_command ← run_cmd })
+        i ↑
+    }
+
+    return out
+}
+
+fn parse_one_size(string id, value sizes_v, string name) → SizeSpec ∪ none ⇥ ComparisonError {
+    let value tbl ← value.get(sizes_v, name)
+    if value.is_null(tbl) then return null
+
+    require value.is_map(tbl) throw err_manifest("§ [perf.sizes.§] must be a table"(id, name))
+    let string params ← value_string(tbl, "parameters", "").trim()
+    require params.length() ≻ 0 throw err_manifest("§ [perf.sizes.§] missing parameters"(id, name))
+    return SizeSpec { name ← canonical_size_name(name), parameters ← params, work_count ← params }
+}
+
+fn parse_sizes_from_perf(string id, value perf_doc) → list<SizeSpec> ⇥ ComparisonError {
+    let value sizes_v ← value.get(perf_doc, "sizes")
+    require value.is_map(sizes_v) throw err_manifest("§ missing [perf.sizes]"(id))
+    let list<string> candidates ← ["smoke", "small", "medium", "large"]
+    mut list<SizeSpec> out ← empty
+    mut set<string> seen ← empty
+
+    for from candidates let cname {
+        let SizeSpec ∪ none parsed ← parse_one_size(id, sizes_v, cname)
+        if parsed ⊭ none {
+            let SizeSpec spec ← parsed
+            if spec.name ∉ seen {
+                seen.add(spec.name)
+                out.append(spec)
+            }
+        }
+    }
+
+    require out.length() ≻ 0 throw err_manifest("§ [perf.sizes] defines no known sizes"(id))
+    return out
+}
+
+fn parse_toml_doc(string toml_text) → value ⇥ ComparisonError {
+    do {
+        return toml.parse(toml_text)
+    }
+    catch err {
+        throw err_manifest("invalid case.toml: §"(err))
+    }
+}
+
+@ public
+fn parse_comparison_toml(string toml_text, string fallback_id coalesce "") → ComparisonScenario ⇥ ComparisonError {
+    let value doc ← parse_toml_doc(toml_text)
+
+    let string id ← value_string(doc, "id", fallback_id).trim()
+    require id.length() ≻ 0 throw err_manifest("case.toml missing id")
+    let value perf_doc ← value.get(doc, "perf")
+    require value.is_map(perf_doc) throw err_manifest("§ missing [perf] table"(id))
+    let string proto_raw ← value_string(perf_doc, "protocol", "wall")
+    let TimingProtocol ∪ none proto ← parse_timing_protocol(proto_raw)
+    if proto ⊨ none then throw err_manifest("unsupported protocol '§' in §"(proto_raw, id))
+
+    let TimingProtocol protocol ← proto
+    let value base_doc ← value.get(perf_doc, "baseline")
+    let string base_setup ← value_string(base_doc, "setup", "")
+    let string base_run ← value_string(base_doc, "run", "")
+    let list<VariantSpec> variants ← parse_variants_from_perf(id, perf_doc)
+    let list<TwinSpec> twins ← parse_twins_from_perf(id, perf_doc, variants)
+    let list<SizeSpec> sizes ← parse_sizes_from_perf(id, perf_doc)
+    let value timing_doc ← value.get(perf_doc, "timing")
+    let unsigned warmups ← value_uint(timing_doc, "warmups", 0)
+    let unsigned reps ← value_uint(timing_doc, "repetitions", 1)
+    require reps ≻ 0 throw err_manifest("§ [perf.timing].repetitions must be positive"(id))
+    return ComparisonScenario { id ← id, case_id ← normalize_case_id(id), protocol ← protocol, baseline_setup ← base_setup, baseline_run ← base_run, variants ← variants, twins ← twins, sizes ← sizes, warmups ← warmups, repetitions ← reps }
+}
+
+@ public
+fn load_comparison_scenario(string case_dir) → ComparisonScenario ⇥ ComparisonError {
+    let string manifest_path ← path.join([case_dir, "case.toml"])
+    require fs.is_regular(manifest_path) throw err_manifest("missing manifest: §"(manifest_path))
+    mut string text ← ""
+    do {
+        text ← fs.read_file<string>(manifest_path)
+    }
+    catch err {
+        throw err_io("failed to read §"(manifest_path))
+    }
+
+    return parse_comparison_toml(text, path.file_name(case_dir))
+}
+
+@ public
+fn resolve_size_spec(ComparisonScenario scenario, string size_name) → SizeSpec ∪ none {
+    let string want ← canonical_size_name(size_name)
+
+    for from scenario.sizes let s {
+        if s.name ≡ want then return s
+    }
+
+    return null
+}
+
+fn find_variant(ComparisonScenario scenario, string variant_name) → VariantSpec ∪ none {
+    for from scenario.variants let v {
+        if v.name ≡ variant_name then return v
+    }
+
+    return null
+}
+
+fn scenario_to_catalog_entry(ComparisonScenario scenario) → cat.CatalogEntry {
+    mut list<cat.ComparisonVariant> cat_vars ← empty
+    mut list<string> devices ← empty
+
+    for from scenario.variants let v {
+        cat_vars.append(cat.ComparisonVariant { name ← v.name, directory ← v.directory, source_path ← "bench-gpu/§/§"(scenario.id, v.directory), device ← v.device, mode ← v.mode, build_flags ← v.build_flags })
+        if v.device.length() ≻ 0 and v.device ∉ devices {
+            devices.append(v.device)
+        }
+    }
+
+    mut list<cat.ComparisonTwin> cat_twins ← empty
+
+    for from scenario.twins let t {
+        cat_twins.append(cat.ComparisonTwin { name ← t.name, run ← t.run_command })
+    }
+
+    return cat.CatalogEntry { id ← scenario.case_id, suite ← "bench-gpu", name ← scenario.id, kind ← cat.EntryKind.Comparison, source_path ← "bench-gpu/§"(scenario.id), header_path ← "bench-gpu/§/case.toml"(scenario.id), category ← "comparison", domain ← "comparison", summary ← "", work_units ← timing_protocol_name(scenario.protocol), clean_room ← false, protocol ← timing_protocol_name(scenario.protocol), args ← empty, fixed_args ← empty, optional_deps ← empty, target_restrictions ← devices.sorted(), skip_targets ← empty, expected_diagnostics ← empty, variants ← cat_vars, twins ← cat_twins }
+}
+
+@ public
+fn build_comparison_plan(ComparisonScenario scenario, list<string> size_names, p.PlanMode ∪ none mode_opt coalesce null, list<string> variant_filter coalesce [], unsigned threads coalesce 1, string catalog_digest coalesce "") → p.BenchmarkPlan ⇥ ComparisonError {
+    let p.PlanMode mode ← when mode_opt ⊭ none then mode_opt else p.PlanMode.Production
+    mut list<string> shapes ← empty
+    mut list<string> works ← empty
+
+    for from size_names let raw_size {
+        let SizeSpec ∪ none resolved ← resolve_size_spec(scenario, raw_size)
+        if resolved ⊨ none then throw err_manifest("unknown size '§' for scenario '§'"(raw_size, scenario.id))
+
+        let SizeSpec spec ← resolved
+        if spec.name ∉ shapes {
+            shapes.append(spec.name)
+        }
+        if spec.work_count ∉ works {
+            works.append(spec.work_count)
+        }
+    }
+
+    let unsigned warmups ← when p.plan_mode_name(mode) ≡ "check" then 0 else scenario.warmups
+    let cat.Catalog synthetic ← cat.Catalog { version ← 1, repo_root ← ".", entries ← [scenario_to_catalog_entry(scenario)] }
+    let p.PlanSelector selector ← p.PlanSelector { suites ← ["bench-gpu"], domains ← empty, case_ids ← [scenario.case_id], variants ← variant_filter }
+    let p.PlanSpec plan_spec ← p.PlanSpec { name ← "comparison-§"(scenario.id), mode ← mode, selector ← selector, input_shapes ← shapes, work_counts ← works, targets ← empty, devices ← empty, threads ← [threads], warmups ← warmups, repetitions ← scenario.repetitions, catalog_digest ← catalog_digest }
+    return p.expand_plan(synthetic, plan_spec)
+}
+
+@ public
+fn classify_refusal(string cause, string stderr_text coalesce "", signed exit_code coalesce 0) → RefusalKind {
+    let string combined ← "§ §"(cause, stderr_text).lowercase()
+    if combined.contains("e_device_none_admitted") then return RefusalKind.DeviceNoneAdmitted
+    if combined.contains("e_device_unavailable") then return RefusalKind.DeviceUnavailable
+    if combined.contains("twin missing") or combined.contains("twin unavailable") then return RefusalKind.TwinMissing
+    if combined.contains("tool missing") or combined.contains("command not found") or combined.contains("not installed") then return RefusalKind.ToolMissing
+    if exit_code ≡ 2 and combined.contains("metal") then return RefusalKind.DeviceUnavailable
+    if combined.contains("ac power") or combined.contains("load") or combined.contains("dirty") or combined.contains("profile") then return RefusalKind.HostPreflight
+    if combined.trim().length() ≻ 0 then return RefusalKind.Other
+
+    return RefusalKind.None
+}
+
+@ public
+fn refusal_from_execution(q.ChildExecution exec) → RefusalKind {
+    let string detail ← "§ §"(exec.detail, exec.stderr_text)
+    return classify_refusal(detail, exec.stderr_text, exec.exit_code)
+}
+
+@ public
+fn detect_twin_provider(string twin_name, bool available, string version coalesce "", string sha256 coalesce "") → m.ProviderIdentity {
+    let m.ProviderState state ← when available then m.ProviderState.Present else m.ProviderState.Missing
+    return m.ProviderIdentity { name ← twin_name.trim(), kind ← "twin", state ← state, version ← version.trim(), sha256 ← sha256.trim() }
+}
+
+@ public
+fn resolve_twin_providers(ComparisonScenario scenario, map<string, bool> availability) → list<m.ProviderIdentity> {
+    mut list<m.ProviderIdentity> out ← empty
+
+    for from scenario.twins let t {
+        let bool ∪ none flag ← availability.get(t.name)
+        let bool present ← when flag ⊭ none then flag else false
+        out.append(detect_twin_provider(t.name, present))
+    }
+
+    return out
+}
+
+fn provider_is_missing(m.ProviderIdentity p_id) → bool {
+    match all p_id.state {
+        case m.ProviderState.Present then return false
+        case m.ProviderState.Missing then return true
+        case m.ProviderState.Builtin then return false
+    }
+}
+
+@ public
+fn median_f64(list<f64> values) → f64 ∪ none {
+    if values.length() ≡ 0 then return null
+
+    let list<f64> ordered ← values.sorted()
+    let unsigned n ← ordered.length()
+    let signed mid ← (n / 2) ↦ signed ⊥ 0
+    if n % 2 ≡ 1 then return ordered[mid]
+
+    return (ordered[mid - 1] + ordered[mid]) ÷ 2.0
+}
+
+fn min_f64(list<f64> values) → f64 ∪ none {
+    if values.length() ≡ 0 then return null
+
+    let list<f64> ordered ← values.sorted()
+    return ordered[0]
+}
+
+fn max_f64(list<f64> values) → f64 ∪ none {
+    if values.length() ≡ 0 then return null
+
+    let list<f64> ordered ← values.sorted()
+    return ordered[ordered.length() - 1]
+}
+
+fn append_opt_counter(mut list<rc.WorkCounter> out, string name, f64 ∪ none val, string unit) → void {
+    if val ⊨ none then return
+
+    let f64 v ← val
+    if v.finite() {
+        out.append(rc.WorkCounter { name ← name, value ← v, unit ← unit })
+    }
+}
+
+@ public
+fn phase_work_counters(PhaseTimings phases) → list<rc.WorkCounter> {
+    mut list<rc.WorkCounter> out ← empty
+    append_opt_counter(mut out, "compile_s", phases.compile_s, "s")
+    append_opt_counter(mut out, "setup_s", phases.setup_s, "s")
+    append_opt_counter(mut out, "validation_s", phases.validation_s, "s")
+    append_opt_counter(mut out, "kernel_window_s", phases.kernel_window_s, "s")
+    append_opt_counter(mut out, "whole_process_s", phases.whole_process_s, "s")
+    append_opt_counter(mut out, "first_rep_s", phases.first_rep_s, "s")
+    if phases.windows_s.length() ≻ 0 {
+        out.append(rc.WorkCounter { name ← "window_count", value ← phases.windows_s.length() ↦ f64, unit ← "count" })
+        append_opt_counter(mut out, "window_min_s", min_f64(phases.windows_s), "s")
+        append_opt_counter(mut out, "window_max_s", max_f64(phases.windows_s), "s")
+        append_opt_counter(mut out, "window_median_s", median_f64(phases.windows_s), "s")
+    }
+
+    return out
+}
+
+@ public
+fn primary_duration_for_phases(PhaseTimings phases) → rc.Duration ⇥ ComparisonError {
+    if timing_protocol_name(phases.protocol) ≡ "window_ns" {
+        let f64 ∪ none win_s ← phases.kernel_window_s
+        if win_s ⊨ none then throw err_receipt("window_ns protocol requires kernel_window_s (never falls back to whole-process wall time)")
+
+        let f64 v ← win_s
+        require v.finite() and v ≻ 0.0 throw err_receipt("kernel_window_s must be finite and positive")
+        return rc.Duration { value ← v, unit ← rc.TimeUnit.S }
+    }
+
+    let f64 ∪ none wall_s ← phases.whole_process_s
+    if wall_s ⊨ none then throw err_receipt("wall protocol requires whole_process_s")
+
+    let f64 v ← wall_s
+    require v.finite() and v ≻ 0.0 throw err_receipt("whole_process_s must be finite and positive")
+    return rc.Duration { value ← v, unit ← rc.TimeUnit.S }
+}
+
+fn empty_phases(TimingProtocol protocol) → PhaseTimings {
+    return PhaseTimings { protocol ← protocol, compile_s ← null, setup_s ← null, validation_s ← null, kernel_window_s ← null, whole_process_s ← null, first_rep_s ← null, windows_s ← empty }
+}
+
+fn sanitize_attempt_token(string raw) → string {
+    mut list<string> out ← empty
+
+    for from raw let ch {
+        if ch.digit() or ch.letter() or ch ∈ ["-", "_", "."] {
+            out.append(ch)
+        }
+        else {
+            out.append("-")
+        }
+    }
+
+    let string joined ← out.join("")
+    if joined.length() ≡ 0 then return "row"
+
+    return joined
+}
+
+fn build_attempt_id(string scenario_id, string participant_name, string size_name, unsigned rep, string tag) → string {
+    return "cmp-§-§-§-r§-§"(sanitize_attempt_token(scenario_id), sanitize_attempt_token(participant_name), sanitize_attempt_token(size_name), rep, sanitize_attempt_token(tag))
+}
+
+fn sample_fingerprint(ImportedSample s) → string {
+    let f64 ∪ none k ← s.phases.kernel_window_s
+    let f64 ∪ none w ← s.phases.whole_process_s
+    let string ks ← when k ⊭ none then "§"(k) else "none"
+    let string ws ← when w ⊭ none then "§"(w) else "none"
+    return "§|§|§|§|§|§"(rc.attempt_status_name(s.receipt.status), rc.correctness_name(s.receipt.correctness), ks, ws, s.phases.windows_s.length(), s.reason)
+}
+
+fn record_scenario_id(mut ImportAccum acc, string scenario_id) → void {
+    if scenario_id.length() ≡ 0 or scenario_id ∈ acc.seen_scenarios then return
+
+    acc.seen_scenarios.add(scenario_id)
+    acc.scenario_ids.append(scenario_id)
+}
+
+fn record_missing_provider(mut ImportAccum acc, m.ProviderIdentity prov) → void {
+    if ¬ provider_is_missing(prov) then return
+
+    if prov.name ∈ acc.seen_missing_names then return
+
+    acc.seen_missing_names.add(prov.name)
+    acc.missing_providers.append(prov)
+}
+
+fn record_rejection(mut ImportAccum acc, unsigned line_no, string code, string message, string raw) → void {
+    let string preview ← when raw.length() ≻ 80 then raw[0 ‥ 80] else raw
+    acc.rejected.append(RejectedLine { line_number ← line_no, code ← code, message ← message, raw_preview ← preview })
+    acc.rejected_count ↑
+}
+
+fn ingest_sample(mut ImportAccum acc, ImportedSample sample) → void {
+    let string fp ← sample_fingerprint(sample)
+    let string ∪ none existing ← acc.seen_fingerprints.get(sample.logical_key)
+    if existing ⊭ none {
+        let string prev ← existing
+        if prev ≡ fp {
+            acc.duplicate_keys.append(sample.logical_key)
+            acc.duplicate_count ↑
+            return
+        }
+
+        acc.conflict_keys.append(sample.logical_key)
+        acc.conflict_count ↑
+        return
+    }
+
+    acc.seen_fingerprints[sample.logical_key] ← fp
+    acc.samples.append(sample)
+    for from sample.provider_states let prov {
+        record_missing_provider(mut acc, prov)
+    }
+
+    match all sample.disposition {
+        case RowDisposition.Imported then acc.imported_count ↑
+        case RowDisposition.Disqualified then acc.disqualified_count ↑
+        case RowDisposition.Refused then acc.refused_count ↑
+        case RowDisposition.SkippedDuplicate then acc.duplicate_count ↑
+        case RowDisposition.Rejected then acc.rejected_count ↑
+        case RowDisposition.Conflict then acc.conflict_count ↑
+    }
+}
+
+fn make_sealed_receipt(ImportContext ctx, string logical_key, string attempt_id, rc.AttemptStatus status, rc.CorrectnessVerdict correctness, rc.Duration duration, list<rc.WorkCounter> counters, string reason) → rc.AttemptReceipt ⇥ ComparisonError {
+    let rc.ReceiptIdentity id ← rc.bind_receipt_identity(logical_key, ctx.plan_digest, ctx.manifest, ctx.env_id)
+    let rc.AttemptReceipt draft ← rc.AttemptReceipt { schema ← rc.RECEIPT_SCHEMA, identity ← id, attempt_id ← attempt_id, kind ← rc.AttemptKind.Measured, status ← status, correctness ← correctness, duration ← duration, work_counters ← counters, exit_status ← when rc.attempt_status_name(status) ≡ "passed" then 0 else null, reason ← reason, artifact_digests ← empty, record_sha256 ← "" }
+    return rc.seal_receipt(draft)
+}
+
+fn resolve_row_protocol(value root, ImportContext ctx) → TimingProtocol ⇥ ComparisonError {
+    let string raw ← value_string(root, "protocol", "")
+    if raw.length() ≻ 0 {
+        let TimingProtocol ∪ none parsed ← parse_timing_protocol(raw)
+        if parsed ⊨ none then throw err_receipt("unknown row protocol: §"(raw))
+
+        return parsed
+    }
+
+    let ComparisonScenario ∪ none scen ← ctx.scenario
+    if scen ⊭ none {
+        let ComparisonScenario s ← scen
+        return s.protocol
+    }
+
+    let value wins ← value.get(root, "windows_seconds")
+    if value.is_list(wins) {
+        let list<value> items ↤ wins ⊥ []
+        if items.length() ≻ 0 then return TimingProtocol.WindowNs
+    }
+
+    return TimingProtocol.Wall
+}
+
+fn resolve_row_work_count(string scenario_id, string size_name, value root, ImportContext ctx) → string {
+    let string explicit ← value_string(root, "work_count", "").trim()
+    if explicit.length() ≻ 0 then return explicit
+
+    let ComparisonScenario ∪ none scen ← ctx.scenario
+    if scen ⊭ none {
+        let ComparisonScenario s ← scen
+        if s.id ≡ scenario_id {
+            let SizeSpec ∪ none sz ← resolve_size_spec(s, size_name)
+            if sz ⊭ none {
+                let SizeSpec spec ← sz
+                return spec.work_count
+            }
+        }
+    }
+
+    return size_name
+}
+
+fn resolve_row_warmups(value root, ImportContext ctx) → unsigned ⇥ ComparisonError {
+    let value v ← value.get(root, "warmups")
+    if value.is_int(v) {
+        let signed n ↤ v ⊥ 0
+        require n ≽ 0 throw err_receipt("warmups must be non-negative")
+        return n ↦ unsigned ⊥ 0
+    }
+
+    let ComparisonScenario ∪ none scen ← ctx.scenario
+    if scen ⊭ none {
+        let ComparisonScenario s ← scen
+        return s.warmups
+    }
+
+    return 0
+}
+
+fn extract_row_meta(value root, ImportContext ctx) → RowMeta ⇥ ComparisonError {
+    let string scenario_id ← value_string(root, "scenario", "").trim()
+    require scenario_id.length() ≻ 0 throw err_receipt("missing required field: scenario")
+    let string size_raw ← value_string(root, "size", "medium").trim()
+    let string size_name ← canonical_size_name(size_raw)
+    let string work_count ← resolve_row_work_count(scenario_id, size_name, root, ctx)
+    let string device ← value_string(root, "device", "cpu").trim()
+    let unsigned warmups ← resolve_row_warmups(root, ctx)
+    let TimingProtocol protocol ← resolve_row_protocol(root, ctx)
+    let string check_str ← value_string(root, "check", "pass").trim().lowercase()
+    let string host ← value_string(root, "host", "").trim()
+    return RowMeta { scenario_id ← scenario_id, case_id ← normalize_case_id(scenario_id), size_name ← size_name, work_count ← work_count, device ← device, warmups ← warmups, threads ← ctx.default_threads, protocol ← protocol, is_pass ← check_str ≡ "pass", check_str ← check_str, host ← host }
+}
+
+fn build_phases_for_rep(TimingProtocol protocol, value row_obj, list<f64> samples, list<list<f64>> windows_list, signed rep_idx) → PhaseTimings ⇥ ComparisonError {
+    let f64 ∪ none compile_s ← opt_f64_field(row_obj, "compile_seconds")
+    let f64 ∪ none setup_s ← opt_f64_field(row_obj, "setup_seconds")
+    let f64 ∪ none validation_s ← opt_f64_field(row_obj, "validation_seconds")
+    let f64 ∪ none first_rep_s ← opt_f64_from_list(value.get(row_obj, "first_rep_seconds"), rep_idx)
+    let f64 ∪ none explicit_wall_s ← opt_f64_field(row_obj, "wall_seconds")
+    let f64 ∪ none proc_rep_s ← opt_f64_from_list(value.get(row_obj, "process_samples_seconds"), rep_idx)
+    if timing_protocol_name(protocol) ≡ "window_ns" {
+        require rep_idx ≺ (windows_list.length() ↦ signed ⊥ 0) throw err_receipt("window_ns row missing windows_seconds entry for repetition §"(rep_idx))
+        let list<f64> win ← windows_list[rep_idx]
+        require win.length() ≻ 0 throw err_receipt("window_ns row has empty window list for repetition §"(rep_idx))
+        let f64 ∪ none win_med ← median_f64(win)
+        let f64 ∪ none wall_s ← when proc_rep_s ⊭ none then proc_rep_s else explicit_wall_s
+        return PhaseTimings { protocol ← protocol, compile_s ← compile_s, setup_s ← setup_s, validation_s ← validation_s, kernel_window_s ← win_med, whole_process_s ← wall_s, first_rep_s ← first_rep_s, windows_s ← win }
+    }
+
+    let f64 ∪ none sample_s ← when rep_idx ≺ (samples.length() ↦ signed ⊥ 0) then samples[rep_idx] else explicit_wall_s
+    return PhaseTimings { protocol ← protocol, compile_s ← compile_s, setup_s ← setup_s, validation_s ← validation_s, kernel_window_s ← null, whole_process_s ← sample_s, first_rep_s ← first_rep_s, windows_s ← empty }
+}
+
+fn target_for_participant(ParticipantKind kind, string participant_name, ImportContext ctx) → string {
+    if participant_kind_name(kind) ≢ "variant" then return "external"
+
+    let ComparisonScenario ∪ none scen ← ctx.scenario
+    if scen ⊭ none {
+        let ComparisonScenario s ← scen
+        let VariantSpec ∪ none v ← find_variant(s, participant_name)
+        if v ⊭ none {
+            let VariantSpec spec ← v
+            return spec.mode
+        }
+    }
+
+    return "build-rust"
+}
+
+fn make_provider_list_for_participant(ParticipantKind kind, string name, bool is_missing, ImportContext ctx) → list<m.ProviderIdentity> {
+    if participant_kind_name(kind) ≡ "variant" then return empty
+
+    let m.ProviderIdentity ∪ none known ← ctx.provider_map.get(name)
+    if known ⊭ none {
+        let m.ProviderIdentity prov ← known
+        return [prov]
+    }
+
+    let string prov_kind ← participant_kind_name(kind)
+    let m.ProviderState state ← when is_missing then m.ProviderState.Missing else m.ProviderState.Present
+    return [m.ProviderIdentity { name ← name, kind ← prov_kind, state ← state, version ← "", sha256 ← "" }]
+}
+
+fn build_refused_sample(ImportContext ctx, RowMeta meta, ParticipantKind kind, string participant_name, RefusalKind refusal, string reason, unsigned line_no, bool mark_missing) → ImportedSample ⇥ ComparisonError {
+    let string target ← target_for_participant(kind, participant_name, ctx)
+    let string pkey ← make_comparison_point_key(ctx.mode, meta.case_id, participant_name, meta.size_name, meta.work_count, target, meta.device, meta.threads, meta.warmups)
+    let string lkey ← make_comparison_logical_key(pkey, 0)
+    let PhaseTimings phases ← empty_phases(meta.protocol)
+    let list<m.ProviderIdentity> provs ← make_provider_list_for_participant(kind, participant_name, mark_missing, ctx)
+    let string aid ← build_attempt_id(meta.scenario_id, participant_name, meta.size_name, 0, "refused")
+    let rc.Duration zero_dur ← rc.Duration { value ← 0.0, unit ← rc.TimeUnit.S }
+    let rc.AttemptReceipt receipt ← make_sealed_receipt(ctx, lkey, aid, rc.AttemptStatus.Refused, rc.CorrectnessVerdict.NotRun, zero_dur, empty, reason)
+    return ImportedSample { logical_key ← lkey, point_key ← pkey, case_id ← meta.case_id, participant ← kind, participant_name ← participant_name, size_name ← meta.size_name, work_count ← meta.work_count, device ← meta.device, target ← target, threads ← meta.threads, warmups ← meta.warmups, repetition_index ← 0, repetition_count ← 1, disposition ← RowDisposition.Refused, refusal ← refusal, reason ← reason, correctness_passed ← false, phases ← phases, provider_states ← provs, receipt ← receipt, source_line ← line_no }
+}
+
+fn ingest_not_attempted_row(value root, ImportContext ctx, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
+    let RowMeta meta ← extract_row_meta(root, ctx)
+    record_scenario_id(mut acc, meta.scenario_id)
+    let string cause ← value_string(root, "cause", value_string(root, "reason", "not-attempted"))
+    let string stderr_txt ← value_string(root, "stderr", "")
+    let value exit_v ← value.get(root, "exit_code")
+    let signed exit_code ← when value.is_int(exit_v) then (exit_v ↦ signed ⊥ 0) else 0
+    let RefusalKind refusal ← classify_refusal(cause, stderr_txt, exit_code)
+    let string raw_var ← value_string(root, "variant", "").trim()
+    let string participant_name ← when raw_var.length() ≻ 0 then raw_var else "scenario"
+    let bool is_missing ← refusal_kind_name(refusal) ∈ ["twin_missing", "tool_missing"]
+    let ParticipantKind kind ← when is_missing then ParticipantKind.Twin else ParticipantKind.Variant
+    let ImportedSample sample ← build_refused_sample(ctx, meta, kind, participant_name, refusal, cause, line_no, is_missing)
+    ingest_sample(mut acc, sample)
+}
+
+fn build_measured_sample(ImportContext ctx, RowMeta meta, ParticipantKind kind, string participant_name, value row_obj, list<f64> samples, list<list<f64>> windows_list, unsigned rep, unsigned rep_count, bool check_passed, unsigned line_no) → ImportedSample ⇥ ComparisonError {
+    let signed rep_idx ← rep ↦ signed ⊥ 0
+    let PhaseTimings phases ← build_phases_for_rep(meta.protocol, row_obj, samples, windows_list, rep_idx)
+    let rc.Duration dur ← primary_duration_for_phases(phases)
+    let list<rc.WorkCounter> counters ← phase_work_counters(phases)
+    let string target ← target_for_participant(kind, participant_name, ctx)
+    let string pkey ← make_comparison_point_key(ctx.mode, meta.case_id, participant_name, meta.size_name, meta.work_count, target, meta.device, meta.threads, meta.warmups)
+    let string lkey ← make_comparison_logical_key(pkey, rep)
+    let rc.AttemptStatus status ← when check_passed then rc.AttemptStatus.Passed else rc.AttemptStatus.Failed
+    let rc.CorrectnessVerdict verdict ← when check_passed then rc.CorrectnessVerdict.Passed else rc.CorrectnessVerdict.Failed
+    let RowDisposition disp ← when check_passed then RowDisposition.Imported else RowDisposition.Disqualified
+    let string reason ← when check_passed then "" else "checker_failed"
+    let string aid ← build_attempt_id(meta.scenario_id, participant_name, meta.size_name, rep, when check_passed then "ok" else "fail")
+    let rc.AttemptReceipt receipt ← make_sealed_receipt(ctx, lkey, aid, status, verdict, dur, counters, reason)
+    let list<m.ProviderIdentity> provs ← make_provider_list_for_participant(kind, participant_name, false, ctx)
+    return ImportedSample { logical_key ← lkey, point_key ← pkey, case_id ← meta.case_id, participant ← kind, participant_name ← participant_name, size_name ← meta.size_name, work_count ← meta.work_count, device ← meta.device, target ← target, threads ← meta.threads, warmups ← meta.warmups, repetition_index ← rep, repetition_count ← rep_count, disposition ← disp, refusal ← RefusalKind.None, reason ← reason, correctness_passed ← check_passed, phases ← phases, provider_states ← provs, receipt ← receipt, source_line ← line_no }
+}
+
+fn validate_window_coverage(TimingProtocol protocol, list<f64> samples, list<list<f64>> windows_list) → unsigned ⇥ ComparisonError {
+    if timing_protocol_name(protocol) ≡ "window_ns" {
+        require windows_list.length() ≻ 0 throw err_receipt("window_ns row requires non-empty windows_seconds (refusing wall-time fallback)")
+        return windows_list.length()
+    }
+
+    require samples.length() ≻ 0 throw err_receipt("wall row requires non-empty samples_seconds")
+    return samples.length()
+}
+
+fn ingest_participant_series(ImportContext ctx, RowMeta meta, ParticipantKind kind, string participant_name, value row_obj, list<f64> samples, list<list<f64>> windows_list, bool check_passed, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
+    let unsigned rep_count ← validate_window_coverage(meta.protocol, samples, windows_list)
+
+    for exclusive rep_count let rep {
+        let ImportedSample sample ← build_measured_sample(ctx, meta, kind, participant_name, row_obj, samples, windows_list, rep, rep_count, check_passed, line_no)
+        ingest_sample(mut acc, sample)
+    }
+}
+
+fn twin_is_marked_missing(value twin_obj, string twin_name, ImportContext ctx) → bool {
+    let string status ← value_string(twin_obj, "status", "").trim().lowercase()
+    let string avail ← value_string(twin_obj, "availability", "").trim().lowercase()
+    let string pstate ← value_string(twin_obj, "provider_state", "").trim().lowercase()
+    if status ≡ "missing" or avail ≡ "missing" or pstate ≡ "missing" then return true
+
+    let m.ProviderIdentity ∪ none known ← ctx.provider_map.get(twin_name)
+    if known ⊭ none {
+        let m.ProviderIdentity prov ← known
+        return provider_is_missing(prov)
+    }
+
+    return false
+}
+
+fn ingest_one_twin(value twin_obj, ImportContext ctx, RowMeta meta, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
+    require value.is_map(twin_obj) throw err_receipt("twin entry must be an object")
+    let string tname ← value_string(twin_obj, "name", "").trim()
+    require tname.length() ≻ 0 throw err_receipt("twin entry missing name")
+    if twin_is_marked_missing(twin_obj, tname, ctx) {
+        let string reason ← value_string(twin_obj, "reason", "twin unavailable: §"(tname))
+        let ImportedSample sample ← build_refused_sample(ctx, meta, ParticipantKind.Twin, tname, RefusalKind.TwinMissing, reason, line_no, true)
+        ingest_sample(mut acc, sample)
+        return
+    }
+
+    let list<f64> t_samples ← read_f64_list(value.get(twin_obj, "samples_seconds"))
+    let list<list<f64>> t_windows ← read_nested_f64_lists(value.get(twin_obj, "windows_seconds"))
+    let bool t_pass ← value_string(twin_obj, "check", "pass").trim().lowercase() ≡ "pass"
+    ingest_participant_series(ctx, meta, ParticipantKind.Twin, tname, twin_obj, t_samples, t_windows, t_pass, line_no, mut acc)
+}
+
+fn ingest_twins(value root, ImportContext ctx, RowMeta meta, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
+    let value twins_v ← value.get(root, "twins")
+    if ¬ value.is_list(twins_v) then return
+
+    let list<value> items ↤ twins_v ⊥ []
+
+    for from items let item {
+        ingest_one_twin(item, ctx, meta, line_no, mut acc)
+    }
+}
+
+fn ingest_baseline_if_timed(value root, ImportContext ctx, RowMeta meta, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
+    let value bt ← value.get(root, "baseline_timed")
+    if value.is_bool(bt) {
+        let bool timed ↤ bt ⊥ false
+        if ¬ timed then return
+    }
+
+    let list<f64> b_samples ← read_f64_list(value.get(root, "baseline_samples_seconds"))
+    let list<list<f64>> b_windows ← read_nested_f64_lists(value.get(root, "baseline_windows_seconds"))
+    if b_samples.length() ≡ 0 and b_windows.length() ≡ 0 then return
+
+    ingest_participant_series(ctx, meta, ParticipantKind.Baseline, "baseline", root, b_samples, b_windows, meta.is_pass, line_no, mut acc)
+}
+
+fn ingest_measured_row(value root, ImportContext ctx, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
+    let RowMeta meta ← extract_row_meta(root, ctx)
+    record_scenario_id(mut acc, meta.scenario_id)
+    let string variant_name ← value_string(root, "variant", "").trim()
+    require variant_name.length() ≻ 0 throw err_receipt("missing required field: variant")
+    let list<f64> samples ← read_f64_list(value.get(root, "samples_seconds"))
+    let list<list<f64>> windows ← read_nested_f64_lists(value.get(root, "windows_seconds"))
+    ingest_participant_series(ctx, meta, ParticipantKind.Variant, variant_name, root, samples, windows, meta.is_pass, line_no, mut acc)
+    ingest_baseline_if_timed(root, ctx, meta, line_no, mut acc)
+    ingest_twins(root, ctx, meta, line_no, mut acc)
+}
+
+fn process_jsonl_row(value root, ImportContext ctx, unsigned line_no, mut ImportAccum acc) → void ⇥ ComparisonError {
+    require value.is_map(root) throw err_receipt("JSONL row must be an object")
+    let string verdict ← value_string(root, "verdict", "").trim().lowercase()
+    let string status ← value_string(root, "status", "").trim().lowercase()
+    if verdict ≡ "not-attempted" or status ≡ "refused" {
+        ingest_not_attempted_row(root, ctx, line_no, mut acc)
+        return
+    }
+
+    let value schema_v ← value.get(root, "schema")
+    require value.is_int(schema_v) throw err_receipt("missing integer schema field")
+    let signed schema_num ↤ schema_v ⊥ 0
+    require schema_num ≡ 2 throw err_receipt("unsupported receipt schema: §"(schema_num))
+    ingest_measured_row(root, ctx, line_no, mut acc)
+}
+
+fn parse_json_line(string trimmed) → value ⇥ ComparisonError {
+    do {
+        let json parsed ← json.parse(trimmed)
+        let value root ↤ parsed
+        return root
+    }
+    catch err {
+        throw err_receipt("invalid or truncated JSONL line: §"(err))
+    }
+}
+
+fn process_jsonl_line(string raw_line, unsigned line_no, ImportContext ctx, mut ImportAccum acc) → void {
+    let string trimmed ← raw_line.trim()
+    if trimmed.length() ≡ 0 then return
+
+    acc.total_lines ↑
+    do {
+        let value root ← parse_json_line(trimmed)
+        process_jsonl_row(root, ctx, line_no, mut acc)
+    }
+    catch err {
+        let string msg ← err.message
+        let string code ← when msg.starts_with("invalid or truncated JSONL line:") then "partial_or_invalid_json" else comparison_error_tag(err)
+        record_rejection(mut acc, line_no, code, msg, trimmed)
+    }
+}
+
+fn empty_accum() → ImportAccum {
+    let map<string, string> fps ← empty
+    let set<string> scens ← empty
+    let set<string> miss ← empty
+    return ImportAccum { scenario_ids ← empty, samples ← empty, rejected ← empty, duplicate_keys ← empty, conflict_keys ← empty, missing_providers ← empty, seen_fingerprints ← fps, seen_scenarios ← scens, seen_missing_names ← miss, total_lines ← 0, imported_count ← 0, disqualified_count ← 0, refused_count ← 0, duplicate_count ← 0, rejected_count ← 0, conflict_count ← 0 }
+}
+
+fn finalize_report(ImportAccum acc) → ImportReport {
+    let ImportSummary summary ← ImportSummary { total_lines ← acc.total_lines, imported_count ← acc.imported_count, disqualified_count ← acc.disqualified_count, refused_count ← acc.refused_count, duplicate_count ← acc.duplicate_count, rejected_count ← acc.rejected_count, conflict_count ← acc.conflict_count, missing_provider_count ← acc.missing_providers.length() }
+    return ImportReport { schema ← COMPARISON_ADAPTER_SCHEMA, version ← COMPARISON_ADAPTER_VERSION, scenario_ids ← acc.scenario_ids.sorted(), samples ← acc.samples, rejected ← acc.rejected, duplicate_keys ← acc.duplicate_keys, conflict_keys ← acc.conflict_keys, missing_providers ← acc.missing_providers, summary ← summary }
+}
+
+fn build_provider_map(list<m.ProviderIdentity> providers) → map<string, m.ProviderIdentity> {
+    mut map<string, m.ProviderIdentity> out ← empty
+
+    for from providers let prov {
+        out[prov.name] ← prov
+    }
+
+    return out
+}
+
+@ public
+fn import_comparison_jsonl(string jsonl_text, string plan_digest, m.RunManifest manifest, ComparisonScenario ∪ none scenario coalesce null, p.PlanMode ∪ none mode_opt coalesce null, string env_id coalesce "", unsigned threads coalesce 1, list<m.ProviderIdentity> providers coalesce []) → ImportReport {
+    let p.PlanMode mode ← when mode_opt ⊭ none then mode_opt else p.PlanMode.Production
+    let map<string, m.ProviderIdentity> pmap ← build_provider_map(providers)
+    let ImportContext ctx ← ImportContext { plan_digest ← plan_digest, manifest ← manifest, mode ← mode, env_id ← env_id, scenario ← scenario, provider_map ← pmap, default_threads ← threads }
+    mut ImportAccum acc ← empty_accum()
+    let list<string> lines ← jsonl_text.split("\n")
+    mut unsigned line_no ← 0
+
+    for from lines let line {
+        line_no ↑
+        process_jsonl_line(line, line_no, ctx, mut acc)
+    }
+
+    return finalize_report(acc)
+}
+
+@ public
+fn import_comparison_jsonl_file(string file_path, string plan_digest, m.RunManifest manifest, ComparisonScenario ∪ none scenario coalesce null, p.PlanMode ∪ none mode_opt coalesce null, string env_id coalesce "", unsigned threads coalesce 1, list<m.ProviderIdentity> providers coalesce []) → ImportReport ⇥ ComparisonError {
+    let p.PlanMode mode ← when mode_opt ⊭ none then mode_opt else p.PlanMode.Production
+    require fs.is_regular(file_path) throw err_io("receipt file not found: §"(file_path))
+    mut string content ← ""
+    do {
+        content ← fs.read_file<string>(file_path)
+    }
+    catch err {
+        throw err_io("failed to read receipt file: §"(file_path))
+    }
+
+    return import_comparison_jsonl(content, plan_digest, manifest, scenario, mode, env_id, threads, providers)
+}
+
+fn store_has_matching_completion(rc.ReceiptStore store, ImportedSample sample) → bool ⇥ ComparisonError {
+    let list<rc.AttemptReceipt> existing ← rc.list_attempts(store, sample.logical_key)
+
+    for from existing let rec {
+        if rec.attempt_id ≡ sample.receipt.attempt_id then return true
+        if rc.is_qualifying_pass(rec) and rc.is_qualifying_pass(sample.receipt) {
+            if rec.identity.resume_key ≡ sample.receipt.identity.resume_key and rec.identity.plan_digest ≡ sample.receipt.identity.plan_digest {
+                return true
+            }
+        }
+        if rec.record_sha256 ≡ sample.receipt.record_sha256 then return true
+    }
+
+    return false
+}
+
+@ public
+fn import_jsonl_into_store(rc.ReceiptStore store, string jsonl_text, string plan_digest, m.RunManifest manifest, ComparisonScenario ∪ none scenario coalesce null, p.PlanMode ∪ none mode_opt coalesce null, string env_id coalesce "", unsigned threads coalesce 1, list<m.ProviderIdentity> providers coalesce []) → ImportReport ⇥ ComparisonError {
+    let p.PlanMode mode ← when mode_opt ⊭ none then mode_opt else p.PlanMode.Production
+    let ImportReport raw_report ← import_comparison_jsonl(jsonl_text, plan_digest, manifest, scenario, mode, env_id, threads, providers)
+    mut list<string> dup_keys ← copy raw_report.duplicate_keys
+    mut unsigned dup_count ← raw_report.summary.duplicate_count
+
+    for from raw_report.samples let sample {
+        if store_has_matching_completion(store, sample) {
+            dup_keys.append(sample.logical_key)
+            dup_count ↑
+        }
+        else {
+            rc.publish_receipt(store, sample.receipt)
+        }
+    }
+
+    let ImportSummary updated ← ImportSummary { duplicate_count ← dup_count } from raw_report.summary
+    return ImportReport { duplicate_keys ← dup_keys, summary ← updated } from raw_report
+}
+
+fn find_new_attempt_ids(rc.ReceiptStore store, ImportReport report) → list<string> ⇥ ComparisonError {
+    mut list<string> published ← empty
+    let list<string> dup_set ← report.duplicate_keys
+
+    for from report.samples let sample {
+        if sample.logical_key ∉ dup_set {
+            let list<string> ids ← rc.list_attempt_ids(store, sample.logical_key)
+            if sample.receipt.attempt_id ∈ ids {
+                published.append(sample.receipt.attempt_id)
+            }
+        }
+    }
+
+    return published
+}
+
+@ public
+fn continue_offline(p.BenchmarkPlan plan, rc.ReceiptStore store, m.RunManifest manifest, string jsonl_text, ComparisonScenario ∪ none scenario coalesce null, res.ResumeOptions ∪ none options_opt coalesce null, list<m.ProviderIdentity> providers coalesce []) → ContinuationReport ⇥ ComparisonError {
+    let res.ResumeOptions options ← when options_opt ⊭ none then options_opt else res.default_resume_options()
+    let ImportReport imported ← import_jsonl_into_store(store, jsonl_text, plan.plan_digest, manifest, scenario, plan.mode, "", 1, providers)
+    let res.ResumeReport resumed ← res.plan_resume(plan, store, manifest, options)
+    let list<string> new_ids ← find_new_attempt_ids(store, imported)
+    return ContinuationReport { import_report ← imported, resume_report ← resumed, newly_published_ids ← new_ids, preserved_completed_keys ← resumed.skipped_completed_keys }
+}
+
+@ public
+fn workload_result_from_sample(ImportedSample sample) → q.WorkloadResult {
+    return q.WorkloadResult { status ← sample.receipt.status, correctness ← sample.receipt.correctness, duration ← sample.receipt.duration, work_counters ← sample.receipt.work_counters, artifact_digests ← sample.receipt.artifact_digests, reason ← sample.reason }
+}
+
+@ public
+fn import_report_to_string(ImportReport report) → string ⇥ ComparisonError {
+    mut map<string, value> summary ← empty
+    summary["total_lines"] ↤ report.summary.total_lines
+    summary["imported_count"] ↤ report.summary.imported_count
+    summary["disqualified_count"] ↤ report.summary.disqualified_count
+    summary["refused_count"] ↤ report.summary.refused_count
+    summary["duplicate_count"] ↤ report.summary.duplicate_count
+    summary["rejected_count"] ↤ report.summary.rejected_count
+    summary["conflict_count"] ↤ report.summary.conflict_count
+    summary["missing_provider_count"] ↤ report.summary.missing_provider_count
+    mut map<string, value> root ← empty
+    root["schema"] ↤ report.schema
+    root["version"] ↤ report.version
+    root["scenario_ids"] ↤ report.scenario_ids
+    root["duplicate_keys"] ↤ report.duplicate_keys
+    root["conflict_keys"] ↤ report.conflict_keys
+    root["summary"] ← summary ↦ value
+    do {
+        let json doc ← (root ↦ value) ↦ json
+        return json.stringify(doc)
+    }
+    catch err {
+        throw err_receipt("failed to serialize import report: §"(err))
+    }
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "./manifest" let m
+import from "./plan" let p
+import from "./queue" let q
+import from "./receipt" let rc
+
+fn fixture_manifest() → m.RunManifest {
+    let string bin_sha ← m.sha256_text("fixture-compiler-1.44.0") ⊥ ""
+    let string oracle_sha ← m.sha256_text("fixture-oracle-v1") ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← bin_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "run-device",
+        providers ← [
+            m.ProviderIdentity { name ← "run-device", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "bench-gpu/01-saxpy/case.toml", sha256 ← "1111111111111111111111111111111111111111111111111111111111111111" }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "bench-gpu/01-saxpy/twin/numpy_oracle.py", sha256 ← oracle_sha }
+        ],
+        effective_flags ← ["--device=metal"],
+        repo ← m.RepoState { revision ← "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← "gpu-sample",
+            os_name ← "macos",
+            os_version ← "15.4",
+            arch ← "aarch64",
+            allocation ← "dedicated",
+            thread_budget ← 1,
+            limits ← limits
+        }
+    }
+}
+
+fn fixture_windowed_toml() → string {
+    return «
+version = 1
+id = "01-saxpy"
+input = "faber/saxpy"
+
+[perf]
+cases_dir = "."
+protocol = "window_ns"
+
+[perf.baseline]
+setup = "echo setup"
+run = "echo run"
+
+[[perf.variant]]
+name = "metal"
+directory = "faber/saxpy"
+device = "metal"
+mode = "run-device"
+
+[[perf.variant]]
+name = "metal-tuned"
+directory = "faber/saxpy-tuned"
+device = "metal"
+mode = "run-device"
+
+[[perf.twin]]
+name = "mlx_compiled"
+run = "echo twin"
+
+[perf.sizes.smoke]
+parameters = "1 1 0 n=262147"
+
+[perf.sizes.medium]
+parameters = "5000 5 2 n=1048576"
+
+[perf.sizes.large]
+parameters = "125 5 2 n=67108864"
+
+[perf.timing]
+warmups = 2
+repetitions = 2
+»
+}
+
+fn fixture_wall_toml() → string {
+    return «
+version = 1
+id = "list-append"
+input = "faber"
+
+[perf]
+cases_dir = "."
+protocol = "wall"
+
+[perf.baseline]
+setup = "echo setup"
+run = "echo run"
+
+[[perf.variant]]
+name = "counted"
+directory = "faber"
+device = "cpu"
+
+[[perf.variant]]
+name = "reserved"
+directory = "faber-reserved"
+device = "cpu"
+
+[[perf.twin]]
+name = "py_list"
+run = "echo twin"
+
+[perf.sizes.smoke]
+parameters = "256"
+
+[perf.sizes.medium]
+parameters = "1000000"
+
+[perf.timing]
+warmups = 1
+repetitions = 2
+»
+}
+
+fn fixture_windowed_jsonl() → string {
+    let string r1 ← «{"schema":2,"scenario":"01-saxpy","variant":"metal","device":"metal","size":"medium","baseline_samples_seconds":[0.120,0.122],"baseline_windows_seconds":[[0.119,0.121],[0.121,0.123]],"baseline_timed":true,"samples_seconds":[0.091,0.093],"windows_seconds":[[0.090,0.091,0.092],[0.092,0.093,0.094]],"first_rep_seconds":[0.115,0.118],"compile_seconds":2.5,"setup_seconds":0.4,"validation_seconds":0.3,"wall_seconds":1.2,"check":"pass","twins":[{"name":"mlx_compiled","samples_seconds":[0.110,0.108],"windows_seconds":[[0.109,0.111],[0.107,0.109]],"first_rep_seconds":[0.130,0.128],"check":"pass"}]}»
+    let string r2 ← «{"schema":2,"scenario":"01-saxpy","variant":"metal-tuned","device":"metal","size":"medium","baseline_timed":false,"samples_seconds":[0.080,0.082],"windows_seconds":[[0.079,0.080,0.081],[0.081,0.082,0.083]],"first_rep_seconds":[0.101,0.102],"check":"pass"}»
+    return "§\n§"(r1, r2)
+}
+
+fn find_sample(list<ImportedSample> samples, string participant_name, unsigned rep) → ImportedSample ∪ none {
+    for from samples let s {
+        if s.participant_name ≡ participant_name and s.repetition_index ≡ rep then return s
+    }
+
+    return null
+}
+
+describe "comparison adapter manifests and keys" {
+    test "parses windowed scenario with two variants, twin, warmups, and sizes" {
+        do {
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_windowed_toml())
+            assert scen.id ≡ "01-saxpy"
+            assert scen.case_id ≡ "bench-gpu:01-saxpy"
+            assert timing_protocol_name(scen.protocol) ≡ "window_ns"
+            assert scen.variants.length() ≡ 2
+            assert scen.twins.length() ≡ 1
+            assert scen.warmups ≡ 2
+            assert scen.repetitions ≡ 2
+            let SizeSpec ∪ none small ← resolve_size_spec(scen, "small")
+            assert small ⊭ none
+            let SizeSpec ∪ none med ← resolve_size_spec(scen, "medium")
+            assert med ⊭ none
+            if med ⊭ none {
+                let SizeSpec mspec ← med
+                assert mspec.work_count ≡ "5000 5 2 n=1048576"
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "maps scenario to deterministic plan.fab logical keys" {
+        do {
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_windowed_toml())
+            let p.BenchmarkPlan plan ← build_comparison_plan(scen, ["medium"], p.PlanMode.Production)
+            assert plan.attempts.length() ≡ 4
+            let string expected_pk ← make_comparison_point_key(p.PlanMode.Production, "01-saxpy", "metal", "medium", "5000 5 2 n=1048576", "run-device", "metal", 1, 2)
+            assert plan.attempts[0].variant ≡ "metal-tuned"
+            assert plan.attempts[2].point_key ≡ expected_pk
+            assert plan.attempts[2].logical_key ≡ make_comparison_logical_key(expected_pk, 0)
+            assert plan.attempts[3].logical_key ≡ make_comparison_logical_key(expected_pk, 1)
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "comparison adapter phase separation and protocols" {
+    test "imports windowed scenario keeping compile, setup, validation, kernel, and wall distinct" {
+        do {
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_windowed_toml())
+            let string plan_sha ← m.sha256_text("plan-01-saxpy") ⊥ ""
+            let ImportReport rep ← import_comparison_jsonl(fixture_windowed_jsonl(), plan_sha, fixture_manifest(), scen)
+            assert rep.summary.rejected_count ≡ 0
+            assert rep.summary.imported_count ≡ 8
+            let ImportedSample ∪ none metal0 ← find_sample(rep.samples, "metal", 0)
+            assert metal0 ⊭ none
+            if metal0 ⊭ none {
+                let ImportedSample s ← metal0
+                assert rc.is_qualifying_pass(s.receipt)
+                assert s.phases.compile_s ⊭ none
+                assert s.phases.setup_s ⊭ none
+                assert s.phases.validation_s ⊭ none
+                assert s.phases.kernel_window_s ⊭ none
+                assert s.phases.whole_process_s ⊭ none
+                let f64 ∪ none kw_opt ← s.phases.kernel_window_s
+                let f64 ∪ none wp_opt ← s.phases.whole_process_s
+                let f64 kw ← kw_opt coalesce (0.0 ∷ f64)
+                let f64 wp ← wp_opt coalesce (0.0 ∷ f64)
+                assert kw ≈ 0.091
+                assert wp ≈ 1.2
+                assert kw ≢ wp
+                assert rc.duration_to_seconds(s.receipt.duration) ≈ 0.091
+                let list<rc.WorkCounter> counters ← phase_work_counters(s.phases)
+                assert counters.length() ≡ 10
+            }
+            let ImportedSample ∪ none twin0 ← find_sample(rep.samples, "mlx_compiled", 0)
+            assert twin0 ⊭ none
+            if twin0 ⊭ none {
+                let ImportedSample ts ← twin0
+                assert participant_kind_name(ts.participant) ≡ "twin"
+                assert rc.duration_to_seconds(ts.receipt.duration) ≈ 0.11
+            }
+            let ImportedSample ∪ none tuned1 ← find_sample(rep.samples, "metal-tuned", 1)
+            assert tuned1 ⊭ none
+            if tuned1 ⊭ none {
+                let ImportedSample tu ← tuned1
+                assert rc.duration_to_seconds(tu.receipt.duration) ≈ 0.082
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "imports process-timed scenario with two variants and an external twin" {
+        do {
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_wall_toml())
+            let string plan_sha ← m.sha256_text("plan-list-append") ⊥ ""
+            let string row1 ← «{"schema":2,"scenario":"list-append","variant":"counted","device":"cpu","size":"smoke","samples_seconds":[0.0032,0.0034],"baseline_samples_seconds":[0.0150,0.0154],"baseline_timed":true,"check":"pass","twins":[{"name":"py_list","samples_seconds":[0.0120,0.0124],"check":"pass"}]}»
+            let string row2 ← «{"schema":2,"scenario":"list-append","variant":"reserved","device":"cpu","size":"smoke","samples_seconds":[0.0029,0.0030],"baseline_timed":false,"check":"pass"}»
+            let ImportReport rep ← import_comparison_jsonl("§\n§"(row1, row2), plan_sha, fixture_manifest(), scen)
+            assert rep.summary.rejected_count ≡ 0
+            assert rep.summary.imported_count ≡ 8
+            let ImportedSample ∪ none counted0 ← find_sample(rep.samples, "counted", 0)
+            assert counted0 ⊭ none
+            if counted0 ⊭ none {
+                let ImportedSample cs ← counted0
+                assert cs.phases.kernel_window_s ⊨ none
+                assert cs.phases.whole_process_s ⊭ none
+                assert rc.duration_to_seconds(cs.receipt.duration) ≈ 0.0032
+            }
+            let q.WorkloadResult wr ← workload_result_from_sample(rep.samples[0])
+            assert rc.attempt_status_name(wr.status) ≡ "passed"
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "rejects window_ns row that lacks windows_seconds without falling back to wall" {
+        do {
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_windowed_toml())
+            let string bad ← «{"schema":2,"scenario":"01-saxpy","variant":"metal","device":"metal","size":"medium","samples_seconds":[0.500],"baseline_timed":false,"check":"pass"}»
+            let ImportReport rep ← import_comparison_jsonl(bad, m.sha256_text("plan-w") ⊥ "", fixture_manifest(), scen)
+            assert rep.summary.imported_count ≡ 0
+            assert rep.summary.rejected_count ≡ 1
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "comparison adapter edge cases and refusals" {
+    test "rejects partial JSONL, disqualifies failed checker, deduplicates repeats" {
+        do {
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_wall_toml())
+            let string ok_row ← «{"schema":2,"scenario":"list-append","variant":"counted","device":"cpu","size":"smoke","samples_seconds":[0.0040],"baseline_timed":false,"check":"pass"}»
+            let string fail_row ← «{"schema":2,"scenario":"list-append","variant":"reserved","device":"cpu","size":"smoke","samples_seconds":[0.0020],"baseline_timed":false,"check":"fail"}»
+            let string partial ← «{"schema":2,"scenario":"list-append","variant":"counted"»
+            let string payload ← "§\n§\n§\n§"(ok_row, ok_row, fail_row, partial)
+            let ImportReport rep ← import_comparison_jsonl(payload, m.sha256_text("plan-edge") ⊥ "", fixture_manifest(), scen)
+            assert rep.summary.imported_count ≡ 1
+            assert rep.summary.duplicate_count ≡ 1
+            assert rep.summary.disqualified_count ≡ 1
+            assert rep.summary.rejected_count ≡ 1
+            let ImportedSample ∪ none failed ← find_sample(rep.samples, "reserved", 0)
+            assert failed ⊭ none
+            if failed ⊭ none {
+                let ImportedSample fs ← failed
+                assert ¬ rc.is_qualifying_pass(fs.receipt)
+                assert rc.correctness_name(fs.receipt.correctness) ≡ "failed"
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "captures hardware refusals and missing external twins without switching devices" {
+        do {
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_windowed_toml())
+            let string unavail ← «{"verdict":"not-attempted","scenario":"01-saxpy","variant":"metal","device":"metal","size":"medium","host":"host-a","cause":"E_DEVICE_UNAVAILABLE: metal adapter missing"}»
+            let string none_adm ← «{"verdict":"not-attempted","scenario":"01-saxpy","variant":"metal-tuned","device":"metal","size":"medium","host":"host-a","cause":"E_DEVICE_NONE_ADMITTED: no admitted gpu"}»
+            let string miss_twin ← «{"schema":2,"scenario":"01-saxpy","variant":"metal","device":"metal","size":"large","samples_seconds":[0.18],"windows_seconds":[[0.18]],"baseline_timed":false,"check":"pass","twins":[{"name":"mlx_compiled","status":"missing","reason":"mlx not installed"}]}»
+            let ImportReport rep ← import_comparison_jsonl("§\n§\n§"(unavail, none_adm, miss_twin), m.sha256_text("plan-ref") ⊥ "", fixture_manifest(), scen)
+            assert rep.summary.refused_count ≡ 3
+            assert rep.summary.missing_provider_count ≡ 1
+            let ImportedSample ∪ none r0 ← find_sample(rep.samples, "metal", 0)
+            assert r0 ⊭ none
+            if r0 ⊭ none {
+                let ImportedSample s0 ← r0
+                assert s0.device ≡ "metal"
+                assert refusal_kind_name(s0.refusal) ≡ "device_unavailable"
+                assert rc.attempt_status_name(s0.receipt.status) ≡ "refused"
+            }
+            let ImportedSample ∪ none r1 ← find_sample(rep.samples, "metal-tuned", 0)
+            assert r1 ⊭ none
+            if r1 ⊭ none {
+                let ImportedSample s1 ← r1
+                assert s1.device ≡ "metal"
+                assert refusal_kind_name(s1.refusal) ≡ "device_none_admitted"
+            }
+            assert rep.missing_providers[0].name ≡ "mlx_compiled"
+            let list<m.ProviderIdentity> resolved ← resolve_twin_providers(scen, empty)
+            assert resolved.length() ≡ 1
+            assert resolved[0].name ≡ "mlx_compiled"
+            let m.ProviderState pstate ← resolved[0].state
+            match all pstate {
+                case m.ProviderState.Present then assert false
+                case m.ProviderState.Missing then assert true
+                case m.ProviderState.Builtin then assert false
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "offline continuation preserves completed receipts without duplication" {
+        let string base ← fs.create_temp_dir("", "proof-cmp-resume-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let rc.ReceiptStore store ← rc.open_store(base)
+            let ComparisonScenario scen ← parse_comparison_toml(fixture_windowed_toml())
+            let p.BenchmarkPlan plan ← build_comparison_plan(scen, ["medium"], p.PlanMode.Production, ["metal"])
+            let m.RunManifest manifest ← fixture_manifest()
+            let string row_part1 ← «{"schema":2,"scenario":"01-saxpy","variant":"metal","device":"metal","size":"medium","baseline_timed":false,"samples_seconds":[0.091],"windows_seconds":[[0.090,0.091,0.092]],"check":"pass"}»
+            let ContinuationReport c1 ← continue_offline(plan, store, manifest, row_part1, scen)
+            assert c1.import_report.summary.imported_count ≡ 1
+            assert c1.resume_report.counts.completed ≡ 1
+            assert c1.resume_report.counts.pending ≡ 1
+            let string row_part2 ← "§\n§"(row_part1, «{"schema":2,"scenario":"01-saxpy","variant":"metal","device":"metal","size":"medium","baseline_timed":false,"samples_seconds":[0.091,0.093],"windows_seconds":[[0.090,0.091,0.092],[0.092,0.093,0.094]],"check":"pass"}»)
+            let ContinuationReport c2 ← continue_offline(plan, store, manifest, row_part2, scen)
+            assert c2.import_report.summary.duplicate_count ≡ 2
+            assert c2.resume_report.counts.completed ≡ 2
+            assert c2.resume_report.counts.pending ≡ 0
+            assert c2.preserved_completed_keys.length() ≡ 2
+            let string serialized ← import_report_to_string(c2.import_report)
+            assert serialized.contains("proof.ladder.comparison_adapter.v1")
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+
+    test "loads case.toml from directory and flags conflicting duplicates" {
+        let string base ← fs.create_temp_dir("", "proof-cmp-dir-") ⊥ ""
+        assert base.length() ≻ 0
+        do {
+            let string case_dir ← path.join([base, "04-gemm"])
+            fs.create_dir(case_dir)
+            fs.write_file(path.join([case_dir, "case.toml"]), fixture_windowed_toml().replace("01-saxpy", "04-gemm"))
+            let ComparisonScenario scen ← load_comparison_scenario(case_dir)
+            assert scen.id ≡ "04-gemm"
+            assert scen.case_id ≡ "bench-gpu:04-gemm"
+            let string a ← «{"schema":2,"scenario":"04-gemm","variant":"metal","device":"metal","size":"medium","baseline_timed":false,"samples_seconds":[0.110],"windows_seconds":[[0.110]],"check":"pass"}»
+            let string b ← «{"schema":2,"scenario":"04-gemm","variant":"metal","device":"metal","size":"medium","baseline_timed":false,"samples_seconds":[0.220],"windows_seconds":[[0.220]],"check":"pass"}»
+            let ImportReport rep ← import_comparison_jsonl("§\n§"(a, b), m.sha256_text("plan-gemm") ⊥ "", fixture_manifest(), scen)
+            assert rep.summary.imported_count ≡ 1
+            assert rep.summary.conflict_count ≡ 1
+            assert rep.conflict_keys.length() ≡ 1
+        }
+        catch err {
+            fs.remove_tree(base) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(base) ⊥ pass
+    }
+}
