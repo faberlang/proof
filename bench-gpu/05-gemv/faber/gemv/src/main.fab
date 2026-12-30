@@ -11,8 +11,8 @@ have small magnitude, so every product and partial sum is an exact \texttt{f32}
 dyadic value independent of summation order.
 
 +++ faber
+import from "norma:console"
 import from "norma:fs"
-
 import from "norma:time"
 
 @ public
@@ -48,33 +48,33 @@ kernel probe<size M>(tensor<f32, [M]> y, mut tensor<f32, [1]> r) → void {
 
 @ cli { name = "gpu-perf-gemv" }
 @ operand { type = string, binding = out }
-@ operand { type = int, binding = reps }
-@ operand { type = int, binding = windows }
-@ operand { type = int, binding = warmup }
-@ operand { type = int, binding = m }
-@ operand { type = int, binding = k }
+@ operand { type = signed, binding = reps }
+@ operand { type = signed, binding = windows }
+@ operand { type = signed, binding = warmup }
+@ operand { type = signed, binding = m }
+@ operand { type = signed, binding = k }
 main args args {
-    let int m ← args.m
-    let int k ← args.k
+    let signed m ← args.m
+    let signed k ← args.k
     let size M ← m
     let size K ← k
-    let tensor<f32, [size M, size K]> wdom ← tf32[size M, size K] {}
-    let tensor<f32, [size K]> xdom ← tf32[size K] {}
-    mut tensor<f32, [size M, size K]> w ← tf32[size M, size K] {}
-    mut tensor<f32, [size K]> x ← tf32[size K] {}
-    mut tensor<f32, [size M]> y ← tf32[size M] {}
-    mut tensor<f32, [1]> r ← tf32[1] {}
+    let tensor<f32, [size M, size K]> wdom ← tensor<f32, [size M, size K]> {}
+    let tensor<f32, [size K]> xdom ← tensor<f32, [size K]> {}
+    mut tensor<f32, [size M, size K]> w ← tensor<f32, [size M, size K]> {}
+    mut tensor<f32, [size K]> x ← tensor<f32, [size K]> {}
+    mut tensor<f32, [size M]> y ← tensor<f32, [size M]> {}
+    mut tensor<f32, [1]> r ← tensor<f32, [1]> {}
     fill_w(wdom, mut w)
     fill_x(xdom, mut x)
 
-    let int first_start ← time.monotonic()
+    let signed first_start ← time.monotonic()
     gemv(w, x, mut y)
     probe(y, mut r)
     mut f32 sentinel ← r[0]
-    print "gpu-perf: first_rep_ns " + ((time.monotonic() - first_start) ↦ string)
+    console.out ⇇ "gpu-perf: first_rep_ns §\n"(time.monotonic() - first_start)
 
-    let int warmup ← args.warmup
-    let int reps ← args.reps
+    let signed warmup ← args.warmup
+    let signed reps ← args.reps
 
     do device {
         for exclusive warmup let q {
@@ -84,13 +84,13 @@ main args args {
         probe(y, mut r)
     }
     catch err {
-        print "gpu-perf: kernel failure during warmup"
+        console.out ⇇ "gpu-perf: kernel failure during warmup\n"
     }
 
     sentinel ← sentinel + r[0]
 
     for exclusive args.windows let q {
-        let int start ← time.monotonic()
+        let signed start ← time.monotonic()
 
         do device {
             for exclusive reps let t {
@@ -100,14 +100,14 @@ main args args {
             probe(y, mut r)
         }
         catch err {
-            print "gpu-perf: kernel failure during a window"
+            console.out ⇇ "gpu-perf: kernel failure during a window\n"
         }
 
         sentinel ← sentinel + r[0]
-        print "gpu-perf: window_ns " + ((time.monotonic() - start) ↦ string)
+        console.out ⇇ "gpu-perf: window_ns §\n"(time.monotonic() - start)
     }
 
-    print "gemv: sentinel " + (sentinel ↦ string)
+    console.out ⇇ "gemv: sentinel §\n"(sentinel)
 
     if args.out ≢ "-" {
         let list<f32> flat ← y.flatten()
