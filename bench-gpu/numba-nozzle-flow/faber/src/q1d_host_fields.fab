@@ -103,8 +103,8 @@ fn positive_factor(f64 value, f64 slope, f64 offset, f64 current) → f64 {
     return current
 }
 
-fn reconstruct_face(list<f64> rho, list<f64> momentum, list<f64> total_energy, list<f64> face_x, list<f64> cell_center, f64 gamma, int cell, int side, int order) → PrimitiveState ⇥ string {
-    let int cells ← rho.length()
+fn reconstruct_face(list<f64> rho, list<f64> momentum, list<f64> total_energy, list<f64> face_x, list<f64> cell_center, f64 gamma, signed cell, signed side, signed order) → PrimitiveState ⇥ string {
+    let signed cells ← rho.length()
     let PrimitiveState center ← primitive_from_conserved(rho[cell], momentum[cell], total_energy[cell], gamma)
 
     if order ≡ 0 or cell ≡ 0 or cell + 1 ≡ cells then return center
@@ -252,8 +252,8 @@ fn hlle_flux(PrimitiveState left, PrimitiveState right, f64 gamma) → FaceFlux 
     return FaceFlux { mass = hlle_component(speed_left, speed_right, left.density, right.density, flux_mass_left, flux_mass_right), momentum = hlle_component(speed_left, speed_right, left.density * left.velocity, right.density * right.velocity, flux_momentum_left, flux_momentum_right), energy = hlle_component(speed_left, speed_right, left.energy, right.energy, flux_energy_left, flux_energy_right) }
 }
 
-fn validate_inputs(list<f64> rho, list<f64> momentum, list<f64> total_energy, list<f64> face_x, list<f64> face_area, list<f64> cell_volume, list<f64> cell_center, f64 gamma, f64 p0, f64 rho0, f64 pa, int order) → void ⇥ string {
-    let int cells ← rho.length()
+fn validate_inputs(list<f64> rho, list<f64> momentum, list<f64> total_energy, list<f64> face_x, list<f64> face_area, list<f64> cell_volume, list<f64> cell_center, f64 gamma, f64 p0, f64 rho0, f64 pa, signed order) → void ⇥ string {
+    let signed cells ← rho.length()
 
     require cells ≻ 0 throw "q1d_host_fields.empty_state"
 
@@ -308,9 +308,9 @@ fn invalid_result(string issue) → HostResidual {
     return HostResidual { valid = false, issue = issue, rho_rhs = empty, momentum_rhs = empty, energy_rhs = empty, max_radius = 0.0, left_mass_outward = 0.0, right_mass_outward = 0.0, left_momentum_outward = 0.0, right_momentum_outward = 0.0, left_energy_outward = 0.0, right_energy_outward = 0.0, momentum_source = 0.0 }
 }
 
-fn compute_spatial_residual(list<f64> rho, list<f64> momentum, list<f64> total_energy, list<f64> face_x, list<f64> face_area, list<f64> cell_volume, list<f64> cell_center, f64 gamma, f64 p0, f64 rho0, f64 pa, int order) → HostResidual ⇥ string {
+fn compute_spatial_residual(list<f64> rho, list<f64> momentum, list<f64> total_energy, list<f64> face_x, list<f64> face_area, list<f64> cell_volume, list<f64> cell_center, f64 gamma, f64 p0, f64 rho0, f64 pa, signed order) → HostResidual ⇥ string {
     validate_inputs(rho, momentum, total_energy, face_x, face_area, cell_volume, cell_center, gamma, p0, rho0, pa, order)
-    let int cells ← rho.length()
+    let signed cells ← rho.length()
     mut list<f64> cell_pressure ← empty
     mut list<f64> cell_velocity ← empty
     mut list<f64> cell_sound ← empty
@@ -325,7 +325,7 @@ fn compute_spatial_residual(list<f64> rho, list<f64> momentum, list<f64> total_e
     mut list<f64> mass_flux ← empty
     mut list<f64> momentum_flux ← empty
     mut list<f64> energy_flux ← empty
-    let int face_count ← cells + 1
+    let signed face_count ← cells + 1
 
     for exclusive face_count let face {
         mut PrimitiveState left_state ← primitive_from_conserved(1.0, 0.0, 1.0, gamma)
@@ -337,14 +337,14 @@ fn compute_spatial_residual(list<f64> rho, list<f64> momentum, list<f64> total_e
             right_state ← reconstruct_face(rho, momentum, total_energy, face_x, cell_center, gamma, 0, 0, order)
         }
         elif face ≡ cells {
-            let int last_cell ← cells - 1
+            let signed last_cell ← cells - 1
             let PrimitiveState interior ← primitive_from_conserved(rho[last_cell], momentum[last_cell], total_energy[last_cell], gamma)
             left_state ← reconstruct_face(rho, momentum, total_energy, face_x, cell_center, gamma, last_cell, 1, order)
             right_state ← outlet_state(interior, gamma, pa)
         }
         else {
-            let int left_cell ← face - 1
-            let int right_cell ← face
+            let signed left_cell ← face - 1
+            let signed right_cell ← face
             left_state ← reconstruct_face(rho, momentum, total_energy, face_x, cell_center, gamma, left_cell, 1, order)
             right_state ← reconstruct_face(rho, momentum, total_energy, face_x, cell_center, gamma, right_cell, 0, order)
         }
@@ -407,7 +407,7 @@ fn compute_spatial_residual(list<f64> rho, list<f64> momentum, list<f64> total_e
 }
 
 @ public
-fn spatial_residual(list<f64> rho, list<f64> momentum_x, list<f64> total_energy, list<f64> face_x, list<f64> face_area, list<f64> cell_volume, list<f64> cell_center, f64 gamma, f64 p0, f64 rho0, f64 pa, int order) → HostResidual {
+fn spatial_residual(list<f64> rho, list<f64> momentum_x, list<f64> total_energy, list<f64> face_x, list<f64> face_area, list<f64> cell_volume, list<f64> cell_center, f64 gamma, f64 p0, f64 rho0, f64 pa, signed order) → HostResidual {
     do {
         return compute_spatial_residual(rho, momentum_x, total_energy, face_x, face_area, cell_volume, cell_center, gamma, p0, rho0, pa, order)
     }

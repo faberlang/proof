@@ -39,12 +39,12 @@ import from "./q1d_report"
 @ public
 class StepBatchResult {
     let bool complete
-    let int accepted_steps
+    let signed accepted_steps
     let f32 requested_dt
     let f32 last_trial_dt
-    let int last_retries
+    let signed last_retries
     let list<f32> accepted_dt
-    let list<int> retry_counts
+    let list<signed> retry_counts
     let list<f32> boundary_diagnostics
     let string issue
 }
@@ -61,9 +61,9 @@ class CaseRunOptions {
     let f64 total_volume
     let f64 mdot_choked_scale
     let f64 thrust_scale
-    let int max_steps
-    let int segment_steps
-    let int max_retries
+    let signed max_steps
+    let signed segment_steps
+    let signed max_retries
     let bool steady_enabled
 }
 
@@ -71,8 +71,8 @@ class CaseRunOptions {
 class CaseRunSeed {
     mut bool initialized
     mut f64 time
-    mut int accepted_steps
-    mut int rejected_attempts
+    mut signed accepted_steps
+    mut signed rejected_attempts
     mut f64 residual_initial
     mut f64 next_diagnostic_time
     mut f64 next_snapshot_time
@@ -88,9 +88,9 @@ class CaseBatchResult {
     mut string termination
     mut string classification
     mut string issue
-    mut int accepted_steps
-    mut int rejected_attempts
-    mut int segment_accepted_steps
+    mut signed accepted_steps
+    mut signed rejected_attempts
+    mut signed segment_accepted_steps
     mut f64 reached_time
     mut f64 residual_initial
     mut f64 residual_final
@@ -106,7 +106,7 @@ class CaseBatchResult {
     mut f64 mass_flow_relative_change
     mut f64 thrust_relative_change
     mut list<f32> accepted_dt
-    mut list<int> retry_counts
+    mut list<signed> retry_counts
     mut list<f32> boundary_diagnostics
     mut list<f64> diagnostic_times
     mut list<f64> diagnostic_residuals
@@ -136,7 +136,7 @@ fn empty_case_batch_result() → CaseBatchResult {
     return CaseBatchResult { complete = false, termination = "running", classification = "not_converged", issue = "", accepted_steps = 0, rejected_attempts = 0, segment_accepted_steps = 0, reached_time = 0.0, residual_initial = 0.0, residual_final = 0.0, residual_ratio = 0.0, residual_ratio_status = "not_assessed", terminal_residual = 0.0, terminal_mass_flow = 0.0, terminal_thrust = 0.0, steady_assessed = false, steady_passed = false, steady_window_start = 0.0, steady_window_end = 0.0, mass_flow_relative_change = 0.0, thrust_relative_change = 0.0, accepted_dt = empty, retry_counts = empty, boundary_diagnostics = empty, diagnostic_times = empty, diagnostic_residuals = empty, diagnostic_mass_flow = empty, diagnostic_thrust = empty, snapshot_times = empty, snapshot_density = empty, snapshot_momentum_x = empty, snapshot_total_energy = empty, seed = fresh_case_run_seed() }
 }
 
-fn batch_result(bool complete, int accepted_steps, f32 requested_dt, f32 last_trial_dt, int last_retries, list<f32> accepted_dt, list<int> retry_counts, list<f32> boundary_diagnostics, string issue) → StepBatchResult {
+fn batch_result(bool complete, signed accepted_steps, f32 requested_dt, f32 last_trial_dt, signed last_retries, list<f32> accepted_dt, list<signed> retry_counts, list<f32> boundary_diagnostics, string issue) → StepBatchResult {
     return StepBatchResult { complete = complete, accepted_steps = accepted_steps, requested_dt = requested_dt, last_trial_dt = last_trial_dt, last_retries = last_retries, accepted_dt = accepted_dt, retry_counts = retry_counts, boundary_diagnostics = boundary_diagnostics, issue = issue }
 }
 
@@ -357,7 +357,7 @@ fn minimum_f64(f64 left, f64 right) → f64 {
     return right
 }
 
-fn minimum_int(int left, int right) → int {
+fn minimum_int(signed left, signed right) → signed {
     if left ≺ right then return left
 
     return right
@@ -432,14 +432,14 @@ fn store_steady_assessment(q1d_report.SteadyAssessment assessment, mut CaseBatch
 }
 
 @ public
-fn advance_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f32, [N]> momentum_x, mut tensor<f32, [N]> total_energy, tensor<f32, [N]> center_x, tensor<f32, [F]> face_x, tensor<f32, [F]> face_area, tensor<f32, [N]> cell_volume, f32 gamma, f32 stagnation_pressure, f32 stagnation_density, f32 back_pressure, i32 order, f32 requested_dt, int requested_steps, int max_retries) → StepBatchResult {
+fn advance_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f32, [N]> momentum_x, mut tensor<f32, [N]> total_energy, tensor<f32, [N]> center_x, tensor<f32, [F]> face_x, tensor<f32, [F]> face_area, tensor<f32, [N]> cell_volume, f32 gamma, f32 stagnation_pressure, f32 stagnation_density, f32 back_pressure, i32 order, f32 requested_dt, signed requested_steps, signed max_retries) → StepBatchResult {
     let f32 zero ← 0.0
     mut list<f32> accepted_dt ← empty
-    mut list<int> retry_counts ← empty
+    mut list<signed> retry_counts ← empty
     mut list<f32> boundary_diagnostics ← empty
-    mut int accepted_steps ← 0
+    mut signed accepted_steps ← 0
     mut f32 last_trial_dt ← requested_dt
-    mut int last_retries ← 0
+    mut signed last_retries ← 0
 
     if N ≡ 0 then return batch_result(false, 0, requested_dt, requested_dt, 0, accepted_dt, retry_counts, boundary_diagnostics, "q1d_device_step.empty_state")
 
@@ -494,9 +494,9 @@ fn advance_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f32, [
 
     mut string batch_issue ← ""
     mut bool batch_failed ← false
-    mut int requested_step ← 0
+    mut signed requested_step ← 0
 
-    while requested_step ≺ requested_steps and ¬ batch_failed {
+    for ∞ while requested_step ≺ requested_steps and ¬ batch_failed {
         if ¬ batch_failed {
             mut bool current_spatial_valid ← true
 
@@ -515,7 +515,7 @@ fn advance_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f32, [
                 momentum_source_partials(cell_pressure, face_area, mut source_partials)
                 sum_momentum_source(source_partials, mut source_start)
                 mut f32 active_dt ← requested_dt
-                mut int retries ← 0
+                mut signed retries ← 0
                 mut bool accepted ← false
 
                 for exclusive 9 let attempt {
@@ -717,7 +717,7 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
     }
 
     if seed.initialized {
-        let int sample_count ← seed.diagnostic_times.length()
+        let signed sample_count ← seed.diagnostic_times.length()
 
         if sample_count ≡ 0 or seed.diagnostic_residuals.length() ≢ sample_count or seed.diagnostic_mass_flow.length() ≢ sample_count or seed.diagnostic_thrust.length() ≢ sample_count or ¬ finite_f64(seed.residual_initial) or seed.residual_initial ≺ 0.0 or ¬ finite_f64(seed.next_diagnostic_time) or seed.next_diagnostic_time ≼ seed.time or ¬ finite_f64(seed.next_snapshot_time) or seed.next_snapshot_time ≼ seed.time {
             result.termination ← "invalid_seed"
@@ -758,8 +758,8 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
     }
 
     mut f64 time ← seed.time
-    mut int accepted_steps ← seed.accepted_steps
-    mut int rejected_attempts ← seed.rejected_attempts
+    mut signed accepted_steps ← seed.accepted_steps
+    mut signed rejected_attempts ← seed.rejected_attempts
     mut f64 residual_initial ← seed.residual_initial
     mut f64 next_diagnostic_time ← options.diagnostic_interval
     mut f64 next_snapshot_time ← options.snapshot_interval
@@ -872,18 +872,18 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
     mut bool clipped_horizon_pending ← false
     mut string batch_issue ← ""
     mut string failure_termination ← "runtime_failure"
-    mut int segment_steps ← 0
+    mut signed segment_steps ← 0
     let f64 normalized_mdot_choked ← options.mdot_choked_scale
 
-    while accepted_steps ≺ options.max_steps and segment_steps ≺ options.segment_steps and time ≺ options.horizon and ¬ clipped_horizon_pending and ¬ failed and ¬ finished {
+    for ∞ while accepted_steps ≺ options.max_steps and segment_steps ≺ options.segment_steps and time ≺ options.horizon and ¬ clipped_horizon_pending and ¬ failed and ¬ finished {
         # Batched stride fast path; falls through to one-step on halt or event crossing.
         if ¬ initial_snapshot_pending and result.accepted_dt.length() ≻ 0 {
             let f64 next_event ← minimum_f64(options.horizon, minimum_f64(next_diagnostic_time, next_snapshot_time))
             let f64 remaining ← next_event - time
             let f64 last_dt ← result.accepted_dt[result.accepted_dt.length() - 1] ↦ f64
-            let int event_steps ← remaining / last_dt ↦ int via floor ⊥ 0
-            let int step_allowance ← minimum_int(options.max_steps - accepted_steps, options.segment_steps - segment_steps)
-            let int stride_steps ← minimum_int(minimum_int(event_steps, step_allowance), 512)
+            let signed event_steps ← remaining / last_dt ↦ signed via floor ⊥ 0
+            let signed step_allowance ← minimum_int(options.max_steps - accepted_steps, options.segment_steps - segment_steps)
+            let signed stride_steps ← minimum_int(minimum_int(event_steps, step_allowance), 512)
 
             if stride_steps ≽ 1 {
                 q1d_step.copy_component(density, mut stride_backup_density)
@@ -936,10 +936,10 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
                 let list<f32> logged_dt ← stride_dt_log.flatten()
                 let list<f32> logged_flux ← stride_diagnostics.flatten()
                 mut f64 stride_clock ← time
-                mut int replay_steps ← 0
+                mut signed replay_steps ← 0
                 mut bool stride_crossed ← false
 
-                while replay_steps ≺ stride_steps {
+                for ∞ while replay_steps ≺ stride_steps {
                     if logged_status[replay_steps] ≢ 0 {
                         break
                     }
@@ -1111,7 +1111,7 @@ fn advance_case_batch<size N, size F>(mut tensor<f32, [N]> density, mut tensor<f
                                 failure_termination ← "invalid_timestep"
                             }
                             else {
-                                mut int retries ← 0
+                                mut signed retries ← 0
                                 mut bool accepted ← false
 
                                 for exclusive 9 let attempt {

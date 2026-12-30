@@ -12,13 +12,13 @@ import from "./q1d_device_step" let device_step
 
 const string CHECKPOINT_SCHEMA = "faber.rocket-nozzle-flow.checkpoint"
 
-const int CHECKPOINT_VERSION = 1
+const signed CHECKPOINT_VERSION = 1
 
 @ public
 class Checkpoint {
-    let int version
+    let signed version
     let string case_content
-    let int cells
+    let signed cells
     let list<f32> state_density
     let list<f32> state_momentum_x
     let list<f32> state_total_energy
@@ -26,13 +26,13 @@ class Checkpoint {
 }
 
 @ public
-fn load_checkpoint(string path, string current_case_content, int expected_cells, f64 horizon) → Checkpoint ⇥ string {
+fn load_checkpoint(string path, string current_case_content, signed expected_cells, f64 horizon) → Checkpoint ⇥ string {
     let string wire ← read_checkpoint_wire(path)
     return parse_checkpoint(wire, current_case_content, expected_cells, horizon)
 }
 
 @ public
-fn parse_checkpoint(string wire, string current_case_content, int expected_cells, f64 horizon) → Checkpoint ⇥ string {
+fn parse_checkpoint(string wire, string current_case_content, signed expected_cells, f64 horizon) → Checkpoint ⇥ string {
     if expected_cells ≼ 0 {
         throw "Q1DCHK expected_cell_count_invalid"
     }
@@ -50,7 +50,7 @@ fn parse_checkpoint(string wire, string current_case_content, int expected_cells
         throw "Q1DCHK schema_mismatch"
     }
 
-    let int version ← integer_field(fields, "version", "checkpoint")
+    let signed version ← integer_field(fields, "version", "checkpoint")
 
     if version ≢ CHECKPOINT_VERSION {
         throw "Q1DCHK unsupported_version"
@@ -62,7 +62,7 @@ fn parse_checkpoint(string wire, string current_case_content, int expected_cells
         throw "Q1DCHK case_identity_mismatch"
     }
 
-    let int cells ← integer_field(fields, "cells", "checkpoint")
+    let signed cells ← integer_field(fields, "cells", "checkpoint")
 
     if cells ≢ expected_cells {
         throw "Q1DCHK cell_count_mismatch"
@@ -87,8 +87,8 @@ fn parse_checkpoint(string wire, string current_case_content, int expected_cells
         throw "Q1DCHK seed_time_out_of_horizon"
     }
 
-    let int accepted_steps ← integer_field(seed_fields, "accepted_steps", "checkpoint.seed")
-    let int rejected_attempts ← integer_field(seed_fields, "rejected_attempts", "checkpoint.seed")
+    let signed accepted_steps ← integer_field(seed_fields, "accepted_steps", "checkpoint.seed")
+    let signed rejected_attempts ← integer_field(seed_fields, "rejected_attempts", "checkpoint.seed")
 
     if accepted_steps ≺ 0 or rejected_attempts ≺ 0 {
         throw "Q1DCHK seed_step_count_invalid"
@@ -197,10 +197,10 @@ fn boolean_field(map<string, value> fields, string key, string path) → bool �
     return raw ↦ bool ⊥ false
 }
 
-fn integer_field(map<string, value> fields, string key, string path) → int ⇥ string {
+fn integer_field(map<string, value> fields, string key, string path) → signed ⇥ string {
     let value raw ← required(fields, key, path)
 
-    if raw ⊨ int then return raw ↦ int ⊥ 0
+    if raw ⊨ signed then return raw ↦ signed ⊥ 0
 
     throw "Q1DCHK wrong_type: " + path + "." + key + " must be an integer"
 }
@@ -208,14 +208,14 @@ fn integer_field(map<string, value> fields, string key, string path) → int ⇥
 fn number_field(map<string, value> fields, string key, string path) → float ⇥ string {
     let value raw ← required(fields, key, path)
 
-    if raw ⊨ int then return raw ↦ float ⊥ 0.0
+    if raw ⊨ signed then return raw ↦ float ⊥ 0.0
 
     if raw ⊨ float then return raw ↦ float ⊥ 0.0
 
     throw "Q1DCHK wrong_type: " + path + "." + key + " must be numeric"
 }
 
-fn f32_bits_field(map<string, value> fields, string key, int expected_cells) → list<f32> ⇥ string {
+fn f32_bits_field(map<string, value> fields, string key, signed expected_cells) → list<f32> ⇥ string {
     let value raw ← required(fields, key, "checkpoint")
 
     if raw ⊭ list<value> {
@@ -233,11 +233,11 @@ fn f32_bits_field(map<string, value> fields, string key, int expected_cells) →
     for exclusive values.length() let index {
         let value raw_bits ← values[index]
 
-        if raw_bits ⊭ int {
+        if raw_bits ⊭ signed {
             throw "Q1DCHK wrong_type: checkpoint." + key + " must contain integers"
         }
 
-        let int bits ← raw_bits ↦ int ⊥ (-1)
+        let signed bits ← raw_bits ↦ signed ⊥ (-1)
 
         if bits ≺ 0 or bits ≻ 4294967295 {
             throw "Q1DCHK state_bits_out_of_range: checkpoint." + key
@@ -270,7 +270,7 @@ fn f64_list_field(map<string, value> fields, string key, string path) → list<f
     for exclusive values.length() let index {
         let value raw_number ← values[index]
 
-        if raw_number ⊨ int {
+        if raw_number ⊨ signed {
             let float number ← raw_number ↦ float ⊥ 0.0
 
             if ¬ finite_f64(number ↦ f64) {
@@ -340,7 +340,7 @@ fn validate_state(list<f32> density, list<f32> momentum_x, list<f32> total_energ
 }
 
 fn validate_diagnostics(list<f64> times, list<f64> residuals, list<f64> mass_flow, list<f64> thrust, f64 time, f64 residual_initial) → void ⇥ string {
-    let int count ← times.length()
+    let signed count ← times.length()
 
     if count ≡ 0 or residuals.length() ≢ count or mass_flow.length() ≢ count or thrust.length() ≢ count {
         throw "Q1DCHK history_shape_mismatch"
