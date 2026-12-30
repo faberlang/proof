@@ -1,0 +1,1637 @@
++++ toml
+locale = "en"
+
++++ faber
+# Adaptive numerical ramp adapter joining scripta/ladder/ramp.fab with the
+# ladder queue runner and immutable ReceiptStore.
+# Persists every raw repetition atomically before advancing to its successor,
+# checks stdout oracles (including --extra overrides), records scrubbed setup,
+# work-count, contention/power, and peak metadata, excludes check-only and
+# expected-failure cases from throughput, and records forbidden fallback as
+# Refused without ever substituting a device or interpreter.
+
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:toml"
+import from "faber:value"
+import from "./catalog" let cat
+import from "./manifest" let m
+import from "./plan" let p
+import from "./queue" let q
+import from "./ramp" let rm
+import from "./receipt" let r
+import from "./resume" let res
+
+@ public
+const string RAMP_ADAPTER_SCHEMA = "proof.ladder.adapter_ramp.v1"
+
+@ public
+const unsigned RAMP_ADAPTER_VERSION = 1
+
+@ public
+const signed EX_UNAVAILABLE = 69
+
+@ public
+enum CaseDisposition {
+    Measure = 0,
+    SkipFixedCheck = 1,
+    SkipExpectedFailure = 2,
+    SkipNoArgs = 3,
+    SkipDiagnostics = 4
+}
+
+@ public
+enum RefusalKind {
+    None = 0,
+    DeviceUnsupported = 1,
+    EngineFallbackForbidden = 2
+}
+
+@ public
+union RampAdapterError {
+    @ shared
+    string message
+
+    InvalidConfig,
+    InvalidCase,
+    InvalidOracle,
+    InvalidExtraArgs,
+    DeviceRefused,
+    ForbiddenFallback,
+    RampFailure,
+    ReceiptFailure,
+    QueueFailure,
+    PlanFailure,
+    ManifestFailure,
+    CatalogFailure,
+    ResumeFailure,
+    IoFailure
+}
+
+@ public
+class PeakInputs {
+    let f64 ∪ none peak_gbps
+    let f64 ∪ none peak_gflops
+    let string profile_id
+}
+
+@ public
+class RuntimeNotes {
+    let string power_start
+    let string power_end
+    let bool power_regime_changed
+    let string contention_note
+    let string environment_note
+}
+
+@ public
+class RampAdapterConfig {
+    let string faber_bin
+    let string library_home
+    let string device
+    let string target
+    let unsigned threads
+    let unsigned start_n
+    let f64 limit_s
+    let f64 run_timeout_s
+    let unsigned repeat
+    let unsigned max_repetitions
+    let unsigned max_doublings
+    let unsigned max_n
+    let f64 wall_budget_s
+    let f64 nonlinearity_tolerance
+    let string extra_raw
+    let string cancel_file
+    let unsigned stop_after_launches
+    let string work_root
+    let string artifact_root
+    let signed lock_timeout_ms
+    let PeakInputs peaks
+    let RuntimeNotes notes
+    let string attempt_id_prefix
+}
+
+@ public
+class CaseHeader {
+    let string case_id
+    let string suite
+    let string case_name
+    let string case_path
+    let string header_path
+    let bool clean_room
+    let bool has_diagnostics
+    let list<string> args
+    let list<string> fixed_args
+    let string work_desc
+    let string default_oracle
+}
+
+@ public
+class OracleResolution {
+    let string text
+    let string source
+    let rm.UnitFacts facts
+}
+
+@ public
+class RefusalClassification {
+    let RefusalKind kind
+    let string diagnostic
+    let string detail
+}
+
+@ public
+class AppliedRates {
+    let f64 ∪ none pct_peak_gbps
+    let f64 ∪ none pct_peak_gflops
+}
+
+@ public
+class RampAdapterRunReport {
+    let string schema
+    let unsigned version
+    let string case_id
+    let string logical_point_key
+    let string input_shape
+    let list<string> fixed_args
+    let bool clean_room
+    let bool used_library_home
+    let CaseDisposition disposition
+    let string skip_reason
+    let string device
+    let string oracle_source
+    let rm.UnitFacts unit_facts
+    let PeakInputs peaks
+    let AppliedRates applied_rates
+    let RuntimeNotes notes
+    let rm.RampDecision decision
+    let unsigned launched_count
+    let unsigned persisted_count
+    let unsigned skipped_existing_count
+    let bool interrupted
+    let string diagnostic
+    let list<string> receipt_ids
+    let string record_summary
+}
+
+@ public
+class ScriptedCall {
+    let f64 wall_ms
+    let signed exit_code
+    let string stdout_text
+    let string stderr_text
+    let q.ChildOutcome outcome
+}
+
+@ public
+class ScriptedRunnerState {
+    let list<ScriptedCall> calls
+    let bool stop_at_call
+    let unsigned stop_index
+    mut unsigned idx
+    mut list<list<string>> seen_argvs
+}
+
+@ public
+class RampRunner {
+    let bool use_subprocess
+    let signed poll_interval_ms
+    let signed kill_grace_ms
+    mut ScriptedRunnerState ∪ none scripted
+}
+
+fn execute_scripted(mut ScriptedRunnerState st, q.WorkloadCommand cmd) → q.ChildExecution ⇥ RampAdapterError {
+    let list<string> captured ← copy cmd.argv
+    st.seen_argvs.append(captured)
+    let signed pos ↤ st.idx ⊥ 0
+    st.idx ↑
+    if st.stop_at_call and (st.idx - 1) ≡ st.stop_index {
+        return q.ChildExecution { outcome ← q.ChildOutcome.Cancelled, exit_code ← -1, pid ← 100 + pos, wall_ms ← 1.0, setup_ms ← 0.5, stdout_text ← "", stderr_text ← "", detail ← "simulated interrupt" }
+    }
+
+    require st.calls.length() ≻ 0 throw err_config("scripted runner requires at least one call")
+    let signed bounded ← when pos ≺ st.calls.length() then pos else st.calls.length() - 1
+    let ScriptedCall sc ← st.calls[bounded]
+    return q.ChildExecution { outcome ← sc.outcome, exit_code ← sc.exit_code, pid ← 200 + pos, wall_ms ← sc.wall_ms, setup_ms ← 2.0, stdout_text ← sc.stdout_text, stderr_text ← sc.stderr_text, detail ← "" }
+}
+
+fn run_with_runner(mut RampRunner runner, q.WorkloadCommand cmd, string work_dir, signed timeout_ms, signed budget_remaining_ms, string cancel_file) → q.ChildExecution ⇥ RampAdapterError {
+    if runner.use_subprocess {
+        return q.run_supervised_command(cmd, work_dir, timeout_ms, budget_remaining_ms, runner.poll_interval_ms, runner.kill_grace_ms, cancel_file, 0.0)
+    }
+
+    mut ScriptedRunnerState ∪ none maybe_st ← runner.scripted
+    require maybe_st ⊭ none throw err_config("scripted runner state is missing")
+    return execute_scripted(mut maybe_st, cmd)
+}
+
+class LevelState {
+    let list<rm.RampObservation> obs
+    let list<string> ids
+    let unsigned launched
+    let unsigned persisted
+    let unsigned skipped
+    let bool interrupted
+    let string diagnostic
+    let bool stop_now
+}
+
+class LoopState {
+    mut list<rm.RampObservation> observations
+    mut list<string> receipt_ids
+    mut unsigned launched
+    mut unsigned persisted
+    mut unsigned skipped
+    mut bool interrupted
+    mut string diagnostic
+    mut rm.RampDecision last_decision
+}
+
+class RunEnv {
+    let RampAdapterConfig cfg
+    let CaseHeader header
+    let string input_shape
+    let list<string> fixed_args
+    let OracleResolution oracle
+    let string plan_digest
+    let r.ReceiptStore store
+    let m.RunManifest manifest
+    mut RampRunner runner
+    let rm.RampConfig ramp_cfg
+}
+
+fn err_config(string msg) → RampAdapterError {
+    return variant InvalidConfig { message ← msg }
+}
+
+fn err_case(string msg) → RampAdapterError {
+    return variant InvalidCase { message ← msg }
+}
+
+fn err_oracle(string msg) → RampAdapterError {
+    return variant InvalidOracle { message ← msg }
+}
+
+fn err_extra(string msg) → RampAdapterError {
+    return variant InvalidExtraArgs { message ← msg }
+}
+
+fn err_io(string msg) → RampAdapterError {
+    return variant IoFailure { message ← msg }
+}
+
+@ public
+@ conversion
+fn from_ramp_error(rm.RampError err) → RampAdapterError {
+    return variant RampFailure { message ← err.message }
+}
+
+@ public
+@ conversion
+fn from_receipt_error(r.ReceiptError err) → RampAdapterError {
+    return variant ReceiptFailure { message ← err.message }
+}
+
+@ public
+@ conversion
+fn from_queue_error(q.QueueError err) → RampAdapterError {
+    return variant QueueFailure { message ← err.message }
+}
+
+@ public
+@ conversion
+fn from_plan_error(p.PlanError err) → RampAdapterError {
+    return variant PlanFailure { message ← err.message }
+}
+
+@ public
+@ conversion
+fn from_manifest_error(m.ManifestError err) → RampAdapterError {
+    return variant ManifestFailure { message ← err.message }
+}
+
+@ public
+@ conversion
+fn from_catalog_error(cat.CatalogError err) → RampAdapterError {
+    return variant CatalogFailure { message ← err.message }
+}
+
+@ public
+@ conversion
+fn from_resume_error(res.ResumeError err) → RampAdapterError {
+    return variant ResumeFailure { message ← err.message }
+}
+
+@ public
+fn adapter_error_tag(RampAdapterError err) → string {
+    match all err {
+        case InvalidConfig let ? then return "invalid_config"
+        case InvalidCase let ? then return "invalid_case"
+        case InvalidOracle let ? then return "invalid_oracle"
+        case InvalidExtraArgs let ? then return "invalid_extra_args"
+        case DeviceRefused let ? then return "device_refused"
+        case ForbiddenFallback let ? then return "forbidden_fallback"
+        case RampFailure let ? then return "ramp_failure"
+        case ReceiptFailure let ? then return "receipt_failure"
+        case QueueFailure let ? then return "queue_failure"
+        case PlanFailure let ? then return "plan_failure"
+        case ManifestFailure let ? then return "manifest_failure"
+        case CatalogFailure let ? then return "catalog_failure"
+        case ResumeFailure let ? then return "resume_failure"
+        case IoFailure let ? then return "io_failure"
+    }
+}
+
+@ public
+fn disposition_name(CaseDisposition d) → string {
+    match all d {
+        case CaseDisposition.Measure then return "measure"
+        case CaseDisposition.SkipFixedCheck then return "skip_fixed_check"
+        case CaseDisposition.SkipExpectedFailure then return "skip_expected_failure"
+        case CaseDisposition.SkipNoArgs then return "skip_no_args"
+        case CaseDisposition.SkipDiagnostics then return "skip_diagnostics"
+    }
+}
+
+@ public
+fn refusal_kind_name(RefusalKind k) → string {
+    match all k {
+        case RefusalKind.None then return "none"
+        case RefusalKind.DeviceUnsupported then return "device_unsupported"
+        case RefusalKind.EngineFallbackForbidden then return "engine_fallback_forbidden"
+    }
+}
+
+@ public
+fn empty_peak_inputs() → PeakInputs {
+    return PeakInputs { peak_gbps ← null, peak_gflops ← null, profile_id ← "" }
+}
+
+@ public
+fn default_runtime_notes() → RuntimeNotes {
+    return RuntimeNotes { power_start ← "unknown", power_end ← "unknown", power_regime_changed ← false, contention_note ← "unknown", environment_note ← "" }
+}
+
+@ public
+fn default_adapter_config(string faber_bin, string device coalesce "cpu", string library_home coalesce "") → RampAdapterConfig {
+    return RampAdapterConfig { faber_bin ← faber_bin, library_home ← library_home, device ← device, target ← "run-device", threads ← 1, start_n ← rm.DEFAULT_START_N, limit_s ← rm.DEFAULT_LIMIT_S, run_timeout_s ← rm.DEFAULT_RUN_TIMEOUT_S, repeat ← rm.DEFAULT_REPEAT, max_repetitions ← rm.DEFAULT_MAX_REPETITIONS, max_doublings ← rm.DEFAULT_MAX_DOUBLINGS, max_n ← rm.DEFAULT_MAX_N, wall_budget_s ← rm.DEFAULT_WALL_BUDGET_S, nonlinearity_tolerance ← rm.NONLINEARITY_TOLERANCE, extra_raw ← "", cancel_file ← "", stop_after_launches ← 0, work_root ← "", artifact_root ← "", lock_timeout_ms ← 0, peaks ← empty_peak_inputs(), notes ← default_runtime_notes(), attempt_id_prefix ← "ramp" }
+}
+
+@ public
+fn default_subprocess_runner() → RampRunner {
+    return RampRunner { use_subprocess ← true, poll_interval_ms ← 15, kill_grace_ms ← 120, scripted ← null }
+}
+
+@ public
+fn scripted_ramp_runner(list<ScriptedCall> calls, bool stop_at_call coalesce false, unsigned stop_index coalesce 0) → RampRunner {
+    let ScriptedRunnerState st ← ScriptedRunnerState { calls ← calls, stop_at_call ← stop_at_call, stop_index ← stop_index, idx ← 0, seen_argvs ← empty }
+    return RampRunner { use_subprocess ← false, poll_interval_ms ← 15, kill_grace_ms ← 120, scripted ← st }
+}
+
+@ public
+fn scripted_seen_argvs(RampRunner runner) → list<list<string>> {
+    let ScriptedRunnerState ∪ none maybe_st ← runner.scripted
+    if maybe_st ⊨ none then return empty
+
+    return maybe_st.seen_argvs
+}
+
+@ public
+fn resolve_library_home(string explicit_home, bool clean_room) → string {
+    if clean_room then return ""
+
+    return explicit_home.trim()
+}
+
+@ public
+fn validate_adapter_config(RampAdapterConfig cfg) → void ⇥ RampAdapterError {
+    require cfg.faber_bin.trim().length() ≻ 0 throw err_config("faber_bin must not be empty")
+    require cfg.device.trim().length() ≻ 0 throw err_config("device must not be empty")
+    require cfg.target.trim().length() ≻ 0 throw err_config("target must not be empty")
+    require cfg.threads ≻ 0 throw err_config("threads must be positive")
+    require cfg.start_n ≻ 0 throw err_config("start_n must be positive")
+    require cfg.limit_s.finite() and cfg.limit_s ≻ 0.0 throw err_config("limit_s must be finite and positive")
+    require cfg.run_timeout_s.finite() and cfg.run_timeout_s ≻ 0.0 throw err_config("run_timeout_s must be finite and positive")
+    require cfg.max_repetitions ≻ 0 throw err_config("max_repetitions must be positive")
+    require cfg.repeat ≻ 0 and cfg.repeat ≼ cfg.max_repetitions throw err_config("repeat must be in 1..=max_repetitions")
+    require cfg.max_doublings ≻ 0 throw err_config("max_doublings must be positive")
+    require cfg.wall_budget_s.finite() and cfg.wall_budget_s ≻ 0.0 throw err_config("wall_budget_s must be finite and positive")
+    require cfg.attempt_id_prefix.trim().length() ≻ 0 throw err_config("attempt_id_prefix must not be empty")
+    let f64 ∪ none p_gbps ← cfg.peaks.peak_gbps
+    if p_gbps ⊭ none {
+        let f64 val ← p_gbps
+        require val.finite() and val ≻ 0.0 throw err_config("peak_gbps must be finite and positive")
+    }
+
+    let f64 ∪ none p_gflops ← cfg.peaks.peak_gflops
+    if p_gflops ⊭ none {
+        let f64 val ← p_gflops
+        require val.finite() and val ≻ 0.0 throw err_config("peak_gflops must be finite and positive")
+    }
+}
+
+class SplitState {
+    mut list<string> tokens
+    mut list<string> cur
+    mut bool has_token
+    mut bool in_single
+    mut bool in_double
+    mut bool escaped
+}
+
+fn flush_split_token(mut SplitState st) → void {
+    if ¬ st.has_token then return
+
+    st.tokens.append(st.cur.join(""))
+    st.cur ← empty
+    st.has_token ← false
+}
+
+fn step_split_char(mut SplitState st, string[1] ch) → void {
+    if st.escaped {
+        st.cur.append(ch)
+        st.escaped ← false
+        st.has_token ← true
+        return
+    }
+    if st.in_single {
+        if ch ≡ "'" {
+            st.in_single ← false
+        }
+        else {
+            st.cur.append(ch)
+        }
+
+        return
+    }
+    if ch ≡ "\\" {
+        st.escaped ← true
+        st.has_token ← true
+        return
+    }
+    if st.in_double {
+        if ch ≡ «"» {
+            st.in_double ← false
+        }
+        else {
+            st.cur.append(ch)
+        }
+
+        return
+    }
+
+    step_split_unquoted(mut st, ch)
+}
+
+fn step_split_unquoted(mut SplitState st, string[1] ch) → void {
+    if ch ≡ "'" {
+        st.in_single ← true
+        st.has_token ← true
+        return
+    }
+    if ch ≡ «"» {
+        st.in_double ← true
+        st.has_token ← true
+        return
+    }
+    if ch.space() {
+        flush_split_token(mut st)
+        return
+    }
+
+    st.cur.append(ch)
+    st.has_token ← true
+}
+
+@ public
+fn split_extra_args(string raw) → list<string> ⇥ RampAdapterError {
+    mut SplitState st ← SplitState { tokens ← empty, cur ← empty, has_token ← false, in_single ← false, in_double ← false, escaped ← false }
+
+    for from raw let ch {
+        step_split_char(mut st, ch)
+    }
+
+    reject st.escaped throw err_extra("trailing escape in --extra arguments")
+    reject st.in_single throw err_extra("unclosed single quote in --extra arguments")
+    reject st.in_double throw err_extra("unclosed double quote in --extra arguments")
+    flush_split_token(mut st)
+    return st.tokens
+}
+
+fn extract_section_text(string content, string marker) → string {
+    let list<string> lines ← content.split("\n")
+    mut bool inside ← false
+    mut list<string> out ← empty
+
+    for from lines let line {
+        if ¬ inside {
+            if line.trim() ≡ marker {
+                inside ← true
+            }
+
+            continue
+        }
+        if line.starts_with("+++ ") then break
+
+        out.append(line)
+    }
+
+    return out.join("\n")
+}
+
+fn read_value_string_list(value v) → list<string> {
+    if ¬ value.is_list(v) then return empty
+
+    mut list<string> out ← empty
+    mut signed i ← 0
+
+    for ∞ {
+        let value item ← value.get_index(v, i)
+        if value.is_null(item) then break
+
+        if value.is_string(item) {
+            let string s ↤ item ⊥ ""
+            out.append(s)
+        }
+        elif value.is_int(item) {
+            let signed n ↤ item ⊥ 0
+            out.append("§"(n))
+        }
+        elif value.is_bool(item) {
+            let bool b ↤ item ⊥ false
+            out.append("§"(b))
+        }
+
+        i ↑
+    }
+
+    return out
+}
+
+fn has_diagnostics_field(value doc) → bool {
+    let value diag ← value.get(doc, "diagnostics")
+    if value.is_null(diag) then return false
+    if value.is_bool(diag) {
+        let bool flag ↤ diag ⊥ false
+        return flag
+    }
+    if value.is_string(diag) {
+        let string s ↤ diag ⊥ ""
+        return s.trim().length() ≻ 0
+    }
+    if value.is_list(diag) {
+        let value first ← value.get_index(diag, 0)
+        return ¬ value.is_null(first)
+    }
+
+    return value.is_map(diag)
+}
+
+fn is_clean_room_rel_path(string rel_path) → bool {
+    let string norm ← rel_path.replace("\\", "/")
+    return norm.starts_with("clean-room/") or norm.contains("/clean-room/")
+}
+
+class CaseFiles {
+    let string case_path
+    let string header_path
+    let string rel_path
+}
+
+class ExistingRep {
+    let list<rm.RampObservation> obs
+    let list<string> ids
+    let bool has_terminal
+    let bool has_pass
+}
+
+class RepRunResult {
+    let r.AttemptReceipt receipt
+    let string diagnostic
+    let bool interrupted
+}
+
+fn resolve_case_files(string suite_dir, string case_name) → CaseFiles ⇥ RampAdapterError {
+    let string rel ← m.normalize_rel_path("", case_name)
+    let string pkg_dir ← path.join([suite_dir, rel])
+    let string pkg_toml ← path.join([pkg_dir, "faber.toml"])
+    if fs.is_regular(pkg_toml) {
+        let string hdr ← path.join([pkg_dir, "src", "main.fab"])
+        return CaseFiles { case_path ← pkg_dir, header_path ← hdr, rel_path ← rel }
+    }
+
+    let string main_file ← path.join([pkg_dir, "main.fab"])
+    return CaseFiles { case_path ← main_file, header_path ← main_file, rel_path ← rel }
+}
+
+fn parse_header_toml_text(string toml_text, string label) → value ⇥ RampAdapterError {
+    if toml_text.trim().length() ≡ 0 {
+        do {
+            return toml.parse("")
+        }
+        catch err {
+            throw err_case("failed to initialize empty header for §"(label))
+        }
+    }
+
+    do {
+        return toml.parse(toml_text)
+    }
+    catch err {
+        throw err_case("invalid +++ toml header in §"(label))
+    }
+}
+
+fn read_text_file(string file_path, string label) → string ⇥ RampAdapterError {
+    require fs.is_regular(file_path) throw err_case("missing §"(label))
+    do {
+        return fs.read_file<string>(file_path)
+    }
+    catch err {
+        throw err_io("failed to read §"(label))
+    }
+}
+
+@ public
+fn load_case_header(string suite_dir, string suite_name, string case_name) → CaseHeader ⇥ RampAdapterError {
+    let _ files ← resolve_case_files(suite_dir, case_name)
+    let string content ← read_text_file(files.header_path, "case header file")
+    let string toml_text ← extract_section_text(content, "+++ toml")
+    let value doc ← parse_header_toml_text(toml_text, files.rel_path)
+    let value case_tbl ← value.get(doc, "case")
+    let list<string> args ← when value.is_map(case_tbl) then read_value_string_list(value.get(case_tbl, "args")) else empty
+    let list<string> fixed ← rm.select_fixed_args(args, null)
+    let value work_v ← value.get(doc, "work")
+    let string work_desc ← when value.is_string(work_v) then (work_v ↦ string ⊥ "") else ""
+    let string oracle ← extract_section_text(content, "+++ text stdout")
+    let string cid ← "§:§"(suite_name, files.rel_path)
+    return CaseHeader { case_id ← cid, suite ← suite_name, case_name ← files.rel_path, case_path ← files.case_path, header_path ← files.header_path, clean_room ← is_clean_room_rel_path(files.rel_path), has_diagnostics ← has_diagnostics_field(doc), args ← args, fixed_args ← fixed, work_desc ← work_desc, default_oracle ← oracle }
+}
+
+@ public
+fn classify_case_disposition(cat.CatalogEntry ∪ none entry, CaseHeader header) → CaseDisposition {
+    if entry ⊭ none {
+        let cat.CatalogEntry e ← entry
+        let string kind_name ← cat.entry_kind_name(e.kind)
+        if kind_name ≡ "fixed_check" then return CaseDisposition.SkipFixedCheck
+        if kind_name ≡ "expected_failure" then return CaseDisposition.SkipExpectedFailure
+    }
+    if header.has_diagnostics then return CaseDisposition.SkipDiagnostics
+    if header.args.length() ≡ 0 then return CaseDisposition.SkipNoArgs
+
+    return CaseDisposition.Measure
+}
+
+@ public
+fn skip_reason_for(CaseDisposition d) → string {
+    match all d {
+        case CaseDisposition.Measure then return ""
+        case CaseDisposition.SkipFixedCheck then return "check-only case (fixed_check)"
+        case CaseDisposition.SkipExpectedFailure then return "expected diagnostic refusal (expected_failure)"
+        case CaseDisposition.SkipNoArgs then return "non-ramp case (no [case].args)"
+        case CaseDisposition.SkipDiagnostics then return "reject oracle (diagnostics)"
+    }
+}
+
+fn parse_unsigned_token(string raw) → unsigned ∪ none {
+    let string trimmed ← raw.trim()
+    let signed n ← trimmed ↦ signed ⊥ -1
+    if n ≺ 0 then return null
+
+    return n ↦ unsigned ⊥ 0
+}
+
+@ public
+fn parse_unit_facts(string oracle_text) → rm.UnitFacts {
+    mut string unit_name ← ""
+    mut unsigned ∪ none bytes_u ← null
+    mut unsigned ∪ none flops_u ← null
+
+    for from oracle_text.split("\n") let raw_line {
+        let string line ← raw_line.trim()
+        if line.starts_with("unit ") {
+            unit_name ← line.slice(5, line.length()) ⊥ ""
+        }
+        elif line.starts_with("bytes_per_unit ") {
+            bytes_u ← parse_unsigned_token(line.slice(15, line.length()) ⊥ "")
+        }
+        elif line.starts_with("flops_per_unit ") {
+            flops_u ← parse_unsigned_token(line.slice(15, line.length()) ⊥ "")
+        }
+    }
+
+    return rm.UnitFacts { unit ← unit_name.trim(), bytes_per_unit ← bytes_u, flops_per_unit ← flops_u }
+}
+
+fn string_lists_equal(list<string> a, list<string> b) → bool {
+    if a.length() ≢ b.length() then return false
+
+    for exclusive a.length() let i {
+        if a[i] ≢ b[i] then return false
+    }
+
+    return true
+}
+
+fn case_directory_of(CaseHeader header) → string {
+    if fs.is_directory(header.case_path) then return header.case_path
+
+    return path.parent(header.case_path)
+}
+
+fn probe_override_oracle(string ref_script, string form_arg, mut RampRunner runner, string work_dir, string python_bin) → string ∪ none {
+    if ¬ fs.is_regular(ref_script) then return null
+
+    let map<string, string> env ← empty
+    let q.WorkloadCommand cmd ← q.WorkloadCommand { argv ← [python_bin, ref_script, "--form", form_arg], cwd ← case_directory_of_script(ref_script), env ← env, env_remove ← empty }
+    do {
+        let q.ChildExecution exec ← run_with_runner(mut runner, cmd, work_dir, 30000, 30000, "")
+        if q.child_outcome_name(exec.outcome) ≡ "exited" and exec.exit_code ≡ 0 and exec.stdout_text.trim().length() ≻ 0 {
+            return exec.stdout_text
+        }
+    }
+    catch err {
+        return null
+    }
+
+    return null
+}
+
+fn case_directory_of_script(string script_path) → string {
+    return path.parent(script_path)
+}
+
+@ public
+fn resolve_oracle_for_args(CaseHeader header, list<string> fixed_args, string explicit_oracle, mut RampRunner runner, string work_dir, string python_bin coalesce "python3") → OracleResolution ⇥ RampAdapterError {
+    if explicit_oracle.trim().length() ≻ 0 {
+        return OracleResolution { text ← explicit_oracle, source ← "override", facts ← parse_unit_facts(explicit_oracle) }
+    }
+
+    let bool args_changed ← fixed_args.length() ≻ 0 and ¬ string_lists_equal(fixed_args, header.fixed_args)
+    if args_changed {
+        let string ref_path ← path.join([case_directory_of(header), "reference.py"])
+        let string ∪ none probed ← probe_override_oracle(ref_path, fixed_args[0], mut runner, work_dir, python_bin)
+        if probed ⊭ none {
+            let string oracle_text ← probed
+            return OracleResolution { text ← oracle_text, source ← "override", facts ← parse_unit_facts(oracle_text) }
+        }
+    }
+
+    require header.default_oracle.trim().length() ≻ 0 throw err_oracle("case has no +++ text stdout oracle")
+    return OracleResolution { text ← header.default_oracle, source ← "header", facts ← parse_unit_facts(header.default_oracle) }
+}
+
+@ public
+fn select_effective_fixed_args(CaseHeader header, string extra_raw) → list<string> ⇥ RampAdapterError {
+    if extra_raw.trim().length() ≡ 0 then return rm.select_fixed_args(header.args, null)
+
+    let list<string> parsed ← split_extra_args(extra_raw)
+    return rm.select_fixed_args(header.args, parsed)
+}
+
+@ public
+fn input_shape_for_args(list<string> fixed_args) → string {
+    if fixed_args.length() ≡ 0 then return "default"
+
+    return "args=§"(fixed_args.join(","))
+}
+
+@ public
+fn build_runner_command(RampAdapterConfig cfg, CaseHeader header, unsigned n, list<string> fixed_args, string cwd) → q.WorkloadCommand {
+    mut list<string> argv ← [cfg.faber_bin, "run", "--device", cfg.device]
+    let string lib_home ← resolve_library_home(cfg.library_home, header.clean_room)
+    if lib_home.length() ≻ 0 {
+        argv.append("--library-home")
+        argv.append(lib_home)
+    }
+
+    argv.append(header.case_path)
+    argv.append("--")
+    argv.extend(rm.build_case_argv(n, fixed_args))
+    let map<string, string> env ← empty
+    return q.WorkloadCommand { argv ← argv, cwd ← cwd, env ← env, env_remove ← empty }
+}
+
+fn extract_diagnostic_message(string stderr_text, string fallback_diag) → string {
+    for from stderr_text.split("\n") let raw_line {
+        let string line ← raw_line.trim()
+        if line.starts_with("message:") {
+            let string detail ← line.slice(8, line.length()) ⊥ ""
+            if detail.trim().length() ≻ 0 then return detail.trim()
+        }
+    }
+
+    let string cleaned ← stderr_text.trim()
+    if cleaned.length() ≻ 0 then return cleaned
+
+    return fallback_diag
+}
+
+fn find_engine_fallback_tag(string stderr_text) → string {
+    if stderr_text.contains("ENGINE001") then return "ENGINE001"
+    if stderr_text.contains("ENGINE002") then return "ENGINE002"
+
+    let string low ← stderr_text.lowercase()
+    if low.contains("falling back to") or low.contains("silent fallback") or low.contains("substituted device") {
+        return "SILENT_DEVICE_FALLBACK"
+    }
+
+    return ""
+}
+
+fn find_device_unsupported_tag(string stderr_text) → string {
+    if stderr_text.contains("error[PKG001:E_DEVICE_UNSUPPORTED_not_yet]") then return "PKG001:E_DEVICE_UNSUPPORTED_not_yet"
+    if stderr_text.contains("error[PKG001:E_DEVICE_UNSUPPORTED]") then return "PKG001:E_DEVICE_UNSUPPORTED"
+
+    return ""
+}
+
+@ public
+fn classify_refusal(signed exit_code, string stderr_text) → RefusalClassification {
+    let string fallback_tag ← find_engine_fallback_tag(stderr_text)
+    if fallback_tag.length() ≻ 0 {
+        let string msg ← extract_diagnostic_message(stderr_text, fallback_tag)
+        let string detail ← r.scrub_public_text("§: §"(fallback_tag, msg))
+        return RefusalClassification { kind ← RefusalKind.EngineFallbackForbidden, diagnostic ← fallback_tag, detail ← detail }
+    }
+    if exit_code ≡ EX_UNAVAILABLE {
+        let string unsup_tag ← find_device_unsupported_tag(stderr_text)
+        if unsup_tag.length() ≻ 0 {
+            let string msg ← extract_diagnostic_message(stderr_text, unsup_tag)
+            let string detail ← r.scrub_public_text("§: §"(unsup_tag, msg))
+            return RefusalClassification { kind ← RefusalKind.DeviceUnsupported, diagnostic ← unsup_tag, detail ← detail }
+        }
+    }
+
+    return RefusalClassification { kind ← RefusalKind.None, diagnostic ← "", detail ← "" }
+}
+
+fn sanitize_note_value(string raw) → string {
+    let string scrubbed ← r.scrub_public_text(raw.trim()).replace(";", ",").replace("\n", " ")
+    if scrubbed.length() ≡ 0 then return "unknown"
+
+    return scrubbed
+}
+
+fn provider_mode(bool clean_room, string library_home) → string {
+    if clean_room then return "none"
+    if library_home.trim().length() ≻ 0 then return "explicit"
+
+    return "default"
+}
+
+@ public
+fn build_metadata_note(RampAdapterConfig cfg, CaseHeader header, string oracle_source, f64 setup_ms) → string {
+    let string lib_mode ← provider_mode(header.clean_room, cfg.library_home)
+    let string changed ← when cfg.notes.power_regime_changed then "true" else "false"
+    mut list<string> parts ← ["setup_ms=§"(setup_ms), "power_start=§"(sanitize_note_value(cfg.notes.power_start)), "power_end=§"(sanitize_note_value(cfg.notes.power_end)), "power_changed=§"(changed), "contention=§"(sanitize_note_value(cfg.notes.contention_note)), "oracle=§"(oracle_source), "provider=§"(lib_mode)]
+    if cfg.peaks.profile_id.trim().length() ≻ 0 {
+        parts.append("peak_profile=§"(sanitize_note_value(cfg.peaks.profile_id)))
+    }
+    if cfg.notes.environment_note.trim().length() ≻ 0 {
+        parts.append("env_note=§"(sanitize_note_value(cfg.notes.environment_note)))
+    }
+
+    return r.scrub_public_text(parts.join("; "))
+}
+
+@ public
+fn build_work_counters(unsigned n, f64 setup_ms, rm.UnitFacts facts, PeakInputs peaks, bool power_changed) → list<r.WorkCounter> {
+    let f64 safe_setup ← when setup_ms.finite() and setup_ms ≽ 0.0 then setup_ms else 0.0
+    let f64 n_val ↤ n
+    let f64 changed_val ← when power_changed then 1.0 else 0.0
+    mut list<r.WorkCounter> out ← [r.WorkCounter { name ← "n", value ← n_val, unit ← "unit" }, r.WorkCounter { name ← "power_regime_changed", value ← changed_val, unit ← "flag" }, r.WorkCounter { name ← "setup_ms", value ← safe_setup, unit ← "ms" }]
+    let unsigned ∪ none b_opt ← facts.bytes_per_unit
+    if b_opt ⊭ none {
+        let unsigned b ← b_opt
+        let f64 bf ↤ b
+        out.append(r.WorkCounter { name ← "bytes_per_unit", value ← bf, unit ← "B" })
+    }
+
+    let unsigned ∪ none f_opt ← facts.flops_per_unit
+    if f_opt ⊭ none {
+        let unsigned f ← f_opt
+        let f64 ff ↤ f
+        out.append(r.WorkCounter { name ← "flops_per_unit", value ← ff, unit ← "flop" })
+    }
+
+    let f64 ∪ none pg ← peaks.peak_gbps
+    if pg ⊭ none {
+        let f64 val ← pg
+        out.append(r.WorkCounter { name ← "peak_gbps", value ← val, unit ← "GB/s" })
+    }
+
+    let f64 ∪ none pfl ← peaks.peak_gflops
+    if pfl ⊭ none {
+        let f64 val ← pfl
+        out.append(r.WorkCounter { name ← "peak_gflops", value ← val, unit ← "GFLOP/s" })
+    }
+
+    return out
+}
+
+fn pct_of_peak(f64 ∪ none achieved_opt, f64 ∪ none ceiling_opt) → f64 ∪ none {
+    if achieved_opt ⊨ none then return null
+    if ceiling_opt ⊨ none then return null
+
+    let f64 achieved ← achieved_opt
+    let f64 ceiling ← ceiling_opt
+    if ceiling ≼ 0.0 then return null
+
+    let f64 pct ← 100.0 * achieved ÷ ceiling
+    if ¬ pct.finite() then return null
+
+    return pct
+}
+
+@ public
+fn compute_applied_rates(rm.RampSummary summary, PeakInputs peaks) → AppliedRates {
+    return AppliedRates { pct_peak_gbps ← pct_of_peak(summary.gb_per_s, peaks.peak_gbps), pct_peak_gflops ← pct_of_peak(summary.gflop_per_s, peaks.peak_gflops) }
+}
+
+@ public
+fn compute_ramp_plan_digest(RampAdapterConfig cfg, CaseHeader header, string oracle_text, list<string> fixed_args) → string ⇥ RampAdapterError {
+    let string shape ← input_shape_for_args(fixed_args)
+    let string lib_mode ← provider_mode(header.clean_room, cfg.library_home)
+    let string p_gb ← when cfg.peaks.peak_gbps ⊭ none then "§"(cfg.peaks.peak_gbps) else "none"
+    let string p_fl ← when cfg.peaks.peak_gflops ⊭ none then "§"(cfg.peaks.peak_gflops) else "none"
+    let list<string> parts ← [RAMP_ADAPTER_SCHEMA, header.case_id, shape, fixed_args.join(","), cfg.target, cfg.device, "§"(cfg.threads), "§"(cfg.start_n), "§"(cfg.limit_s), "§"(cfg.repeat), lib_mode, cfg.peaks.profile_id, p_gb, p_fl, m.sha256_text(oracle_text)]
+    return m.sha256_text(parts.join("|"))
+}
+
+fn level_point_key(RampAdapterConfig cfg, string case_id, string input_shape, unsigned n) → string {
+    return p.make_point_key(p.PlanMode.Production, case_id, "default", input_shape, "n=§"(n), cfg.target, cfg.device, cfg.threads, 0)
+}
+
+fn make_attempt_id(string prefix, unsigned n, unsigned rep, list<string> existing_ids) → string {
+    mut set<string> used ← empty
+
+    for from existing_ids let id {
+        used.add(id)
+    }
+
+    mut signed seq ← existing_ids.length() + 1
+
+    for ∞ {
+        let string candidate ← "§-n§-r§-a§"(prefix, n, rep, seq)
+        if candidate ∉ used then return candidate
+
+        seq ↑
+    }
+}
+
+fn is_terminal_nonpass(r.AttemptReceipt rec) → bool {
+    return r.attempt_status_name(rec.status) ∈ ["failed", "refused", "timed_out"]
+}
+
+fn make_receipt_draft(RunEnv env, string logical_key, string attempt_id, unsigned n, q.ChildExecution exec, r.AttemptStatus status, r.CorrectnessVerdict correctness, string detail) → r.AttemptReceipt ⇥ RampAdapterError {
+    let r.ReceiptIdentity id ← r.bind_receipt_identity(logical_key, env.plan_digest, env.manifest)
+    let f64 ms ← when exec.wall_ms ≻ 0.0 then exec.wall_ms else 0.001
+    let string meta ← build_metadata_note(env.cfg, env.header, env.oracle.source, exec.setup_ms)
+    let string reason ← when detail.trim().length() ≻ 0 then r.scrub_public_text("§ | §"(detail.trim(), meta)) else meta
+    let list<r.WorkCounter> counters ← build_work_counters(n, exec.setup_ms, env.oracle.facts, env.cfg.peaks, env.cfg.notes.power_regime_changed)
+    let signed ∪ none exit_opt ← when q.child_outcome_name(exec.outcome) ≡ "exited" then exec.exit_code else null
+    return r.AttemptReceipt { schema ← r.RECEIPT_SCHEMA, identity ← id, attempt_id ← attempt_id, kind ← r.AttemptKind.Measured, status ← status, correctness ← correctness, duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms }, work_counters ← counters, exit_status ← exit_opt, reason ← reason, artifact_digests ← empty, record_sha256 ← "" }
+}
+
+class InterpretedOutcome {
+    let r.AttemptStatus status
+    let r.CorrectnessVerdict correctness
+    let string detail
+    let string diagnostic
+}
+
+fn interpret_child_execution(unsigned n, string oracle_text, q.ChildExecution exec) → InterpretedOutcome {
+    let string out_tag ← q.child_outcome_name(exec.outcome)
+    if out_tag ≡ "timed_out" then return InterpretedOutcome { status ← r.AttemptStatus.TimedOut, correctness ← r.CorrectnessVerdict.NotRun, detail ← "per-point deadline exceeded", diagnostic ← "TIMEOUT" }
+    if out_tag ≡ "cancelled" then return InterpretedOutcome { status ← r.AttemptStatus.Interrupted, correctness ← r.CorrectnessVerdict.NotRun, detail ← "interrupted during execution", diagnostic ← "CANCELLED" }
+    if out_tag ≡ "spawn_failed" then return InterpretedOutcome { status ← r.AttemptStatus.Failed, correctness ← r.CorrectnessVerdict.NotRun, detail ← r.scrub_public_text("spawn failed: §"(exec.detail)), diagnostic ← "SPAWN_FAILED" }
+
+    let RefusalClassification refusal ← classify_refusal(exec.exit_code, exec.stderr_text)
+    if refusal_kind_name(refusal.kind) ≡ "engine_fallback_forbidden" then return InterpretedOutcome { status ← r.AttemptStatus.Refused, correctness ← r.CorrectnessVerdict.Failed, detail ← refusal.detail, diagnostic ← refusal.diagnostic }
+    if refusal_kind_name(refusal.kind) ≡ "device_unsupported" then return InterpretedOutcome { status ← r.AttemptStatus.Refused, correctness ← r.CorrectnessVerdict.NotRun, detail ← refusal.detail, diagnostic ← refusal.diagnostic }
+    if exec.exit_code ≢ 0 then return InterpretedOutcome { status ← r.AttemptStatus.Failed, correctness ← r.CorrectnessVerdict.NotRun, detail ← r.scrub_public_text("exit §: §"(exec.exit_code, exec.stderr_text.trim())), diagnostic ← "EXIT_NONZERO" }
+    if exec.stdout_text.trim() ≢ oracle_text.trim() then return InterpretedOutcome { status ← r.AttemptStatus.Failed, correctness ← r.CorrectnessVerdict.Failed, detail ← "stdout differs from oracle at n=§"(n), diagnostic ← "ORACLE_MISMATCH" }
+
+    return InterpretedOutcome { status ← r.AttemptStatus.Passed, correctness ← r.CorrectnessVerdict.Passed, detail ← "", diagnostic ← "" }
+}
+
+fn load_matching_attempts(RunEnv env, string logical_key) → list<r.AttemptReceipt> ⇥ RampAdapterError {
+    let string want_resume ← m.resume_key(m.canonical_manifest(env.manifest))
+    let list<r.AttemptReceipt> all ← r.list_attempts(env.store, logical_key, env.cfg.artifact_root)
+    mut list<r.AttemptReceipt> matched ← empty
+
+    for from all let rec {
+        if rec.identity.plan_digest ≡ env.plan_digest and rec.identity.resume_key ≡ want_resume {
+            matched.append(rec)
+        }
+    }
+
+    return matched
+}
+
+fn collect_existing_for_rep(RunEnv env, string logical_key, unsigned n) → ExistingRep ⇥ RampAdapterError {
+    let list<r.AttemptReceipt> matching ← load_matching_attempts(env, logical_key)
+    mut list<rm.RampObservation> obs ← empty
+    mut list<string> ids ← empty
+    mut bool has_terminal ← false
+    mut bool has_pass ← false
+
+    for from matching let rec {
+        obs.append(rm.observation_from_receipt(rec, env.input_shape, n))
+        ids.append(rec.attempt_id)
+        if r.is_qualifying_pass(rec) {
+            has_pass ← true
+        }
+        elif is_terminal_nonpass(rec) {
+            has_terminal ← true
+        }
+    }
+
+    return ExistingRep { obs ← obs, ids ← ids, has_terminal ← has_terminal, has_pass ← has_pass }
+}
+
+fn is_cancelled(string cancel_file) → bool {
+    if cancel_file.trim().length() ≡ 0 then return false
+
+    return fs.exists(cancel_file)
+}
+
+fn make_work_dir(string work_root) → string ⇥ RampAdapterError {
+    do {
+        return fs.create_temp_dir(work_root, "proof-ramp-")
+    }
+    catch err {
+        throw err_io("failed to create scratch directory")
+    }
+}
+
+fn run_one_rep(mut RunEnv env, string logical_key, unsigned n, unsigned rep, list<string> existing_ids, signed remaining_budget_ms) → RepRunResult ⇥ RampAdapterError {
+    let string work_dir ← make_work_dir(env.cfg.work_root)
+    let q.WorkloadCommand cmd ← build_runner_command(env.cfg, env.header, n, env.fixed_args, work_dir)
+    let signed timeout_ms ↤ (env.cfg.run_timeout_s * 1000.0) via floor ⊥ 120000
+    let q.ChildExecution exec ← run_with_runner(mut env.runner, cmd, work_dir, timeout_ms, remaining_budget_ms, env.cfg.cancel_file)
+    let InterpretedOutcome outcome ← interpret_child_execution(n, env.oracle.text, exec)
+    let string att_id ← make_attempt_id(env.cfg.attempt_id_prefix, n, rep, existing_ids)
+    let r.AttemptReceipt draft ← make_receipt_draft(env, logical_key, att_id, n, exec, outcome.status, outcome.correctness, outcome.detail)
+    let r.AttemptReceipt saved ← r.publish_receipt(env.store, draft, env.cfg.artifact_root, env.cfg.lock_timeout_ms)
+    fs.remove_tree(work_dir) ⊥ pass
+    let bool was_int ← r.attempt_status_name(saved.status) ≡ "interrupted"
+    return RepRunResult { receipt ← saved, diagnostic ← outcome.diagnostic, interrupted ← was_int }
+}
+
+fn run_missing_rep(mut RunEnv env, unsigned n, unsigned rep, string logical_key, list<string> existing_ids, mut LoopState state) → bool ⇥ RampAdapterError {
+    if is_cancelled(env.cfg.cancel_file) {
+        state.interrupted ← true
+        return false
+    }
+    if env.cfg.stop_after_launches ≻ 0 and state.launched ≽ env.cfg.stop_after_launches {
+        state.interrupted ← true
+        return false
+    }
+
+    let signed budget_ms ↤ (env.cfg.wall_budget_s * 1000.0) via floor ⊥ 600000
+    let _ res ← run_one_rep(mut env, logical_key, n, rep, existing_ids, budget_ms)
+    state.launched ↑
+    state.persisted ↑
+    state.observations.append(rm.observation_from_receipt(res.receipt, env.input_shape, n))
+    state.receipt_ids.append(res.receipt.attempt_id)
+    if res.diagnostic.length() ≻ 0 {
+        state.diagnostic ← res.diagnostic
+    }
+    if res.interrupted {
+        state.interrupted ← true
+        return false
+    }
+
+    let rm.RampDecision dec ← rm.decide_ramp(env.ramp_cfg, state.observations)
+    state.last_decision ← dec
+    return rm.stop_reason_name(dec.stop_reason) ≡ "continue"
+}
+
+fn run_level(mut RunEnv env, unsigned n, mut LoopState state) → bool ⇥ RampAdapterError {
+    let string pkey ← level_point_key(env.cfg, env.header.case_id, env.input_shape, n)
+
+    for exclusive env.cfg.repeat let rep {
+        let string logical_key ← p.make_logical_key(pkey, rep)
+        let _ existing ← collect_existing_for_rep(env, logical_key, n)
+        state.observations.extend(existing.obs)
+        state.receipt_ids.extend(existing.ids)
+        if existing.has_pass {
+            state.skipped ↑
+            continue
+        }
+        if existing.has_terminal {
+            let rm.RampDecision dec ← rm.decide_ramp(env.ramp_cfg, state.observations)
+            state.last_decision ← dec
+            return false
+        }
+
+        let bool keep_going ← run_missing_rep(mut env, n, rep, logical_key, existing.ids, mut state)
+        if ¬ keep_going then return false
+    }
+
+    return true
+}
+
+fn build_ramp_cfg(RampAdapterConfig cfg, string case_id, string input_shape, list<string> fixed_args, rm.UnitFacts facts) → rm.RampConfig {
+    let rm.RampConfig base ← rm.default_config(case_id, input_shape, fixed_args)
+    return rm.RampConfig { start_n ← cfg.start_n, limit_s ← cfg.limit_s, run_timeout_s ← cfg.run_timeout_s, repeat ← cfg.repeat, max_repetitions ← cfg.max_repetitions, max_doublings ← cfg.max_doublings, max_n ← cfg.max_n, wall_budget_s ← cfg.wall_budget_s, nonlinearity_tolerance ← cfg.nonlinearity_tolerance, facts ← facts } from base
+}
+
+fn skipped_report(RampAdapterConfig cfg, CaseHeader header, CaseDisposition disp, string input_shape, list<string> fixed_args) → RampAdapterRunReport ⇥ RampAdapterError {
+    let rm.UnitFacts facts ← parse_unit_facts(header.default_oracle)
+    let rm.RampSummary summary ← rm.summarize_points(empty, facts, cfg.nonlinearity_tolerance)
+    let string reason ← skip_reason_for(disp)
+    let rm.RampDecision dec ← rm.RampDecision { schema ← rm.RAMP_SCHEMA, case_id ← header.case_id, input_shape ← input_shape, fixed_args ← fixed_args, outcome ← rm.RampOutcome.Unknown, stop_reason ← rm.StopReason.Continue, next_n ← null, failed_n ← null, doublings_completed ← 0, elapsed_wall_s ← 0.0, excluded_count ← 0, timeout_count ← 0, interrupted_count ← 0, failure_count ← 0, refused_count ← 0, warmup_count ← 0, summary ← summary, reason ← reason }
+    let string pkey ← level_point_key(cfg, header.case_id, input_shape, cfg.start_n)
+    return RampAdapterRunReport { schema ← RAMP_ADAPTER_SCHEMA, version ← RAMP_ADAPTER_VERSION, case_id ← header.case_id, logical_point_key ← pkey, input_shape ← input_shape, fixed_args ← fixed_args, clean_room ← header.clean_room, used_library_home ← false, disposition ← disp, skip_reason ← reason, device ← cfg.device, oracle_source ← "none", unit_facts ← facts, peaks ← cfg.peaks, applied_rates ← AppliedRates { pct_peak_gbps ← null, pct_peak_gflops ← null }, notes ← cfg.notes, decision ← dec, launched_count ← 0, persisted_count ← 0, skipped_existing_count ← 0, interrupted ← false, diagnostic ← "", receipt_ids ← empty, record_summary ← reason }
+}
+
+fn finalize_report(RunEnv env, LoopState state) → RampAdapterRunReport ⇥ RampAdapterError {
+    let rm.RampDecision final_dec ← rm.decide_ramp(env.ramp_cfg, state.observations)
+    let AppliedRates applied ← compute_applied_rates(final_dec.summary, env.cfg.peaks)
+    let bool used_lib ← resolve_library_home(env.cfg.library_home, env.header.clean_room).length() ≻ 0
+    let string pkey ← level_point_key(env.cfg, env.header.case_id, env.input_shape, env.cfg.start_n)
+    let string summary_line ← r.scrub_public_text("case=§ shape=§ outcome=§ stop=§ launched=§ persisted=§ skipped=§ straight=§"(env.header.case_id, env.input_shape, rm.ramp_outcome_name(final_dec.outcome), rm.stop_reason_name(final_dec.stop_reason), state.launched, state.persisted, state.skipped, final_dec.summary.straight))
+    return RampAdapterRunReport { schema ← RAMP_ADAPTER_SCHEMA, version ← RAMP_ADAPTER_VERSION, case_id ← env.header.case_id, logical_point_key ← pkey, input_shape ← env.input_shape, fixed_args ← env.fixed_args, clean_room ← env.header.clean_room, used_library_home ← used_lib, disposition ← CaseDisposition.Measure, skip_reason ← "", device ← env.cfg.device, oracle_source ← env.oracle.source, unit_facts ← env.oracle.facts, peaks ← env.cfg.peaks, applied_rates ← applied, notes ← env.cfg.notes, decision ← final_dec, launched_count ← state.launched, persisted_count ← state.persisted, skipped_existing_count ← state.skipped, interrupted ← state.interrupted, diagnostic ← state.diagnostic, receipt_ids ← state.receipt_ids, record_summary ← summary_line }
+}
+
+@ public
+fn run_ramp_with_runner(RampAdapterConfig cfg, CaseHeader header, cat.CatalogEntry ∪ none entry, r.ReceiptStore store, m.RunManifest manifest, mut RampRunner runner, string explicit_oracle coalesce "") → RampAdapterRunReport ⇥ RampAdapterError {
+    validate_adapter_config(cfg)
+    let list<string> fixed_args ← select_effective_fixed_args(header, cfg.extra_raw)
+    let string input_shape ← input_shape_for_args(fixed_args)
+    let CaseDisposition disp ← classify_case_disposition(entry, header)
+    if disposition_name(disp) ≢ "measure" then return skipped_report(cfg, header, disp, input_shape, fixed_args)
+
+    let string work_dir ← make_work_dir(cfg.work_root)
+    let OracleResolution oracle ← resolve_oracle_for_args(header, fixed_args, explicit_oracle, mut runner, work_dir)
+    fs.remove_tree(work_dir) ⊥ pass
+    let string plan_digest ← compute_ramp_plan_digest(cfg, header, oracle.text, fixed_args)
+    let rm.RampConfig ramp_cfg ← build_ramp_cfg(cfg, header.case_id, input_shape, fixed_args, oracle.facts)
+    mut RunEnv env ← RunEnv { cfg ← cfg, header ← header, input_shape ← input_shape, fixed_args ← fixed_args, oracle ← oracle, plan_digest ← plan_digest, store ← store, manifest ← manifest, runner ← runner, ramp_cfg ← ramp_cfg }
+    let rm.RampDecision init_dec ← rm.decide_ramp(ramp_cfg, empty)
+    mut LoopState state ← LoopState { observations ← empty, receipt_ids ← empty, launched ← 0, persisted ← 0, skipped ← 0, interrupted ← false, diagnostic ← "", last_decision ← init_dec }
+    mut unsigned cur_n ← cfg.start_n
+
+    for exclusive cfg.max_doublings {
+        let bool level_ok ← run_level(mut env, cur_n, mut state)
+        if ¬ level_ok then break
+
+        let rm.RampDecision dec ← rm.decide_ramp(ramp_cfg, state.observations)
+        state.last_decision ← dec
+        if rm.stop_reason_name(dec.stop_reason) ≢ "continue" then break
+
+        let unsigned ∪ none nxt ← dec.next_n
+        if nxt ⊨ none then break
+
+        cur_n ← nxt
+    }
+
+    return finalize_report(env, state)
+}
+
+@ public
+fn run_ramp_case(RampAdapterConfig cfg, CaseHeader header, cat.CatalogEntry ∪ none entry, r.ReceiptStore store, m.RunManifest manifest, string explicit_oracle coalesce "") → RampAdapterRunReport ⇥ RampAdapterError {
+    mut RampRunner sub ← default_subprocess_runner()
+    return run_ramp_with_runner(cfg, header, entry, store, manifest, mut sub, explicit_oracle)
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "./adapter_ramp" let ar
+import from "./catalog" let cat
+import from "./manifest" let m
+import from "./plan" let p
+import from "./queue" let q
+import from "./ramp" let rm
+import from "./receipt" let r
+
+fn ok_call(f64 wall_ms, string out) → ar.ScriptedCall {
+    return ar.ScriptedCall {
+        wall_ms ← wall_ms,
+        exit_code ← 0,
+        stdout_text ← out,
+        stderr_text ← "",
+        outcome ← q.ChildOutcome.Exited
+    }
+}
+
+fn fail_call(signed code, string out, string err) → ar.ScriptedCall {
+    return ar.ScriptedCall {
+        wall_ms ← 5.0,
+        exit_code ← code,
+        stdout_text ← out,
+        stderr_text ← err,
+        outcome ← q.ChildOutcome.Exited
+    }
+}
+
+fn sample_manifest() → m.RunManifest {
+    let string bin_sha ← m.sha256_text("synthetic-compiler-1.44.0") ⊥ ""
+    let string oracle_sha ← m.sha256_text("synthetic-oracle-v1") ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v1.44.0",
+            version ← "1.44.0",
+            sha256 ← bin_sha,
+            source_commit ← "0123456789abcdef0123456789abcdef01234567",
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            m.ProviderIdentity { name ← "clif", kind ← "target", state ← m.ProviderState.Builtin, version ← "1.44.0", sha256 ← "" }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "inference/gemv/main.fab", sha256 ← "1111111111111111111111111111111111111111111111111111111111111111" }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "inference/gemv/oracle.txt", sha256 ← oracle_sha }
+        ],
+        effective_flags ← ["--device=metal"],
+        repo ← m.RepoState { revision ← "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← "gpu-test",
+            os_name ← "macos",
+            os_version ← "15.4",
+            arch ← "aarch64",
+            allocation ← "dedicated",
+            thread_budget ← 4,
+            limits ← limits
+        }
+    }
+}
+
+fn sample_oracle() → string {
+    return "unit token\nbytes_per_unit 1000000\nflops_per_unit 2000000\nchecksum 42\n"
+}
+
+fn make_case_dir(string root, string rel_sub, string args_toml, string oracle, string extra_toml coalesce "") → ar.CaseHeader {
+    let string suite_dir ← path.join([root, "suite"])
+    let string case_dir ← path.join([suite_dir, rel_sub])
+    fs.create_dir(case_dir) ⊥ pass
+    let string main_path ← path.join([case_dir, "main.fab"])
+    let string body ← "+++ toml\nlocale = «en»\n§[case]\nargs = [§]\n\n+++ faber\nmain { pass }\n\n+++ text stdout\n§\n"(extra_toml, args_toml, oracle)
+    let string fixed_body ← body.replace("«", «"»).replace("»", «"»)
+    fs.write_file(main_path, fixed_body) ⊥ pass
+    do {
+        return ar.load_case_header(suite_dir, "inference", rel_sub)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn make_config(string bin_path, string device, string lib_home) → ar.RampAdapterConfig {
+    let ar.RampAdapterConfig base ← ar.default_adapter_config(bin_path, device, lib_home)
+    return ar.RampAdapterConfig {
+        limit_s ← 0.015,
+        repeat ← 3,
+        max_doublings ← 6,
+        peaks ← ar.PeakInputs { peak_gbps ← 2.0, peak_gflops ← 4.0, profile_id ← "ref-peak-v1" },
+        notes ← ar.RuntimeNotes {
+            power_start ← "ac-power",
+            power_end ← "ac-power",
+            power_regime_changed ← false,
+            contention_note ← "quiet",
+            environment_note ← "isolated"
+        }
+    } from base
+}
+
+fn must_run(ar.RampAdapterConfig cfg, ar.CaseHeader header, cat.CatalogEntry ∪ none entry, r.ReceiptStore store, m.RunManifest manifest, mut ar.RampRunner runner) → ar.RampAdapterRunReport {
+    do {
+        return ar.run_ramp_with_runner(cfg, header, entry, store, manifest, mut runner)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn count_qualifying_in_store(r.ReceiptStore store, string case_id, string shape, ar.RampAdapterConfig cfg, unsigned n, unsigned reps) → unsigned {
+    mut unsigned total ← 0
+    let string pkey ← p.make_point_key(p.PlanMode.Production, case_id, "default", shape, "n=§"(n), cfg.target, cfg.device, cfg.threads, 0)
+
+    for exclusive reps let rep {
+        let string lkey ← p.make_logical_key(pkey, rep)
+        let list<r.AttemptReceipt> passes ← r.list_qualifying_passes(store, lkey) ⊥ empty
+        total ← total + passes.length()
+    }
+
+    return total
+}
+
+describe "ramp adapter" {
+    test "mid-level interrupt and resume yields zero duplicates and identical slopes" {
+        let string tmp_clean ← fs.create_temp_dir("", "proof-ar-clean-") ⊥ ""
+        let string tmp_resume ← fs.create_temp_dir("", "proof-ar-resume-") ⊥ ""
+        let string oracle ← sample_oracle()
+        let ar.CaseHeader header_clean ← make_case_dir(tmp_clean, "gemv-head", «"1", "2048"», oracle)
+        let ar.CaseHeader header_resume ← make_case_dir(tmp_resume, "gemv-head", «"1", "2048"», oracle)
+        let ar.RampAdapterConfig cfg ← make_config("standin-faber", "metal", "")
+        let m.RunManifest manifest ← sample_manifest()
+        let list<ar.ScriptedCall> clean_calls ← [
+            ok_call(10.0, oracle),
+            ok_call(11.0, oracle),
+            ok_call(12.0, oracle),
+            ok_call(13.0, oracle),
+            ok_call(14.0, oracle),
+            ok_call(15.0, oracle),
+            ok_call(17.0, oracle),
+            ok_call(18.0, oracle),
+            ok_call(19.0, oracle)
+        ]
+        let r.ReceiptStore clean_store ← r.open_store(path.join([tmp_clean, "store"])) ⊥ r.ReceiptStore { root ← "" }
+        mut ar.RampRunner clean_runner ← ar.scripted_ramp_runner(clean_calls)
+        let ar.RampAdapterRunReport clean_rep ← must_run(cfg, header_clean, null, clean_store, manifest, mut clean_runner)
+        assert rm.ramp_outcome_name(clean_rep.decision.outcome) ≡ "completed"
+        assert clean_rep.launched_count ≡ 9
+        assert clean_rep.persisted_count ≡ 9
+        assert clean_rep.skipped_existing_count ≡ 0
+        assert clean_rep.applied_rates.pct_peak_gbps ⊭ none
+        assert clean_rep.applied_rates.pct_peak_gflops ⊭ none
+
+        # First leg interrupts on rep=1 of n=2 (call index 4) after persisting n=1 (3 reps) and n=2 rep=0.
+        let r.ReceiptStore resume_store ← r.open_store(path.join([tmp_resume, "store"])) ⊥ r.ReceiptStore { root ← "" }
+        mut ar.RampRunner part1_runner ← ar.scripted_ramp_runner(clean_calls, true, 4)
+        let ar.RampAdapterRunReport part1 ← must_run(cfg, header_resume, null, resume_store, manifest, mut part1_runner)
+        assert part1.interrupted
+        assert part1.launched_count ≡ 5
+        assert part1.persisted_count ≡ 5
+        assert count_qualifying_in_store(resume_store, header_resume.case_id, "args=2048", cfg, 1, 3) ≡ 3
+        assert count_qualifying_in_store(resume_store, header_resume.case_id, "args=2048", cfg, 2, 3) ≡ 1
+
+        # Second leg resumes only missing reps (n=2 rep=1,2 and n=4 rep=0,1,2).
+        let list<ar.ScriptedCall> tail_calls ← [
+            ok_call(14.0, oracle),
+            ok_call(15.0, oracle),
+            ok_call(17.0, oracle),
+            ok_call(18.0, oracle),
+            ok_call(19.0, oracle)
+        ]
+        mut ar.RampRunner part2_runner ← ar.scripted_ramp_runner(tail_calls)
+        let ar.RampAdapterRunReport part2 ← must_run(cfg, header_resume, null, resume_store, manifest, mut part2_runner)
+        assert ¬ part2.interrupted
+        assert rm.ramp_outcome_name(part2.decision.outcome) ≡ "completed"
+        assert part2.launched_count ≡ 5
+        assert part2.skipped_existing_count ≡ 4
+        assert count_qualifying_in_store(resume_store, header_resume.case_id, "args=2048", cfg, 1, 3) ≡ 3
+        assert count_qualifying_in_store(resume_store, header_resume.case_id, "args=2048", cfg, 2, 3) ≡ 3
+        assert count_qualifying_in_store(resume_store, header_resume.case_id, "args=2048", cfg, 4, 3) ≡ 3
+        let f64 ∪ none cu ← clean_rep.decision.summary.unit_s
+        let f64 ∪ none ru ← part2.decision.summary.unit_s
+        assert cu ⊭ none and ru ⊭ none
+        let f64 cu_v ← cu
+        let f64 ru_v ← ru
+        assert cu_v ≈ ru_v
+        let f64 ∪ none cm ← clean_rep.decision.summary.marginal_s
+        let f64 ∪ none rm_s ← part2.decision.summary.marginal_s
+        assert cm ⊭ none and rm_s ⊭ none
+        let f64 cm_v ← cm
+        let f64 rm_v ← rm_s
+        assert cm_v ≈ rm_v
+        let f64 ∪ none cs ← clean_rep.decision.summary.setup_s
+        let f64 ∪ none rs ← part2.decision.summary.setup_s
+        assert cs ⊭ none and rs ⊭ none
+        let f64 cs_v ← cs
+        let f64 rs_v ← rs
+        assert cs_v ≈ rs_v
+        fs.remove_tree(tmp_clean) ⊥ pass
+        fs.remove_tree(tmp_resume) ⊥ pass
+    }
+
+    test "parses and verifies --extra form override with sibling oracle script" {
+        let string tmp ← fs.create_temp_dir("", "proof-ar-extra-") ⊥ ""
+        let string default_oracle ← sample_oracle()
+        let string form_oracle ← "unit token\nbytes_per_unit 500000\nflops_per_unit 1000000\nchecksum 99\n"
+        let ar.CaseHeader header ← make_case_dir(tmp, "packed-head", «"1", "fp16"», default_oracle)
+        let string ref_path ← path.join([path.parent(header.case_path), "reference.py"])
+        fs.write_file(ref_path, "pass\n") ⊥ pass
+        let list<string> tokens ← ar.split_extra_args(«q4_0 "block 32"») ⊥ empty
+        assert tokens.length() ≡ 2
+        assert tokens[0] ≡ "q4_0"
+        assert tokens[1] ≡ "block 32"
+        let ar.RampAdapterConfig cfg ← ar.RampAdapterConfig {
+            extra_raw ← «q4_0 "block 32"»,
+            repeat ← 1,
+            limit_s ← 0.015
+        } from make_config("standin-faber", "metal", "")
+        let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"])) ⊥ r.ReceiptStore { root ← "" }
+        mut ar.RampRunner runner ← ar.scripted_ramp_runner([
+            ok_call(0.0, form_oracle),
+            ok_call(10.0, form_oracle),
+            ok_call(20.0, form_oracle)
+        ])
+        let ar.RampAdapterRunReport rep ← must_run(cfg, header, null, store, sample_manifest(), mut runner)
+        assert rep.oracle_source ≡ "override"
+        assert rep.fixed_args.length() ≡ 2
+        assert rep.fixed_args[0] ≡ "q4_0"
+        assert rep.fixed_args[1] ≡ "block 32"
+        let unsigned ∪ none bpu ← rep.unit_facts.bytes_per_unit
+        assert bpu ⊭ none
+        let unsigned bpu_v ← bpu
+        assert bpu_v ≡ 500000
+        assert rm.ramp_outcome_name(rep.decision.outcome) ≡ "completed"
+        let list<list<string>> seen ← ar.scripted_seen_argvs(runner)
+        assert seen.length() ≡ 3
+        assert seen[0][1] ≡ ref_path
+        assert seen[0][2] ≡ "--form"
+        assert seen[0][3] ≡ "q4_0"
+        assert seen[1][seen[1].length() - 2] ≡ "q4_0"
+        assert seen[1][seen[1].length() - 1] ≡ "block 32"
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "changed stdout fails oracle check and stops ramp progression" {
+        let string tmp ← fs.create_temp_dir("", "proof-ar-badout-") ⊥ ""
+        let string oracle ← sample_oracle()
+        let ar.CaseHeader header ← make_case_dir(tmp, "oracle-case", «"1", "512"», oracle)
+        let ar.RampAdapterConfig cfg ← ar.RampAdapterConfig { repeat ← 2, limit_s ← 1.0 } from make_config("standin-faber", "metal", "")
+        let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"])) ⊥ r.ReceiptStore { root ← "" }
+        mut ar.RampRunner runner ← ar.scripted_ramp_runner([
+            ok_call(10.0, oracle),
+            ok_call(10.0, "unit token\nbytes_per_unit 1000000\nflops_per_unit 2000000\nchecksum 999\n"),
+            ok_call(20.0, oracle)
+        ])
+        let ar.RampAdapterRunReport rep ← must_run(cfg, header, null, store, sample_manifest(), mut runner)
+        assert rep.launched_count ≡ 2
+        assert rep.persisted_count ≡ 2
+        assert rep.diagnostic ≡ "ORACLE_MISMATCH"
+        assert rm.stop_reason_name(rep.decision.stop_reason) ≡ "correctness_failed"
+        assert rep.decision.failure_count ≡ 1
+        assert rep.decision.summary.units_per_s ⊨ none
+        let string pkey ← p.make_point_key(p.PlanMode.Production, header.case_id, "default", "args=512", "n=1", cfg.target, cfg.device, cfg.threads, 0)
+        let list<r.AttemptReceipt> rep1 ← r.list_attempts(store, p.make_logical_key(pkey, 1)) ⊥ empty
+        assert rep1.length() ≡ 1
+        assert r.attempt_status_name(rep1[0].status) ≡ "failed"
+        assert r.correctness_name(rep1[0].correctness) ≡ "failed"
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "excludes FixedCheck and ExpectedFailure and records forbidden fallback as Refused" {
+        let string tmp ← fs.create_temp_dir("", "proof-ar-refuse-") ⊥ ""
+        let string oracle ← sample_oracle()
+        let ar.CaseHeader check_hdr ← make_case_dir(tmp, "fixed-check", «"1"», oracle)
+        let cat.CatalogEntry check_entry ← cat.CatalogEntry {
+            id ← "inference:fixed-check",
+            suite ← "inference",
+            name ← "fixed-check",
+            kind ← cat.EntryKind.FixedCheck,
+            source_path ← check_hdr.case_path,
+            header_path ← check_hdr.header_path,
+            category ← "check",
+            domain ← "inference",
+            summary ← "check only",
+            work_units ← "",
+            clean_room ← false,
+            protocol ← "",
+            args ← ["1"],
+            fixed_args ← empty,
+            optional_deps ← empty,
+            target_restrictions ← empty,
+            skip_targets ← empty,
+            expected_diagnostics ← empty,
+            variants ← empty,
+            twins ← empty
+        }
+        let ar.CaseHeader exp_hdr ← make_case_dir(tmp, "exp-fail", "", oracle, "diagnostics = [«E1183»]\n")
+        let cat.CatalogEntry exp_entry ← cat.CatalogEntry {
+            id ← "inference:exp-fail",
+            suite ← "inference",
+            name ← "exp-fail",
+            kind ← cat.EntryKind.ExpectedFailure,
+            source_path ← exp_hdr.case_path,
+            header_path ← exp_hdr.header_path,
+            category ← "reject",
+            domain ← "inference",
+            summary ← "expected refusal",
+            work_units ← "",
+            clean_room ← false,
+            protocol ← "",
+            args ← empty,
+            fixed_args ← empty,
+            optional_deps ← empty,
+            target_restrictions ← empty,
+            skip_targets ← empty,
+            expected_diagnostics ← ["E1183"],
+            variants ← empty,
+            twins ← empty
+        }
+        let ar.RampAdapterConfig cfg ← ar.RampAdapterConfig { repeat ← 1, limit_s ← 1.0 } from make_config("standin-faber", "metal", "")
+        let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"])) ⊥ r.ReceiptStore { root ← "" }
+        mut ar.RampRunner skip_runner ← ar.scripted_ramp_runner([ok_call(5.0, oracle)])
+        let ar.RampAdapterRunReport r_check ← must_run(cfg, check_hdr, check_entry, store, sample_manifest(), mut skip_runner)
+        assert ar.disposition_name(r_check.disposition) ≡ "skip_fixed_check"
+        assert r_check.launched_count ≡ 0
+        assert r_check.decision.summary.units_per_s ⊨ none
+        let ar.RampAdapterRunReport r_exp ← must_run(cfg, exp_hdr, exp_entry, store, sample_manifest(), mut skip_runner)
+        assert ar.disposition_name(r_exp.disposition) ≡ "skip_expected_failure"
+        assert r_exp.launched_count ≡ 0
+        assert r_exp.decision.summary.units_per_s ⊨ none
+        assert ar.scripted_seen_argvs(skip_runner).length() ≡ 0
+
+        # Forbidden silent fallback (ENGINE001) recorded as Refused and excluded from throughput.
+        let ar.CaseHeader fb_hdr ← make_case_dir(tmp, "fallback-case", «"1", "64"», oracle)
+        mut ar.RampRunner fb_runner ← ar.scripted_ramp_runner([fail_call(69, "", "error[ENGINE001]\nmessage: interpreter fallback forbidden\n")])
+        let ar.RampAdapterRunReport r_fb ← must_run(cfg, fb_hdr, null, store, sample_manifest(), mut fb_runner)
+        assert r_fb.diagnostic ≡ "ENGINE001"
+        assert rm.stop_reason_name(r_fb.decision.stop_reason) ≡ "device_refused"
+        assert r_fb.decision.refused_count ≡ 1
+        assert r_fb.decision.summary.units_per_s ⊨ none
+        let string fb_pkey ← p.make_point_key(p.PlanMode.Production, fb_hdr.case_id, "default", "args=64", "n=1", cfg.target, cfg.device, cfg.threads, 0)
+        let list<r.AttemptReceipt> fb_recs ← r.list_attempts(store, p.make_logical_key(fb_pkey, 0)) ⊥ empty
+        assert fb_recs.length() ≡ 1
+        assert r.attempt_status_name(fb_recs[0].status) ≡ "refused"
+        assert r.correctness_name(fb_recs[0].correctness) ≡ "failed"
+
+        # Named device refusal (PKG001:E_DEVICE_UNSUPPORTED, exit 69) also recorded as Refused.
+        let ar.CaseHeader dev_hdr ← make_case_dir(tmp, "unsupported-case", «"1", "64"», oracle)
+        mut ar.RampRunner dev_runner ← ar.scripted_ramp_runner([fail_call(69, "", "error[PKG001:E_DEVICE_UNSUPPORTED]\nmessage: f64 unavailable on device\n")])
+        let ar.RampAdapterRunReport r_dev ← must_run(cfg, dev_hdr, null, store, sample_manifest(), mut dev_runner)
+        assert r_dev.diagnostic ≡ "PKG001:E_DEVICE_UNSUPPORTED"
+        assert rm.stop_reason_name(r_dev.decision.stop_reason) ≡ "device_refused"
+        assert r_dev.decision.refused_count ≡ 1
+        assert r_dev.decision.summary.units_per_s ⊨ none
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "clean-room path omits external library_home while non-clean-room preserves it" {
+        let string tmp ← fs.create_temp_dir("", "proof-ar-cleanroom-") ⊥ ""
+        let string oracle ← sample_oracle()
+        let ar.CaseHeader cr_hdr ← make_case_dir(tmp, "clean-room/launch-cost", «"1", "32"», oracle)
+        let ar.CaseHeader ext_hdr ← make_case_dir(tmp, "provider-case", «"1", "32"», oracle)
+        assert cr_hdr.clean_room
+        assert ¬ ext_hdr.clean_room
+        assert ar.resolve_library_home("provider-dir", true) ≡ ""
+        assert ar.resolve_library_home("provider-dir", false) ≡ "provider-dir"
+        let ar.RampAdapterConfig cfg ← ar.RampAdapterConfig { repeat ← 1, limit_s ← 0.005 } from make_config("standin-faber", "cpu", "provider-dir")
+        let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"])) ⊥ r.ReceiptStore { root ← "" }
+        mut ar.RampRunner cr_runner ← ar.scripted_ramp_runner([ok_call(10.0, oracle), ok_call(20.0, oracle)])
+        let ar.RampAdapterRunReport r_cr ← must_run(cfg, cr_hdr, null, store, sample_manifest(), mut cr_runner)
+        assert ¬ r_cr.used_library_home
+        assert "--library-home" ∉ ar.scripted_seen_argvs(cr_runner)[0]
+
+        mut ar.RampRunner ext_runner ← ar.scripted_ramp_runner([ok_call(10.0, oracle), ok_call(20.0, oracle)])
+        let ar.RampAdapterRunReport r_ext ← must_run(cfg, ext_hdr, null, store, sample_manifest(), mut ext_runner)
+        assert r_ext.used_library_home
+        assert "--library-home" ∈ ar.scripted_seen_argvs(ext_runner)[0]
+        assert "provider-dir" ∈ ar.scripted_seen_argvs(ext_runner)[0]
+        fs.remove_tree(tmp) ⊥ pass
+    }
+
+    test "runs real stand-in subprocess fixture end-to-end with cancel and resume" {
+        let string tmp ← fs.create_temp_dir("", "proof-ar-subproc-") ⊥ ""
+        let string oracle ← sample_oracle()
+        let ar.CaseHeader header ← make_case_dir(tmp, "clean-room/tiny", «"1", "8"», oracle)
+        let string standin ← path.join([tmp, "fake-faber.sh"])
+        let string cancel_path ← path.join([tmp, "cancel.flag"])
+        let string script ← «#!/bin/sh
+if [ -n "$COUNT_FILE" ]; then
+  c=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
+  c=$((c + 1))
+  printf "%d" "$c" > "$COUNT_FILE"
+  if [ "$c" -eq 1 ] && [ -n "$CANCEL_ON_ONE" ]; then
+    : > "$CANCEL_ON_ONE"
+  fi
+fi
+printf "unit token\nbytes_per_unit 1000000\nflops_per_unit 2000000\nchecksum 42\n"
+»
+        fs.write_file(standin, script) ⊥ pass
+        let q.WorkloadCommand chmod_cmd ← q.WorkloadCommand { argv ← ["/bin/chmod", "+x", standin], cwd ← tmp, env ← empty, env_remove ← empty }
+        let q.ChildExecution ? ← q.run_supervised_command(chmod_cmd, tmp, 5000, 5000, 15, 120, "", 0.0) ⊥ q.ChildExecution { outcome ← q.ChildOutcome.SpawnFailed, exit_code ← -1, pid ← 0, wall_ms ← 0.0, setup_ms ← 0.0, stdout_text ← "", stderr_text ← "", detail ← "" }
+        mut ar.RampRunner sub ← ar.default_subprocess_runner()
+        let r.ReceiptStore store ← r.open_store(path.join([tmp, "store"])) ⊥ r.ReceiptStore { root ← "" }
+        let ar.RampAdapterConfig cfg1 ← ar.RampAdapterConfig {
+            repeat ← 2,
+            limit_s ← 0.0001,
+            stop_after_launches ← 1,
+            cancel_file ← cancel_path,
+            work_root ← tmp
+        } from make_config(standin, "cpu", "ignored-for-clean-room")
+        let ar.RampAdapterRunReport leg1 ← must_run(cfg1, header, null, store, sample_manifest(), mut sub)
+        assert leg1.interrupted
+        assert leg1.launched_count ≡ 1
+        assert leg1.persisted_count ≡ 1
+        assert ¬ leg1.used_library_home
+        let ar.RampAdapterConfig cfg2 ← ar.RampAdapterConfig {
+            repeat ← 2,
+            limit_s ← 0.0001,
+            stop_after_launches ← 0,
+            cancel_file ← "",
+            work_root ← tmp
+        } from make_config(standin, "cpu", "ignored-for-clean-room")
+        let ar.RampAdapterRunReport leg2 ← must_run(cfg2, header, null, store, sample_manifest(), mut sub)
+        assert ¬ leg2.interrupted
+        assert rm.ramp_outcome_name(leg2.decision.outcome) ≡ "completed"
+        assert leg2.skipped_existing_count ≡ 1
+        assert count_qualifying_in_store(store, header.case_id, "args=8", cfg2, 1, 2) ≡ 2
+        assert count_qualifying_in_store(store, header.case_id, "args=8", cfg2, 2, 2) ≡ 2
+        fs.remove_tree(tmp) ⊥ pass
+    }
+}
