@@ -1,0 +1,1945 @@
++++ toml
+locale = "en"
+
++++ faber
+# Offline previous-versus-candidate comparison over matched benchmark pairs.
+# Preserves per-sample rows, AB/BA order, median/min/max spread, lost coverage,
+# failed oracles, unmatched pairs, and both hardware efficiency grades while
+# keeping relative speedup strictly separate from absolute hardware efficiency.
+# Rejects mismatched modes, manifests, hardware profiles, and work definitions.
+
+import from "faber:json"
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./manifest" let m
+import from "./model" let md
+import from "./pairs" let pr
+import from "./plan" let p
+import from "./receipt" let r
+import from "./report" let rp
+
+@ public
+const string COMPARE_SCHEMA = "proof.ladder.compare.v1"
+
+@ public
+const unsigned COMPARE_VERSION = 1
+
+@ public
+enum DirectionKind {
+    Improved = 0,
+    Regressed = 1,
+    Unchanged = 2,
+    NotComparable = 3
+}
+
+@ public
+enum CaseStatus {
+    Matched = 0,
+    LostCoverage = 1,
+    NewCoverage = 2,
+    Disqualified = 3,
+    Unmatched = 4,
+    Rejected = 5
+}
+
+@ public
+enum EfficiencyAlert {
+    None = 0,
+    ImprovedStillBelowYellow = 1,
+    RegressedStillGreen = 2,
+    CandidateBelowYellow = 3,
+    CandidateOverPeak = 4,
+    CandidateDisqualified = 5,
+    GradeWithheld = 6
+}
+
+@ public
+enum AggregateVerdict {
+    Clean = 0,
+    Attention = 1,
+    Incomplete = 2
+}
+
+@ public
+union CompareError {
+    @ shared
+    string message
+
+    IncompatibleManifest,
+    IncompatibleMode,
+    IncompatibleHardware,
+    IncompatibleWorkModel,
+    InvalidInput,
+    JsonFailure
+}
+
+@ public
+class ComparisonSide {
+    let string label
+    let string revision
+    let m.RunManifest manifest
+    let string env_id
+    let hw.HardwareProfile hardware_profile
+    let hw.ProfileKey ∪ none expected_key
+    let p.PlanMode mode
+    let list<rp.ModelBinding> model_bindings
+}
+
+@ public
+class PairComparison {
+    let string pair_key
+    let string point_key
+    let string case_id
+    let string input_shape
+    let string work_count
+    let unsigned repetition_index
+    let pr.PairOrder order
+    let pr.PairStatus pair_status
+    let pr.HoldReason hold_reason
+    let bool eligible_for_speedup
+    let bool correctness_failed
+    let bool unmatched
+    let f64 ∪ none previous_seconds
+    let f64 ∪ none candidate_seconds
+    let f64 ∪ none speedup_previous_over_candidate
+    let DirectionKind direction
+    let string previous_attempt_id
+    let string candidate_attempt_id
+    let string reason
+    let list<pr.PairObservation> warmups
+    let list<pr.PairObservation> diagnostics
+}
+
+@ public
+class RelativeTimingSummary {
+    let unsigned matched_pair_count
+    let unsigned ab_pair_count
+    let unsigned ba_pair_count
+    let unsigned unmatched_pair_count
+    let unsigned held_pair_count
+    let unsigned rejected_pair_count
+    let unsigned failed_oracle_count
+    let f64 ∪ none previous_median_seconds
+    let f64 ∪ none previous_min_seconds
+    let f64 ∪ none previous_max_seconds
+    let f64 ∪ none candidate_median_seconds
+    let f64 ∪ none candidate_min_seconds
+    let f64 ∪ none candidate_max_seconds
+    let f64 ∪ none speedup_median
+    let f64 ∪ none speedup_min
+    let f64 ∪ none speedup_max
+    let f64 ∪ none ratio_of_medians_speedup
+    let DirectionKind direction
+}
+
+@ public
+class HardwareGradeSummary {
+    let g.GradeMode mode
+    let rp.SampleStatus status
+    let g.GradeBand band
+    let bool qualifies
+    let bool correctness_passed
+    let bool grade_withheld
+    let f64 ∪ none efficiency_low
+    let f64 ∪ none efficiency_nominal
+    let f64 ∪ none efficiency_high
+    let bool spans_threshold
+    let string label
+    let string color
+    let string badge
+    let string limiting_resource
+    let string next_diagnostic
+}
+
+@ public
+class CaseComparison {
+    let p.PlannedPoint point
+    let string case_id
+    let string input_shape
+    let string work_count
+    let string model_name
+    let string workload_id
+    let CaseStatus status
+    let RelativeTimingSummary relative
+    let HardwareGradeSummary ∪ none previous_grade
+    let HardwareGradeSummary ∪ none candidate_grade
+    let EfficiencyAlert alert
+    let bool improved_red
+    let bool improved_below_yellow
+    let bool regressed_green
+    let bool needs_investigation
+    let bool lost_coverage
+    let bool has_oracle_failure
+    let bool has_unmatched_pairs
+    let list<PairComparison> pairs
+    let list<pr.PairObservation> warmup_observations
+    let list<pr.PairObservation> diagnostic_observations
+    let string note
+    let string next_diagnostic
+}
+
+@ public
+class AggregateSummary {
+    let AggregateVerdict verdict
+    let bool coverage_complete
+    let unsigned total_cases
+    let unsigned matched_cases
+    let unsigned lost_coverage_cases
+    let unsigned new_coverage_cases
+    let unsigned disqualified_cases
+    let unsigned unmatched_cases
+    let unsigned rejected_cases
+    let unsigned total_pairs
+    let unsigned matched_pairs
+    let unsigned ab_pairs
+    let unsigned ba_pairs
+    let unsigned unmatched_pairs
+    let unsigned held_pairs
+    let unsigned rejected_pairs
+    let unsigned failed_oracle_pairs
+    let unsigned rejected_observations
+    let unsigned improved_cases
+    let unsigned regressed_cases
+    let unsigned unchanged_cases
+    let unsigned improved_red_cases
+    let unsigned improved_below_yellow_cases
+    let unsigned regressed_green_cases
+    let unsigned candidate_green_cases
+    let unsigned candidate_yellow_cases
+    let unsigned candidate_orange_cases
+    let unsigned candidate_red_cases
+    let unsigned candidate_unrated_cases
+    let unsigned candidate_disqualified_cases
+    let unsigned candidate_over_peak_cases
+    let unsigned candidate_ambiguous_cases
+    let f64 ∪ none median_case_speedup
+    let list<string> lost_coverage_ids
+    let list<string> failed_oracle_ids
+    let list<string> unmatched_case_ids
+    let list<string> improved_red_ids
+    let list<string> regressed_green_ids
+    let list<string> warnings
+}
+
+@ public
+class ComparisonReport {
+    let string schema
+    let unsigned version
+    let string name
+    let string plan_digest
+    let string comparison_key
+    let string env_id
+    let string profile_id
+    let g.GradeMode mode
+    let string previous_label
+    let string previous_revision
+    let string candidate_label
+    let string candidate_revision
+    let list<CaseComparison> cases
+    let list<pr.HoldDecision> holds
+    let list<pr.RejectedObservation> rejected_observations
+    let AggregateSummary summary
+}
+
+class SpreadStats {
+    let f64 ∪ none min_val
+    let f64 ∪ none median_val
+    let f64 ∪ none max_val
+}
+
+class CaseEvalContext {
+    let ComparisonSide previous
+    let ComparisonSide candidate
+    let g.GradeMode mode
+}
+
+class RelativeAccum {
+    mut unsigned matched
+    mut unsigned ab_count
+    mut unsigned ba_count
+    mut unsigned unmatched
+    mut unsigned held
+    mut unsigned rejected
+    mut unsigned failed_oracle
+    mut list<f64> prev_times
+    mut list<f64> cand_times
+    mut list<f64> speedups
+}
+
+class CaseFlags {
+    let bool cand_is_red
+    let bool cand_is_below_yellow
+    let bool cand_is_green
+    let bool improved_red
+    let bool improved_below_yellow
+    let bool regressed_green
+    let bool needs_investigation
+    let bool lost_coverage
+    let bool has_unmatched_pairs
+}
+
+class PairScanResult {
+    let list<PairComparison> rows
+    let bool any_oracle_fail
+    let bool any_rejected
+}
+
+class SummaryAccum {
+    mut unsigned matched_c
+    mut unsigned lost_c
+    mut unsigned new_c
+    mut unsigned disq_c
+    mut unsigned unmatched_c
+    mut unsigned rejected_c
+    mut unsigned total_p
+    mut unsigned matched_p
+    mut unsigned ab_p
+    mut unsigned ba_p
+    mut unsigned unmatched_p
+    mut unsigned held_p
+    mut unsigned rejected_p
+    mut unsigned failed_oracle_p
+    mut unsigned improved_c
+    mut unsigned regressed_c
+    mut unsigned unchanged_c
+    mut unsigned imp_red_c
+    mut unsigned imp_below_c
+    mut unsigned reg_green_c
+    mut unsigned c_green
+    mut unsigned c_yellow
+    mut unsigned c_orange
+    mut unsigned c_red
+    mut unsigned c_unrated
+    mut unsigned c_disq
+    mut unsigned c_over
+    mut unsigned c_amb
+    mut list<f64> case_speedups
+    mut list<string> lost_ids
+    mut list<string> oracle_ids
+    mut list<string> unmatched_ids
+    mut list<string> imp_red_ids
+    mut list<string> reg_green_ids
+}
+
+fn err_manifest(string msg) → CompareError {
+    return variant IncompatibleManifest { message ← msg }
+}
+
+fn err_mode(string msg) → CompareError {
+    return variant IncompatibleMode { message ← msg }
+}
+
+fn err_hardware(string msg) → CompareError {
+    return variant IncompatibleHardware { message ← msg }
+}
+
+fn err_model(string msg) → CompareError {
+    return variant IncompatibleWorkModel { message ← msg }
+}
+
+fn err_input(string msg) → CompareError {
+    return variant InvalidInput { message ← msg }
+}
+
+fn err_json(string msg) → CompareError {
+    return variant JsonFailure { message ← msg }
+}
+
+@ public
+fn compare_error_tag(CompareError err) → string {
+    match all err {
+        case IncompatibleManifest let ? then return "incompatible_manifest"
+        case IncompatibleMode let ? then return "incompatible_mode"
+        case IncompatibleHardware let ? then return "incompatible_hardware"
+        case IncompatibleWorkModel let ? then return "incompatible_work_model"
+        case InvalidInput let ? then return "invalid_input"
+        case JsonFailure let ? then return "json_failure"
+    }
+}
+
+@ public
+fn direction_name(DirectionKind dir) → string {
+    match all dir {
+        case DirectionKind.Improved then return "improved"
+        case DirectionKind.Regressed then return "regressed"
+        case DirectionKind.Unchanged then return "unchanged"
+        case DirectionKind.NotComparable then return "not_comparable"
+    }
+}
+
+@ public
+fn case_status_name(CaseStatus status) → string {
+    match all status {
+        case CaseStatus.Matched then return "matched"
+        case CaseStatus.LostCoverage then return "lost_coverage"
+        case CaseStatus.NewCoverage then return "new_coverage"
+        case CaseStatus.Disqualified then return "disqualified"
+        case CaseStatus.Unmatched then return "unmatched"
+        case CaseStatus.Rejected then return "rejected"
+    }
+}
+
+@ public
+fn alert_name(EfficiencyAlert alert) → string {
+    match all alert {
+        case EfficiencyAlert.None then return "none"
+        case EfficiencyAlert.ImprovedStillBelowYellow then return "improved_still_below_yellow"
+        case EfficiencyAlert.RegressedStillGreen then return "regressed_still_green"
+        case EfficiencyAlert.CandidateBelowYellow then return "candidate_below_yellow"
+        case EfficiencyAlert.CandidateOverPeak then return "candidate_over_peak"
+        case EfficiencyAlert.CandidateDisqualified then return "candidate_disqualified"
+        case EfficiencyAlert.GradeWithheld then return "grade_withheld"
+    }
+}
+
+@ public
+fn verdict_name(AggregateVerdict verdict) → string {
+    match all verdict {
+        case AggregateVerdict.Clean then return "clean"
+        case AggregateVerdict.Attention then return "attention"
+        case AggregateVerdict.Incomplete then return "incomplete"
+    }
+}
+
+fn is_plan_mode_check(p.PlanMode mode) → bool {
+    match mode {
+        case p.PlanMode.Check then return true
+        default then return false
+    }
+}
+
+fn is_pair_order_ab(pr.PairOrder order) → bool {
+    match all order {
+        case pr.PairOrder.AB then return true
+        case pr.PairOrder.BA then return false
+    }
+}
+
+fn is_pair_complete(pr.PairStatus status) → bool {
+    match status {
+        case pr.PairStatus.Complete then return true
+        default then return false
+    }
+}
+
+fn is_pair_held(pr.PairStatus status) → bool {
+    match status {
+        case pr.PairStatus.Held then return true
+        default then return false
+    }
+}
+
+fn is_pair_rejected(pr.PairStatus status) → bool {
+    match status {
+        case pr.PairStatus.Rejected then return true
+        default then return false
+    }
+}
+
+fn is_hold_correctness(pr.HoldReason reason) → bool {
+    match reason {
+        case pr.HoldReason.CorrectnessFailure then return true
+        default then return false
+    }
+}
+
+fn is_side_a(pr.RevisionSide side) → bool {
+    match all side {
+        case pr.RevisionSide.A then return true
+        case pr.RevisionSide.B then return false
+    }
+}
+
+fn is_correctness_failed(r.CorrectnessVerdict verdict) → bool {
+    match verdict {
+        case r.CorrectnessVerdict.Failed then return true
+        default then return false
+    }
+}
+
+fn is_band_green(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Green then return true
+        default then return false
+    }
+}
+
+fn is_band_orange(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Orange then return true
+        default then return false
+    }
+}
+
+fn is_band_red(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Red then return true
+        default then return false
+    }
+}
+
+fn is_band_over_peak(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.OverPeak then return true
+        default then return false
+    }
+}
+
+fn is_band_unrated(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Unrated then return true
+        default then return false
+    }
+}
+
+fn is_band_disqualified(g.GradeBand band) → bool {
+    match band {
+        case g.GradeBand.Disqualified then return true
+        default then return false
+    }
+}
+
+fn is_sample_ambiguous(rp.SampleStatus status) → bool {
+    match status {
+        case rp.SampleStatus.Ambiguous then return true
+        default then return false
+    }
+}
+
+fn is_resource_memory(md.ResourceKind kind) → bool {
+    match all kind {
+        case md.ResourceKind.Memory then return true
+        case md.ResourceKind.Compute then return false
+    }
+}
+
+fn is_work_useful(md.WorkClassification cls) → bool {
+    match all cls {
+        case md.WorkClassification.Useful then return true
+        case md.WorkClassification.Wasted then return false
+    }
+}
+
+fn is_direction_improved(DirectionKind dir) → bool {
+    match dir {
+        case DirectionKind.Improved then return true
+        default then return false
+    }
+}
+
+fn is_direction_regressed(DirectionKind dir) → bool {
+    match dir {
+        case DirectionKind.Regressed then return true
+        default then return false
+    }
+}
+
+fn is_direction_unchanged(DirectionKind dir) → bool {
+    match dir {
+        case DirectionKind.Unchanged then return true
+        default then return false
+    }
+}
+
+fn to_grade_mode(p.PlanMode mode) → g.GradeMode ⇥ CompareError {
+    do {
+        return rp.plan_mode_to_grade_mode(mode)
+    }
+    catch err {
+        throw err_mode(err.message)
+    }
+}
+
+fn resolve_env_id(ComparisonSide side) → string ⇥ CompareError {
+    let string trimmed ← side.env_id.trim()
+    if trimmed.length() ≻ 0 then return trimmed
+
+    do {
+        let m.RunManifest canon ← m.canonical_manifest(side.manifest)
+        return "§/§-§/§"(canon.env.device_variant, canon.env.os_name, canon.env.arch, canon.env.allocation)
+    }
+    catch err {
+        throw err_manifest("manifest canonicalization failed for «§»: §"(side.label, err.message))
+    }
+}
+
+fn check_profile_key(string label, hw.HardwareProfile prof, hw.ProfileKey ∪ none expected_key) → void ⇥ CompareError {
+    if expected_key ⊨ none then return
+
+    let hw.ProfileKey exp ← expected_key
+    do {
+        hw.require_matching_key(prof, exp)
+    }
+    catch err {
+        throw err_hardware("hardware profile mismatch for «§»: §"(label, err.message))
+    }
+}
+
+@ public
+fn check_mode_compatibility(ComparisonSide previous, ComparisonSide candidate, list<p.PlannedPoint> points) → g.GradeMode ⇥ CompareError {
+    let string prev_mode ← p.plan_mode_name(previous.mode)
+    let string cand_mode ← p.plan_mode_name(candidate.mode)
+    require prev_mode ≡ cand_mode throw err_mode("execution mode mismatch: previous=§ candidate=§"(prev_mode, cand_mode))
+    reject is_plan_mode_check(previous.mode) throw err_mode("check mode plans cannot be compared for hardware efficiency")
+
+    for from points let pt {
+        let string pt_mode ← p.plan_mode_name(pt.mode)
+        require pt_mode ≡ prev_mode throw err_mode("planned point «§» mode=§ does not match comparison mode=§"(pt.case_id, pt_mode, prev_mode))
+    }
+
+    return to_grade_mode(previous.mode)
+}
+
+@ public
+fn check_hardware_compatibility(ComparisonSide previous, ComparisonSide candidate) → string ⇥ CompareError {
+    check_profile_key(previous.label, previous.hardware_profile, previous.expected_key)
+    check_profile_key(candidate.label, candidate.hardware_profile, candidate.expected_key)
+    require previous.hardware_profile.profile_id.trim() ≡ candidate.hardware_profile.profile_id.trim() throw err_hardware("hardware profile_id mismatch: previous=«§» candidate=«§»"(previous.hardware_profile.profile_id, candidate.hardware_profile.profile_id))
+
+    do {
+        hw.require_matching_key(previous.hardware_profile, candidate.hardware_profile.key)
+    }
+    catch err {
+        throw err_hardware("hardware profile key mismatch between previous and candidate: §"(err.message))
+    }
+
+    let string env_prev ← resolve_env_id(previous)
+    let string env_cand ← resolve_env_id(candidate)
+    require env_prev ≡ env_cand throw err_hardware("environment mismatch: previous=«§» candidate=«§»"(env_prev, env_cand))
+    return env_prev
+}
+
+@ public
+fn check_manifest_compatibility(ComparisonSide previous, ComparisonSide candidate) → string ⇥ CompareError {
+    mut bool compatible ← false
+    do {
+        compatible ← m.can_compare(previous.manifest, candidate.manifest)
+    }
+    catch err {
+        throw err_manifest("manifest comparison failed: §"(err.message))
+    }
+
+    require compatible throw err_manifest("manifests differ on non-revision workload, oracle, flag, or environment settings")
+    do {
+        return m.comparison_key(previous.manifest)
+    }
+    catch err {
+        throw err_manifest("manifest comparison key failed: §"(err.message))
+    }
+}
+
+fn check_demand_equal(string case_id, string phase_name, md.WorkDemand prev_d, md.WorkDemand cand_d) → void ⇥ CompareError {
+    require prev_d.name ≡ cand_d.name throw err_model("case «§» phase «§» demand name mismatch: «§» vs «§»"(case_id, phase_name, prev_d.name, cand_d.name))
+    require is_work_useful(prev_d.classification) ≡ is_work_useful(cand_d.classification) throw err_model("case «§» demand «§» classification mismatch"(case_id, prev_d.name))
+    require is_resource_memory(prev_d.resource.kind) ≡ is_resource_memory(cand_d.resource.kind) throw err_model("case «§» demand «§» resource kind mismatch"(case_id, prev_d.name))
+    require prev_d.resource.boundary ≡ cand_d.resource.boundary throw err_model("case «§» demand «§» boundary mismatch: «§» vs «§»"(case_id, prev_d.name, prev_d.resource.boundary, cand_d.resource.boundary))
+    require prev_d.resource.precision ≡ cand_d.resource.precision throw err_model("case «§» demand «§» precision mismatch: «§» vs «§»"(case_id, prev_d.name, prev_d.resource.precision, cand_d.resource.precision))
+    require prev_d.resource.accumulation ≡ cand_d.resource.accumulation throw err_model("case «§» demand «§» accumulation mismatch"(case_id, prev_d.name))
+    require prev_d.resource.unit_kind ≡ cand_d.resource.unit_kind throw err_model("case «§» demand «§» unit_kind mismatch"(case_id, prev_d.name))
+    require prev_d.resource.sparse ≡ cand_d.resource.sparse throw err_model("case «§» demand «§» sparsity mismatch"(case_id, prev_d.name))
+    require hw.rate_unit_name(prev_d.resource.expected_rate_unit) ≡ hw.rate_unit_name(cand_d.resource.expected_rate_unit) throw err_model("case «§» demand «§» expected_rate_unit mismatch"(case_id, prev_d.name))
+    require md.quantity_unit_name(prev_d.unit) ≡ md.quantity_unit_name(cand_d.unit) throw err_model("case «§» demand «§» quantity unit mismatch"(case_id, prev_d.name))
+    require prev_d.quantity_low ≡ cand_d.quantity_low and prev_d.quantity_nominal ≡ cand_d.quantity_nominal and prev_d.quantity_high ≡ cand_d.quantity_high throw err_model("case «§» demand «§» quantity mismatch"(case_id, prev_d.name))
+}
+
+fn check_phase_equal(string case_id, md.WorkPhase prev_ph, md.WorkPhase cand_ph) → void ⇥ CompareError {
+    require prev_ph.name ≡ cand_ph.name throw err_model("case «§» phase name mismatch: «§» vs «§»"(case_id, prev_ph.name, cand_ph.name))
+    require prev_ph.required_serial ≡ cand_ph.required_serial throw err_model("case «§» phase «§» serial dependency mismatch"(case_id, prev_ph.name))
+    require prev_ph.demands.length() ≡ cand_ph.demands.length() throw err_model("case «§» phase «§» demand count mismatch"(case_id, prev_ph.name))
+
+    for exclusive prev_ph.demands.length() let idx_u {
+        let signed idx ← idx_u ↦ signed ⊥ 0
+        check_demand_equal(case_id, prev_ph.name, prev_ph.demands[idx], cand_ph.demands[idx])
+    }
+}
+
+fn check_work_model_equal(string case_id, md.WorkModel prev_m, md.WorkModel cand_m) → void ⇥ CompareError {
+    require prev_m.name ≡ cand_m.name throw err_model("case «§» work model name mismatch: «§» vs «§»"(case_id, prev_m.name, cand_m.name))
+    require prev_m.workload_id ≡ cand_m.workload_id throw err_model("case «§» workload_id mismatch: «§» vs «§»"(case_id, prev_m.workload_id, cand_m.workload_id))
+    require prev_m.phases.length() ≡ cand_m.phases.length() throw err_model("case «§» work model phase count mismatch"(case_id))
+
+    for exclusive prev_m.phases.length() let idx_u {
+        let signed idx ← idx_u ↦ signed ⊥ 0
+        check_phase_equal(case_id, prev_m.phases[idx], cand_m.phases[idx])
+    }
+}
+
+@ public
+fn check_work_definitions(ComparisonSide previous, ComparisonSide candidate, list<p.PlannedPoint> points) → void ⇥ CompareError {
+    for from points let pt {
+        let rp.ModelBinding ∪ none prev_b ← rp.resolve_model_binding(previous.model_bindings, pt)
+        let rp.ModelBinding ∪ none cand_b ← rp.resolve_model_binding(candidate.model_bindings, pt)
+        if prev_b ⊨ none and cand_b ⊨ none then continue
+        if prev_b ⊨ none or cand_b ⊨ none then throw err_model("case «§» work model present on only one side"(pt.case_id))
+
+        let rp.ModelBinding pb ← prev_b
+        let rp.ModelBinding cb ← cand_b
+        check_work_model_equal(pt.case_id, pb.model, cb.model)
+    }
+}
+
+fn check_endpoints_nonempty(ComparisonSide previous, ComparisonSide candidate) → void ⇥ CompareError {
+    require previous.revision.trim().length() ≻ 0 throw err_input("previous revision must not be empty")
+    require candidate.revision.trim().length() ≻ 0 throw err_input("candidate revision must not be empty")
+    require previous.label.trim().length() ≻ 0 throw err_input("previous label must not be empty")
+    require candidate.label.trim().length() ≻ 0 throw err_input("candidate label must not be empty")
+}
+
+fn classify_speedup(f64 ∪ none speedup) → DirectionKind {
+    if speedup ⊨ none then return DirectionKind.NotComparable
+
+    let f64 s ← speedup
+    if ¬ s.finite() or s ≼ 0.0 then return DirectionKind.NotComparable
+    if s ≻ 1.0 then return DirectionKind.Improved
+    if s ≺ 1.0 then return DirectionKind.Regressed
+
+    return DirectionKind.Unchanged
+}
+
+fn compute_spread(list<f64> values) → SpreadStats {
+    if values.length() ≡ 0 then return SpreadStats { min_val ← null, median_val ← null, max_val ← null }
+
+    let list<f64> ordered ← sort via asc from values let v {
+        return v
+    }
+    let unsigned n ← ordered.length()
+    let signed last_idx ← (n - 1) ↦ signed ⊥ 0
+    let unsigned half_u ← n / 2
+    let signed mid ← half_u ↦ signed ⊥ 0
+    let f64 med ← when n % 2 ≡ 1 then ordered[mid] else (ordered[mid - 1] + ordered[mid]) ÷ 2.0
+    return SpreadStats { min_val ← ordered[0], median_val ← med, max_val ← ordered[last_idx] }
+}
+
+fn pair_has_oracle_failure(pr.ReconciledPair rp_pair) → bool {
+    if is_hold_correctness(rp_pair.hold_reason) then return true
+
+    let pr.PairObservation ∪ none oa ← rp_pair.obs_a
+    if oa ⊭ none and is_correctness_failed(oa.receipt.correctness) then return true
+
+    let pr.PairObservation ∪ none ob ← rp_pair.obs_b
+    if ob ⊭ none and is_correctness_failed(ob.receipt.correctness) then return true
+
+    return false
+}
+
+fn build_pair_comparison(pr.ReconciledPair rp_pair) → PairComparison {
+    let bool oracle_fail ← pair_has_oracle_failure(rp_pair)
+    let bool complete ← is_pair_complete(rp_pair.status)
+    let bool eligible ← complete and ¬ oracle_fail and rp_pair.speedup_a_over_b ⊭ none
+    let f64 ∪ none sp ← when eligible then rp_pair.speedup_a_over_b else null
+    let bool is_unmatched ← ¬ complete and ¬ is_pair_held(rp_pair.status) and ¬ is_pair_rejected(rp_pair.status) and ¬ oracle_fail
+    let pr.PairObservation ∪ none oa ← rp_pair.obs_a
+    let pr.PairObservation ∪ none ob ← rp_pair.obs_b
+    let string prev_id ← when oa ⊭ none then oa.receipt.attempt_id else ""
+    let string cand_id ← when ob ⊭ none then ob.receipt.attempt_id else ""
+    return PairComparison { pair_key ← rp_pair.planned.pair_key, point_key ← rp_pair.planned.point_key, case_id ← rp_pair.planned.case_id, input_shape ← rp_pair.planned.input_shape, work_count ← rp_pair.planned.work_count, repetition_index ← rp_pair.planned.repetition_index, order ← rp_pair.planned.order, pair_status ← rp_pair.status, hold_reason ← rp_pair.hold_reason, eligible_for_speedup ← eligible, correctness_failed ← oracle_fail, unmatched ← is_unmatched, previous_seconds ← rp_pair.duration_a_seconds, candidate_seconds ← rp_pair.duration_b_seconds, speedup_previous_over_candidate ← sp, direction ← classify_speedup(sp), previous_attempt_id ← prev_id, candidate_attempt_id ← cand_id, reason ← rp_pair.reason, warmups ← rp_pair.warmups, diagnostics ← rp_pair.diagnostics }
+}
+
+fn record_eligible_pair(PairComparison row, mut RelativeAccum acc) → void {
+    acc.matched ↑
+    if is_pair_order_ab(row.order) {
+        acc.ab_count ↑
+    }
+    else {
+        acc.ba_count ↑
+    }
+
+    let f64 ∪ none pt ← row.previous_seconds
+    let f64 ∪ none ct ← row.candidate_seconds
+    let f64 ∪ none sp ← row.speedup_previous_over_candidate
+    if pt ⊭ none {
+        acc.prev_times.append(pt)
+    }
+    if ct ⊭ none {
+        acc.cand_times.append(ct)
+    }
+    if sp ⊭ none {
+        acc.speedups.append(sp)
+    }
+}
+
+fn accumulate_pair_row(PairComparison row, bool has_oracle_failure, mut RelativeAccum acc) → void {
+    if row.correctness_failed {
+        acc.failed_oracle ↑
+    }
+    if is_pair_held(row.pair_status) {
+        acc.held ↑
+    }
+    if is_pair_rejected(row.pair_status) {
+        acc.rejected ↑
+    }
+    if row.unmatched {
+        acc.unmatched ↑
+    }
+    if row.eligible_for_speedup and ¬ has_oracle_failure {
+        record_eligible_pair(row, mut acc)
+    }
+}
+
+fn compute_ratio_of_medians(bool has_oracle_failure, f64 ∪ none pm, f64 ∪ none cm) → f64 ∪ none {
+    if has_oracle_failure then return null
+    if pm ⊨ none or cm ⊨ none then return null
+    if cm ≼ 0.0 then return null
+
+    return pm ÷ cm
+}
+
+fn summarize_relative(list<PairComparison> pair_rows, bool has_oracle_failure) → RelativeTimingSummary {
+    mut RelativeAccum acc ← RelativeAccum { matched ← 0, ab_count ← 0, ba_count ← 0, unmatched ← 0, held ← 0, rejected ← 0, failed_oracle ← 0, prev_times ← empty, cand_times ← empty, speedups ← empty }
+
+    for from pair_rows let row {
+        accumulate_pair_row(row, has_oracle_failure, mut acc)
+    }
+
+    let SpreadStats prev_stats ← compute_spread(acc.prev_times)
+    let SpreadStats cand_stats ← compute_spread(acc.cand_times)
+    let SpreadStats sp_stats ← compute_spread(acc.speedups)
+    let f64 ∪ none ratio_of_meds ← compute_ratio_of_medians(has_oracle_failure, prev_stats.median_val, cand_stats.median_val)
+    let f64 ∪ none eff_speedup ← when has_oracle_failure then null else sp_stats.median_val
+    return RelativeTimingSummary { matched_pair_count ← acc.matched, ab_pair_count ← acc.ab_count, ba_pair_count ← acc.ba_count, unmatched_pair_count ← acc.unmatched, held_pair_count ← acc.held, rejected_pair_count ← acc.rejected, failed_oracle_count ← acc.failed_oracle, previous_median_seconds ← prev_stats.median_val, previous_min_seconds ← prev_stats.min_val, previous_max_seconds ← prev_stats.max_val, candidate_median_seconds ← cand_stats.median_val, candidate_min_seconds ← cand_stats.min_val, candidate_max_seconds ← cand_stats.max_val, speedup_median ← eff_speedup, speedup_min ← when has_oracle_failure then null else sp_stats.min_val, speedup_max ← when has_oracle_failure then null else sp_stats.max_val, ratio_of_medians_speedup ← ratio_of_meds, direction ← classify_speedup(eff_speedup) }
+}
+
+fn collect_side_receipts(list<pr.ReconciledPair> pairs, bool want_side_a) → list<r.AttemptReceipt> {
+    mut list<r.AttemptReceipt> out ← empty
+
+    for from pairs let pair {
+        for from pair.warmups let w {
+            if is_side_a(w.side) ≡ want_side_a {
+                out.append(w.receipt)
+            }
+        }
+
+        let pr.PairObservation ∪ none obs ← when want_side_a then pair.obs_a else pair.obs_b
+        if obs ⊭ none {
+            out.append(obs.receipt)
+        }
+    }
+
+    return out
+}
+
+fn side_has_measured_obs(list<pr.ReconciledPair> pairs, bool want_side_a) → bool {
+    for from pairs let pair {
+        let pr.PairObservation ∪ none obs ← when want_side_a then pair.obs_a else pair.obs_b
+        if obs ⊭ none then return true
+    }
+
+    return false
+}
+
+fn side_has_oracle_failure(list<pr.ReconciledPair> pairs, bool want_side_a) → bool {
+    for from pairs let pair {
+        let pr.PairObservation ∪ none obs ← when want_side_a then pair.obs_a else pair.obs_b
+        if obs ⊭ none and is_correctness_failed(obs.receipt.correctness) then return true
+    }
+
+    return false
+}
+
+fn grade_summary_from_report(rp.SampleReport s, bool force_disqualified) → HardwareGradeSummary {
+    if force_disqualified {
+        return HardwareGradeSummary { mode ← s.mode, status ← rp.SampleStatus.Disqualified, band ← g.GradeBand.Disqualified, qualifies ← false, correctness_passed ← false, grade_withheld ← true, efficiency_low ← null, efficiency_nominal ← null, efficiency_high ← null, spans_threshold ← false, label ← g.band_label(g.GradeBand.Disqualified), color ← g.band_color(g.GradeBand.Disqualified), badge ← g.band_badge(g.GradeBand.Disqualified), limiting_resource ← s.limiting_resource, next_diagnostic ← "failed oracle correctness check; fix output mismatch before evaluating throughput or speedup" }
+    }
+
+    return HardwareGradeSummary { mode ← s.mode, status ← s.status, band ← s.band, qualifies ← s.qualifies, correctness_passed ← s.correctness_passed, grade_withheld ← s.grade_withheld, efficiency_low ← s.efficiency_low, efficiency_nominal ← s.efficiency_nominal, efficiency_high ← s.efficiency_high, spans_threshold ← s.spans_threshold, label ← s.grade_label, color ← s.grade_color, badge ← s.grade_badge, limiting_resource ← s.limiting_resource, next_diagnostic ← s.next_diagnostic }
+}
+
+fn evaluate_side_grade(p.PlannedPoint point, ComparisonSide side, list<pr.ReconciledPair> pairs, bool want_side_a) → HardwareGradeSummary ∪ none {
+    if ¬ side_has_measured_obs(pairs, want_side_a) then return null
+
+    let list<r.AttemptReceipt> recs ← collect_side_receipts(pairs, want_side_a)
+    let rp.SampleReport rep ← rp.evaluate_sample(point, recs, side.hardware_profile, side.model_bindings, side.expected_key)
+    let bool force_disq ← side_has_oracle_failure(pairs, want_side_a)
+    return grade_summary_from_report(rep, force_disq)
+}
+
+fn classify_alert(DirectionKind dir, HardwareGradeSummary ∪ none cand_grade, bool has_oracle_failure) → EfficiencyAlert {
+    if has_oracle_failure then return EfficiencyAlert.CandidateDisqualified
+    if cand_grade ⊨ none then return EfficiencyAlert.GradeWithheld
+
+    let HardwareGradeSummary cg ← cand_grade
+    if is_band_disqualified(cg.band) then return EfficiencyAlert.CandidateDisqualified
+    if is_band_over_peak(cg.band) then return EfficiencyAlert.CandidateOverPeak
+    if is_sample_ambiguous(cg.status) or is_band_unrated(cg.band) then return EfficiencyAlert.GradeWithheld
+
+    let bool below_yellow ← is_band_red(cg.band) or is_band_orange(cg.band)
+    if is_direction_improved(dir) and below_yellow then return EfficiencyAlert.ImprovedStillBelowYellow
+    if is_direction_regressed(dir) and is_band_green(cg.band) then return EfficiencyAlert.RegressedStillGreen
+    if below_yellow then return EfficiencyAlert.CandidateBelowYellow
+
+    return EfficiencyAlert.None
+}
+
+fn classify_case_status(bool has_prev, bool has_cand, bool has_oracle_fail, bool has_rejected, unsigned matched_count) → CaseStatus {
+    if has_rejected and matched_count ≡ 0 and ¬ has_oracle_fail then return CaseStatus.Rejected
+    if has_oracle_fail then return CaseStatus.Disqualified
+    if has_prev and ¬ has_cand then return CaseStatus.LostCoverage
+    if ¬ has_prev and has_cand then return CaseStatus.NewCoverage
+    if matched_count ≻ 0 then return CaseStatus.Matched
+
+    return CaseStatus.Unmatched
+}
+
+fn build_case_note(CaseStatus status, EfficiencyAlert alert, RelativeTimingSummary rel) → string {
+    match all status {
+        case CaseStatus.LostCoverage then return "lost coverage: present in previous baseline, missing in candidate"
+        case CaseStatus.NewCoverage then return "new coverage: present in candidate, missing in previous baseline"
+        case CaseStatus.Disqualified then return "disqualified: failed oracle check; never reported as speedup"
+        case CaseStatus.Rejected then return "rejected: incompatible pair observation"
+        case CaseStatus.Unmatched then return "unmatched: no qualifying matched pair (unmatched=§, held=§)"(rel.unmatched_pair_count, rel.held_pair_count)
+        case CaseStatus.Matched then return matched_alert_note(alert, rel)
+    }
+}
+
+fn matched_alert_note(EfficiencyAlert alert, RelativeTimingSummary rel) → string {
+    match all alert {
+        case EfficiencyAlert.ImprovedStillBelowYellow then return "improved relative to baseline, yet candidate remains below yellow threshold; investigate"
+        case EfficiencyAlert.RegressedStillGreen then return "regressed relative to baseline, yet candidate remains Green vs theoretical peak"
+        case EfficiencyAlert.CandidateBelowYellow then return "candidate below yellow threshold; investigate"
+        case EfficiencyAlert.CandidateOverPeak then return "candidate exceeds 100% of theoretical peak; recheck units and work model"
+        case EfficiencyAlert.CandidateDisqualified then return "candidate disqualified"
+        case EfficiencyAlert.GradeWithheld then return "relative pair matched; absolute hardware grade withheld"
+        case EfficiencyAlert.None then return when rel.unmatched_pair_count ≻ 0 then "matched with § unmatched pair(s)"(rel.unmatched_pair_count) else ""
+    }
+}
+
+fn case_next_diagnostic(CaseStatus status, EfficiencyAlert alert, HardwareGradeSummary ∪ none cand_grade) → string {
+    if cand_grade ⊭ none {
+        let HardwareGradeSummary cg ← cand_grade
+        if cg.next_diagnostic.length() ≻ 0 then return cg.next_diagnostic
+    }
+
+    match all status {
+        case CaseStatus.LostCoverage then return "restore candidate execution for missing baseline case before claiming aggregate progress"
+        case CaseStatus.Disqualified then return "fix failed oracle check before evaluating throughput or relative speedup"
+        case CaseStatus.Unmatched then return "collect matching AB/BA measured pairs before computing speedup"
+        case CaseStatus.Rejected then return "re-run with matching manifest comparison_key and env_id"
+        case CaseStatus.NewCoverage then return ""
+        case CaseStatus.Matched then return when alert ≡ EfficiencyAlert.ImprovedStillBelowYellow then "investigate headroom remaining below yellow despite relative speedup" else ""
+    }
+}
+
+fn collect_case_extras(list<pr.ReconciledPair> pairs) → list<pr.PairObservation> {
+    mut list<pr.PairObservation> out ← empty
+
+    for from pairs let pair {
+        for from pair.warmups let w {
+            out.append(w)
+        }
+    }
+
+    return out
+}
+
+fn collect_case_diags(list<pr.ReconciledPair> pairs) → list<pr.PairObservation> {
+    mut list<pr.PairObservation> out ← empty
+
+    for from pairs let pair {
+        for from pair.diagnostics let d {
+            out.append(d)
+        }
+    }
+
+    return out
+}
+
+fn pairs_for_point(list<pr.ReconciledPair> all_pairs, string point_key) → list<pr.ReconciledPair> {
+    mut list<pr.ReconciledPair> out ← empty
+
+    for from all_pairs let pair {
+        if pair.planned.point_key ≡ point_key {
+            out.append(pair)
+        }
+    }
+
+    return out
+}
+
+fn scan_point_pairs(list<pr.ReconciledPair> point_pairs) → PairScanResult {
+    mut list<PairComparison> pair_rows ← empty
+    mut bool any_oracle_fail ← false
+    mut bool any_rejected ← false
+
+    for from point_pairs let rp_pair {
+        let PairComparison row ← build_pair_comparison(rp_pair)
+        if row.correctness_failed {
+            any_oracle_fail ← true
+        }
+        if is_pair_rejected(row.pair_status) {
+            any_rejected ← true
+        }
+
+        pair_rows.append(row)
+    }
+
+    return PairScanResult { rows ← pair_rows, any_oracle_fail ← any_oracle_fail, any_rejected ← any_rejected }
+}
+
+fn is_cand_red(HardwareGradeSummary ∪ none cand_grade) → bool {
+    if cand_grade ⊨ none then return false
+
+    let HardwareGradeSummary cg ← cand_grade
+    return is_band_red(cg.band)
+}
+
+fn is_cand_below_yellow(HardwareGradeSummary ∪ none cand_grade) → bool {
+    if cand_grade ⊨ none then return false
+
+    let HardwareGradeSummary cg ← cand_grade
+    return is_band_red(cg.band) or is_band_orange(cg.band)
+}
+
+fn is_cand_green(HardwareGradeSummary ∪ none cand_grade) → bool {
+    if cand_grade ⊨ none then return false
+
+    let HardwareGradeSummary cg ← cand_grade
+    return is_band_green(cg.band)
+}
+
+fn is_cand_over_peak(HardwareGradeSummary ∪ none cand_grade) → bool {
+    if cand_grade ⊨ none then return false
+
+    let HardwareGradeSummary cg ← cand_grade
+    return is_band_over_peak(cg.band)
+}
+
+fn compute_case_flags(CaseStatus status, RelativeTimingSummary rel, HardwareGradeSummary ∪ none cand_grade, bool any_oracle_fail) → CaseFlags {
+    let bool c_red ← is_cand_red(cand_grade)
+    let bool c_below ← is_cand_below_yellow(cand_grade)
+    let bool c_green ← is_cand_green(cand_grade)
+    let bool improved ← is_direction_improved(rel.direction)
+    let bool regressed ← is_direction_regressed(rel.direction)
+    let bool needs_inv ← any_oracle_fail or c_below or is_cand_over_peak(cand_grade)
+    let bool lost_cov ← status ≡ CaseStatus.LostCoverage
+    let bool has_unmatched ← rel.unmatched_pair_count ≻ 0 or rel.held_pair_count ≻ 0 or status ≡ CaseStatus.Unmatched
+    return CaseFlags { cand_is_red ← c_red, cand_is_below_yellow ← c_below, cand_is_green ← c_green, improved_red ← improved and c_red, improved_below_yellow ← improved and c_below, regressed_green ← regressed and c_green, needs_investigation ← needs_inv, lost_coverage ← lost_cov, has_unmatched_pairs ← has_unmatched }
+}
+
+fn compare_single_case(p.PlannedPoint point, list<pr.ReconciledPair> point_pairs, CaseEvalContext ctx) → CaseComparison {
+    let PairScanResult scan ← scan_point_pairs(point_pairs)
+    let RelativeTimingSummary rel ← summarize_relative(scan.rows, scan.any_oracle_fail)
+    let CaseStatus status ← classify_case_status(side_has_measured_obs(point_pairs, true), side_has_measured_obs(point_pairs, false), scan.any_oracle_fail, scan.any_rejected, rel.matched_pair_count)
+    let HardwareGradeSummary ∪ none prev_grade ← evaluate_side_grade(point, ctx.previous, point_pairs, true)
+    let HardwareGradeSummary ∪ none cand_grade ← evaluate_side_grade(point, ctx.candidate, point_pairs, false)
+    let EfficiencyAlert alert ← classify_alert(rel.direction, cand_grade, scan.any_oracle_fail)
+    let CaseFlags flags ← compute_case_flags(status, rel, cand_grade, scan.any_oracle_fail)
+    let rp.ModelBinding ∪ none binding ← rp.resolve_model_binding(ctx.candidate.model_bindings, point)
+    let string m_name ← when binding ⊭ none then binding.model.name else ""
+    let string w_id ← when binding ⊭ none then binding.model.workload_id else ""
+    return CaseComparison { point ← point, case_id ← point.case_id, input_shape ← point.input_shape, work_count ← point.work_count, model_name ← m_name, workload_id ← w_id, status ← status, relative ← rel, previous_grade ← prev_grade, candidate_grade ← cand_grade, alert ← alert, improved_red ← flags.improved_red, improved_below_yellow ← flags.improved_below_yellow, regressed_green ← flags.regressed_green, needs_investigation ← flags.needs_investigation, lost_coverage ← flags.lost_coverage, has_oracle_failure ← scan.any_oracle_fail, has_unmatched_pairs ← flags.has_unmatched_pairs, pairs ← scan.rows, warmup_observations ← collect_case_extras(point_pairs), diagnostic_observations ← collect_case_diags(point_pairs), note ← build_case_note(status, alert, rel), next_diagnostic ← case_next_diagnostic(status, alert, cand_grade) }
+}
+
+fn build_warnings(list<string> lost_ids, list<string> oracle_ids, list<string> unmatched_ids, unsigned unmatched_pairs, unsigned rejected_pairs, unsigned rejected_obs, list<string> imp_red_ids, list<string> reg_green_ids) → list<string> {
+    mut list<string> warnings ← empty
+    if lost_ids.length() ≻ 0 {
+        warnings.append("lost coverage in candidate for § case(s): §"(lost_ids.length(), lost_ids.join(", ")))
+    }
+    if oracle_ids.length() ≻ 0 {
+        warnings.append("failed oracle disqualified § case(s): §"(oracle_ids.length(), oracle_ids.join(", ")))
+    }
+    if unmatched_ids.length() ≻ 0 or unmatched_pairs ≻ 0 {
+        warnings.append("unmatched/incomplete coverage: § case(s), § pair(s)"(unmatched_ids.length(), unmatched_pairs))
+    }
+    if rejected_pairs ≻ 0 or rejected_obs ≻ 0 {
+        warnings.append("rejected compatibility data: § pair(s), § observation(s)"(rejected_pairs, rejected_obs))
+    }
+    if imp_red_ids.length() ≻ 0 {
+        warnings.append("improved Red workload(s) still below yellow (investigate): §"(imp_red_ids.join(", ")))
+    }
+    if reg_green_ids.length() ≻ 0 {
+        warnings.append("regressed Green workload(s) still Green vs peak: §"(reg_green_ids.join(", ")))
+    }
+
+    return warnings
+}
+
+fn tally_candidate_bands(CaseComparison c, mut unsigned green, mut unsigned yellow, mut unsigned orange, mut unsigned red, mut unsigned unrated, mut unsigned disq, mut unsigned over_peak, mut unsigned ambiguous) → void {
+    let HardwareGradeSummary ∪ none cg ← c.candidate_grade
+    if cg ⊨ none then return
+
+    let HardwareGradeSummary g_sum ← cg
+    if is_sample_ambiguous(g_sum.status) {
+        ambiguous ↑
+        return
+    }
+
+    match all g_sum.band {
+        case g.GradeBand.Green then green ↑
+        case g.GradeBand.Yellow then yellow ↑
+        case g.GradeBand.Orange then orange ↑
+        case g.GradeBand.Red then red ↑
+        case g.GradeBand.OverPeak then over_peak ↑
+        case g.GradeBand.Unrated then unrated ↑
+        case g.GradeBand.Disqualified then disq ↑
+        case g.GradeBand.Invalid then unrated ↑
+    }
+}
+
+fn compute_verdict(bool coverage_complete, unsigned regressed_cases, unsigned orange_cases, unsigned red_cases, unsigned over_peak_cases, unsigned unrated_cases, unsigned ambiguous_cases) → AggregateVerdict {
+    if ¬ coverage_complete then return AggregateVerdict.Incomplete
+    if regressed_cases ≻ 0 or orange_cases ≻ 0 or red_cases ≻ 0 or over_peak_cases ≻ 0 or unrated_cases ≻ 0 or ambiguous_cases ≻ 0 then return AggregateVerdict.Attention
+
+    return AggregateVerdict.Clean
+}
+
+fn init_summary_accum() → SummaryAccum {
+    return SummaryAccum { matched_c ← 0, lost_c ← 0, new_c ← 0, disq_c ← 0, unmatched_c ← 0, rejected_c ← 0, total_p ← 0, matched_p ← 0, ab_p ← 0, ba_p ← 0, unmatched_p ← 0, held_p ← 0, rejected_p ← 0, failed_oracle_p ← 0, improved_c ← 0, regressed_c ← 0, unchanged_c ← 0, imp_red_c ← 0, imp_below_c ← 0, reg_green_c ← 0, c_green ← 0, c_yellow ← 0, c_orange ← 0, c_red ← 0, c_unrated ← 0, c_disq ← 0, c_over ← 0, c_amb ← 0, case_speedups ← empty, lost_ids ← empty, oracle_ids ← empty, unmatched_ids ← empty, imp_red_ids ← empty, reg_green_ids ← empty }
+}
+
+fn record_case_status(CaseComparison c, mut SummaryAccum acc) → void {
+    match all c.status {
+        case CaseStatus.Matched {
+            acc.matched_c ↑
+            if c.has_unmatched_pairs {
+                acc.unmatched_ids.append(c.case_id)
+            }
+        }
+        case CaseStatus.LostCoverage {
+            acc.lost_c ↑
+            acc.lost_ids.append(c.case_id)
+        }
+        case CaseStatus.NewCoverage then acc.new_c ↑
+        case CaseStatus.Disqualified {
+            acc.disq_c ↑
+            acc.oracle_ids.append(c.case_id)
+        }
+        case CaseStatus.Unmatched {
+            acc.unmatched_c ↑
+            acc.unmatched_ids.append(c.case_id)
+        }
+        case CaseStatus.Rejected then acc.rejected_c ↑
+    }
+}
+
+fn record_matched_direction(CaseComparison c, mut SummaryAccum acc) → void {
+    if c.status ≢ CaseStatus.Matched then return
+
+    let f64 ∪ none sp ← c.relative.speedup_median
+    if sp ⊭ none {
+        acc.case_speedups.append(sp)
+    }
+    if is_direction_improved(c.relative.direction) {
+        acc.improved_c ↑
+    }
+    elif is_direction_regressed(c.relative.direction) {
+        acc.regressed_c ↑
+    }
+    elif is_direction_unchanged(c.relative.direction) {
+        acc.unchanged_c ↑
+    }
+}
+
+fn record_case_alerts(CaseComparison c, mut SummaryAccum acc) → void {
+    if c.improved_red {
+        acc.imp_red_c ↑
+        acc.imp_red_ids.append(c.case_id)
+    }
+    if c.improved_below_yellow {
+        acc.imp_below_c ↑
+    }
+    if c.regressed_green {
+        acc.reg_green_c ↑
+        acc.reg_green_ids.append(c.case_id)
+    }
+}
+
+fn accumulate_case_into_summary(CaseComparison c, mut SummaryAccum acc) → void {
+    acc.total_p ← acc.total_p + c.pairs.length()
+    acc.matched_p ← acc.matched_p + c.relative.matched_pair_count
+    acc.ab_p ← acc.ab_p + c.relative.ab_pair_count
+    acc.ba_p ← acc.ba_p + c.relative.ba_pair_count
+    acc.unmatched_p ← acc.unmatched_p + c.relative.unmatched_pair_count
+    acc.held_p ← acc.held_p + c.relative.held_pair_count
+    acc.rejected_p ← acc.rejected_p + c.relative.rejected_pair_count
+    acc.failed_oracle_p ← acc.failed_oracle_p + c.relative.failed_oracle_count
+    record_case_status(c, mut acc)
+    record_matched_direction(c, mut acc)
+    record_case_alerts(c, mut acc)
+    tally_candidate_bands(c, mut acc.c_green, mut acc.c_yellow, mut acc.c_orange, mut acc.c_red, mut acc.c_unrated, mut acc.c_disq, mut acc.c_over, mut acc.c_amb)
+}
+
+fn summarize_cases(list<CaseComparison> cases, unsigned rejected_obs_count) → AggregateSummary {
+    mut SummaryAccum acc ← init_summary_accum()
+
+    for from cases let c {
+        accumulate_case_into_summary(c, mut acc)
+    }
+
+    let bool cov_ok ← acc.lost_c ≡ 0 and acc.disq_c ≡ 0 and acc.unmatched_c ≡ 0 and acc.unmatched_p ≡ 0 and acc.rejected_c ≡ 0 and acc.rejected_p ≡ 0 and rejected_obs_count ≡ 0
+    let SpreadStats sp_stats ← compute_spread(acc.case_speedups)
+    let AggregateVerdict verdict ← compute_verdict(cov_ok, acc.regressed_c, acc.c_orange, acc.c_red, acc.c_over, acc.c_unrated, acc.c_amb)
+    let list<string> warnings ← build_warnings(acc.lost_ids, acc.oracle_ids, acc.unmatched_ids, acc.unmatched_p, acc.rejected_p, rejected_obs_count, acc.imp_red_ids, acc.reg_green_ids)
+    return AggregateSummary { verdict ← verdict, coverage_complete ← cov_ok, total_cases ← cases.length(), matched_cases ← acc.matched_c, lost_coverage_cases ← acc.lost_c, new_coverage_cases ← acc.new_c, disqualified_cases ← acc.disq_c, unmatched_cases ← acc.unmatched_c, rejected_cases ← acc.rejected_c, total_pairs ← acc.total_p, matched_pairs ← acc.matched_p, ab_pairs ← acc.ab_p, ba_pairs ← acc.ba_p, unmatched_pairs ← acc.unmatched_p, held_pairs ← acc.held_p, rejected_pairs ← acc.rejected_p, failed_oracle_pairs ← acc.failed_oracle_p, rejected_observations ← rejected_obs_count, improved_cases ← acc.improved_c, regressed_cases ← acc.regressed_c, unchanged_cases ← acc.unchanged_c, improved_red_cases ← acc.imp_red_c, improved_below_yellow_cases ← acc.imp_below_c, regressed_green_cases ← acc.reg_green_c, candidate_green_cases ← acc.c_green, candidate_yellow_cases ← acc.c_yellow, candidate_orange_cases ← acc.c_orange, candidate_red_cases ← acc.c_red, candidate_unrated_cases ← acc.c_unrated, candidate_disqualified_cases ← acc.c_disq, candidate_over_peak_cases ← acc.c_over, candidate_ambiguous_cases ← acc.c_amb, median_case_speedup ← sp_stats.median_val, lost_coverage_ids ← acc.lost_ids, failed_oracle_ids ← acc.oracle_ids, unmatched_case_ids ← acc.unmatched_ids, improved_red_ids ← acc.imp_red_ids, regressed_green_ids ← acc.reg_green_ids, warnings ← warnings }
+}
+
+@ public
+fn compare_reconciled(string name, list<p.PlannedPoint> points, ComparisonSide previous, ComparisonSide candidate, pr.PairReconciliation reconciliation) → ComparisonReport ⇥ CompareError {
+    require name.trim().length() ≻ 0 throw err_input("comparison name must not be empty")
+    check_endpoints_nonempty(previous, candidate)
+    let g.GradeMode mode ← check_mode_compatibility(previous, candidate, points)
+    let string env_id ← check_hardware_compatibility(previous, candidate)
+    let string comp_key ← check_manifest_compatibility(previous, candidate)
+    require reconciliation.comparison_key ≡ comp_key throw err_manifest("reconciliation comparison_key does not match side manifests")
+    require reconciliation.env_id.trim() ≡ env_id throw err_hardware("reconciliation env_id «§» does not match «§»"(reconciliation.env_id, env_id))
+    check_work_definitions(previous, candidate, points)
+    let CaseEvalContext ctx ← CaseEvalContext { previous ← previous, candidate ← candidate, mode ← mode }
+    mut list<CaseComparison> cases ← empty
+
+    for from points let pt {
+        let list<pr.ReconciledPair> pt_pairs ← pairs_for_point(reconciliation.pairs, pt.point_key)
+        cases.append(compare_single_case(pt, pt_pairs, ctx))
+    }
+
+    let AggregateSummary summary ← summarize_cases(cases, reconciliation.rejected_observations.length())
+    return ComparisonReport { schema ← COMPARE_SCHEMA, version ← COMPARE_VERSION, name ← name.trim(), plan_digest ← reconciliation.plan_digest, comparison_key ← comp_key, env_id ← env_id, profile_id ← candidate.hardware_profile.profile_id, mode ← mode, previous_label ← previous.label.trim(), previous_revision ← previous.revision.trim(), candidate_label ← candidate.label.trim(), candidate_revision ← candidate.revision.trim(), cases ← cases, holds ← reconciliation.holds, rejected_observations ← reconciliation.rejected_observations, summary ← summary }
+}
+
+fn schedule_pairs_checked(p.BenchmarkPlan plan, ComparisonSide previous, ComparisonSide candidate) → pr.PairSchedule ⇥ CompareError {
+    let pr.RevisionEndpoint ep_a ← pr.RevisionEndpoint { label ← previous.label, revision ← previous.revision, manifest ← previous.manifest, env_id ← previous.env_id }
+    let pr.RevisionEndpoint ep_b ← pr.RevisionEndpoint { label ← candidate.label, revision ← candidate.revision, manifest ← candidate.manifest, env_id ← candidate.env_id }
+    do {
+        return pr.schedule_pairs(plan, ep_a, ep_b)
+    }
+    catch err {
+        throw err_manifest("failed to schedule comparison pairs: §"(err.message))
+    }
+}
+
+@ public
+fn compare_from_observations(string name, p.BenchmarkPlan plan, ComparisonSide previous, ComparisonSide candidate, list<pr.PairObservation> observations) → ComparisonReport ⇥ CompareError {
+    require name.trim().length() ≻ 0 throw err_input("comparison name must not be empty")
+    check_endpoints_nonempty(previous, candidate)
+    let g.GradeMode ? ← check_mode_compatibility(previous, candidate, plan.points)
+    let string ? ← check_hardware_compatibility(previous, candidate)
+    let string ? ← check_manifest_compatibility(previous, candidate)
+    check_work_definitions(previous, candidate, plan.points)
+    let pr.PairSchedule sched ← schedule_pairs_checked(plan, previous, candidate)
+    let pr.PairReconciliation rec ← pr.reconcile_pairs(sched, observations)
+    return compare_reconciled(name, plan.points, previous, candidate, rec)
+}
+
+fn fmt_opt_f64(f64 ∪ none val, string suffix) → string {
+    if val ⊨ none then return "—"
+
+    return "§§"(val, suffix)
+}
+
+fn fmt_grade_brief(HardwareGradeSummary ∪ none gr) → string {
+    if gr ⊨ none then return "—"
+
+    let f64 ∪ none eff ← gr.efficiency_nominal
+    if eff ⊭ none then return "§ (§)"(gr.badge, g.format_percent(eff))
+
+    return gr.badge
+}
+
+@ public
+fn format_case_comparison(CaseComparison c) → string {
+    let string ord_text ← "§/§"(c.relative.ab_pair_count, c.relative.ba_pair_count)
+    let string prev_t ← fmt_opt_f64(c.relative.previous_median_seconds, " s")
+    let string cand_t ← fmt_opt_f64(c.relative.candidate_median_seconds, " s")
+    let string sp ← fmt_opt_f64(c.relative.speedup_median, "x")
+    let string pg ← fmt_grade_brief(c.previous_grade)
+    let string cg ← fmt_grade_brief(c.candidate_grade)
+    return "| § | § | § | § | § | § | § | § | § |"(c.case_id, case_status_name(c.status), ord_text, prev_t, cand_t, sp, pg, cg, alert_name(c.alert))
+}
+
+@ public
+fn format_comparison_report(ComparisonReport report) → string {
+    let AggregateSummary s ← report.summary
+    mut list<string> lines ← ["# Comparison: § (§)"(report.name, g.mode_label(report.mode)), "previous=§ (§) candidate=§ (§) profile=§ env=§"(report.previous_label, report.previous_revision, report.candidate_label, report.candidate_revision, report.profile_id, report.env_id), "verdict=§ coverage_complete=§"(verdict_name(s.verdict), s.coverage_complete), "| Case | Status | AB/BA | Prev med | Cand med | Speedup | Prev Grade | Cand Grade | Alert |", "| --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |"]
+
+    for from report.cases let c {
+        lines.append(format_case_comparison(c))
+    }
+
+    if ¬ s.coverage_complete {
+        lines.append("")
+        lines.append("COVERAGE INCOMPLETE: lost=§ disqualified=§ unmatched_cases=§ unmatched_pairs=§ rejected_pairs=§ rejected_obs=§"(s.lost_coverage_cases, s.disqualified_cases, s.unmatched_cases, s.unmatched_pairs, s.rejected_pairs, s.rejected_observations))
+    }
+
+    for from s.warnings let w {
+        lines.append("WARNING: §"(w))
+    }
+
+    lines.append("")
+    lines.append("summary: cases=§ matched=§ lost=§ new=§ disq=§ unmatched=§ improved=§ regressed=§ improved_red=§ regressed_green=§ median_speedup=§"(s.total_cases, s.matched_cases, s.lost_coverage_cases, s.new_coverage_cases, s.disqualified_cases, s.unmatched_cases, s.improved_cases, s.regressed_cases, s.improved_red_cases, s.regressed_green_cases, fmt_opt_f64(s.median_case_speedup, "x")))
+    return lines.join("\n")
+}
+
+fn put_opt_f64(mut map<string, value> obj, string key, f64 ∪ none val) → void {
+    if val ⊨ none {
+        obj[key] ↤ null
+        return
+    }
+
+    let f64 x ← val
+    obj[key] ↤ x
+}
+
+fn strings_to_val(list<string> items) → value {
+    mut list<value> out ← empty
+
+    for from items let s {
+        out.append(s ↦ value)
+    }
+
+    return out ↦ value
+}
+
+fn grade_to_val(HardwareGradeSummary ∪ none gr) → value {
+    if gr ⊨ none then return null ↦ value
+
+    let HardwareGradeSummary g_sum ← gr
+    mut map<string, value> obj ← empty
+    obj["mode"] ↤ g.mode_label(g_sum.mode)
+    obj["status"] ↤ rp.sample_status_name(g_sum.status)
+    obj["band"] ↤ g_sum.label
+    obj["color"] ↤ g_sum.color
+    obj["badge"] ↤ g_sum.badge
+    obj["qualifies"] ↤ g_sum.qualifies
+    obj["correctness_passed"] ↤ g_sum.correctness_passed
+    obj["grade_withheld"] ↤ g_sum.grade_withheld
+    put_opt_f64(mut obj, "efficiency_low", g_sum.efficiency_low)
+    put_opt_f64(mut obj, "efficiency_nominal", g_sum.efficiency_nominal)
+    put_opt_f64(mut obj, "efficiency_high", g_sum.efficiency_high)
+    obj["spans_threshold"] ↤ g_sum.spans_threshold
+    obj["limiting_resource"] ↤ g_sum.limiting_resource
+    obj["next_diagnostic"] ↤ g_sum.next_diagnostic
+    return obj ↦ value
+}
+
+fn pair_to_val(PairComparison row) → value {
+    mut map<string, value> obj ← empty
+    obj["pair_key"] ↤ row.pair_key
+    obj["repetition_index"] ↤ row.repetition_index ↦ signed ⊥ 0
+    obj["order"] ↤ pr.pair_order_name(row.order)
+    obj["pair_status"] ↤ pr.pair_status_name(row.pair_status)
+    obj["hold_reason"] ↤ pr.hold_reason_name(row.hold_reason)
+    obj["eligible_for_speedup"] ↤ row.eligible_for_speedup
+    obj["correctness_failed"] ↤ row.correctness_failed
+    obj["unmatched"] ↤ row.unmatched
+    put_opt_f64(mut obj, "previous_seconds", row.previous_seconds)
+    put_opt_f64(mut obj, "candidate_seconds", row.candidate_seconds)
+    put_opt_f64(mut obj, "speedup_previous_over_candidate", row.speedup_previous_over_candidate)
+    obj["direction"] ↤ direction_name(row.direction)
+    obj["previous_attempt_id"] ↤ row.previous_attempt_id
+    obj["candidate_attempt_id"] ↤ row.candidate_attempt_id
+    obj["reason"] ↤ row.reason
+    return obj ↦ value
+}
+
+fn relative_to_val(RelativeTimingSummary rel) → value {
+    mut map<string, value> obj ← empty
+    obj["matched_pair_count"] ↤ rel.matched_pair_count ↦ signed ⊥ 0
+    obj["ab_pair_count"] ↤ rel.ab_pair_count ↦ signed ⊥ 0
+    obj["ba_pair_count"] ↤ rel.ba_pair_count ↦ signed ⊥ 0
+    obj["unmatched_pair_count"] ↤ rel.unmatched_pair_count ↦ signed ⊥ 0
+    obj["held_pair_count"] ↤ rel.held_pair_count ↦ signed ⊥ 0
+    obj["rejected_pair_count"] ↤ rel.rejected_pair_count ↦ signed ⊥ 0
+    obj["failed_oracle_count"] ↤ rel.failed_oracle_count ↦ signed ⊥ 0
+    put_opt_f64(mut obj, "previous_median_seconds", rel.previous_median_seconds)
+    put_opt_f64(mut obj, "previous_min_seconds", rel.previous_min_seconds)
+    put_opt_f64(mut obj, "previous_max_seconds", rel.previous_max_seconds)
+    put_opt_f64(mut obj, "candidate_median_seconds", rel.candidate_median_seconds)
+    put_opt_f64(mut obj, "candidate_min_seconds", rel.candidate_min_seconds)
+    put_opt_f64(mut obj, "candidate_max_seconds", rel.candidate_max_seconds)
+    put_opt_f64(mut obj, "speedup_median", rel.speedup_median)
+    put_opt_f64(mut obj, "speedup_min", rel.speedup_min)
+    put_opt_f64(mut obj, "speedup_max", rel.speedup_max)
+    put_opt_f64(mut obj, "ratio_of_medians_speedup", rel.ratio_of_medians_speedup)
+    obj["direction"] ↤ direction_name(rel.direction)
+    return obj ↦ value
+}
+
+fn case_to_val(CaseComparison c) → value {
+    mut list<value> pair_vals ← empty
+
+    for from c.pairs let row {
+        pair_vals.append(pair_to_val(row))
+    }
+
+    mut map<string, value> obj ← empty
+    obj["case_id"] ↤ c.case_id
+    obj["input_shape"] ↤ c.input_shape
+    obj["work_count"] ↤ c.work_count
+    obj["model_name"] ↤ c.model_name
+    obj["workload_id"] ↤ c.workload_id
+    obj["status"] ↤ case_status_name(c.status)
+    obj["relative"] ← relative_to_val(c.relative)
+    obj["previous_grade"] ← grade_to_val(c.previous_grade)
+    obj["candidate_grade"] ← grade_to_val(c.candidate_grade)
+    obj["alert"] ↤ alert_name(c.alert)
+    obj["improved_red"] ↤ c.improved_red
+    obj["improved_below_yellow"] ↤ c.improved_below_yellow
+    obj["regressed_green"] ↤ c.regressed_green
+    obj["needs_investigation"] ↤ c.needs_investigation
+    obj["lost_coverage"] ↤ c.lost_coverage
+    obj["has_oracle_failure"] ↤ c.has_oracle_failure
+    obj["has_unmatched_pairs"] ↤ c.has_unmatched_pairs
+    obj["pairs"] ← pair_vals ↦ value
+    obj["note"] ↤ c.note
+    obj["next_diagnostic"] ↤ c.next_diagnostic
+    return obj ↦ value
+}
+
+fn summary_to_val(AggregateSummary s) → value {
+    mut map<string, value> obj ← empty
+    obj["verdict"] ↤ verdict_name(s.verdict)
+    obj["coverage_complete"] ↤ s.coverage_complete
+    obj["total_cases"] ↤ s.total_cases ↦ signed ⊥ 0
+    obj["matched_cases"] ↤ s.matched_cases ↦ signed ⊥ 0
+    obj["lost_coverage_cases"] ↤ s.lost_coverage_cases ↦ signed ⊥ 0
+    obj["new_coverage_cases"] ↤ s.new_coverage_cases ↦ signed ⊥ 0
+    obj["disqualified_cases"] ↤ s.disqualified_cases ↦ signed ⊥ 0
+    obj["unmatched_cases"] ↤ s.unmatched_cases ↦ signed ⊥ 0
+    obj["rejected_cases"] ↤ s.rejected_cases ↦ signed ⊥ 0
+    obj["total_pairs"] ↤ s.total_pairs ↦ signed ⊥ 0
+    obj["matched_pairs"] ↤ s.matched_pairs ↦ signed ⊥ 0
+    obj["ab_pairs"] ↤ s.ab_pairs ↦ signed ⊥ 0
+    obj["ba_pairs"] ↤ s.ba_pairs ↦ signed ⊥ 0
+    obj["unmatched_pairs"] ↤ s.unmatched_pairs ↦ signed ⊥ 0
+    obj["held_pairs"] ↤ s.held_pairs ↦ signed ⊥ 0
+    obj["rejected_pairs"] ↤ s.rejected_pairs ↦ signed ⊥ 0
+    obj["failed_oracle_pairs"] ↤ s.failed_oracle_pairs ↦ signed ⊥ 0
+    obj["rejected_observations"] ↤ s.rejected_observations ↦ signed ⊥ 0
+    obj["improved_cases"] ↤ s.improved_cases ↦ signed ⊥ 0
+    obj["regressed_cases"] ↤ s.regressed_cases ↦ signed ⊥ 0
+    obj["unchanged_cases"] ↤ s.unchanged_cases ↦ signed ⊥ 0
+    obj["improved_red_cases"] ↤ s.improved_red_cases ↦ signed ⊥ 0
+    obj["improved_below_yellow_cases"] ↤ s.improved_below_yellow_cases ↦ signed ⊥ 0
+    obj["regressed_green_cases"] ↤ s.regressed_green_cases ↦ signed ⊥ 0
+    obj["candidate_green_cases"] ↤ s.candidate_green_cases ↦ signed ⊥ 0
+    obj["candidate_yellow_cases"] ↤ s.candidate_yellow_cases ↦ signed ⊥ 0
+    obj["candidate_orange_cases"] ↤ s.candidate_orange_cases ↦ signed ⊥ 0
+    obj["candidate_red_cases"] ↤ s.candidate_red_cases ↦ signed ⊥ 0
+    obj["candidate_unrated_cases"] ↤ s.candidate_unrated_cases ↦ signed ⊥ 0
+    obj["candidate_disqualified_cases"] ↤ s.candidate_disqualified_cases ↦ signed ⊥ 0
+    obj["candidate_over_peak_cases"] ↤ s.candidate_over_peak_cases ↦ signed ⊥ 0
+    obj["candidate_ambiguous_cases"] ↤ s.candidate_ambiguous_cases ↦ signed ⊥ 0
+    put_opt_f64(mut obj, "median_case_speedup", s.median_case_speedup)
+    obj["lost_coverage_ids"] ← strings_to_val(s.lost_coverage_ids)
+    obj["failed_oracle_ids"] ← strings_to_val(s.failed_oracle_ids)
+    obj["unmatched_case_ids"] ← strings_to_val(s.unmatched_case_ids)
+    obj["improved_red_ids"] ← strings_to_val(s.improved_red_ids)
+    obj["regressed_green_ids"] ← strings_to_val(s.regressed_green_ids)
+    obj["warnings"] ← strings_to_val(s.warnings)
+    return obj ↦ value
+}
+
+@ public
+fn comparison_to_json(ComparisonReport report) → json ⇥ CompareError {
+    mut list<value> case_vals ← empty
+
+    for from report.cases let c {
+        case_vals.append(case_to_val(c))
+    }
+
+    mut map<string, value> root ← empty
+    root["schema"] ↤ report.schema
+    root["version"] ↤ report.version ↦ signed ⊥ 0
+    root["name"] ↤ report.name
+    root["plan_digest"] ↤ report.plan_digest
+    root["comparison_key"] ↤ report.comparison_key
+    root["env_id"] ↤ report.env_id
+    root["profile_id"] ↤ report.profile_id
+    root["mode"] ↤ g.mode_label(report.mode)
+    root["previous_label"] ↤ report.previous_label
+    root["previous_revision"] ↤ report.previous_revision
+    root["candidate_label"] ↤ report.candidate_label
+    root["candidate_revision"] ↤ report.candidate_revision
+    root["cases"] ← case_vals ↦ value
+    root["summary"] ← summary_to_val(report.summary)
+    do {
+        return (root ↦ value) ↦ json
+    }
+    catch err {
+        throw err_json("failed to convert comparison report to json: §"(err))
+    }
+}
+
+@ public
+fn comparison_to_json_string(ComparisonReport report) → string ⇥ CompareError {
+    return json.stringify(comparison_to_json(report))
+}
+
++++ faber test
+import from "./compare" let cmp
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./manifest" let m
+import from "./model" let md
+import from "./pairs" let pr
+import from "./plan" let p
+import from "./receipt" let r
+import from "./report" let rp
+
+fn mk_manifest(string rev, string compiler_ver, string device_variant, string allocation, string workload_sha) → m.RunManifest {
+    let string bin_sha ← m.sha256_text("compiler-§-§"(compiler_ver, rev)) ⊥ ""
+    mut map<string, string> limits ← empty
+    limits["memory_gib"] ← "64"
+    return m.RunManifest {
+        schema ← m.MANIFEST_SCHEMA,
+        compiler ← m.CompilerIdentity {
+            release_channel ← "stable",
+            release_tag ← "faber-v§"(compiler_ver),
+            version ← compiler_ver,
+            sha256 ← bin_sha,
+            source_commit ← rev,
+            archive_sha256 ← ""
+        },
+        target_provider ← "clif",
+        providers ← [
+            m.ProviderIdentity {
+                name ← "clif",
+                kind ← "target",
+                state ← m.ProviderState.Builtin,
+                version ← compiler_ver,
+                sha256 ← ""
+            }
+        ],
+        workload_digests ← [
+            m.DigestEntry { rel_path ← "bench/sample.fab", sha256 ← workload_sha }
+        ],
+        oracle_digests ← [
+            m.DigestEntry { rel_path ← "bench/oracle.json", sha256 ← "2222222222222222222222222222222222222222222222222222222222222222" }
+        ],
+        effective_flags ← ["--device=cpu"],
+        repo ← m.RepoState { revision ← rev, dirty ← false, dirty_digest ← "" },
+        env ← m.EnvironmentProfile {
+            device_variant ← device_variant,
+            os_name ← "linux",
+            os_version ← "6.8",
+            arch ← "x86_64",
+            allocation ← allocation,
+            thread_budget ← 4,
+            limits ← limits
+        }
+    }
+}
+
+fn default_manifest(string rev, string compiler_ver) → m.RunManifest {
+    return mk_manifest(rev, compiler_ver, "synthetic-accel-a", "shared-4-slice", "1111111111111111111111111111111111111111111111111111111111111111")
+}
+
+fn dram_model(string name, f64 gb) → md.WorkModel {
+    let md.WorkPhase ph ← md.WorkPhase {
+        name ← "main",
+        demands ← [
+            md.memory_demand("weights", "dram", gb, md.QuantityUnit.GB, md.EvidenceQuality.DerivedExact, "weights streamed once from dram")
+        ],
+        required_serial ← true,
+        dependency_reason ← "",
+        evidence ← md.EvidenceQuality.DerivedExact,
+        assumptions ← ["cold dram"]
+    }
+    return md.WorkModel {
+        name ← name,
+        workload_id ← name,
+        phases ← [ph],
+        evidence ← md.EvidenceQuality.DerivedExact,
+        assumptions ← [],
+        uncertainty_note ← ""
+    }
+}
+
+fn mk_point(string case_id, p.PlanMode mode, unsigned reps) → p.PlannedPoint {
+    let string pkey ← p.make_point_key(mode, case_id, "default", "4gb", "4gb", "clif", "cpu", 4, 0)
+    return p.PlannedPoint {
+        point_key ← pkey,
+        case_id ← case_id,
+        suite ← "bench",
+        domain ← "tensors",
+        category ← "memory",
+        source_path ← "bench/sample.fab",
+        variant ← "default",
+        input_shape ← "4gb",
+        work_count ← "4gb",
+        target ← "clif",
+        device ← "cpu",
+        threads ← 4,
+        mode ← mode,
+        warmups ← 0,
+        repetitions ← reps
+    }
+}
+
+fn mk_plan(list<p.PlannedPoint> points, p.PlanMode mode) → p.BenchmarkPlan {
+    mut list<p.PlannedAttempt> attempts ← empty
+
+    for from points let pt {
+        for exclusive pt.repetitions let rep {
+            attempts.append(p.PlannedAttempt {
+                logical_key ← p.make_logical_key(pt.point_key, rep),
+                point_key ← pt.point_key,
+                case_id ← pt.case_id,
+                suite ← pt.suite,
+                domain ← pt.domain,
+                variant ← pt.variant,
+                input_shape ← pt.input_shape,
+                work_count ← pt.work_count,
+                target ← pt.target,
+                device ← pt.device,
+                threads ← pt.threads,
+                mode ← pt.mode,
+                warmups ← pt.warmups,
+                repetition_index ← rep,
+                repetition_count ← pt.repetitions
+            })
+        }
+    }
+
+    let string digest ← m.sha256_text("compare-plan-v1") ⊥ ""
+    let string cat_digest ← m.sha256_text("compare-catalog-v1") ⊥ ""
+    return p.BenchmarkPlan {
+        schema ← p.PLAN_SCHEMA,
+        version ← p.PLAN_VERSION,
+        name ← "compare-fixture",
+        mode ← mode,
+        catalog_digest ← cat_digest,
+        plan_digest ← digest,
+        points ← points,
+        attempts ← attempts,
+        coverage ← p.PlanCoverage {
+            selected_cases ← points.length(),
+            planned_points ← points.length(),
+            planned_attempts ← attempts.length(),
+            unsupported_points ← 0,
+            domains ← ["tensors"],
+            suites ← ["bench"],
+            targets ← ["clif"],
+            devices ← ["cpu"],
+            unsupported ← empty
+        }
+    }
+}
+
+fn mk_side(string label, string rev, m.RunManifest manifest, hw.HardwareProfile prof, p.PlanMode mode, list<rp.ModelBinding> bindings) → cmp.ComparisonSide {
+    return cmp.ComparisonSide {
+        label ← label,
+        revision ← rev,
+        manifest ← manifest,
+        env_id ← "synthetic-host-01",
+        hardware_profile ← prof,
+        expected_key ← prof.key,
+        mode ← mode,
+        model_bindings ← bindings
+    }
+}
+
+fn mk_obs(pr.PairHalfSlot slot, string plan_digest, m.RunManifest manifest, string attempt_id, r.AttemptStatus status, r.CorrectnessVerdict correctness, f64 ms, string reason) → pr.PairObservation {
+    do {
+        let r.ReceiptIdentity id ← r.bind_receipt_identity(slot.logical_key, plan_digest, manifest, slot.env_id)
+        let signed ∪ none exit_code ← when status ≡ r.AttemptStatus.Passed then 0 else 1
+        let r.AttemptReceipt draft ← r.AttemptReceipt {
+            schema ← r.RECEIPT_SCHEMA,
+            identity ← id,
+            attempt_id ← attempt_id,
+            kind ← r.AttemptKind.Measured,
+            status ← status,
+            correctness ← correctness,
+            duration ← r.Duration { value ← ms, unit ← r.TimeUnit.Ms },
+            work_counters ← [r.WorkCounter { name ← "bytes", value ← 4.0e9, unit ← "B" }],
+            exit_status ← exit_code,
+            reason ← reason,
+            artifact_digests ← [],
+            record_sha256 ← ""
+        }
+        let r.AttemptReceipt sealed ← r.seal_receipt(draft)
+        return pr.PairObservation {
+            pair_key ← slot.pair_key,
+            slot_key ← slot.slot_key,
+            side ← slot.side,
+            revision ← slot.revision,
+            trial_kind ← pr.TrialKind.Measured,
+            receipt ← sealed
+        }
+    }
+    catch err {
+        panic "failed to build synthetic observation: §"(err.message)
+    }
+}
+
+fn slot_for(pr.PairSchedule sched, string point_key, unsigned rep, bool side_a) → pr.PairHalfSlot {
+    for from sched.pairs let pair {
+        if pair.point_key ≡ point_key and pair.repetition_index ≡ rep {
+            let bool first_is_a ← pair.order ≡ pr.PairOrder.AB
+            if side_a ≡ first_is_a then return pair.first_half
+
+            return pair.second_half
+        }
+    }
+
+    panic "missing scheduled slot for § rep=§"(point_key, rep)
+}
+
+fn find_case(cmp.ComparisonReport report, string case_id) → cmp.CaseComparison {
+    for from report.cases let c {
+        if c.case_id ≡ case_id then return c
+    }
+
+    panic "missing case in comparison report: §"(case_id)
+}
+
+fn must_schedule(p.BenchmarkPlan plan, pr.RevisionEndpoint ep_a, pr.RevisionEndpoint ep_b) → pr.PairSchedule {
+    do {
+        return pr.schedule_pairs(plan, ep_a, ep_b)
+    }
+    catch err {
+        panic "schedule failed: §"(err.message)
+    }
+}
+
+fn must_compare(string name, p.BenchmarkPlan plan, cmp.ComparisonSide prev, cmp.ComparisonSide cand, list<pr.PairObservation> obs) → cmp.ComparisonReport {
+    do {
+        return cmp.compare_from_observations(name, plan, prev, cand, obs)
+    }
+    catch err {
+        panic "unexpected compare error: §"(err.message)
+    }
+}
+
+fn expect_error_tag(string name, p.BenchmarkPlan plan, cmp.ComparisonSide prev, cmp.ComparisonSide cand, string expected_tag) → bool {
+    do {
+        let cmp.ComparisonReport ? ← cmp.compare_from_observations(name, plan, prev, cand, empty)
+        return false
+    }
+    catch err {
+        return cmp.compare_error_tag(err) ≡ expected_tag
+    }
+}
+
+describe "comprehensive replay separating speedup from hardware grades" {
+    test "preserves missing case, failed oracle, unmatched pair, improved Red, and regressed Green" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let m.RunManifest man_a ← default_manifest("rev-a-0001", "1.44.0")
+        let m.RunManifest man_b ← default_manifest("rev-b-0002", "1.44.0")
+        # Theoretical peak = 500 GB/s; 4.0 GB -> t_min = 8.0 ms
+        # Production cutoffs: Green >= 95% (<= 8.421 ms), Red < 80% (> 10.0 ms)
+        let p.PlannedPoint pt_missing ← mk_point("case-missing", p.PlanMode.Production, 1)
+        let p.PlannedPoint pt_oracle ← mk_point("case-oracle-fail", p.PlanMode.Production, 1)
+        let p.PlannedPoint pt_unmatched ← mk_point("case-unmatched", p.PlanMode.Production, 2)
+        let p.PlannedPoint pt_imp_red ← mk_point("case-improved-red", p.PlanMode.Production, 2)
+        let p.PlannedPoint pt_reg_green ← mk_point("case-regressed-green", p.PlanMode.Production, 2)
+        let list<p.PlannedPoint> pts ← [pt_missing, pt_oracle, pt_unmatched, pt_imp_red, pt_reg_green]
+        let p.BenchmarkPlan plan ← mk_plan(pts, p.PlanMode.Production)
+
+        mut list<rp.ModelBinding> bindings ← empty
+        for from pts let pt {
+            bindings.append(rp.model_binding(pt.case_id, dram_model(pt.case_id, 4.0), pt.input_shape))
+        }
+
+        let cmp.ComparisonSide prev ← mk_side("prev", "rev-a-0001", man_a, prof, p.PlanMode.Production, bindings)
+        let cmp.ComparisonSide cand ← mk_side("cand", "rev-b-0002", man_b, prof, p.PlanMode.Production, bindings)
+        let pr.RevisionEndpoint ep_a ← pr.RevisionEndpoint { label ← prev.label, revision ← prev.revision, manifest ← man_a, env_id ← prev.env_id }
+        let pr.RevisionEndpoint ep_b ← pr.RevisionEndpoint { label ← cand.label, revision ← cand.revision, manifest ← man_b, env_id ← cand.env_id }
+        let pr.PairSchedule sched ← must_schedule(plan, ep_a, ep_b)
+
+        mut list<pr.PairObservation> obs ← empty
+        # 1. Missing case: baseline passed, candidate absent
+        obs.append(mk_obs(slot_for(sched, pt_missing.point_key, 0, true), plan.plan_digest, man_a, "miss-a0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.2, ""))
+        # 2. Failed oracle: candidate is faster (8.0 ms vs 10.0 ms) yet fails correctness
+        obs.append(mk_obs(slot_for(sched, pt_oracle.point_key, 0, true), plan.plan_digest, man_a, "orac-a0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 10.0, ""))
+        obs.append(mk_obs(slot_for(sched, pt_oracle.point_key, 0, false), plan.plan_digest, man_b, "orac-b0", r.AttemptStatus.Failed, r.CorrectnessVerdict.Failed, 8.0, "checksum mismatch"))
+        # 3. Unmatched / incomplete pair: rep 0 passed both, rep 1 interrupted on candidate
+        obs.append(mk_obs(slot_for(sched, pt_unmatched.point_key, 0, true), plan.plan_digest, man_a, "unm-a0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.2, ""))
+        obs.append(mk_obs(slot_for(sched, pt_unmatched.point_key, 0, false), plan.plan_digest, man_b, "unm-b0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.2, ""))
+        obs.append(mk_obs(slot_for(sched, pt_unmatched.point_key, 1, true), plan.plan_digest, man_a, "unm-a1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.3, ""))
+        obs.append(mk_obs(slot_for(sched, pt_unmatched.point_key, 1, false), plan.plan_digest, man_b, "unm-b1", r.AttemptStatus.Interrupted, r.CorrectnessVerdict.NotRun, 0.0, "interrupted"))
+        # 4. Improved Red workload: faster (20 ms -> 16 ms = 1.25x), yet 8/16 = 50% (Red!)
+        obs.append(mk_obs(slot_for(sched, pt_imp_red.point_key, 0, true), plan.plan_digest, man_a, "red-a0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 20.0, ""))
+        obs.append(mk_obs(slot_for(sched, pt_imp_red.point_key, 0, false), plan.plan_digest, man_b, "red-b0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 16.0, ""))
+        obs.append(mk_obs(slot_for(sched, pt_imp_red.point_key, 1, true), plan.plan_digest, man_a, "red-a1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 21.0, ""))
+        obs.append(mk_obs(slot_for(sched, pt_imp_red.point_key, 1, false), plan.plan_digest, man_b, "red-b1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 16.0, ""))
+        # 5. Regressed Green workload: slower (8.0 ms -> 8.2 ms < 1.0x), yet 8/8.2 = 97.56% (Green!)
+        obs.append(mk_obs(slot_for(sched, pt_reg_green.point_key, 0, true), plan.plan_digest, man_a, "grn-a0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.0, ""))
+        obs.append(mk_obs(slot_for(sched, pt_reg_green.point_key, 0, false), plan.plan_digest, man_b, "grn-b0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.2, ""))
+        obs.append(mk_obs(slot_for(sched, pt_reg_green.point_key, 1, true), plan.plan_digest, man_a, "grn-a1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.0, ""))
+        obs.append(mk_obs(slot_for(sched, pt_reg_green.point_key, 1, false), plan.plan_digest, man_b, "grn-b1", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.4, ""))
+
+        let cmp.ComparisonReport report ← must_compare("replay-all", plan, prev, cand, obs)
+
+        # 1. Missing case -> LostCoverage, previous grade preserved, candidate absent
+        let cmp.CaseComparison c_miss ← find_case(report, "case-missing")
+        assert c_miss.status ≡ cmp.CaseStatus.LostCoverage
+        assert c_miss.lost_coverage
+        assert c_miss.relative.speedup_median ⊨ none
+        assert c_miss.previous_grade ⊭ none
+        assert c_miss.candidate_grade ⊨ none
+
+        # 2. Failed oracle -> Disqualified, NEVER reported as speedup
+        let cmp.CaseComparison c_oracle ← find_case(report, "case-oracle-fail")
+        assert c_oracle.status ≡ cmp.CaseStatus.Disqualified
+        assert c_oracle.has_oracle_failure
+        assert c_oracle.relative.speedup_median ⊨ none
+        assert c_oracle.alert ≡ cmp.EfficiencyAlert.CandidateDisqualified
+        let cmp.HardwareGradeSummary ∪ none og ← c_oracle.candidate_grade
+        assert og ⊭ none
+        if og ⊭ none {
+            assert og.band ≡ g.GradeBand.Disqualified
+            assert ¬ og.qualifies
+        }
+
+        # 3. Unmatched pair preserved explicitly and never combined into speedup
+        let cmp.CaseComparison c_unm ← find_case(report, "case-unmatched")
+        assert c_unm.pairs.length() ≡ 2
+        assert c_unm.has_unmatched_pairs
+        assert c_unm.relative.matched_pair_count ≡ 1
+        assert c_unm.relative.unmatched_pair_count ≡ 1
+        assert c_unm.pairs[0].order ≡ pr.PairOrder.AB
+        assert c_unm.pairs[1].order ≡ pr.PairOrder.BA
+        assert c_unm.pairs[1].unmatched
+        assert c_unm.pairs[1].speedup_previous_over_candidate ⊨ none
+
+        # 4. Improved Red workload: faster than baseline yet still Red & flagged
+        let cmp.CaseComparison c_red ← find_case(report, "case-improved-red")
+        assert c_red.status ≡ cmp.CaseStatus.Matched
+        assert c_red.relative.direction ≡ cmp.DirectionKind.Improved
+        assert c_red.relative.ab_pair_count ≡ 1
+        assert c_red.relative.ba_pair_count ≡ 1
+        assert (c_red.relative.speedup_median ⁇ 0.0) ≻ 1.2
+        assert (c_red.relative.previous_min_seconds ⁇ 0.0) ≈ 0.02
+        assert (c_red.relative.previous_max_seconds ⁇ 0.0) ≈ 0.021
+        assert (c_red.relative.previous_median_seconds ⁇ 0.0) ≈ 0.0205
+        assert (c_red.relative.candidate_median_seconds ⁇ 0.0) ≈ 0.016
+        assert (c_red.relative.ratio_of_medians_speedup ⁇ 0.0) ≈ 0.0205 ÷ 0.016
+        assert (c_red.relative.speedup_min ⁇ 0.0) ≈ 0.02 ÷ 0.016
+        assert (c_red.relative.speedup_max ⁇ 0.0) ≈ 0.021 ÷ 0.016
+        assert c_red.improved_red
+        assert c_red.improved_below_yellow
+        assert c_red.needs_investigation
+        assert c_red.alert ≡ cmp.EfficiencyAlert.ImprovedStillBelowYellow
+        let cmp.HardwareGradeSummary ∪ none rg ← c_red.candidate_grade
+        assert rg ⊭ none
+        if rg ⊭ none {
+            assert rg.band ≡ g.GradeBand.Red
+            assert (rg.efficiency_nominal ⁇ 0.0) ≈ 0.5
+        }
+
+        # 5. Regressed Green workload: slower than baseline yet still Green
+        let cmp.CaseComparison c_grn ← find_case(report, "case-regressed-green")
+        assert c_grn.status ≡ cmp.CaseStatus.Matched
+        assert c_grn.relative.direction ≡ cmp.DirectionKind.Regressed
+        assert (c_grn.relative.speedup_median ⁇ 2.0) ≺ 1.0
+        assert c_grn.regressed_green
+        assert ¬ c_grn.needs_investigation
+        assert c_grn.alert ≡ cmp.EfficiencyAlert.RegressedStillGreen
+        let cmp.HardwareGradeSummary ∪ none gg ← c_grn.candidate_grade
+        assert gg ⊭ none
+        if gg ⊭ none {
+            assert gg.band ≡ g.GradeBand.Green
+        }
+
+        # Aggregate never hides lost coverage, failed oracles, or unmatched pairs
+        let cmp.AggregateSummary sum ← report.summary
+        assert sum.verdict ≡ cmp.AggregateVerdict.Incomplete
+        assert ¬ sum.coverage_complete
+        assert sum.total_cases ≡ 5
+        assert sum.lost_coverage_cases ≡ 1
+        assert sum.disqualified_cases ≡ 1
+        assert sum.unmatched_pairs ≡ 2
+        assert sum.improved_red_cases ≡ 1
+        assert sum.regressed_green_cases ≡ 1
+        assert sum.lost_coverage_ids ≅ ["case-missing"]
+        assert sum.failed_oracle_ids ≅ ["case-oracle-fail"]
+        assert sum.improved_red_ids ≅ ["case-improved-red"]
+        assert sum.regressed_green_ids ≅ ["case-regressed-green"]
+        assert sum.warnings.length() ≽ 4
+
+        let string text ← cmp.format_comparison_report(report)
+        assert text.contains("COVERAGE INCOMPLETE")
+        assert text.contains("case-missing")
+        assert text.contains("case-oracle-fail")
+        assert text.contains("improved_still_below_yellow")
+        assert text.contains("regressed_still_green")
+
+        let string js ← cmp.comparison_to_json_string(report) ⊥ ""
+        assert js.contains("proof.ladder.compare.v1")
+        assert js.contains("case-missing")
+        assert js.contains("improved_red")
+    }
+}
+
+describe "rejects incompatible hardware, work definitions, modes, and manifests" {
+    test "rejects mismatched mode and Check mode" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let m.RunManifest man_a ← default_manifest("rev-a-0001", "1.44.0")
+        let m.RunManifest man_b ← default_manifest("rev-b-0002", "1.44.0")
+        let p.PlannedPoint pt ← mk_point("case-a", p.PlanMode.Production, 1)
+        let p.BenchmarkPlan plan ← mk_plan([pt], p.PlanMode.Production)
+        let list<rp.ModelBinding> bindings ← [rp.model_binding("case-a", dram_model("m", 4.0), "4gb")]
+        let cmp.ComparisonSide prev ← mk_side("prev", "rev-a-0001", man_a, prof, p.PlanMode.Production, bindings)
+        let cmp.ComparisonSide cand_res ← mk_side("cand", "rev-b-0002", man_b, prof, p.PlanMode.Research, bindings)
+        assert expect_error_tag("mode-mismatch", plan, prev, cand_res, "incompatible_mode")
+
+        let p.PlannedPoint pt_chk ← mk_point("case-a", p.PlanMode.Check, 1)
+        let p.BenchmarkPlan plan_chk ← mk_plan([pt_chk], p.PlanMode.Check)
+        let cmp.ComparisonSide prev_chk ← mk_side("prev", "rev-a-0001", man_a, prof, p.PlanMode.Check, bindings)
+        let cmp.ComparisonSide cand_chk ← mk_side("cand", "rev-b-0002", man_b, prof, p.PlanMode.Check, bindings)
+        assert expect_error_tag("check-mode", plan_chk, prev_chk, cand_chk, "incompatible_mode")
+    }
+
+    test "rejects changed hardware profile or numeric mode" {
+        let hw.HardwareProfile prof_a ← hw.synthetic_accel_fixture(hw.NumericMode.Default)
+        let hw.HardwareProfile prof_b ← hw.synthetic_accel_fixture(hw.NumericMode.Relaxed)
+        let m.RunManifest man_a ← default_manifest("rev-a-0001", "1.44.0")
+        let m.RunManifest man_b ← default_manifest("rev-b-0002", "1.44.0")
+        let p.PlannedPoint pt ← mk_point("case-a", p.PlanMode.Production, 1)
+        let p.BenchmarkPlan plan ← mk_plan([pt], p.PlanMode.Production)
+        let list<rp.ModelBinding> bindings ← [rp.model_binding("case-a", dram_model("m", 4.0), "4gb")]
+        let cmp.ComparisonSide prev ← mk_side("prev", "rev-a-0001", man_a, prof_a, p.PlanMode.Production, bindings)
+        let cmp.ComparisonSide cand ← mk_side("cand", "rev-b-0002", man_b, prof_b, p.PlanMode.Production, bindings)
+        assert expect_error_tag("hw-numeric-mode", plan, prev, cand, "incompatible_hardware")
+
+        let m.RunManifest man_diff_alloc ← mk_manifest("rev-b-0002", "1.44.0", "synthetic-accel-a", "dedicated-8-slice", "1111111111111111111111111111111111111111111111111111111111111111")
+        let cmp.ComparisonSide cand_env ← mk_side("cand", "rev-b-0002", man_diff_alloc, prof_a, p.PlanMode.Production, bindings)
+        assert expect_error_tag("manifest-alloc", plan, prev, cand_env, "incompatible_manifest")
+    }
+
+    test "rejects mismatched work definitions" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let m.RunManifest man_a ← default_manifest("rev-a-0001", "1.44.0")
+        let m.RunManifest man_b ← default_manifest("rev-b-0002", "1.44.0")
+        let p.PlannedPoint pt ← mk_point("case-a", p.PlanMode.Production, 1)
+        let p.BenchmarkPlan plan ← mk_plan([pt], p.PlanMode.Production)
+        let list<rp.ModelBinding> bind_a ← [rp.model_binding("case-a", dram_model("m", 4.0), "4gb")]
+        let list<rp.ModelBinding> bind_b ← [rp.model_binding("case-a", dram_model("m", 8.0), "4gb")]
+        let cmp.ComparisonSide prev ← mk_side("prev", "rev-a-0001", man_a, prof, p.PlanMode.Production, bind_a)
+        let cmp.ComparisonSide cand ← mk_side("cand", "rev-b-0002", man_b, prof, p.PlanMode.Production, bind_b)
+        assert expect_error_tag("work-def-qty", plan, prev, cand, "incompatible_work_model")
+
+        let list<rp.ModelBinding> bind_missing ← empty
+        let cmp.ComparisonSide cand_missing ← mk_side("cand", "rev-b-0002", man_b, prof, p.PlanMode.Production, bind_missing)
+        assert expect_error_tag("work-def-missing", plan, prev, cand_missing, "incompatible_work_model")
+    }
+
+    test "preserves purely unmatched pair and rejects mismatched env_id" {
+        let hw.HardwareProfile prof ← hw.synthetic_accel_fixture()
+        let m.RunManifest man_a ← default_manifest("rev-a-0001", "1.44.0")
+        let m.RunManifest man_b ← default_manifest("rev-b-0002", "1.44.0")
+        let p.PlannedPoint pt ← mk_point("case-only-unmatched", p.PlanMode.Production, 1)
+        let p.BenchmarkPlan plan ← mk_plan([pt], p.PlanMode.Production)
+        let list<rp.ModelBinding> bindings ← [rp.model_binding("case-only-unmatched", dram_model("m", 4.0), "4gb")]
+        let cmp.ComparisonSide prev ← mk_side("prev", "rev-a-0001", man_a, prof, p.PlanMode.Production, bindings)
+        let cmp.ComparisonSide cand ← mk_side("cand", "rev-b-0002", man_b, prof, p.PlanMode.Production, bindings)
+        let pr.RevisionEndpoint ep_a ← pr.RevisionEndpoint { label ← prev.label, revision ← prev.revision, manifest ← man_a, env_id ← prev.env_id }
+        let pr.RevisionEndpoint ep_b ← pr.RevisionEndpoint { label ← cand.label, revision ← cand.revision, manifest ← man_b, env_id ← cand.env_id }
+        let pr.PairSchedule sched ← must_schedule(plan, ep_a, ep_b)
+        let list<pr.PairObservation> obs ← [
+            mk_obs(slot_for(sched, pt.point_key, 0, true), plan.plan_digest, man_a, "u-a0", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 8.2, ""),
+            mk_obs(slot_for(sched, pt.point_key, 0, false), plan.plan_digest, man_b, "u-b0", r.AttemptStatus.Interrupted, r.CorrectnessVerdict.NotRun, 0.0, "interrupted")
+        ]
+        let cmp.ComparisonReport rep ← must_compare("unmatched-only", plan, prev, cand, obs)
+        let cmp.CaseComparison c ← find_case(rep, "case-only-unmatched")
+        assert c.status ≡ cmp.CaseStatus.Unmatched
+        assert c.relative.speedup_median ⊨ none
+        assert c.relative.unmatched_pair_count ≡ 1
+        assert rep.summary.verdict ≡ cmp.AggregateVerdict.Incomplete
+        assert ¬ rep.summary.coverage_complete
+        assert rep.summary.unmatched_cases ≡ 1
+        assert rep.summary.median_case_speedup ⊨ none
+
+        let cmp.ComparisonSide cand_env ← cmp.ComparisonSide { label ← "cand", revision ← "rev-b-0002", manifest ← man_b, env_id ← "synthetic-host-02", hardware_profile ← prof, expected_key ← prof.key, mode ← p.PlanMode.Production, model_bindings ← bindings }
+        assert expect_error_tag("env-id-mismatch", plan, prev, cand_env, "incompatible_hardware")
+    }
+}
