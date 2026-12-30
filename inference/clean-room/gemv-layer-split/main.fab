@@ -21,6 +21,8 @@ per layer.
 \texttt{faber run --device <metal|cpu> inference/clean-room/gemv-layer-split/main.fab -- <n>}.
 
 +++ faber
+import from "norma:console"
+
 @ public
 kernel fill_960x960(mut tensor<f32, [960, 960]> w, i32 layer) → void {
     for from w at [r, c] thread lane let old {
@@ -97,40 +99,40 @@ kernel gemv_fin<size N, size P>(tensor<f32, [N, P]> frp, mut tensor<f32, [N]> fr
     }
 }
 
-fn weigh_960(tensor<f32, [960]> y) → int {
-    mut int total ← 0
+fn weigh_960(tensor<f32, [960]> y) → signed {
+    mut signed total ← 0
 
     for exclusive 960 let i {
-        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
-fn weigh_320(tensor<f32, [320]> y) → int {
-    mut int total ← 0
+fn weigh_320(tensor<f32, [320]> y) → signed {
+    mut signed total ← 0
 
     for exclusive 320 let i {
-        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
-fn weigh_2560(tensor<f32, [2560]> y) → int {
-    mut int total ← 0
+fn weigh_2560(tensor<f32, [2560]> y) → signed {
+    mut signed total ← 0
 
     for exclusive 2560 let i {
-        total ← total + (y[[i]] * 32.0 ↦ int via floor ⊥ 0) * (i % 89 + 1)
+        total ← total + (y[[i]] * 32.0 ↦ signed via floor ⊥ 0) * (i % 89 + 1)
     }
 
     return total
 }
 
 @ cli { name = "gemv-layer-split" }
-@ operand { type = int, binding = n }
+@ operand { type = signed, binding = n }
 main args args {
-    let int n ← args.n
+    let signed n ← args.n
     mut tensor<f32, [960, 960]> wq ← tensor<f32, [960, 960]> {}
     mut tensor<f32, [320, 960]> wk ← tensor<f32, [320, 960]> {}
     mut tensor<f32, [320, 960]> wv ← tensor<f32, [320, 960]> {}
@@ -182,16 +184,16 @@ main args args {
         panic err
     }
 
-    print "unit layer"
-    print "bytes_per_unit 39389440"
-    print "flops_per_unit 19660800"
-    print "q §"(weigh_960(q))
-    print "k §"(weigh_320(k))
-    print "v §"(weigh_320(v))
-    print "o §"(weigh_960(o))
-    print "gate §"(weigh_2560(gate))
-    print "up §"(weigh_2560(up))
-    print "down §"(weigh_960(down))
+    console.out ⇇ "unit layer\n"
+    console.out ⇇ "bytes_per_unit 39389440\n"
+    console.out ⇇ "flops_per_unit 19660800\n"
+    console.out ⇇ "q §\n"(weigh_960(q))
+    console.out ⇇ "k §\n"(weigh_320(k))
+    console.out ⇇ "v §\n"(weigh_320(v))
+    console.out ⇇ "o §\n"(weigh_960(o))
+    console.out ⇇ "gate §\n"(weigh_2560(gate))
+    console.out ⇇ "up §\n"(weigh_2560(up))
+    console.out ⇇ "down §\n"(weigh_960(down))
 }
 
 +++ text stdout
