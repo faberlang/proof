@@ -14,7 +14,7 @@ AD twin of \texttt{attention-backward-hand} for SmolLM2-360M ($G = 5$ KV groups 
 \[
 P = \operatorname{softmax}\bigl(0.125\,(Q K^\top) + M\bigr), \qquad O = P V
 \]
-via \texttt{@ radix backward "attend\_group\_backward"} over externally transposed $K^\top$ (avoiding KIR lowering limits on inline transpose and CPU strided-view faults). Useful work is $315.80\,\mathrm{MFLOP}$ and $4.26\,\mathrm{MB}$ compulsory traffic per unit. Run with \texttt{faber run --device metal training/clean-room/attention-backward-ad/main.fab -- <n>}.
+via decomposed single-op \texttt{@ faber \{ lane = "air" \}} / \texttt{@ faber backward} companions (\texttt{scores}, \texttt{scale\_mask}, \texttt{softmax\_rows}, \texttt{context}) chained over externally transposed $K^\top$ (avoiding multi-matmul \texttt{E0478} lowering limits on fused backward kernels). Useful work is $315.80\,\mathrm{MFLOP}$ and $4.26\,\mathrm{MB}$ compulsory traffic per unit. Run with \texttt{faber run --device metal training/clean-room/attention-backward-ad/main.fab -- <n>}.
 
 +++ faber
 import from "norma:console"
@@ -24,13 +24,42 @@ const size T = 256
 const size R = 768
 
 @ faber { lane = "air" }
-@ faber backward "attend_group_backward"
+@ faber backward "scores_backward"
 @ public
-kernel attend_group(tensor<f32, [768, 64]> q, tensor<f32, [64, 256]> kt, tensor<f32, [256, 64]> v, tensor<f32, [768, 256]> m) → tensor<f32, [768, 64]> {
-    let _ s ← q ⋅ kt
-    let _ w ← s * 0.125 + m
-    let _ p ← w.softmax()
+kernel scores(tensor<f32, [768, 64]> q, tensor<f32, [64, 256]> kt) → tensor<f32, [768, 256]> {
+    return q ⋅ kt
+}
+
+@ faber { lane = "air" }
+@ faber backward "scale_mask_backward"
+@ public
+kernel scale_mask(tensor<f32, [768, 256]> s, tensor<f32, [768, 256]> m) → tensor<f32, [768, 256]> {
+    return s * 0.125 + m
+}
+
+@ faber { lane = "air" }
+@ faber backward "softmax_rows_backward"
+@ public
+kernel softmax_rows(tensor<f32, [768, 256]> w) → tensor<f32, [768, 256]> {
+    return w.softmax()
+}
+
+@ faber { lane = "air" }
+@ faber backward "context_backward"
+@ public
+kernel context(tensor<f32, [768, 256]> p, tensor<f32, [256, 64]> v) → tensor<f32, [768, 64]> {
     return p ⋅ v
+}
+
+fn attend_group_backward_step(tensor<f32, [768, 64]> q, tensor<f32, [64, 256]> kt, tensor<f32, [256, 64]> v, tensor<f32, [768, 256]> m, tensor<f32, [768, 64]> gdo) → tuple<tensor<f32, [768, 64]>, tensor<f32, [64, 256]>, tensor<f32, [256, 64]>> {
+    let _ s ← scores(q, kt)
+    let _ w ← scale_mask(s, m)
+    let _ p ← softmax_rows(w)
+    let [dp, gv] ← context_backward(p, v, null, gdo)
+    let [dw] ← softmax_rows_backward(w, null, dp)
+    let [ds, ?] ← scale_mask_backward(s, m, null, dw)
+    let [gq, gkt] ← scores_backward(q, kt, null, ds)
+    return [gq, gkt, gv]
 }
 
 @ public
@@ -283,32 +312,27 @@ main args args {
 
     for exclusive n let step {
         transpose_2d(k0, mut kt)
-        let _ r0 ← attend_group_backward(q0, kt, v0, m, null, do0)
-        let [aq0, akt0, av0, ?] ← r0
+        let [aq0, akt0, av0] ← attend_group_backward_step(q0, kt, v0, m, do0)
         dq0 ← aq0
         transpose_2d(akt0, mut dk0)
         dv0 ← av0
         transpose_2d(k1, mut kt)
-        let _ r1 ← attend_group_backward(q1, kt, v1, m, null, do1)
-        let [aq1, akt1, av1, ?] ← r1
+        let [aq1, akt1, av1] ← attend_group_backward_step(q1, kt, v1, m, do1)
         dq1 ← aq1
         transpose_2d(akt1, mut dk1)
         dv1 ← av1
         transpose_2d(k2, mut kt)
-        let _ r2 ← attend_group_backward(q2, kt, v2, m, null, do2)
-        let [aq2, akt2, av2, ?] ← r2
+        let [aq2, akt2, av2] ← attend_group_backward_step(q2, kt, v2, m, do2)
         dq2 ← aq2
         transpose_2d(akt2, mut dk2)
         dv2 ← av2
         transpose_2d(k3, mut kt)
-        let _ r3 ← attend_group_backward(q3, kt, v3, m, null, do3)
-        let [aq3, akt3, av3, ?] ← r3
+        let [aq3, akt3, av3] ← attend_group_backward_step(q3, kt, v3, m, do3)
         dq3 ← aq3
         transpose_2d(akt3, mut dk3)
         dv3 ← av3
         transpose_2d(k4, mut kt)
-        let _ r4 ← attend_group_backward(q4, kt, v4, m, null, do4)
-        let [aq4, akt4, av4, ?] ← r4
+        let [aq4, akt4, av4] ← attend_group_backward_step(q4, kt, v4, m, do4)
         dq4 ← aq4
         transpose_2d(akt4, mut dk4)
         dv4 ← av4
