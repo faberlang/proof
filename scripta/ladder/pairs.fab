@@ -387,16 +387,29 @@ fn check_manifest_compatible(RevisionEndpoint rev_a, RevisionEndpoint rev_b) →
     require same throw err_compat("revision manifests differ on non-revision workload or resource settings")
 }
 
+fn resolve_env_id(RevisionEndpoint ep) → string ⇥ PairsError {
+    let string trimmed ← ep.env_id.trim()
+    if trimmed.length() ≻ 0 then return trimmed
+
+    do {
+        let m.RunManifest canon ← m.canonical_manifest(ep.manifest)
+        return "§/§-§/§"(canon.env.device_variant, canon.env.os_name, canon.env.arch, canon.env.allocation)
+    }
+    catch err {
+        throw err_manifest("manifest canonicalization failed for §: §"(ep.label, err.message))
+    }
+}
+
 @ public
 fn check_pair_compatibility(RevisionEndpoint rev_a, RevisionEndpoint rev_b) → string ⇥ PairsError {
     let string rev_a_id ← rev_a.revision.trim()
     let string rev_b_id ← rev_b.revision.trim()
     require rev_a_id.length() ≻ 0 throw err_schedule("revision A must not be empty")
     require rev_b_id.length() ≻ 0 throw err_schedule("revision B must not be empty")
-    let string env_a ← rev_a.env_id.trim()
-    let string env_b ← rev_b.env_id.trim()
-    require env_a ≡ env_b throw err_compat("host/hardware assignment mismatch: '§' vs '§'"(env_a, env_b))
     check_manifest_compatible(rev_a, rev_b)
+    let string env_a ← resolve_env_id(rev_a)
+    let string env_b ← resolve_env_id(rev_b)
+    require env_a ≡ env_b throw err_compat("host/hardware assignment mismatch: '§' vs '§'"(env_a, env_b))
     return comparison_key_for(rev_a)
 }
 
@@ -487,7 +500,7 @@ fn append_pair_slots(PlannedPair pair, mut list<PairHalfSlot> execution_order) �
 fn schedule_pairs(p.BenchmarkPlan plan, RevisionEndpoint rev_a, RevisionEndpoint rev_b) → PairSchedule ⇥ PairsError {
     let string comp_key ← check_pair_compatibility(rev_a, rev_b)
     require plan.points.length() ≻ 0 throw err_schedule("cannot schedule pairs from an empty plan")
-    let string env_id ← rev_a.env_id.trim()
+    let string env_id ← resolve_env_id(rev_a)
     let list<p.PlannedPoint> ordered_points ← sort_points_for_schedule(plan.points)
     mut list<PlannedPair> pairs ← empty
     mut list<PairHalfSlot> execution_order ← empty
@@ -1284,6 +1297,37 @@ describe "revision pair scheduling" {
         assert sp1 ⊭ none
         if sp1 ⊭ none {
             assert sp1 ≈ 4.0
+        }
+    }
+
+    test "resolves empty env_id from canonical manifest to match receipt binding" {
+        let m.RunManifest ma ← default_manifest("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1.44.0")
+        let m.RunManifest mb ← default_manifest("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "1.45.0")
+        let p.BenchmarkPlan plan ← make_plan([make_point("bench:saxpy", "default", "4096", "clif", "cpu", 4, 0, 1)])
+        assert expect_compat_error(plan, make_endpoint("A", "rev-a", ma, "pool-cpu-01"), make_endpoint("B", "rev-b", mb, ""))
+        let pr.PairSchedule sched ← must_schedule(plan, make_endpoint("A", "rev-a", ma, ""), make_endpoint("B", "rev-b", mb, ""))
+        assert sched.env_id ≡ "cpu-generic/linux-x86_64/dedicated"
+        let pr.PlannedPair p0 ← sched.pairs[0]
+        assert p0.env_id ≡ sched.env_id
+        assert p0.first_half.env_id ≡ sched.env_id
+        assert p0.second_half.env_id ≡ sched.env_id
+        let pr.PairHalfSlot blank_a ← pr.PairHalfSlot { env_id ← "" } from p0.first_half
+        let pr.PairHalfSlot blank_b ← pr.PairHalfSlot { env_id ← "" } from p0.second_half
+        let list<pr.PairObservation> obs ← [
+            make_obs(blank_a, pr.TrialKind.Measured, sched.plan_digest, ma, "empty-env-a", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 20.0, ""),
+            make_obs(blank_b, pr.TrialKind.Measured, sched.plan_digest, mb, "empty-env-b", r.AttemptStatus.Passed, r.CorrectnessVerdict.Passed, 10.0, "")
+        ]
+        let pr.PairReconciliation rec ← pr.reconcile_pairs(sched, obs)
+        assert rec.counts.planned ≡ 1
+        assert rec.counts.attempted ≡ 1
+        assert rec.counts.complete ≡ 1
+        assert rec.counts.rejected ≡ 0
+        assert rec.counts.rejected_observations ≡ 0
+        assert rec.counts.speedup_eligible ≡ 1
+        let f64 ∪ none sp ← rec.pairs[0].speedup_a_over_b
+        assert sp ⊭ none
+        if sp ⊭ none {
+            assert sp ≈ 2.0
         }
     }
 }
