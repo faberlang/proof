@@ -1,0 +1,1678 @@
++++ toml
+locale = "en"
+
++++ faber
+# Per-family work descriptors for the 17 external comparison scenarios outside
+# bench-gpu:01-saxpy..06-rows.
+# Distinguishes steps, problem sizes, placement counts, solver windows, and
+# stateful updates; builds directly justified WorkModel byte/op counts for
+# simple arrays, dot products, and matmul; keeps complex scenarios explicitly
+# unrated with concrete measurement gaps; and separates twin times from grades.
+
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+@ public
+const string EXT_COMPARISON_SCHEMA = "proof.ladder.comparison_ext.v1"
+
+@ public
+const string SUITE_NAME = "bench-gpu"
+
+@ public
+enum ScenarioFamily {
+    SimpleArrayAdd = 0,
+    ListFill = 1,
+    ListAppend = 2,
+    FloatDot = 3,
+    IntegerDot = 4,
+    Matmul = 5,
+    MicrosimStencil = 6,
+    PlacementGuard = 7,
+    LoraSft = 8,
+    CountedLaneLoop = 9,
+    BatchedBisection = 10,
+    Diffusion1d = 11,
+    GrayScott2d = 12,
+    Heat2d = 13,
+    NozzleFlow = 14,
+    Particles = 15,
+    BatchedFft = 16
+}
+
+@ public
+enum RatingStatus {
+    Rated = 0,
+    Unrated = 1
+}
+
+@ public
+enum SizeTier {
+    Smoke = 0,
+    Medium = 1,
+    Large = 2
+}
+
+@ public
+union ComparisonExtError {
+    @ shared
+    string message
+
+    UnknownScenario,
+    InvalidParameters,
+    CatalogMismatch,
+    ModelFailure
+}
+
+@ public
+class ScenarioParams {
+    let string size_name
+    let string raw_parameters
+    let unsigned n
+    let unsigned m
+    let unsigned k
+    let unsigned rank
+    let unsigned steps
+    let unsigned windows
+    let unsigned reps
+    let unsigned warmup
+    let unsigned partitions
+    let bool stateful_updates
+    let string case_label
+}
+
+@ public
+class ComparisonVariantSize {
+    let string scenario_id
+    let string variant_name
+    let string device
+    let unsigned partitions
+    let SizeTier tier
+    let string size_name
+    let ScenarioParams params
+}
+
+@ public
+class ScenarioDescriptor {
+    let string id
+    let string name
+    let ScenarioFamily family
+    let string family_name
+    let RatingStatus rating_status
+    let string protocol
+    let bool has_steps
+    let bool has_placement_counts
+    let bool has_solver_windows
+    let bool stateful_updates
+    let list<string> variant_names
+    let list<string> twin_names
+    let string element_type
+    let string work_summary
+    let string measurement_gap
+    let list<string> assumptions
+}
+
+@ public
+class ComparisonEvaluation {
+    let string scenario_id
+    let ScenarioFamily family
+    let RatingStatus rating_status
+    let string measurement_gap
+    let m.ModelEvaluation ∪ none model_eval
+    let g.GradeBand hardware_band
+    let bool hardware_qualifies
+    let f64 ∪ none elapsed_seconds
+    let string twin_name
+    let f64 ∪ none twin_elapsed_seconds
+    let f64 ∪ none relative_speedup_vs_twin
+}
+
+@ public
+class ReconciliationReport {
+    let unsigned scenario_count
+    let unsigned rated_count
+    let unsigned unrated_count
+    let unsigned variant_count
+    let unsigned twin_count
+    let unsigned variant_size_count
+    let list<string> missing_from_catalog
+    let list<string> missing_from_registry
+    let list<string> mismatches
+    let bool ok
+}
+
+fn err_unknown(string msg) → ComparisonExtError {
+    return variant UnknownScenario { message ← msg }
+}
+
+fn err_params(string msg) → ComparisonExtError {
+    return variant InvalidParameters { message ← msg }
+}
+
+fn err_model(string msg) → ComparisonExtError {
+    return variant ModelFailure { message ← msg }
+}
+
+@ public
+fn family_name(ScenarioFamily family) → string {
+    match all family {
+        case ScenarioFamily.SimpleArrayAdd then return "simple_array_add"
+        case ScenarioFamily.ListFill then return "list_fill"
+        case ScenarioFamily.ListAppend then return "list_append"
+        case ScenarioFamily.FloatDot then return "float_dot"
+        case ScenarioFamily.IntegerDot then return "integer_dot"
+        case ScenarioFamily.Matmul then return "matmul"
+        case ScenarioFamily.MicrosimStencil then return "microsim_stencil"
+        case ScenarioFamily.PlacementGuard then return "placement_guard"
+        case ScenarioFamily.LoraSft then return "lora_sft"
+        case ScenarioFamily.CountedLaneLoop then return "counted_lane_loop"
+        case ScenarioFamily.BatchedBisection then return "batched_bisection"
+        case ScenarioFamily.Diffusion1d then return "diffusion_1d"
+        case ScenarioFamily.GrayScott2d then return "gray_scott_2d"
+        case ScenarioFamily.Heat2d then return "heat_2d"
+        case ScenarioFamily.NozzleFlow then return "nozzle_flow"
+        case ScenarioFamily.Particles then return "particles"
+        case ScenarioFamily.BatchedFft then return "batched_fft"
+    }
+}
+
+@ public
+fn rating_status_name(RatingStatus status) → string {
+    match all status {
+        case RatingStatus.Rated then return "rated"
+        case RatingStatus.Unrated then return "unrated"
+    }
+}
+
+@ public
+fn size_tier_name(SizeTier tier) → string {
+    match all tier {
+        case SizeTier.Smoke then return "smoke"
+        case SizeTier.Medium then return "medium"
+        case SizeTier.Large then return "large"
+    }
+}
+
+@ public
+fn all_size_tiers() → list<SizeTier> {
+    return [SizeTier.Smoke, SizeTier.Medium, SizeTier.Large]
+}
+
+@ public
+fn is_rated_family(ScenarioFamily family) → bool {
+    match all family {
+        case ScenarioFamily.SimpleArrayAdd then return true
+        case ScenarioFamily.ListFill then return true
+        case ScenarioFamily.ListAppend then return true
+        case ScenarioFamily.FloatDot then return true
+        case ScenarioFamily.IntegerDot then return true
+        case ScenarioFamily.Matmul then return true
+        case ScenarioFamily.MicrosimStencil then return false
+        case ScenarioFamily.PlacementGuard then return false
+        case ScenarioFamily.LoraSft then return false
+        case ScenarioFamily.CountedLaneLoop then return false
+        case ScenarioFamily.BatchedBisection then return false
+        case ScenarioFamily.Diffusion1d then return false
+        case ScenarioFamily.GrayScott2d then return false
+        case ScenarioFamily.Heat2d then return false
+        case ScenarioFamily.NozzleFlow then return false
+        case ScenarioFamily.Particles then return false
+        case ScenarioFamily.BatchedFft then return false
+    }
+}
+
+@ public
+fn is_rated_status(RatingStatus status) → bool {
+    match all status {
+        case RatingStatus.Rated then return true
+        case RatingStatus.Unrated then return false
+    }
+}
+
+@ public
+fn excluded_core_ids() → list<string> {
+    return [
+        "bench-gpu:01-saxpy",
+        "bench-gpu:02-grid-reduce",
+        "bench-gpu:03-scan",
+        "bench-gpu:04-gemm",
+        "bench-gpu:05-gemv",
+        "bench-gpu:06-rows"
+    ]
+}
+
+fn normalize_scenario_id(string raw) → string {
+    let string trimmed ← raw.trim()
+    if trimmed.starts_with("bench-gpu:") then return trimmed
+
+    return "bench-gpu:§"(trimmed)
+}
+
+fn make_descriptor(
+    string name,
+    ScenarioFamily family,
+    RatingStatus status,
+    string protocol,
+    bool has_steps,
+    bool has_placement_counts,
+    bool has_solver_windows,
+    bool stateful_updates,
+    list<string> variant_names,
+    list<string> twin_names,
+    string element_type,
+    string work_summary,
+    string measurement_gap,
+    list<string> assumptions
+) → ScenarioDescriptor {
+    return ScenarioDescriptor {
+        id ← "bench-gpu:§"(name),
+        name ← name,
+        family ← family,
+        family_name ← family_name(family),
+        rating_status ← status,
+        protocol ← protocol,
+        has_steps ← has_steps,
+        has_placement_counts ← has_placement_counts,
+        has_solver_windows ← has_solver_windows,
+        stateful_updates ← stateful_updates,
+        variant_names ← variant_names,
+        twin_names ← twin_names,
+        element_type ← element_type,
+        work_summary ← work_summary,
+        measurement_gap ← measurement_gap,
+        assumptions ← assumptions
+    }
+}
+
+fn make_microsim_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "07-a2-microsim",
+        ScenarioFamily.MicrosimStencil,
+        RatingStatus.Unrated,
+        "window_ns",
+        true,
+        false,
+        true,
+        true,
+        ["metal"],
+        ["mlx_compiled"],
+        "f32",
+        "reps x (fill + wave_speed + steps x (advance + stage1 + stage2 + wave_speed)) on [h, w] f32 grids with device clock feedback",
+        "Missing per-launch L2/SLC cache-hit vs DRAM traffic counters for the 5-launch/step clock-feedback loop, exact dispatch-overhead separation across reps x steps, and a cited theoretical peak profile for the Metal device variant.",
+        [
+            "advance writes a single-lane dt derived from the prior wave_speed reduction, creating a hard serial cross-step dependency",
+            "Comparison twin mlx_compiled is tracked separately and never substitutes for hardware peak"
+        ]
+    )
+}
+
+fn make_placement_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "09-placement",
+        ScenarioFamily.PlacementGuard,
+        RatingStatus.Unrated,
+        "window_ns",
+        false,
+        true,
+        true,
+        false,
+        ["p1", "p8", "p32", "p128"],
+        empty,
+        "f32",
+        "reps x (copy(src -> dup) + 3-point clamped stencil(dup -> dst)) on length-n f32 vector across --partitions in {1, 8, 32, 128}",
+        "Placement sweep (p1/p8/p32/p128) is a dispatch/synchronization overhead guard rather than an isolated throughput bound; missing physical memory-traffic counters proving dup cache residency between copy and stencil across partition counts and missing launch-barrier overhead separation.",
+        [
+            "All partitions share one allocation owner and one queue, so output stays byte-identical across partition counts",
+            "Partition overhead comparisons stay separate from absolute hardware efficiency grades"
+        ]
+    )
+}
+
+fn make_lora_sft_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "10-lora-sft",
+        ScenarioFamily.LoraSft,
+        RatingStatus.Unrated,
+        "window_ns",
+        true,
+        false,
+        true,
+        true,
+        ["metal"],
+        ["mlx_compiled", "torch_mps"],
+        "f32",
+        "reps x steps x 14 sequential kernels (forward LoRA + cross-entropy + backward gradients + inplace AdamW updates on a, b, ma, va, mb, vb) for [t, d, n, r]",
+        "Missing per-kernel timing and DRAM vs cache traffic attribution for the 14-kernel sequential training step (including recomputed static x*w vs activation reuse and AdamW state traffic), confirmed Metal f32 accumulation/FMA peak, and step-to-step dependency overhead measurements.",
+        [
+            "Parameters a, b and AdamW moments ma, va, mb, vb plus bias-correction powers persist across steps inside each rep",
+            "Twins mlx_compiled and torch_mps record comparative speedups only and never change the hardware grade"
+        ]
+    )
+}
+
+fn make_list_append_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "list-append",
+        ScenarioFamily.ListAppend,
+        RatingStatus.Rated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["counted"],
+        empty,
+        "i64",
+        "Append n sequential i64 elements to a growing list<i64>; minimum useful payload write is 8 * n bytes",
+        "",
+        [
+            "Counts only minimum logical payload write (8 * n bytes for i64); growth reallocations and buffer copies are avoidable overhead counted in elapsed time only",
+            "Assumes packed 8 B/element at the DRAM boundary; polymorphic/boxed list storage overhead is documented as analytic-bound uncertainty"
+        ]
+    )
+}
+
+fn make_list_fill_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "list-fill",
+        ScenarioFamily.ListFill,
+        RatingStatus.Rated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["counted-push"],
+        empty,
+        "f64",
+        "Append n constant 0.0 f64 elements to a growing list<f64>; minimum useful payload write is 8 * n bytes",
+        "",
+        [
+            "Counts only minimum logical payload write (8 * n bytes for f64); growth reallocations and buffer copies are avoidable overhead counted in elapsed time only",
+            "Assumes packed 8 B/element at the DRAM boundary; polymorphic/boxed list storage overhead is documented as analytic-bound uncertainty"
+        ]
+    )
+}
+
+fn make_counted_loop_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "metal-counted-lane-loops",
+        ScenarioFamily.CountedLaneLoop,
+        RatingStatus.Unrated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["counted-range"],
+        empty,
+        "f32",
+        "repetitions x combine_range over fixed [2048, 64] f32 parts tensor into [2048] f32 out (compared against unrolled baseline)",
+        "Fixed 512 KiB working set (2048 x 64 x 4 B) stays cache-resident and wall time includes host setup and output printing; missing isolated device kernel timing and L1/L2/SLC vs DRAM boundary counters to separate loop-control/register-pressure effects from memory traffic.",
+        [
+            "Compares counted range loop lowering against manually unrolled 64-way lane accumulation"
+        ]
+    )
+}
+
+fn make_bisection_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numba-batched-bisection",
+        ScenarioFamily.BatchedBisection,
+        RatingStatus.Unrated,
+        "wall",
+        true,
+        false,
+        false,
+        true,
+        ["prange"],
+        empty,
+        "f32/f64",
+        "mode=1 batched bisection across 12 summary searches (24 initial probes, then 12 midpoint probes per adaptive round) repeated reps times",
+        "Adaptive bisection round count and mission pass/fail branching inside fly_scenarios depend on feasibility data; missing per-round launch count, host-to-device bracket-sync latency, branch-active lane counts, and exact memory-traffic/op traces.",
+        [
+            "Host updates f64 search brackets sequentially after each parallel f32 mission-probe batch"
+        ]
+    )
+}
+
+fn make_diffusion1d_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numba-diffusion1d",
+        ScenarioFamily.Diffusion1d,
+        RatingStatus.Unrated,
+        "wall",
+        true,
+        false,
+        false,
+        true,
+        ["views", "flat"],
+        empty,
+        "i32->i64",
+        "steps x 1D 3-point integer Jacobi stencil on length-cells i32 ping-pong buffers with per-step i64 sum reduction and final materialization",
+        "Timed window mixes allocation, initialization, steps of ping-pong stencil updates, synchronous per-step i64 sum reductions, and final materialization; missing per-step cache-vs-DRAM traffic evidence, reduction sync cost, and host integer arithmetic/vectorization peak profile.",
+        [
+            "Interior cells update via integer floor halving (u[i-1] + u[i+1]) / 2 with zero Dirichlet boundaries"
+        ]
+    )
+}
+
+fn make_grayscott2d_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numba-grayscott2d",
+        ScenarioFamily.GrayScott2d,
+        RatingStatus.Unrated,
+        "wall",
+        true,
+        false,
+        false,
+        true,
+        ["lane-kernels"],
+        empty,
+        "f32",
+        "steps x 2D 5-point periodic coupled reaction-diffusion stencil over paired [R, C] f32 fields (u, v) using ping-pong double buffers",
+        "Benchmark meshes (17x19 and 33x35) fit completely inside CPU L1/L2 cache across all steps; missing cache-hierarchy traffic counters, per-step dispatch/barrier overhead vs stencil FLOP breakdown, and verified host SIMD f32 peak profile.",
+        [
+            "Shapes map to small=[17, 19], medium=[33, 35], refine1=[66, 70], refine2=[132, 140]"
+        ]
+    )
+}
+
+fn make_heat2d_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numba-heat2d",
+        ScenarioFamily.Heat2d,
+        RatingStatus.Unrated,
+        "wall",
+        true,
+        false,
+        false,
+        true,
+        ["scalar"],
+        empty,
+        "i32",
+        "steps x 2D 5-point integer heat stencil on [rows, cols] i32 ping-pong buffers with per-step interior total reduction and full-field flatten",
+        "Timed solve combines allocation, initialization, multi-step 2D integer stencil updates, per-step serial total reductions, and output materialization; missing isolated per-step cache-vs-DRAM traffic attribution and CPU integer arithmetic/division peak profile.",
+        [
+            "Interior cells update via integer floor division (4-neighbor sum) / 4 with zero boundaries"
+        ]
+    )
+}
+
+fn make_integer_dot_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numba-integer-dot",
+        ScenarioFamily.IntegerDot,
+        RatingStatus.Rated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["serial"],
+        empty,
+        "i32->i64",
+        "Batched dot product of batch i32 rows against one shared length-element i32 vector into batch i64 outputs; 4*(batch+1)*length + 8*batch bytes, 2*batch*length int64 ops",
+        "",
+        [
+            "Shared query vector of length i32 elements is counted once at the DRAM boundary (4 * length bytes) assuming cache reuse across rows",
+            "Computes exact i64 products and sums without rounding; 2 * batch * length ops accounts for one multiply and one add per element"
+        ]
+    )
+}
+
+fn make_nozzle_flow_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numba-nozzle-flow",
+        ScenarioFamily.NozzleFlow,
+        RatingStatus.Unrated,
+        "wall",
+        true,
+        false,
+        false,
+        true,
+        ["faber-q1d"],
+        empty,
+        "f32/f64",
+        "segment_steps of quasi-1D axisymmetric compressible Euler CFD on fixtures/p89.json (201 contour nodes; mesh medium=128 internal axial cells)",
+        "Adaptive CFL time-stepping, Riemann flux/limiter branching, and boundary updates yield data-dependent op counts and per-step coordination; missing per-stage timing breakdown (geometry, reconstruction, flux, residual, dt reduction), physical memory-traffic counters, and verified transcendental/division peak profile.",
+        [
+            "p89.json defines coarse=64, medium=128 (selected), and fine=256 internal axial cells"
+        ]
+    )
+}
+
+fn make_particles_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numba-particles",
+        ScenarioFamily.Particles,
+        RatingStatus.Unrated,
+        "wall",
+        true,
+        false,
+        false,
+        true,
+        ["faber-rust", "faber-metal", "faber-cpu-t4", "faber-cpu-t8", "faber-cpu-t18"],
+        empty,
+        "f32",
+        "n particles integrated up to 1000 steps (dt=0.05) with bilinear [33, 33, 3] f32 field lookup, early wall-collision exit, and 7 summary reductions",
+        "Early wall-collision exits produce data-dependent step counts per particle and lane divergence (only aggregate summa_graduum is emitted post-hoc); irregular [33, 33, 3] table lookups lack hardware DRAM-vs-cache byte counters, and multi-device variants lack matched per-device peak profiles.",
+        [
+            "Fixed horizon cap of 1000 integration steps per particle per batch; actual executed steps depend on wall exits"
+        ]
+    )
+}
+
+fn make_array_add_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numpy-array-add",
+        ScenarioFamily.SimpleArrayAdd,
+        RatingStatus.Rated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["tensor"],
+        empty,
+        "f32",
+        "Elementwise tensor<f32, [n]> addition o = a + b; 12 * n useful bytes (2 reads + 1 write) and n fp32 FLOPs",
+        "",
+        [
+            "Dense packed f32 tensors at 4 B/element: reads a (4*n) and b (4*n), writes o (4*n) once at the DRAM boundary",
+            "Fresh output allocation overhead inside solve is excluded from useful work and remains in elapsed time"
+        ]
+    )
+}
+
+fn make_float_dot_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numpy-float-dot",
+        ScenarioFamily.FloatDot,
+        RatingStatus.Rated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["loop", "tensor"],
+        empty,
+        "f64",
+        "Inner product sum(a[i] * b[i]) over two length-n f64 vectors; 16 * n + 8 useful bytes and 2 * n fp64 FLOPs",
+        "",
+        [
+            "Reads a (8*n) and b (8*n) once and writes one scalar f64 result (8 B) at the DRAM boundary",
+            "Intermediate elementwise product buffer in the tensor variant is avoidable overhead excluded from useful bytes"
+        ]
+    )
+}
+
+fn make_matmul_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "numpy-matmul",
+        ScenarioFamily.Matmul,
+        RatingStatus.Rated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["release"],
+        empty,
+        "f32",
+        "Dense matrix multiply [m, k] * [k, n] -> [m, n] in f32; 4*(m*k + k*n + m*n) useful bytes and 2*m*n*k fp32 FLOPs",
+        "",
+        [
+            "Counts one read of A and B plus one write of C at 4 B/element assuming operand reuse across the contraction",
+            "All three manifest tiers currently pin the 7x11x5 dyadic fixture (668 B, 770 FLOP), where call overhead dominates hardware ceilings"
+        ]
+    )
+}
+
+fn make_fft_desc() → ScenarioDescriptor {
+    return make_descriptor(
+        "scipy-fft",
+        ScenarioFamily.BatchedFft,
+        RatingStatus.Unrated,
+        "wall",
+        false,
+        false,
+        false,
+        false,
+        ["release"],
+        empty,
+        "f64",
+        "batch unnormalized real FFTs of length n (packed half-size radix-2 complex FFT, bit-reversal, precomputed f64 twiddles, full-spectrum reconstruction)",
+        "Missing cache-hierarchy traffic accounting across bit-reversal gather/scatter and log2(n) radix-2 butterfly passes for n in {16, 4096, 65536}, missing worker-budget scaling attribution, and missing verified host f64 SIMD/DRAM peak profile.",
+        [
+            "Twiddle construction runs untimed outside warm execute repetitions"
+        ]
+    )
+}
+
+@ public
+fn all_descriptors() → list<ScenarioDescriptor> {
+    return [
+        make_microsim_desc(),
+        make_placement_desc(),
+        make_lora_sft_desc(),
+        make_list_append_desc(),
+        make_list_fill_desc(),
+        make_counted_loop_desc(),
+        make_bisection_desc(),
+        make_diffusion1d_desc(),
+        make_grayscott2d_desc(),
+        make_heat2d_desc(),
+        make_integer_dot_desc(),
+        make_nozzle_flow_desc(),
+        make_particles_desc(),
+        make_array_add_desc(),
+        make_float_dot_desc(),
+        make_matmul_desc(),
+        make_fft_desc()
+    ]
+}
+
+@ public
+fn ext_scenario_ids() → list<string> {
+    mut list<string> ids ← empty
+
+    for from all_descriptors() let desc {
+        ids.append(desc.id)
+    }
+
+    return ids
+}
+
+@ public
+fn lookup_descriptor(string scenario_id) → ScenarioDescriptor ∪ none {
+    let string normalized ← normalize_scenario_id(scenario_id)
+
+    for from all_descriptors() let desc {
+        if desc.id ≡ normalized then return desc
+    }
+
+    return null
+}
+
+@ public
+fn require_descriptor(string scenario_id) → ScenarioDescriptor ⇥ ComparisonExtError {
+    let ScenarioDescriptor ∪ none found ← lookup_descriptor(scenario_id)
+    require found ⊭ none throw err_unknown("unknown external comparison scenario: «§»"(scenario_id))
+    return found
+}
+
+fn make_params(
+    SizeTier tier,
+    string raw_parameters,
+    signed n,
+    signed m_dim,
+    signed k_dim,
+    signed rank,
+    signed steps,
+    signed windows,
+    signed reps,
+    signed warmup,
+    signed partitions,
+    bool stateful_updates,
+    string case_label
+) → ScenarioParams {
+    return ScenarioParams {
+        size_name ← size_tier_name(tier),
+        raw_parameters ← raw_parameters,
+        n ← n ↦ unsigned ⊥ 0,
+        m ← m_dim ↦ unsigned ⊥ 0,
+        k ← k_dim ↦ unsigned ⊥ 0,
+        rank ← rank ↦ unsigned ⊥ 0,
+        steps ← steps ↦ unsigned ⊥ 0,
+        windows ← windows ↦ unsigned ⊥ 0,
+        reps ← reps ↦ unsigned ⊥ 0,
+        warmup ← warmup ↦ unsigned ⊥ 0,
+        partitions ← partitions ↦ unsigned ⊥ 0,
+        stateful_updates ← stateful_updates,
+        case_label ← case_label
+    }
+}
+
+fn params_microsim(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "1 1 0 h=20 w=36 steps=16", 36, 20, 0, 0, 16, 1, 1, 0, 1, true, "")
+        case SizeTier.Medium then return make_params(tier, "5 5 2 h=256 w=256 steps=1000", 256, 256, 0, 0, 1000, 5, 5, 2, 1, true, "")
+        case SizeTier.Large then return make_params(tier, "2 5 2 h=1024 w=1024 steps=1000", 1024, 1024, 0, 0, 1000, 5, 2, 2, 1, true, "")
+    }
+}
+
+fn params_placement(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "1 1 0 n=1009", 1009, 0, 0, 0, 1, 1, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "200 5 2 n=16777216", 16777216, 0, 0, 0, 1, 5, 200, 2, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "200 5 2 n=16777216", 16777216, 0, 0, 0, 1, 5, 200, 2, 1, false, "")
+    }
+}
+
+fn params_lora_sft(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "1 1 0 t=32 d=64 n=128 r=8 steps=8", 128, 32, 64, 8, 8, 1, 1, 0, 1, true, "")
+        case SizeTier.Medium then return make_params(tier, "10 5 2 t=128 d=256 n=512 r=16 steps=12", 512, 128, 256, 16, 12, 5, 10, 2, 1, true, "")
+        case SizeTier.Large then return make_params(tier, "5 5 2 t=256 d=960 n=2560 r=16 steps=8", 2560, 256, 960, 16, 8, 5, 5, 2, 1, true, "")
+    }
+}
+
+fn params_list_append(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "256", 256, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "1000000", 1000000, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "8000000", 8000000, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+    }
+}
+
+fn params_list_fill(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "256", 256, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "65536", 65536, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "1000000", 1000000, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+    }
+}
+
+fn params_counted_loop(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "4", 64, 2048, 0, 0, 1, 0, 4, 0, 1, false, "range")
+        case SizeTier.Medium then return make_params(tier, "24", 64, 2048, 0, 0, 1, 0, 24, 0, 1, false, "range")
+        case SizeTier.Large then return make_params(tier, "96", 64, 2048, 0, 0, 1, 0, 96, 0, 1, false, "range")
+    }
+}
+
+fn params_bisection(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "1", 12, 0, 0, 0, 1, 0, 1, 0, 1, true, "mode=1")
+        case SizeTier.Medium then return make_params(tier, "16", 12, 0, 0, 0, 1, 0, 16, 0, 1, true, "mode=1")
+        case SizeTier.Large then return make_params(tier, "64", 12, 0, 0, 0, 1, 0, 64, 0, 1, true, "mode=1")
+    }
+}
+
+fn params_diffusion1d(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "65 4", 65, 0, 0, 0, 4, 0, 1, 0, 1, true, "")
+        case SizeTier.Medium then return make_params(tier, "4097 64", 4097, 0, 0, 0, 64, 0, 1, 0, 1, true, "")
+        case SizeTier.Large then return make_params(tier, "65537 64", 65537, 0, 0, 0, 64, 0, 1, 0, 1, true, "")
+    }
+}
+
+fn params_grayscott2d(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "coupled 4 0.1 small", 19, 17, 0, 0, 4, 0, 1, 0, 1, true, "coupled/small")
+        case SizeTier.Medium then return make_params(tier, "coupled 40 0.1 medium", 35, 33, 0, 0, 40, 0, 1, 0, 1, true, "coupled/medium")
+        case SizeTier.Large then return make_params(tier, "coupled 1000 0.1 medium", 35, 33, 0, 0, 1000, 0, 1, 0, 1, true, "coupled/medium")
+    }
+}
+
+fn params_heat2d(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "9 13 3", 13, 9, 0, 0, 3, 0, 1, 0, 1, true, "")
+        case SizeTier.Medium then return make_params(tier, "127 193 12", 193, 127, 0, 0, 12, 0, 1, 0, 1, true, "")
+        case SizeTier.Large then return make_params(tier, "512 512 10", 512, 512, 0, 0, 10, 0, 1, 0, 1, true, "")
+    }
+}
+
+fn params_integer_dot(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "4 33", 33, 4, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "16 8191", 8191, 16, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "64 131072", 131072, 64, 0, 0, 1, 0, 1, 0, 1, false, "")
+    }
+}
+
+fn params_nozzle_flow(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "fixtures/p89.json --segment-steps 4", 128, 201, 0, 0, 4, 0, 1, 0, 1, true, "fixtures/p89.json")
+        case SizeTier.Medium then return make_params(tier, "fixtures/p89.json --segment-steps 1000", 128, 201, 0, 0, 1000, 0, 1, 0, 1, true, "fixtures/p89.json")
+        case SizeTier.Large then return make_params(tier, "fixtures/p89.json --segment-steps 5000", 128, 201, 0, 0, 5000, 0, 1, 0, 1, true, "fixtures/p89.json")
+    }
+}
+
+fn params_particles(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "256 1 0", 256, 1, 0, 0, 1000, 0, 1, 0, 1, true, "seed=0")
+        case SizeTier.Medium then return make_params(tier, "65536 1 0", 65536, 1, 0, 0, 1000, 0, 1, 0, 1, true, "seed=0")
+        case SizeTier.Large then return make_params(tier, "1048576 1 0", 1048576, 1, 0, 0, 1000, 0, 1, 0, 1, true, "seed=0")
+    }
+}
+
+fn params_array_add(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "4096", 4096, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "262144", 262144, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "2097152", 2097152, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+    }
+}
+
+fn params_float_dot(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "1024", 1024, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "1048576", 1048576, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "8388608", 8388608, 0, 0, 0, 1, 0, 1, 0, 1, false, "")
+    }
+}
+
+fn params_matmul(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "7 11 5", 5, 7, 11, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "7 11 5", 5, 7, 11, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "7 11 5", 5, 7, 11, 0, 1, 0, 1, 0, 1, false, "")
+    }
+}
+
+fn params_fft(SizeTier tier) → ScenarioParams {
+    match all tier {
+        case SizeTier.Smoke then return make_params(tier, "2 16", 16, 2, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Medium then return make_params(tier, "8 4096", 4096, 8, 0, 0, 1, 0, 1, 0, 1, false, "")
+        case SizeTier.Large then return make_params(tier, "16 65536", 65536, 16, 0, 0, 1, 0, 1, 0, 1, false, "")
+    }
+}
+
+fn params_for_family(ScenarioFamily family, SizeTier tier) → ScenarioParams {
+    match all family {
+        case ScenarioFamily.MicrosimStencil then return params_microsim(tier)
+        case ScenarioFamily.PlacementGuard then return params_placement(tier)
+        case ScenarioFamily.LoraSft then return params_lora_sft(tier)
+        case ScenarioFamily.ListAppend then return params_list_append(tier)
+        case ScenarioFamily.ListFill then return params_list_fill(tier)
+        case ScenarioFamily.CountedLaneLoop then return params_counted_loop(tier)
+        case ScenarioFamily.BatchedBisection then return params_bisection(tier)
+        case ScenarioFamily.Diffusion1d then return params_diffusion1d(tier)
+        case ScenarioFamily.GrayScott2d then return params_grayscott2d(tier)
+        case ScenarioFamily.Heat2d then return params_heat2d(tier)
+        case ScenarioFamily.IntegerDot then return params_integer_dot(tier)
+        case ScenarioFamily.NozzleFlow then return params_nozzle_flow(tier)
+        case ScenarioFamily.Particles then return params_particles(tier)
+        case ScenarioFamily.SimpleArrayAdd then return params_array_add(tier)
+        case ScenarioFamily.FloatDot then return params_float_dot(tier)
+        case ScenarioFamily.Matmul then return params_matmul(tier)
+        case ScenarioFamily.BatchedFft then return params_fft(tier)
+    }
+}
+
+@ public
+fn scenario_params_for_tier(string scenario_id, SizeTier tier) → ScenarioParams ⇥ ComparisonExtError {
+    let ScenarioDescriptor desc ← require_descriptor(scenario_id)
+    return params_for_family(desc.family, tier)
+}
+
+fn parse_partitions_flag(list<string> build_flags) → unsigned {
+    mut signed i ← 0
+
+    for ∞ while i + 1 ≺ build_flags.length() {
+        if build_flags[i] ≡ "--partitions" {
+            let signed parsed ↤ build_flags[i + 1] ⊥ 1
+            if parsed ≻ 0 then return parsed ↦ unsigned ⊥ 1
+            return 1
+        }
+        i ↑
+    }
+
+    return 1
+}
+
+fn append_variant_sizes(ScenarioDescriptor desc, cat.CatalogEntry entry, mut list<ComparisonVariantSize> out) → void {
+    for from entry.variants let v {
+        let unsigned parts ← parse_partitions_flag(v.build_flags)
+
+        for from all_size_tiers() let tier {
+            let ScenarioParams base_params ← params_for_family(desc.family, tier)
+            let ScenarioParams scoped_params ← ScenarioParams {
+                size_name ← base_params.size_name,
+                raw_parameters ← base_params.raw_parameters,
+                n ← base_params.n,
+                m ← base_params.m,
+                k ← base_params.k,
+                rank ← base_params.rank,
+                steps ← base_params.steps,
+                windows ← base_params.windows,
+                reps ← base_params.reps,
+                warmup ← base_params.warmup,
+                partitions ← parts,
+                stateful_updates ← base_params.stateful_updates,
+                case_label ← base_params.case_label
+            }
+            out.append(ComparisonVariantSize {
+                scenario_id ← desc.id,
+                variant_name ← v.name,
+                device ← v.device,
+                partitions ← parts,
+                tier ← tier,
+                size_name ← size_tier_name(tier),
+                params ← scoped_params
+            })
+        }
+    }
+}
+
+fn collect_variant_sizes(cat.Catalog catalog) → list<ComparisonVariantSize> {
+    mut list<ComparisonVariantSize> out ← empty
+
+    for from all_descriptors() let desc {
+        let cat.CatalogEntry ∪ none entry ← cat.find_entry(catalog, desc.id)
+        if entry ⊨ none then continue
+
+        append_variant_sizes(desc, entry, mut out)
+    }
+
+    return out
+}
+
+@ public
+fn all_variant_sizes(cat.Catalog catalog) → list<ComparisonVariantSize> {
+    return collect_variant_sizes(catalog)
+}
+
+fn make_single_phase_model(string model_name, string workload_id, list<m.WorkDemand> demands, m.EvidenceQuality evidence, list<string> assumptions, string uncertainty_note) → m.WorkModel ⇥ ComparisonExtError {
+    let m.WorkPhase phase ← m.WorkPhase {
+        name ← "main",
+        demands ← demands,
+        required_serial ← true,
+        dependency_reason ← "",
+        evidence ← evidence,
+        assumptions ← assumptions
+    }
+    let m.WorkModel model ← m.WorkModel {
+        name ← model_name,
+        workload_id ← workload_id,
+        phases ← [phase],
+        evidence ← evidence,
+        assumptions ← assumptions,
+        uncertainty_note ← uncertainty_note
+    }
+
+    do {
+        m.validate_model(model)
+    }
+    catch err {
+        throw err_model(err.message)
+    }
+
+    return model
+}
+
+@ public
+fn build_array_add_model(unsigned n, string variant_name coalesce "tensor") → m.WorkModel ⇥ ComparisonExtError {
+    require n ≻ 0 throw err_params("numpy-array-add requires n > 0")
+    let f64 count ← n ↦ f64
+    let f64 read_a ← count * 4.0
+    let f64 read_b ← count * 4.0
+    let f64 write_o ← count * 4.0
+    let list<string> assumptions ← [
+        "Packed f32 tensors at 4 B/element: reads a and b once, writes o once (12 * n bytes)",
+        "Computes n f32 elementwise additions; fresh output allocation stays in elapsed time only"
+    ]
+    let list<m.WorkDemand> demands ← [
+        m.memory_demand("read_a", "dram", read_a, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "a read once at 4 B/elem"),
+        m.memory_demand("read_b", "dram", read_b, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "b read once at 4 B/elem"),
+        m.memory_demand("write_o", "dram", write_o, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "o written once at 4 B/elem"),
+        m.compute_demand("add_f32", "fp32", "fp32", "simd", false, count, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1 f32 add per element")
+    ]
+    return make_single_phase_model("numpy-array-add:§"(variant_name), "bench-gpu:numpy-array-add", demands, m.EvidenceQuality.DerivedExact, assumptions, "")
+}
+
+@ public
+fn build_list_fill_model(unsigned n, string variant_name coalesce "counted-push") → m.WorkModel ⇥ ComparisonExtError {
+    require n ≻ 0 throw err_params("list-fill requires n > 0")
+    let f64 payload_bytes ← (n ↦ f64) * 8.0
+    let list<string> assumptions ← [
+        "Logical payload write is 8 * n bytes for n f64 values",
+        "Dynamic list growth reallocations and copies are avoidable overhead counted in elapsed time only"
+    ]
+    let list<m.WorkDemand> demands ← [
+        m.memory_demand("write_payload", "dram", payload_bytes, m.QuantityUnit.Bytes, m.EvidenceQuality.AnalyticBound, "minimum 8 B/element f64 payload write")
+    ]
+    return make_single_phase_model("list-fill:§"(variant_name), "bench-gpu:list-fill", demands, m.EvidenceQuality.AnalyticBound, assumptions, "Runtime list cell boxing/capacity overhead may exceed logical 8 B/elem payload")
+}
+
+@ public
+fn build_list_append_model(unsigned n, string variant_name coalesce "counted") → m.WorkModel ⇥ ComparisonExtError {
+    require n ≻ 0 throw err_params("list-append requires n > 0")
+    let f64 payload_bytes ← (n ↦ f64) * 8.0
+    let list<string> assumptions ← [
+        "Logical payload write is 8 * n bytes for n i64 values",
+        "Dynamic list growth reallocations and copies are avoidable overhead counted in elapsed time only"
+    ]
+    let list<m.WorkDemand> demands ← [
+        m.memory_demand("write_payload", "dram", payload_bytes, m.QuantityUnit.Bytes, m.EvidenceQuality.AnalyticBound, "minimum 8 B/element i64 payload write")
+    ]
+    return make_single_phase_model("list-append:§"(variant_name), "bench-gpu:list-append", demands, m.EvidenceQuality.AnalyticBound, assumptions, "Runtime list cell boxing/capacity overhead may exceed logical 8 B/elem payload")
+}
+
+@ public
+fn build_float_dot_model(unsigned n, string variant_name coalesce "loop") → m.WorkModel ⇥ ComparisonExtError {
+    require n ≻ 0 throw err_params("numpy-float-dot requires n > 0")
+    let f64 count ← n ↦ f64
+    let f64 read_a ← count * 8.0
+    let f64 read_b ← count * 8.0
+    let f64 flops ← count * 2.0
+    let list<string> assumptions ← [
+        "Reads a (8*n) and b (8*n) once and writes one scalar f64 result (8 B) at the DRAM boundary",
+        "Computes 2*n f64 FLOPs (1 multiply + 1 add per element); intermediate product tensors are excluded as avoidable overhead"
+    ]
+    let list<m.WorkDemand> demands ← [
+        m.memory_demand("read_a", "dram", read_a, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "a read once at 8 B/elem"),
+        m.memory_demand("read_b", "dram", read_b, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "b read once at 8 B/elem"),
+        m.memory_demand("write_result", "dram", 8.0, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "single f64 scalar result"),
+        m.compute_demand("dot_f64", "fp64", "fp64", "simd", false, flops, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "1 multiply + 1 add per f64 pair")
+    ]
+    return make_single_phase_model("numpy-float-dot:§"(variant_name), "bench-gpu:numpy-float-dot", demands, m.EvidenceQuality.DerivedExact, assumptions, "")
+}
+
+@ public
+fn build_integer_dot_model(unsigned batch, unsigned length, string variant_name coalesce "serial") → m.WorkModel ⇥ ComparisonExtError {
+    require batch ≻ 0 throw err_params("numba-integer-dot requires batch > 0")
+    require length ≻ 0 throw err_params("numba-integer-dot requires length > 0")
+    let f64 b ← batch ↦ f64
+    let f64 l ← length ↦ f64
+    let f64 read_query ← l * 4.0
+    let f64 read_rows ← b * l * 4.0
+    let f64 write_out ← b * 8.0
+    let f64 ops ← b * l * 2.0
+    let list<string> assumptions ← [
+        "Reads shared i32 query vector once (4 * length B) assuming cache reuse across batch rows",
+        "Reads batch i32 rows once (4 * batch * length B) and writes batch i64 outputs (8 * batch B)",
+        "Computes 2 * batch * length exact int64 ops (widened i32 multiply + i64 accumulate)"
+    ]
+    let list<m.WorkDemand> demands ← [
+        m.memory_demand("read_query", "dram", read_query, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "shared i32 vector read once"),
+        m.memory_demand("read_rows", "dram", read_rows, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "batch i32 rows read once"),
+        m.memory_demand("write_out", "dram", write_out, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "batch i64 dot outputs"),
+        m.compute_demand("dot_i64", "int64", "int64", "alu", false, ops, m.QuantityUnit.Ops, m.EvidenceQuality.DerivedExact, "1 multiply + 1 add per element in i64")
+    ]
+    return make_single_phase_model("numba-integer-dot:§"(variant_name), "bench-gpu:numba-integer-dot", demands, m.EvidenceQuality.DerivedExact, assumptions, "Uncached query vector reloads would raise read traffic toward 8*batch*length bytes")
+}
+
+@ public
+fn build_matmul_model(unsigned m_rows, unsigned k_dim, unsigned n_cols, string variant_name coalesce "release") → m.WorkModel ⇥ ComparisonExtError {
+    require m_rows ≻ 0 and k_dim ≻ 0 and n_cols ≻ 0 throw err_params("numpy-matmul requires m, k, n > 0")
+    let f64 mf ← m_rows ↦ f64
+    let f64 kf ← k_dim ↦ f64
+    let f64 nf ← n_cols ↦ f64
+    let f64 read_a ← mf * kf * 4.0
+    let f64 read_b ← kf * nf * 4.0
+    let f64 write_c ← mf * nf * 4.0
+    let f64 flops ← 2.0 * mf * kf * nf
+    let list<string> assumptions ← [
+        "Packed f32 matrices at 4 B/element: reads A (m*k) and B (k*n) once, writes C (m*n) once",
+        "Standard dense matmul computes 2*m*k*n fp32 FLOPs with fp32 accumulation"
+    ]
+    let list<m.WorkDemand> demands ← [
+        m.memory_demand("read_a", "dram", read_a, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "A matrix read once at 4 B/elem"),
+        m.memory_demand("read_b", "dram", read_b, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "B matrix read once at 4 B/elem"),
+        m.memory_demand("write_c", "dram", write_c, m.QuantityUnit.Bytes, m.EvidenceQuality.DerivedExact, "C matrix written once at 4 B/elem"),
+        m.compute_demand("gemm_f32", "fp32", "fp32", "simd", false, flops, m.QuantityUnit.Flops, m.EvidenceQuality.DerivedExact, "2 FLOPs per multiply-add in dense matmul")
+    ]
+    return make_single_phase_model("numpy-matmul:§"(variant_name), "bench-gpu:numpy-matmul", demands, m.EvidenceQuality.DerivedExact, assumptions, "At tiny fixture sizes (7x11x5), dispatch overhead dominates theoretical bytes and FLOPs")
+}
+
+@ public
+fn build_work_model(string scenario_id, ScenarioParams params, string variant_name coalesce "") → m.WorkModel ∪ none ⇥ ComparisonExtError {
+    let ScenarioDescriptor desc ← require_descriptor(scenario_id)
+    let string vname ← when variant_name.trim().length() ≻ 0 then variant_name.trim() else "default"
+
+    match all desc.family {
+        case ScenarioFamily.SimpleArrayAdd then return build_array_add_model(params.n, vname)
+        case ScenarioFamily.ListFill then return build_list_fill_model(params.n, vname)
+        case ScenarioFamily.ListAppend then return build_list_append_model(params.n, vname)
+        case ScenarioFamily.FloatDot then return build_float_dot_model(params.n, vname)
+        case ScenarioFamily.IntegerDot then return build_integer_dot_model(params.m, params.n, vname)
+        case ScenarioFamily.Matmul then return build_matmul_model(params.m, params.k, params.n, vname)
+        case ScenarioFamily.MicrosimStencil then return null
+        case ScenarioFamily.PlacementGuard then return null
+        case ScenarioFamily.LoraSft then return null
+        case ScenarioFamily.CountedLaneLoop then return null
+        case ScenarioFamily.BatchedBisection then return null
+        case ScenarioFamily.Diffusion1d then return null
+        case ScenarioFamily.GrayScott2d then return null
+        case ScenarioFamily.Heat2d then return null
+        case ScenarioFamily.NozzleFlow then return null
+        case ScenarioFamily.Particles then return null
+        case ScenarioFamily.BatchedFft then return null
+    }
+}
+
+fn compute_relative_speedup(f64 ∪ none elapsed_seconds, f64 ∪ none twin_elapsed_seconds) → f64 ∪ none {
+    if elapsed_seconds ⊨ none or twin_elapsed_seconds ⊨ none then return null
+    if ¬ elapsed_seconds.finite() or elapsed_seconds ≼ 0.0 then return null
+    if ¬ twin_elapsed_seconds.finite() or twin_elapsed_seconds ≼ 0.0 then return null
+    let f64 ratio ← twin_elapsed_seconds ÷ elapsed_seconds
+    if ¬ ratio.finite() then return null
+
+    return ratio
+}
+
+@ public
+fn evaluate_scenario(
+    string scenario_id,
+    ScenarioParams params,
+    hw.HardwareProfile profile,
+    f64 ∪ none elapsed_seconds,
+    g.GradeMode mode,
+    bool correct coalesce true,
+    string twin_name coalesce "",
+    f64 ∪ none twin_elapsed_seconds coalesce null,
+    hw.ProfileKey ∪ none expected_key coalesce null
+) → ComparisonEvaluation ⇥ ComparisonExtError {
+    let ScenarioDescriptor desc ← require_descriptor(scenario_id)
+    let f64 ∪ none speedup ← compute_relative_speedup(elapsed_seconds, twin_elapsed_seconds)
+    let m.WorkModel ∪ none work_model ← build_work_model(desc.id, params)
+
+    if work_model ⊨ none {
+        return ComparisonEvaluation {
+            scenario_id ← desc.id,
+            family ← desc.family,
+            rating_status ← RatingStatus.Unrated,
+            measurement_gap ← desc.measurement_gap,
+            model_eval ← null,
+            hardware_band ← g.GradeBand.Unrated,
+            hardware_qualifies ← false,
+            elapsed_seconds ← elapsed_seconds,
+            twin_name ← twin_name,
+            twin_elapsed_seconds ← twin_elapsed_seconds,
+            relative_speedup_vs_twin ← speedup
+        }
+    }
+
+    mut m.ModelEvaluation ∪ none eval_out ← null
+    do {
+        eval_out ← m.evaluate_model(work_model, profile, elapsed_seconds, mode, correct, expected_key)
+    }
+    catch err {
+        throw err_model(err.message)
+    }
+
+    if eval_out ⊨ none {
+        throw err_model("model evaluation returned no result")
+    }
+
+    let m.ModelEvaluation resolved ← eval_out
+    return ComparisonEvaluation {
+        scenario_id ← desc.id,
+        family ← desc.family,
+        rating_status ← RatingStatus.Rated,
+        measurement_gap ← desc.measurement_gap,
+        model_eval ← resolved,
+        hardware_band ← resolved.band,
+        hardware_qualifies ← resolved.qualifies,
+        elapsed_seconds ← elapsed_seconds,
+        twin_name ← twin_name,
+        twin_elapsed_seconds ← twin_elapsed_seconds,
+        relative_speedup_vs_twin ← speedup
+    }
+}
+
+fn sorted_variant_names(list<cat.ComparisonVariant> variants) → list<string> {
+    mut list<string> names ← empty
+
+    for from variants let v {
+        names.append(v.name)
+    }
+
+    return names.sorted()
+}
+
+fn sorted_twin_names(list<cat.ComparisonTwin> twins) → list<string> {
+    mut list<string> names ← empty
+
+    for from twins let t {
+        names.append(t.name)
+    }
+
+    return names.sorted()
+}
+
+fn string_lists_equal(list<string> a, list<string> b) → bool {
+    if a.length() ≢ b.length() then return false
+
+    for exclusive a.length() let i {
+        if a[i] ≢ b[i] then return false
+    }
+
+    return true
+}
+
+fn check_descriptor_against_entry(ScenarioDescriptor desc, cat.CatalogEntry entry, mut list<string> mismatches) → void {
+    if desc.protocol ≢ entry.protocol {
+        mismatches.append("§: protocol § vs catalog §"(desc.id, desc.protocol, entry.protocol))
+    }
+
+    let list<string> expected_variants ← desc.variant_names.sorted()
+    let list<string> actual_variants ← sorted_variant_names(entry.variants)
+    if ¬ string_lists_equal(expected_variants, actual_variants) {
+        mismatches.append("§: variants § vs catalog §"(desc.id, expected_variants.join(","), actual_variants.join(",")))
+    }
+
+    let list<string> expected_twins ← desc.twin_names.sorted()
+    let list<string> actual_twins ← sorted_twin_names(entry.twins)
+    if ¬ string_lists_equal(expected_twins, actual_twins) {
+        mismatches.append("§: twins § vs catalog §"(desc.id, expected_twins.join(","), actual_twins.join(",")))
+    }
+
+    if ¬ is_rated_status(desc.rating_status) and desc.measurement_gap.trim().length() ≡ 0 {
+        mismatches.append("§: unrated descriptor missing measurement_gap"(desc.id))
+    }
+}
+
+@ public
+fn reconcile_with_catalog(cat.Catalog catalog) → ReconciliationReport {
+    let list<string> excluded ← excluded_core_ids()
+    let list<ScenarioDescriptor> descs ← all_descriptors()
+    let list<string> reg_ids ← ext_scenario_ids()
+    mut list<string> missing_from_catalog ← empty
+    mut list<string> missing_from_registry ← empty
+    mut list<string> mismatches ← empty
+    mut unsigned rated_count ← 0
+    mut unsigned unrated_count ← 0
+    mut unsigned variant_count ← 0
+    mut unsigned twin_count ← 0
+    mut unsigned variant_size_count ← 0
+    let unsigned tier_count ← all_size_tiers().length()
+
+    for from descs let desc {
+        if is_rated_status(desc.rating_status) {
+            rated_count ↑
+        }
+        else {
+            unrated_count ↑
+        }
+
+        let cat.CatalogEntry ∪ none entry ← cat.find_entry(catalog, desc.id)
+        if entry ⊨ none {
+            missing_from_catalog.append(desc.id)
+            continue
+        }
+
+        check_descriptor_against_entry(desc, entry, mut mismatches)
+        variant_count ← variant_count + entry.variants.length()
+        twin_count ← twin_count + entry.twins.length()
+        variant_size_count ← variant_size_count + entry.variants.length() * tier_count
+    }
+
+    for from cat.entries_in_suite(catalog, SUITE_NAME) let entry {
+        if entry.id ∈ excluded then continue
+        if entry.id ∉ reg_ids {
+            missing_from_registry.append(entry.id)
+        }
+    }
+
+    let bool ok ← missing_from_catalog.length() ≡ 0 and missing_from_registry.length() ≡ 0 and mismatches.length() ≡ 0
+    return ReconciliationReport {
+        scenario_count ← descs.length(),
+        rated_count ← rated_count,
+        unrated_count ← unrated_count,
+        variant_count ← variant_count,
+        twin_count ← twin_count,
+        variant_size_count ← variant_size_count,
+        missing_from_catalog ← missing_from_catalog,
+        missing_from_registry ← missing_from_registry,
+        mismatches ← mismatches,
+        ok ← ok
+    }
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "faber:toml"
+import from "faber:value"
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+fn repo_root() → string {
+    if fs.is_regular("bench/corpus.toml") then return "."
+    if fs.is_regular("../../bench/corpus.toml") then return "../.."
+    panic "unable to locate repository root"
+}
+
+fn must_catalog(string root) → cat.Catalog {
+    do {
+        return cat.load_catalog(root)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn make_cpu_and_dram_profile() → hw.HardwareProfile {
+    let hw.SourceCitation cite ← hw.SourceCitation {
+        kind ← hw.CitationKind.Revision,
+        reference ← "ext-comp-fixture-v1",
+        title ← "Synthetic CPU+DRAM fixture for external comparison cross-checks",
+        note ← "Offline unit test profile with DRAM, FP32 SIMD, FP64 SIMD, and INT64 ALU peaks."
+    }
+    return hw.HardwareProfile {
+        schema ← hw.HARDWARE_PROFILE_SCHEMA,
+        profile_id ← "ext-comp-cpu-dram-v1",
+        key ← hw.ProfileKey {
+            device_variant ← "synthetic-cpu-dram",
+            allocation ← "dedicated",
+            numeric_mode ← hw.NumericMode.Default
+        },
+        vendor ← "Synthetic",
+        architecture ← "TestHost",
+        theoretical ← hw.TheoreticalPeaks {
+            memory ← [
+                hw.MemoryPeak { boundary ← "dram", rate ← 200.0, unit ← hw.RateUnit.GBPerSec, citation ← cite }
+            ],
+            compute ← [
+                hw.ComputePeak { precision ← "fp32", accumulation ← "fp32", unit_kind ← "simd", sparse ← false, rate ← 2.0, unit ← hw.RateUnit.TFlopPerSec, citation ← cite },
+                hw.ComputePeak { precision ← "fp64", accumulation ← "fp64", unit_kind ← "simd", sparse ← false, rate ← 1.0, unit ← hw.RateUnit.TFlopPerSec, citation ← cite },
+                hw.ComputePeak { precision ← "int64", accumulation ← "int64", unit_kind ← "alu", sparse ← false, rate ← 500.0, unit ← hw.RateUnit.GOpPerSec, citation ← cite }
+            ],
+            missing ← []
+        },
+        empirical ← hw.EmpiricalControls {
+            os_quotas ← [],
+            sustained_copy_rates ← [],
+            vendor_libraries ← [],
+            prior_implementations ← []
+        },
+        notes ← "Offline test fixture only."
+    }
+}
+
+fn read_size_param_from_toml(string root, string case_name, string tier_name) → string {
+    let string manifest_path ← path.join([root, "bench-gpu", case_name, "case.toml"])
+    do {
+        let string text ← fs.read_file<string>(manifest_path)
+        let value doc ← toml.parse(text)
+        let value v ← value.find(doc, "perf.sizes.§.parameters"(tier_name))
+        let string out ↤ v ⊥ ""
+        return out
+    }
+    catch err {
+        panic "failed reading §: §"(manifest_path, err)
+    }
+}
+
+fn grade_band_is_equal(g.GradeBand a, g.GradeBand b) → bool {
+    return g.band_label(a) ≡ g.band_label(b)
+}
+
+fn must_model_eval(m.ModelEvaluation ∪ none ev) → m.ModelEvaluation {
+    if ev ⊨ none then panic "expected non-null model evaluation"
+    return ev
+}
+
+fn must_cross_check(m.CrossCheckResult ∪ none cc) → m.CrossCheckResult {
+    if cc ⊨ none then panic "expected non-null cross check"
+    return cc
+}
+
+fn must_efficiency(m.EfficiencyRange ∪ none eff) → m.EfficiencyRange {
+    if eff ⊨ none then panic "expected non-null efficiency range"
+    return eff
+}
+
+describe "reconcile all 17 external comparison scenarios against catalog" {
+    test "matches catalog IDs, protocols, variants, twins, and counts exactly" {
+        let string root ← repo_root()
+        let cat.Catalog catalog ← must_catalog(root)
+        let ReconciliationReport report ← reconcile_with_catalog(catalog)
+
+        assert report.ok
+        assert report.scenario_count ≡ 17
+        assert report.rated_count ≡ 6
+        assert report.unrated_count ≡ 11
+        assert report.variant_count ≡ 26
+        assert report.twin_count ≡ 3
+        assert report.variant_size_count ≡ 78
+        assert report.missing_from_catalog.length() ≡ 0
+        assert report.missing_from_registry.length() ≡ 0
+        assert report.mismatches.length() ≡ 0
+    }
+
+    test "reconciles every live case.toml size tier parameter string and variant-size list" {
+        let string root ← repo_root()
+        let cat.Catalog catalog ← must_catalog(root)
+
+        for from all_descriptors() let desc {
+            for from all_size_tiers() let tier {
+                do {
+                    let ScenarioParams p ← scenario_params_for_tier(desc.id, tier)
+                    let string live ← read_size_param_from_toml(root, desc.name, size_tier_name(tier))
+                    assert p.raw_parameters ≡ live
+                    assert p.n ≻ 0
+                }
+                catch err {
+                    panic err.message
+                }
+            }
+        }
+
+        let list<ComparisonVariantSize> combos ← all_variant_sizes(catalog)
+        assert combos.length() ≡ 78
+
+        mut list<unsigned> seen_parts ← []
+        for from combos let c {
+            if c.scenario_id ≡ "bench-gpu:09-placement" and c.size_name ≡ "smoke" {
+                seen_parts.append(c.partitions)
+            }
+        }
+        assert seen_parts.length() ≡ 4
+        assert (1 ↦ unsigned) ∈ seen_parts
+        assert (8 ↦ unsigned) ∈ seen_parts
+        assert (32 ↦ unsigned) ∈ seen_parts
+        assert (128 ↦ unsigned) ∈ seen_parts
+    }
+
+    test "every unrated family carries a non-empty concrete measurement gap and returns null model" {
+        mut unsigned unrated_seen ← 0
+
+        for from all_descriptors() let desc {
+            let bool rated ← is_rated_family(desc.family)
+            assert rated ≡ is_rated_status(desc.rating_status)
+
+            do {
+                let ScenarioParams p ← scenario_params_for_tier(desc.id, Medium)
+                let m.WorkModel ∪ none wm ← build_work_model(desc.id, p)
+                if ¬ rated {
+                    unrated_seen ↑
+                    assert desc.measurement_gap.trim().length() ≽ 40
+                    assert wm ⊨ none
+                }
+                else {
+                    assert desc.measurement_gap.length() ≡ 0
+                    assert wm ⊭ none
+                }
+            }
+            catch err {
+                panic err.message
+            }
+        }
+
+        assert unrated_seen ≡ 11
+    }
+}
+
+describe "cross-check array, dot, matmul, and multi-step fixtures" {
+    test "cross-checks numpy-array-add (12*n bytes, n fp32 FLOPs)" {
+        let hw.HardwareProfile prof ← make_cpu_and_dram_profile()
+        do {
+            let ScenarioParams p ← scenario_params_for_tier("bench-gpu:numpy-array-add", Large)
+            assert p.n ≡ 2097152
+            let m.WorkModel model ← build_array_add_model(p.n)
+            # 12 * 2097152 = 25,165,824 B at 200 GB/s -> 0.00012582912 s
+            # At 0.0001572864 s -> exactly 80% efficiency (Orange in Production, Yellow in Research)
+            let f64 expected_bytes ← 25165824.0
+            let f64 expected_t_min ← expected_bytes ÷ 200.0e9
+            let f64 elapsed ← expected_t_min ÷ 0.8
+
+            let ComparisonEvaluation prod ← evaluate_scenario("bench-gpu:numpy-array-add", p, prof, elapsed, g.GradeMode.Production)
+            let ComparisonEvaluation res ← evaluate_scenario("bench-gpu:numpy-array-add", p, prof, elapsed, g.GradeMode.Research)
+            let m.ModelEvaluation prod_ev ← must_model_eval(prod.model_eval)
+            assert prod_ev.bound.useful_bytes_nominal ≡ expected_bytes
+            assert prod_ev.bound.useful_ops_nominal ≡ 2097152.0
+            assert prod_ev.bound.limiting_resource ≡ "mem:dram"
+            assert (prod_ev.bound.t_min_nominal ⁇ -1.0) ≈ expected_t_min
+            assert grade_band_is_equal(prod.hardware_band, g.GradeBand.Orange)
+            assert prod.hardware_qualifies ≡ false
+            assert grade_band_is_equal(res.hardware_band, g.GradeBand.Yellow)
+            assert res.hardware_qualifies ≡ true
+            let m.CrossCheckResult prod_cc ← must_cross_check(prod_ev.cross_check)
+            assert prod_cc.consistent
+            assert model.workload_id ≡ "bench-gpu:numpy-array-add"
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "cross-checks numpy-float-dot and numba-integer-dot volumes" {
+        let hw.HardwareProfile prof ← make_cpu_and_dram_profile()
+        do {
+            let ScenarioParams fp ← scenario_params_for_tier("bench-gpu:numpy-float-dot", Medium)
+            assert fp.n ≡ 1048576
+            let f64 fp_bytes ← 16.0 * 1048576.0 + 8.0
+            let f64 fp_t_min ← fp_bytes ÷ 200.0e9
+            let f64 fp_elapsed ← fp_t_min ÷ 0.92
+            let ComparisonEvaluation fp_eval ← evaluate_scenario("bench-gpu:numpy-float-dot", fp, prof, fp_elapsed, g.GradeMode.Production)
+            let m.ModelEvaluation fpm ← must_model_eval(fp_eval.model_eval)
+            assert fpm.bound.useful_bytes_nominal ≡ fp_bytes
+            assert fpm.bound.useful_ops_nominal ≡ 2097152.0
+            assert fpm.bound.limiting_resource ≡ "mem:dram"
+            assert grade_band_is_equal(fp_eval.hardware_band, g.GradeBand.Yellow)
+            assert fp_eval.hardware_qualifies
+
+            let ScenarioParams ip ← scenario_params_for_tier("bench-gpu:numba-integer-dot", Medium)
+            assert ip.m ≡ 16
+            assert ip.n ≡ 8191
+            let f64 ip_bytes ← 4.0 * 17.0 * 8191.0 + 8.0 * 16.0
+            let f64 ip_ops ← 2.0 * 16.0 * 8191.0
+            let ComparisonEvaluation ip_eval ← evaluate_scenario("bench-gpu:numba-integer-dot", ip, prof, 0.00001, g.GradeMode.Production)
+            let m.ModelEvaluation ipm ← must_model_eval(ip_eval.model_eval)
+            assert ipm.bound.useful_bytes_nominal ≡ ip_bytes
+            assert ipm.bound.useful_ops_nominal ≡ ip_ops
+            assert ipm.bound.limiting_resource ≡ "mem:dram"
+            let m.CrossCheckResult ip_cc ← must_cross_check(ipm.cross_check)
+            assert ip_cc.consistent
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "cross-checks list-fill, list-append, and numpy-matmul volumes" {
+        let hw.HardwareProfile prof ← make_cpu_and_dram_profile()
+        do {
+            let unsigned fill_n ← 65536
+            let ScenarioParams fill_p ← scenario_params_for_tier("bench-gpu:list-fill", Medium)
+            let ComparisonEvaluation fill_ev ← evaluate_scenario("bench-gpu:list-fill", fill_p, prof, 0.001, g.GradeMode.Production)
+            let m.ModelEvaluation fill_m ← must_model_eval(fill_ev.model_eval)
+            assert fill_p.n ≡ fill_n
+            assert fill_m.bound.useful_bytes_nominal ≡ 524288.0
+
+            let unsigned app_n ← 1000000
+            let ScenarioParams app_p ← scenario_params_for_tier("bench-gpu:list-append", Medium)
+            let ComparisonEvaluation app_ev ← evaluate_scenario("bench-gpu:list-append", app_p, prof, 0.001, g.GradeMode.Production)
+            let m.ModelEvaluation app_m ← must_model_eval(app_ev.model_eval)
+            assert app_p.n ≡ app_n
+            assert app_m.bound.useful_bytes_nominal ≡ 8000000.0
+
+            let ScenarioParams mm_p ← scenario_params_for_tier("bench-gpu:numpy-matmul", Medium)
+            let ComparisonEvaluation mm_ev ← evaluate_scenario("bench-gpu:numpy-matmul", mm_p, prof, 0.001, g.GradeMode.Production)
+            let m.ModelEvaluation mm_m ← must_model_eval(mm_ev.model_eval)
+            # (7*11 + 11*5 + 7*5) * 4 = (77 + 55 + 35) * 4 = 668 B; 2*7*11*5 = 770 FLOP
+            assert mm_m.bound.useful_bytes_nominal ≡ 668.0
+            assert mm_m.bound.useful_ops_nominal ≡ 770.0
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "cross-checks multi-step fixtures distinguish steps, windows, and stay unrated" {
+        let hw.HardwareProfile prof ← make_cpu_and_dram_profile()
+        do {
+            let ScenarioParams diff_med ← scenario_params_for_tier("bench-gpu:numba-diffusion1d", Medium)
+            assert diff_med.n ≡ 4097
+            assert diff_med.steps ≡ 64
+            assert diff_med.stateful_updates ≡ true
+            assert diff_med.windows ≡ 0
+
+            let ComparisonEvaluation diff_eval ← evaluate_scenario("bench-gpu:numba-diffusion1d", diff_med, prof, 0.005, g.GradeMode.Production)
+            assert grade_band_is_equal(diff_eval.hardware_band, g.GradeBand.Unrated)
+            assert diff_eval.hardware_qualifies ≡ false
+            assert diff_eval.model_eval ⊨ none
+            assert diff_eval.measurement_gap.length() ≻ 0
+
+            let ScenarioParams lora_large ← scenario_params_for_tier("bench-gpu:10-lora-sft", Large)
+            assert lora_large.m ≡ 256
+            assert lora_large.k ≡ 960
+            assert lora_large.n ≡ 2560
+            assert lora_large.rank ≡ 16
+            assert lora_large.steps ≡ 8
+            assert lora_large.windows ≡ 5
+            assert lora_large.reps ≡ 5
+            assert lora_large.warmup ≡ 2
+            assert lora_large.stateful_updates ≡ true
+
+            let ComparisonEvaluation lora_eval ← evaluate_scenario("bench-gpu:10-lora-sft", lora_large, prof, 0.2, g.GradeMode.Research)
+            assert grade_band_is_equal(lora_eval.hardware_band, g.GradeBand.Unrated)
+            assert lora_eval.measurement_gap.length() ≻ 0
+        }
+        catch err {
+            panic err.message
+        }
+    }
+}
+
+describe "comparison library (twin) independence" {
+    test "changing twin elapsed time leaves absolute hardware grade completely unchanged" {
+        let hw.HardwareProfile prof ← make_cpu_and_dram_profile()
+        do {
+            let ScenarioParams p ← scenario_params_for_tier("bench-gpu:numpy-array-add", Large)
+            let f64 t_min ← 25165824.0 ÷ 200.0e9
+            let f64 elapsed ← t_min ÷ 0.85
+
+            let ComparisonEvaluation no_twin ← evaluate_scenario("bench-gpu:numpy-array-add", p, prof, elapsed, g.GradeMode.Production)
+            let ComparisonEvaluation slow_twin ← evaluate_scenario("bench-gpu:numpy-array-add", p, prof, elapsed, g.GradeMode.Production, true, "ref_lib", elapsed * 10.0)
+            let ComparisonEvaluation fast_twin ← evaluate_scenario("bench-gpu:numpy-array-add", p, prof, elapsed, g.GradeMode.Production, true, "ref_lib", elapsed * 0.25)
+
+            assert grade_band_is_equal(no_twin.hardware_band, g.GradeBand.Orange)
+            assert grade_band_is_equal(slow_twin.hardware_band, no_twin.hardware_band)
+            assert grade_band_is_equal(fast_twin.hardware_band, no_twin.hardware_band)
+            assert slow_twin.hardware_qualifies ≡ no_twin.hardware_qualifies
+            assert fast_twin.hardware_qualifies ≡ no_twin.hardware_qualifies
+
+            let m.ModelEvaluation ev_base ← must_model_eval(no_twin.model_eval)
+            let m.ModelEvaluation ev_slow ← must_model_eval(slow_twin.model_eval)
+            let m.ModelEvaluation ev_fast ← must_model_eval(fast_twin.model_eval)
+            assert (ev_slow.bound.t_min_nominal ⁇ -1.0) ≡ (ev_base.bound.t_min_nominal ⁇ -2.0)
+            assert (ev_fast.bound.t_min_nominal ⁇ -1.0) ≡ (ev_base.bound.t_min_nominal ⁇ -2.0)
+            let m.EfficiencyRange eff_base ← must_efficiency(ev_base.efficiency)
+            let m.EfficiencyRange eff_slow ← must_efficiency(ev_slow.efficiency)
+            let m.EfficiencyRange eff_fast ← must_efficiency(ev_fast.efficiency)
+            assert eff_slow.nominal ≡ eff_base.nominal
+            assert eff_fast.nominal ≡ eff_base.nominal
+
+            assert no_twin.relative_speedup_vs_twin ⊨ none
+            assert (slow_twin.relative_speedup_vs_twin ⁇ -1.0) ≈ 10.0
+            assert (fast_twin.relative_speedup_vs_twin ⁇ -1.0) ≈ 0.25
+        }
+        catch err {
+            panic err.message
+        }
+    }
+
+    test "unrated scenario remains Unrated regardless of twin speed" {
+        let hw.HardwareProfile prof ← make_cpu_and_dram_profile()
+        do {
+            let ScenarioParams p ← scenario_params_for_tier("bench-gpu:10-lora-sft", Medium)
+            let ComparisonEvaluation ev ← evaluate_scenario("bench-gpu:10-lora-sft", p, prof, 0.05, g.GradeMode.Research, true, "mlx_compiled", 0.25)
+            assert grade_band_is_equal(ev.hardware_band, g.GradeBand.Unrated)
+            assert ev.hardware_qualifies ≡ false
+            assert (ev.relative_speedup_vs_twin ⁇ -1.0) ≈ 5.0
+            assert ev.measurement_gap.length() ≻ 0
+        }
+        catch err {
+            panic err.message
+        }
+    }
+}
