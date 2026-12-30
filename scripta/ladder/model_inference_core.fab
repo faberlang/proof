@@ -1,0 +1,1021 @@
++++ toml
+locale = "en"
+
++++ faber
+# Audited work-count models for the 17 non-quantization inference benchmarks.
+# Reconciles SmolLM2-360M geometry (D=960, H_q=15, H_kv=5, d_h=64, F=2560,
+# V=49152, L=32, f32=4 B) across matrix, QKV, softmax, attention, decode,
+# prefill, and launch-overhead probes.
+# Weight bytes are separated from KV cache, activation I/O, and staging bytes;
+# new prompt tokens are separated from cached context; split/unsplit pairs
+# share identical useful math; launch probes remain explicitly unrated.
+
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let mdl
+
+@ public
+const signed SMOLLM2_HIDDEN = 960
+
+@ public
+const signed SMOLLM2_Q_HEADS = 15
+
+@ public
+const signed SMOLLM2_KV_HEADS = 5
+
+@ public
+const signed SMOLLM2_HEAD_DIM = 64
+
+@ public
+const signed SMOLLM2_KV_WIDTH = 320
+
+@ public
+const signed SMOLLM2_GROUP_SIZE = 3
+
+@ public
+const signed SMOLLM2_FFN_DIM = 2560
+
+@ public
+const signed SMOLLM2_VOCAB = 49152
+
+@ public
+const signed SMOLLM2_LAYERS = 32
+
+@ public
+const signed F32_BYTES = 4
+
+@ public
+const signed SPLIT_K_PARTS = 64
+
+@ public
+const signed ATTN_CONTEXT_PARTS = 16
+
+@ public
+const signed SOFTMAX_MASK_TAIL = 7
+
+# Exact element counts and byte sizes for one SmolLM2-360M decoder layer (f32).
+@ public
+const f64 QKV_WEIGHT_ELEMS = 1536000.0
+
+@ public
+const f64 QKV_WEIGHT_BYTES = 6144000.0
+
+@ public
+const f64 QKV_ACTIVATION_IO_BYTES = 10240.0
+
+@ public
+const f64 QKV_PROJECTION_FLOPS = 3072000.0
+
+@ public
+const f64 LAYER_WEIGHT_ELEMS = 9830400.0
+
+@ public
+const f64 LAYER_PROJECTION_WEIGHT_BYTES = 39321600.0
+
+@ public
+const f64 LAYER_NORM_WEIGHT_BYTES = 7680.0
+
+@ public
+const f64 LAYER_GEMV_ACTIVATION_IO_BYTES = 67840.0
+
+@ public
+const f64 LAYER_PROJECTION_FLOPS = 19660800.0
+
+@ public
+const f64 LAYER_HIDDEN_VECTOR_BYTES = 3840.0
+
+@ public
+const f64 LAYER_KV_ROW_BYTES = 2560.0
+
+@ public
+const f64 HEAD_WEIGHT_ELEMS = 47185920.0
+
+@ public
+const f64 HEAD_WEIGHT_BYTES = 188743680.0
+
+@ public
+const f64 HEAD_ACTIVATION_IO_BYTES = 200448.0
+
+@ public
+const f64 HEAD_PROJECTION_FLOPS = 94371840.0
+
+@ public
+const f64 TOKEN_PROJECTION_WEIGHT_BYTES = 1447034880.0
+
+@ public
+const f64 TOKEN_NORM_WEIGHT_BYTES = 249600.0
+
+@ public
+const f64 TOKEN_GEMV_ACTIVATION_IO_BYTES = 2371328.0
+
+@ public
+const f64 TOKEN_PROJECTION_FLOPS = 723517440.0
+
+# Split-K staging bytes (partial buffers written by *_part and read by *_fin).
+const f64 QKV_SPLIT_ROWS = 1600.0
+const f64 LAYER_SPLIT_ROWS = 8640.0
+const f64 HEAD_SPLIT_ROWS = 49152.0
+const f64 TOKEN_SPLIT_ROWS = 325632.0
+const f64 SOFTMAX_SPLIT_STAGING_BYTES = 15600.0
+const f64 ATTN_CONTEXT_SPLIT_STAGING_BYTES = 122880.0
+const f64 F32_BYTES_F64 = 4.0
+const f64 ATTN_DOT_FLOPS_PER_PAIR = 3840.0
+const f64 ATTN_SCALE_FLOPS_PER_PAIR = 15.0
+const f64 LAYER_RMSNORM_FLOPS = 7680.0
+const f64 LAYER_ROPE_FLOPS = 3840.0
+const f64 LAYER_RESIDUAL_FLOPS = 1920.0
+const f64 LAYER_SWIGLU_LINEAR_FLOPS = 5120.0
+const f64 LAYER_AUX_FLOPS = 18560.0
+const f64 FINAL_RMSNORM_FLOPS = 3840.0
+const f64 HEAD_LOGITS_BYTES = 196608.0
+const f64 ARGMAX_ID_BYTES = 4.0
+const f64 ARGMAX_COMPARISONS = 49151.0
+
+@ public
+enum WorkloadClass {
+    GemvThroughput = 0,
+    SoftmaxDecode = 1,
+    AttentionDecode = 2,
+    FullDecode = 3,
+    Prefill = 4,
+    LaunchOverhead = 5
+}
+
+@ public
+union InferenceModelError {
+    @ shared
+    string message
+
+    UnknownWorkload,
+    InvalidParameter,
+    LaunchProbeUnrated,
+    ModelFailure
+}
+
+@ public
+class InferenceWorkCount {
+    let string workload_id
+    let WorkloadClass workload_class
+    let string equivalence_group
+    let string work_unit
+    let signed new_tokens
+    let signed cached_context
+    let signed total_context
+    let signed output_positions
+    let signed projection_form
+    let signed variant_form
+    let signed launches_per_unit
+    let bool bandwidth_grade_applicable
+    let bool readback_sync
+    # Separated useful memory byte categories (f32 boundary).
+    let f64 projection_weight_bytes
+    let f64 norm_weight_bytes
+    let f64 kv_write_bytes
+    let f64 kv_cached_read_bytes
+    let f64 kv_total_attn_read_bytes
+    let f64 activation_io_bytes
+    # Implementation staging / overhead traffic (never counted as useful bytes).
+    let f64 staging_bytes
+    # Separated useful operation categories.
+    let f64 projection_flops
+    let f64 attention_dot_flops
+    let f64 attention_scale_flops
+    let f64 softmax_elements
+    let f64 aux_flops
+    # Extra implementation arithmetic (combine reductions, recomputed exp, masked pairs).
+    let f64 wasted_ops
+    # Reconciliation against stdout metadata printed by each benchmark.
+    let f64 ∪ none printed_bytes_per_unit
+    let f64 ∪ none printed_flops_per_unit
+    let signed ∪ none printed_launches_per_unit
+    let string printed_metric_note
+    # Bound completeness and documented unknowns.
+    let bool bound_complete
+    let list<string> assumptions
+    let list<string> unknown_bounds
+}
+
+@ public
+class ReconciliationReport {
+    let list<string> expected_ids
+    let list<string> matched_ids
+    let list<string> missing_ids
+    let list<string> unexpected_ids
+    let list<string> skipped_quant_ids
+    let bool complete
+}
+
+@ public
+class InferenceEvaluation {
+    let InferenceWorkCount work
+    let g.GradeMode mode
+    let g.GradeBand band
+    let bool qualifies
+    let bool is_unrated
+    let bool bandwidth_grade_applicable
+    let bool correctness_passed
+    let string label
+    let string color
+    let string badge
+    let string reason
+    let mdl.ModelEvaluation ∪ none model_eval
+}
+
+fn err_unknown(string msg) → InferenceModelError {
+    return variant UnknownWorkload { message ← msg }
+}
+
+fn err_param(string msg) → InferenceModelError {
+    return variant InvalidParameter { message ← msg }
+}
+
+fn err_launch(string msg) → InferenceModelError {
+    return variant LaunchProbeUnrated { message ← msg }
+}
+
+fn err_model(string msg) → InferenceModelError {
+    return variant ModelFailure { message ← msg }
+}
+
+@ public
+fn workload_class_name(WorkloadClass cls) → string {
+    match all cls {
+        case WorkloadClass.GemvThroughput then return "gemv_throughput"
+        case WorkloadClass.SoftmaxDecode then return "softmax_decode"
+        case WorkloadClass.AttentionDecode then return "attention_decode"
+        case WorkloadClass.FullDecode then return "full_decode"
+        case WorkloadClass.Prefill then return "prefill"
+        case WorkloadClass.LaunchOverhead then return "launch_overhead"
+    }
+}
+
+@ public
+fn is_launch_overhead_class(WorkloadClass cls) → bool {
+    match all cls {
+        case WorkloadClass.GemvThroughput then return false
+        case WorkloadClass.SoftmaxDecode then return false
+        case WorkloadClass.AttentionDecode then return false
+        case WorkloadClass.FullDecode then return false
+        case WorkloadClass.Prefill then return false
+        case WorkloadClass.LaunchOverhead then return true
+    }
+}
+
+@ public
+fn non_quant_inference_ids() → list<string> {
+    return ["inference:attention-decode", "inference:attention-decode-split", "inference:clean-room/gemv-layer", "inference:clean-room/gemv-layer-lane", "inference:clean-room/gemv-layer-split", "inference:clean-room/gemv-output-head", "inference:clean-room/gemv-token", "inference:clean-room/gemv-token-split", "inference:clean-room/launch-chain", "inference:clean-room/launch-cost", "inference:clean-room/qkv-glyph", "inference:clean-room/qkv-split", "inference:clean-room/qkv-stacked", "inference:clean-room/softmax-decode", "inference:decode-layer", "inference:decode-token", "inference:prefill-layer"]
+}
+
+@ public
+fn quantization_inference_ids() → list<string> {
+    return ["inference:exl3-trellis", "inference:exl3-trellis-slab", "inference:iq4-nl-linear", "inference:mxfp8-mxfp4-linear", "inference:nvfp4-linear", "inference:ternary-tq-linear"]
+}
+
+@ public
+fn is_non_quant_inference_id(string id) → bool {
+    return id ∈ non_quant_inference_ids()
+}
+
+@ public
+fn is_quantization_inference_id(string id) → bool {
+    return id ∈ quantization_inference_ids()
+}
+
+@ public
+fn total_weight_bytes(InferenceWorkCount wc) → f64 {
+    return wc.projection_weight_bytes + wc.norm_weight_bytes
+}
+
+@ public
+fn total_useful_bytes(InferenceWorkCount wc) → f64 {
+    return wc.projection_weight_bytes + wc.norm_weight_bytes + wc.kv_write_bytes + wc.kv_cached_read_bytes + wc.activation_io_bytes
+}
+
+@ public
+fn total_linear_flops(InferenceWorkCount wc) → f64 {
+    return wc.projection_flops + wc.attention_dot_flops
+}
+
+@ public
+fn total_useful_flops(InferenceWorkCount wc) → f64 {
+    return wc.projection_flops + wc.attention_dot_flops + wc.attention_scale_flops + wc.aux_flops
+}
+
+fn split_k_staging_bytes(f64 rows) → f64 {
+    return 2.0 * rows * (SPLIT_K_PARTS ↦ f64) * F32_BYTES_F64
+}
+
+fn split_k_combine_ops(f64 rows) → f64 {
+    return rows * ((SPLIT_K_PARTS - 1) ↦ f64)
+}
+
+fn require_positive_context(signed context, string name) → void ⇥ InferenceModelError {
+    require context ≻ 0 throw err_param("§ requires positive context length, got §"(name, context))
+}
+
+fn make_gemv_count(string id, string eq_group, string unit, signed launches, f64 weights, f64 act_io, f64 flops, f64 staging, f64 wasted_ops, string printed_note, bool complete, list<string> assumptions, list<string> unknowns) → InferenceWorkCount {
+    let f64 printed_total ← weights + act_io
+    return InferenceWorkCount { workload_id ← id, workload_class ← WorkloadClass.GemvThroughput, equivalence_group ← eq_group, work_unit ← unit, new_tokens ← 1, cached_context ← 0, total_context ← 1, output_positions ← 1, projection_form ← -1, variant_form ← -1, launches_per_unit ← launches, bandwidth_grade_applicable ← true, readback_sync ← false, projection_weight_bytes ← weights, norm_weight_bytes ← 0.0, kv_write_bytes ← 0.0, kv_cached_read_bytes ← 0.0, kv_total_attn_read_bytes ← 0.0, activation_io_bytes ← act_io, staging_bytes ← staging, projection_flops ← flops, attention_dot_flops ← 0.0, attention_scale_flops ← 0.0, softmax_elements ← 0.0, aux_flops ← 0.0, wasted_ops ← wasted_ops, printed_bytes_per_unit ← printed_total, printed_flops_per_unit ← flops, printed_launches_per_unit ← null, printed_metric_note ← printed_note, bound_complete ← complete, assumptions ← assumptions, unknown_bounds ← unknowns }
+}
+
+@ public
+fn qkv_glyph_work() → InferenceWorkCount {
+    return make_gemv_count("inference:clean-room/qkv-glyph", "qkv", "qkv", 1, QKV_WEIGHT_BYTES, QKV_ACTIVATION_IO_BYTES, QKV_PROJECTION_FLOPS, 0.0, 0.0, "bytes_per_unit = 6154240 (weights 6144000 + shared x 3840 + q/k/v 6400)", false, ["shared input x read once across q/k/v projections", "f32 weights and activations, 2 FLOP per MAC"], ["6.1 MB working set fits in last-level cache; DRAM vs cache boundary depends on device cache size", "fusion of three glyph GEMVs into 1 launch is backend-dependent"])
+}
+
+@ public
+fn qkv_stacked_work() → InferenceWorkCount {
+    return make_gemv_count("inference:clean-room/qkv-stacked", "qkv", "qkv", 1, QKV_WEIGHT_BYTES, QKV_ACTIVATION_IO_BYTES, QKV_PROJECTION_FLOPS, 0.0, 0.0, "bytes_per_unit = 6154240 (weights 6144000 + shared x 3840 + stacked y 6400)", false, ["row-stacked [1600, 960] weight matrix equals W_q, W_k, W_v bytes", "shared input x read once, f32 2 FLOP per MAC"], ["6.1 MB working set fits in last-level cache; DRAM vs cache boundary depends on device cache size"])
+}
+
+@ public
+fn qkv_split_work() → InferenceWorkCount {
+    let f64 staging ← split_k_staging_bytes(QKV_SPLIT_ROWS)
+    let f64 wasted ← split_k_combine_ops(QKV_SPLIT_ROWS)
+    return make_gemv_count("inference:clean-room/qkv-split", "qkv", "qkv", 2, QKV_WEIGHT_BYTES, QKV_ACTIVATION_IO_BYTES, QKV_PROJECTION_FLOPS, staging, wasted, "bytes_per_unit = 6154240 (logical weights + I/O; omits 819200 B split-K partial staging)", false, ["useful math matches qkv-glyph and qkv-stacked", "split-K P=64 partial buffer [1600, 64] write+read counted as staging, not useful bytes", "combine adds 1600*63 = 100800 ops counted as wasted_ops"], ["6.1 MB working set fits in last-level cache", "inter-launch synchronization overhead between qkv_part and qkv_fin"])
+}
+
+@ public
+fn gemv_output_head_work() → InferenceWorkCount {
+    return make_gemv_count("inference:clean-room/gemv-output-head", "gemv-output-head", "gemv", 1, HEAD_WEIGHT_BYTES, HEAD_ACTIVATION_IO_BYTES, HEAD_PROJECTION_FLOPS, 0.0, 0.0, "bytes_per_unit = 188944128 (weights 188743680 + x 3840 + y 196608)", true, ["[49152, 960] f32 weight matrix streams from DRAM on typical devices", "2 FLOP per MAC"], [])
+}
+
+@ public
+fn gemv_layer_work() → InferenceWorkCount {
+    return make_gemv_count("inference:clean-room/gemv-layer", "gemv-layer", "layer", 7, LAYER_PROJECTION_WEIGHT_BYTES, LAYER_GEMV_ACTIVATION_IO_BYTES, LAYER_PROJECTION_FLOPS, 0.0, 0.0, "bytes_per_unit = 39389440 (weights 39321600 + 7 input/output vectors 67840)", false, ["seven layer projections (q, k, v, o, gate, up, down) in f32", "2 FLOP per MAC"], ["39.3 MB weight set may reside in last-level cache; DRAM vs cache boundary depends on device"])
+}
+
+@ public
+fn gemv_layer_lane_work() → InferenceWorkCount {
+    return make_gemv_count("inference:clean-room/gemv-layer-lane", "gemv-layer", "layer", 7, LAYER_PROJECTION_WEIGHT_BYTES, LAYER_GEMV_ACTIVATION_IO_BYTES, LAYER_PROJECTION_FLOPS, 0.0, 0.0, "bytes_per_unit = 39389440 (weights 39321600 + 7 input/output vectors 67840)", false, ["useful math matches gemv-layer; replaces glyph GEMV with lane-per-row serial dot", "2 FLOP per MAC"], ["39.3 MB weight set may reside in last-level cache; DRAM vs cache boundary depends on device"])
+}
+
+@ public
+fn gemv_layer_split_work() → InferenceWorkCount {
+    let f64 staging ← split_k_staging_bytes(LAYER_SPLIT_ROWS)
+    let f64 wasted ← split_k_combine_ops(LAYER_SPLIT_ROWS)
+    return make_gemv_count("inference:clean-room/gemv-layer-split", "gemv-layer", "layer", 14, LAYER_PROJECTION_WEIGHT_BYTES, LAYER_GEMV_ACTIVATION_IO_BYTES, LAYER_PROJECTION_FLOPS, staging, wasted, "bytes_per_unit = 39389440 (logical weights + I/O; omits 4423680 B split-K partial staging)", false, ["useful math matches gemv-layer and gemv-layer-lane", "split-K P=64 partial buffers write+read counted as staging, not useful bytes", "combine adds 8640*63 = 544320 ops counted as wasted_ops"], ["39.3 MB weight set may reside in last-level cache", "inter-launch synchronization overhead across 14 launches per layer"])
+}
+
+@ public
+fn gemv_token_work() → InferenceWorkCount {
+    return make_gemv_count("inference:clean-room/gemv-token", "gemv-token", "token", 225, TOKEN_PROJECTION_WEIGHT_BYTES, TOKEN_GEMV_ACTIVATION_IO_BYTES, TOKEN_PROJECTION_FLOPS, 0.0, 0.0, "bytes_per_unit = 1449406208 (weights 1447034880 + 225 projection vectors 2371328)", true, ["32 distinct layers of 7 projections plus [49152, 960] output head in f32", "1.45 GB weight set exceeds typical LLC, modeling DRAM-streamed weights"], [])
+}
+
+@ public
+fn gemv_token_split_work() → InferenceWorkCount {
+    let f64 staging ← split_k_staging_bytes(TOKEN_SPLIT_ROWS)
+    let f64 wasted ← split_k_combine_ops(TOKEN_SPLIT_ROWS)
+    return make_gemv_count("inference:clean-room/gemv-token-split", "gemv-token", "token", 450, TOKEN_PROJECTION_WEIGHT_BYTES, TOKEN_GEMV_ACTIVATION_IO_BYTES, TOKEN_PROJECTION_FLOPS, staging, wasted, "bytes_per_unit = 1449406208 (logical weights + I/O; omits 166723584 B split-K partial staging)", false, ["useful math matches gemv-token", "split-K P=64 partial buffers write+read counted as staging, not useful bytes", "combine adds 325632*63 = 20514816 ops counted as wasted_ops"], ["inter-launch synchronization overhead across 450 launches per token"])
+}
+
+fn launch_cost_form_note(signed form) → string {
+    switch form {
+        case 0 then return "form 0: 1 lane, 2 buffers, dependent"
+        case 1 then return "form 1: 960 lanes, 2 buffers, dependent"
+        case 2 then return "form 2: 2560 lanes, 2 buffers, dependent"
+        case 3 then return "form 3: 49152 lanes, 2 buffers, dependent"
+        case 4 then return "form 4: 960 lanes, 4 buffers (+2 inputs)"
+        case 5 then return "form 5: 960 lanes, 6 buffers (+4 inputs)"
+        case 6 then return "form 6: 960 lanes, 2 buffers, 4 scalar params"
+        case 7 then return "form 7: 960 lanes, 32-step serial loop"
+        case 8 then return "form 8: 960 lanes, 64-step serial loop"
+        case 9 then return "form 9: 960 lanes, exp + cos per lane"
+        case 10 then return "form 10: 2D [15, 64] lane domain, 2 buffers"
+        case 11 then return "form 11: 960 lanes, 2 buffers, no inter-launch dependency"
+        case 12 then return "form 12: 960 lanes, 2 rotating kernels"
+        case 13 then return "form 13: 960 lanes, 6 rotating kernels"
+        case 14 then return "form 14: 960 lanes, 1 kernel, 6-tensor ring"
+        case 15 then return "form 15: 960 lanes, 6 kernels, 6-tensor ring"
+        case 16 then return "form 16: 960 lanes, runtime-sized domain"
+        case 17 then return "form 17: 960 lanes, 32-step loop with i32 param bound"
+        case 18 then return "form 18: 960 lanes, 32-step loop with generic size bound"
+        default then return "unknown form"
+    }
+}
+
+@ public
+fn launch_chain_work() → InferenceWorkCount {
+    return InferenceWorkCount { workload_id ← "inference:clean-room/launch-chain", workload_class ← WorkloadClass.LaunchOverhead, equivalence_group ← "launch-overhead", work_unit ← "launch", new_tokens ← 0, cached_context ← 0, total_context ← 0, output_positions ← 0, projection_form ← -1, variant_form ← -1, launches_per_unit ← 1, bandwidth_grade_applicable ← false, readback_sync ← false, projection_weight_bytes ← 0.0, norm_weight_bytes ← 0.0, kv_write_bytes ← 0.0, kv_cached_read_bytes ← 0.0, kv_total_attn_read_bytes ← 0.0, activation_io_bytes ← 0.0, staging_bytes ← 0.0, projection_flops ← 0.0, attention_dot_flops ← 0.0, attention_scale_flops ← 0.0, softmax_elements ← 0.0, aux_flops ← 0.0, wasted_ops ← 0.0, printed_bytes_per_unit ← null, printed_flops_per_unit ← null, printed_launches_per_unit ← null, printed_metric_note ← "launch-latency probe; reports unit launch only (no bytes/flops throughput)", bound_complete ← false, assumptions ← ["measures dependent one-lane kernel dispatch latency, not memory bandwidth or compute throughput"], unknown_bounds ← ["no vendor theoretical minimum per-launch latency peak exists in hardware profile; must remain unrated"] }
+}
+
+@ public
+fn launch_cost_work(signed form coalesce 1) → InferenceWorkCount ⇥ InferenceModelError {
+    require form ≽ 0 and form ≼ 18 throw err_param("launch-cost form must be in 0..18, got §"(form))
+    let string note ← launch_cost_form_note(form)
+    return InferenceWorkCount { workload_id ← "inference:clean-room/launch-cost", workload_class ← WorkloadClass.LaunchOverhead, equivalence_group ← "launch-overhead", work_unit ← "launch", new_tokens ← 0, cached_context ← 0, total_context ← 0, output_positions ← 0, projection_form ← -1, variant_form ← form, launches_per_unit ← 1, bandwidth_grade_applicable ← false, readback_sync ← false, projection_weight_bytes ← 0.0, norm_weight_bytes ← 0.0, kv_write_bytes ← 0.0, kv_cached_read_bytes ← 0.0, kv_total_attn_read_bytes ← 0.0, activation_io_bytes ← 0.0, staging_bytes ← 0.0, projection_flops ← 0.0, attention_dot_flops ← 0.0, attention_scale_flops ← 0.0, softmax_elements ← 0.0, aux_flops ← 0.0, wasted_ops ← 0.0, printed_bytes_per_unit ← null, printed_flops_per_unit ← null, printed_launches_per_unit ← null, printed_metric_note ← "launch-latency factor probe (§); no bandwidth grade applicable"(note), bound_complete ← false, assumptions ← [note, "measures per-launch dispatch overhead factor delta, not memory bandwidth or compute throughput"], unknown_bounds ← ["no vendor theoretical minimum per-launch latency peak exists in hardware profile; must remain unrated"] }
+}
+
+fn softmax_valid_cols(signed context) → signed {
+    if context ≻ SOFTMAX_MASK_TAIL then return context - SOFTMAX_MASK_TAIL
+
+    return 1
+}
+
+@ public
+fn softmax_decode_work(signed context coalesce 64, signed form coalesce 0) → InferenceWorkCount ⇥ InferenceModelError {
+    require_positive_context(context, "softmax-decode")
+    require form ≽ 0 and form ≼ 3 throw err_param("softmax-decode form must be in 0..3, got §"(form))
+    let signed valid_cols ← softmax_valid_cols(context)
+    let f64 ctx_f ← context ↦ f64
+    let f64 valid_f ← valid_cols ↦ f64
+    let f64 active_elems ← (SMOLLM2_Q_HEADS ↦ f64) * valid_f
+    let f64 logical_io ← 2.0 * (SMOLLM2_Q_HEADS ↦ f64) * ctx_f * F32_BYTES_F64
+    let bool is_split ← form ≡ 0
+    let signed launches ← when is_split then 3 else 1
+    let f64 staging ← when is_split then SOFTMAX_SPLIT_STAGING_BYTES else 0.0
+    let f64 wasted ← when is_split then active_elems else 0.0
+    let string note ← when is_split then "split 3-launch form adds 15600 B partial stats staging and recomputes exp" else "single-launch .softmax() form over [15, context]"
+    return InferenceWorkCount { workload_id ← "inference:clean-room/softmax-decode", workload_class ← WorkloadClass.SoftmaxDecode, equivalence_group ← "softmax-decode", work_unit ← "softmax", new_tokens ← 1, cached_context ← context - 1, total_context ← context, output_positions ← 1, projection_form ← -1, variant_form ← form, launches_per_unit ← launches, bandwidth_grade_applicable ← true, readback_sync ← false, projection_weight_bytes ← 0.0, norm_weight_bytes ← 0.0, kv_write_bytes ← 0.0, kv_cached_read_bytes ← 0.0, kv_total_attn_read_bytes ← 0.0, activation_io_bytes ← logical_io, staging_bytes ← staging, projection_flops ← 0.0, attention_dot_flops ← 0.0, attention_scale_flops ← 0.0, softmax_elements ← active_elems, aux_flops ← 0.0, wasted_ops ← wasted, printed_bytes_per_unit ← null, printed_flops_per_unit ← null, printed_launches_per_unit ← null, printed_metric_note ← note, bound_complete ← false, assumptions ← ["score matrix [15, context] f32 read once and probability matrix [15, context] f32 written once", "only unmasked positions 0..pos (pos = context - 8) contribute active exp/norm work"], unknown_bounds ← ["transcendental exp peak rate is not modeled by a generic fp32 FMA compute peak", "small [15, context] score buffers may stay in cache rather than streaming from DRAM"] }
+}
+
+fn make_attention_decode_count(string id, signed context, signed launches, f64 staging, string note, list<string> extra_assumptions, list<string> extra_unknowns) → InferenceWorkCount {
+    let f64 ctx_f ← context ↦ f64
+    let f64 kv_bytes ← LAYER_KV_ROW_BYTES * ctx_f
+    let f64 act_io ← 2.0 * LAYER_HIDDEN_VECTOR_BYTES
+    let f64 dot_flops ← ATTN_DOT_FLOPS_PER_PAIR * ctx_f
+    let f64 scale_flops ← ATTN_SCALE_FLOPS_PER_PAIR * ctx_f
+    let f64 sm_elems ← (SMOLLM2_Q_HEADS ↦ f64) * ctx_f
+    mut list<string> assumptions ← ["GQA geometry: 15 query heads, 5 KV heads, group size 3, head dim 64 (f32)", "weight_bytes = 0; KV cache traffic tracked separately from weights", "logical activation I/O = q [960] + ctx [960] = 7680 B"]
+    assumptions.extend(extra_assumptions)
+    mut list<string> unknowns ← ["transcendental exp peak rate for softmax is not represented by a generic fp32 FMA peak", "intermediate [15, context] scores/probs residency (cache vs DRAM) depends on device cache size"]
+    unknowns.extend(extra_unknowns)
+    return InferenceWorkCount { workload_id ← id, workload_class ← WorkloadClass.AttentionDecode, equivalence_group ← "attention-decode", work_unit ← "attention", new_tokens ← 1, cached_context ← context - 1, total_context ← context, output_positions ← 1, projection_form ← -1, variant_form ← -1, launches_per_unit ← launches, bandwidth_grade_applicable ← true, readback_sync ← false, projection_weight_bytes ← 0.0, norm_weight_bytes ← 0.0, kv_write_bytes ← 0.0, kv_cached_read_bytes ← kv_bytes, kv_total_attn_read_bytes ← kv_bytes, activation_io_bytes ← act_io, staging_bytes ← staging, projection_flops ← 0.0, attention_dot_flops ← dot_flops, attention_scale_flops ← scale_flops, softmax_elements ← sm_elems, aux_flops ← 0.0, wasted_ops ← 0.0, printed_bytes_per_unit ← null, printed_flops_per_unit ← null, printed_launches_per_unit ← null, printed_metric_note ← note, bound_complete ← false, assumptions ← assumptions, unknown_bounds ← unknowns }
+}
+
+@ public
+fn attention_decode_work(signed context coalesce 512) → InferenceWorkCount ⇥ InferenceModelError {
+    require_positive_context(context, "attention-decode")
+    let f64 staging ← 4.0 * (SMOLLM2_Q_HEADS ↦ f64) * (context ↦ f64) * F32_BYTES_F64
+    return make_attention_decode_count("inference:attention-decode", context, 3, staging, "no bytes_per_unit printed; KV cache reads = 2560 * context B", ["sc and pr [15, context] buffers write+read counted as staging (240 * context B)"], [])
+}
+
+@ public
+fn attention_decode_split_work(signed context coalesce 512) → InferenceWorkCount ⇥ InferenceModelError {
+    require_positive_context(context, "attention-decode-split")
+    let f64 sc_pr_staging ← 4.0 * (SMOLLM2_Q_HEADS ↦ f64) * (context ↦ f64) * F32_BYTES_F64
+    let f64 staging ← sc_pr_staging + SOFTMAX_SPLIT_STAGING_BYTES + ATTN_CONTEXT_SPLIT_STAGING_BYTES
+    return make_attention_decode_count("inference:attention-decode-split", context, 6, staging, "no bytes_per_unit printed; KV cache reads = 2560 * context B; omits split staging", ["useful math matches attention-decode", "split softmax stats (15600 B) and context_part [16, 960] (122880 B) counted as staging"], ["inter-launch synchronization overhead across 6 launches vs 3 unsplit launches"])
+}
+
+@ public
+fn decode_layer_work(signed context coalesce 64) → InferenceWorkCount ⇥ InferenceModelError {
+    require_positive_context(context, "decode-layer")
+    let signed cached ← context - 1
+    let f64 ctx_f ← context ↦ f64
+    let f64 cached_f ← cached ↦ f64
+    let f64 kv_cached ← LAYER_KV_ROW_BYTES * cached_f
+    let f64 kv_total ← LAYER_KV_ROW_BYTES * ctx_f
+    let f64 dot_flops ← ATTN_DOT_FLOPS_PER_PAIR * ctx_f
+    let f64 scale_flops ← ATTN_SCALE_FLOPS_PER_PAIR * ctx_f
+    let f64 sm_elems ← (SMOLLM2_Q_HEADS ↦ f64) * ctx_f
+    let f64 act_io ← 2.0 * LAYER_HIDDEN_VECTOR_BYTES
+    let f64 sc_pr_staging ← 4.0 * (SMOLLM2_Q_HEADS ↦ f64) * ctx_f * F32_BYTES_F64
+    let f64 staging ← sc_pr_staging + ATTN_CONTEXT_SPLIT_STAGING_BYTES
+    return InferenceWorkCount { workload_id ← "inference:decode-layer", workload_class ← WorkloadClass.FullDecode, equivalence_group ← "decode-layer", work_unit ← "layer", new_tokens ← 1, cached_context ← cached, total_context ← context, output_positions ← 1, projection_form ← -1, variant_form ← -1, launches_per_unit ← 19, bandwidth_grade_applicable ← true, readback_sync ← false, projection_weight_bytes ← LAYER_PROJECTION_WEIGHT_BYTES, norm_weight_bytes ← LAYER_NORM_WEIGHT_BYTES, kv_write_bytes ← LAYER_KV_ROW_BYTES, kv_cached_read_bytes ← kv_cached, kv_total_attn_read_bytes ← kv_total, activation_io_bytes ← act_io, staging_bytes ← staging, projection_flops ← LAYER_PROJECTION_FLOPS, attention_dot_flops ← dot_flops, attention_scale_flops ← scale_flops, softmax_elements ← sm_elems, aux_flops ← LAYER_AUX_FLOPS, wasted_ops ← 0.0, printed_bytes_per_unit ← null, printed_flops_per_unit ← null, printed_launches_per_unit ← 19, printed_metric_note ← "prints launches_per_unit = 19 only; header cites 39.3 MB weights (omits 7680 B norm weights and KV cache traffic)", bound_complete ← false, assumptions ← ["new_tokens = 1, cached_context = context - 1, total_context = context", "norm weights (7680 B) separated from projection weights (39321600 B)", "kv_write_bytes writes row pos (2560 B); kv_cached_read_bytes reads prior rows 0..pos-1", "aux_flops covers 2 RMSNorm (7680) + RoPE (3840) + 2 residual adds (1920) + SwiGLU linear (5120)"], unknown_bounds ← ["39.3 MB layer weights may stay in last-level cache across repeated steps", "transcendental ops (exp, sin, cos, rsqrt) have no separate peak in generic fp32 FMA profiles", "inter-launch synchronization overhead across 19 serial launches per layer"] }
+}
+
+@ public
+fn decode_token_work(signed context coalesce 64, bool readback coalesce false) → InferenceWorkCount ⇥ InferenceModelError {
+    require_positive_context(context, "decode-token")
+    let signed cached ← context - 1
+    let f64 layers_f ← SMOLLM2_LAYERS ↦ f64
+    let f64 ctx_f ← context ↦ f64
+    let f64 cached_f ← cached ↦ f64
+    let f64 kv_write ← layers_f * LAYER_KV_ROW_BYTES
+    let f64 kv_cached ← layers_f * LAYER_KV_ROW_BYTES * cached_f
+    let f64 kv_total ← layers_f * LAYER_KV_ROW_BYTES * ctx_f
+    let f64 dot_flops ← layers_f * ATTN_DOT_FLOPS_PER_PAIR * ctx_f
+    let f64 scale_flops ← layers_f * ATTN_SCALE_FLOPS_PER_PAIR * ctx_f
+    let f64 sm_elems ← layers_f * (SMOLLM2_Q_HEADS ↦ f64) * ctx_f
+    let f64 aux_flops ← layers_f * LAYER_AUX_FLOPS + FINAL_RMSNORM_FLOPS + ARGMAX_COMPARISONS
+    let f64 act_io ← LAYER_HIDDEN_VECTOR_BYTES + ARGMAX_ID_BYTES
+    let f64 layer_staging ← 4.0 * (SMOLLM2_Q_HEADS ↦ f64) * ctx_f * F32_BYTES_F64 + ATTN_CONTEXT_SPLIT_STAGING_BYTES
+    let f64 staging ← layers_f * layer_staging + 2.0 * HEAD_LOGITS_BYTES
+    let string rb_note ← when readback then "readback=1 adds compulsory host sync barrier per token" else "readback=0 chains tokens unbroken on device"
+    mut list<string> unknowns ← ["transcendental ops (exp, sin, cos, rsqrt) have no separate peak in generic fp32 FMA profiles", "611 serial launches per token incur launch-overhead latency absent from raw bandwidth bounds", "KV cache and intermediate activation residency (cache vs DRAM) depends on device cache size"]
+    if readback {
+        unknowns.append("host readback round-trip latency adds compulsory serialization per token")
+    }
+    return InferenceWorkCount { workload_id ← "inference:decode-token", workload_class ← WorkloadClass.FullDecode, equivalence_group ← "decode-token", work_unit ← "token", new_tokens ← 1, cached_context ← cached, total_context ← context, output_positions ← 1, projection_form ← -1, variant_form ← when readback then 1 else 0, launches_per_unit ← 611, bandwidth_grade_applicable ← true, readback_sync ← readback, projection_weight_bytes ← TOKEN_PROJECTION_WEIGHT_BYTES, norm_weight_bytes ← TOKEN_NORM_WEIGHT_BYTES, kv_write_bytes ← kv_write, kv_cached_read_bytes ← kv_cached, kv_total_attn_read_bytes ← kv_total, activation_io_bytes ← act_io, staging_bytes ← staging, projection_flops ← TOKEN_PROJECTION_FLOPS, attention_dot_flops ← dot_flops, attention_scale_flops ← scale_flops, softmax_elements ← sm_elems, aux_flops ← aux_flops, wasted_ops ← 0.0, printed_bytes_per_unit ← TOKEN_PROJECTION_WEIGHT_BYTES, printed_flops_per_unit ← null, printed_launches_per_unit ← 611, printed_metric_note ← "bytes_per_unit = 1447034880 counts projection+head weights only; omits 249600 B norm weights and all KV cache traffic", bound_complete ← false, assumptions ← ["32 sequential decoder layers + final RMSNorm + [49152, 960] LM head + on-device argmax", "new_tokens = 1, cached_context = context - 1, total_context = context", "logits [49152] f32 write+read counted as internal staging before argmax", rb_note], unknown_bounds ← unknowns }
+}
+
+@ public
+fn prefill_layer_work(signed prompt_tokens coalesce 64, signed form coalesce 0, signed cached_context coalesce 0, signed ∪ none output_positions coalesce null) → InferenceWorkCount ⇥ InferenceModelError {
+    require prompt_tokens ≻ 0 throw err_param("prefill-layer requires positive prompt_tokens, got §"(prompt_tokens))
+    require form ≡ 0 or form ≡ 1 throw err_param("prefill-layer form must be 0 or 1, got §"(form))
+    require cached_context ≽ 0 throw err_param("prefill-layer requires non-negative cached_context, got §"(cached_context))
+    let signed out_pos ← output_positions ⁇ prompt_tokens
+    require out_pos ≻ 0 and out_pos ≼ prompt_tokens throw err_param("prefill-layer output_positions must be in 1..prompt_tokens, got §"(out_pos))
+
+    let signed total_ctx ← cached_context + prompt_tokens
+    let f64 t_f ← prompt_tokens ↦ f64
+    let f64 c0_f ← cached_context ↦ f64
+    let f64 out_f ← out_pos ↦ f64
+    let f64 causal_pairs ← t_f * c0_f + t_f * (t_f + 1.0) * 0.5
+    let f64 masked_upper_pairs ← t_f * (t_f - 1.0) * 0.5
+    let f64 act_io ← LAYER_HIDDEN_VECTOR_BYTES * t_f + LAYER_HIDDEN_VECTOR_BYTES * out_f
+    let f64 kv_write ← LAYER_KV_ROW_BYTES * t_f
+    let f64 kv_cached ← LAYER_KV_ROW_BYTES * c0_f
+    let f64 kv_total ← LAYER_KV_ROW_BYTES * (total_ctx ↦ f64)
+    let f64 proj_flops ← LAYER_PROJECTION_FLOPS * t_f
+    let f64 dot_flops ← ATTN_DOT_FLOPS_PER_PAIR * causal_pairs
+    let f64 scale_flops ← ATTN_SCALE_FLOPS_PER_PAIR * causal_pairs
+    let f64 sm_elems ← (SMOLLM2_Q_HEADS ↦ f64) * causal_pairs
+    let f64 aux_flops ← LAYER_AUX_FLOPS * t_f
+    let f64 dense_sc_pr_staging ← 4.0 * (SMOLLM2_Q_HEADS ↦ f64) * t_f * (total_ctx ↦ f64) * F32_BYTES_F64
+    let f64 wasted_attn ← ATTN_DOT_FLOPS_PER_PAIR * masked_upper_pairs
+    let string form_note ← when form ≡ 0 then "form 0: [out, in] decode layout (matmul_nt_gemm); in-place view on GPU, CPU/multi-partition may copy 7 transposed weight temporaries (39321600 B)" else "form 1: [in, out] training layout (matmul_nn_gemm); no transpose required"
+
+    mut list<string> unknowns ← ["39.3 MB weights may reside in cache across repeated steps; ideal bound assumes single read per weight matrix reused across all T prompt tokens", "transcendental ops (exp, sin, cos, rsqrt) have no separate peak in generic fp32 FMA profiles", "dense [15*T, T] attention materialization traffic (cache vs DRAM) depends on device cache size"]
+    if form ≡ 0 {
+        unknowns.append("form 0 backend-dependent transpose materialization adds up to 39321600 B temporary copy on CPU/multi-partition targets")
+    }
+
+    return InferenceWorkCount { workload_id ← "inference:prefill-layer", workload_class ← WorkloadClass.Prefill, equivalence_group ← "prefill-layer", work_unit ← "prompt", new_tokens ← prompt_tokens, cached_context ← cached_context, total_context ← total_ctx, output_positions ← out_pos, projection_form ← form, variant_form ← form, launches_per_unit ← 18, bandwidth_grade_applicable ← true, readback_sync ← false, projection_weight_bytes ← LAYER_PROJECTION_WEIGHT_BYTES, norm_weight_bytes ← LAYER_NORM_WEIGHT_BYTES, kv_write_bytes ← kv_write, kv_cached_read_bytes ← kv_cached, kv_total_attn_read_bytes ← kv_total, activation_io_bytes ← act_io, staging_bytes ← dense_sc_pr_staging, projection_flops ← proj_flops, attention_dot_flops ← dot_flops, attention_scale_flops ← scale_flops, softmax_elements ← sm_elems, aux_flops ← aux_flops, wasted_ops ← wasted_attn, printed_bytes_per_unit ← LAYER_PROJECTION_WEIGHT_BYTES, printed_flops_per_unit ← null, printed_launches_per_unit ← 18, printed_metric_note ← "bytes_per_unit = 39321600 counts projection weights only (constant in T); omits norm weights, KV writes, activations, and T-dependent FLOPs", bound_complete ← false, assumptions ← [form_note, "new_tokens = prompt_tokens, cached_context recorded separately (0 for standalone prefill-layer)", "causal attention counts only unmasked pairs T*C0 + T*(T+1)/2; masked upper triangle counted in wasted_ops", "output_positions defaults to T (full layer hidden output)"], unknown_bounds ← unknowns }
+}
+
+@ public
+fn work_count_for_id(string id) → InferenceWorkCount ⇥ InferenceModelError {
+    switch id {
+        case "inference:clean-room/qkv-glyph" then return qkv_glyph_work()
+        case "inference:clean-room/qkv-stacked" then return qkv_stacked_work()
+        case "inference:clean-room/qkv-split" then return qkv_split_work()
+        case "inference:clean-room/gemv-output-head" then return gemv_output_head_work()
+        case "inference:clean-room/gemv-layer" then return gemv_layer_work()
+        case "inference:clean-room/gemv-layer-lane" then return gemv_layer_lane_work()
+        case "inference:clean-room/gemv-layer-split" then return gemv_layer_split_work()
+        case "inference:clean-room/gemv-token" then return gemv_token_work()
+        case "inference:clean-room/gemv-token-split" then return gemv_token_split_work()
+        case "inference:clean-room/launch-chain" then return launch_chain_work()
+        case "inference:clean-room/launch-cost" then return launch_cost_work(1)
+        case "inference:clean-room/softmax-decode" then return softmax_decode_work(64, 0)
+        case "inference:attention-decode" then return attention_decode_work(512)
+        case "inference:attention-decode-split" then return attention_decode_split_work(512)
+        case "inference:decode-layer" then return decode_layer_work(64)
+        case "inference:decode-token" then return decode_token_work(64, false)
+        case "inference:prefill-layer" then return prefill_layer_work(64, 0, 0, null)
+        default then throw err_unknown("unknown non-quantization inference workload: «§»"(id))
+    }
+}
+
+@ public
+fn all_non_quant_work_counts() → list<InferenceWorkCount> ⇥ InferenceModelError {
+    mut list<InferenceWorkCount> out ← []
+
+    for from non_quant_inference_ids() let id {
+        out.append(work_count_for_id(id))
+    }
+
+    return out
+}
+
+fn append_byte_diffs(mut list<string> diffs, InferenceWorkCount a, InferenceWorkCount b) → void {
+    if a.projection_weight_bytes ≢ b.projection_weight_bytes then diffs.append("projection_weight_bytes: § vs §"(a.projection_weight_bytes, b.projection_weight_bytes))
+    if a.norm_weight_bytes ≢ b.norm_weight_bytes then diffs.append("norm_weight_bytes: § vs §"(a.norm_weight_bytes, b.norm_weight_bytes))
+    if a.kv_write_bytes ≢ b.kv_write_bytes then diffs.append("kv_write_bytes: § vs §"(a.kv_write_bytes, b.kv_write_bytes))
+    if a.kv_cached_read_bytes ≢ b.kv_cached_read_bytes then diffs.append("kv_cached_read_bytes: § vs §"(a.kv_cached_read_bytes, b.kv_cached_read_bytes))
+    if a.activation_io_bytes ≢ b.activation_io_bytes then diffs.append("activation_io_bytes: § vs §"(a.activation_io_bytes, b.activation_io_bytes))
+}
+
+fn append_op_and_token_diffs(mut list<string> diffs, InferenceWorkCount a, InferenceWorkCount b) → void {
+    if a.projection_flops ≢ b.projection_flops then diffs.append("projection_flops: § vs §"(a.projection_flops, b.projection_flops))
+    if a.attention_dot_flops ≢ b.attention_dot_flops then diffs.append("attention_dot_flops: § vs §"(a.attention_dot_flops, b.attention_dot_flops))
+    if a.attention_scale_flops ≢ b.attention_scale_flops then diffs.append("attention_scale_flops: § vs §"(a.attention_scale_flops, b.attention_scale_flops))
+    if a.softmax_elements ≢ b.softmax_elements then diffs.append("softmax_elements: § vs §"(a.softmax_elements, b.softmax_elements))
+    if a.aux_flops ≢ b.aux_flops then diffs.append("aux_flops: § vs §"(a.aux_flops, b.aux_flops))
+    if a.new_tokens ≢ b.new_tokens then diffs.append("new_tokens: § vs §"(a.new_tokens, b.new_tokens))
+    if a.cached_context ≢ b.cached_context then diffs.append("cached_context: § vs §"(a.cached_context, b.cached_context))
+    if a.output_positions ≢ b.output_positions then diffs.append("output_positions: § vs §"(a.output_positions, b.output_positions))
+}
+
+@ public
+fn describe_math_diff(InferenceWorkCount a, InferenceWorkCount b) → list<string> {
+    mut list<string> diffs ← []
+    append_byte_diffs(mut diffs, a, b)
+    append_op_and_token_diffs(mut diffs, a, b)
+    return diffs
+}
+
+@ public
+fn same_useful_math(InferenceWorkCount a, InferenceWorkCount b) → bool {
+    return describe_math_diff(a, b).length() ≡ 0
+}
+
+@ public
+fn reconcile_catalog(cat.Catalog catalog) → ReconciliationReport {
+    let list<string> expected ← non_quant_inference_ids()
+    let list<string> quant_ids ← quantization_inference_ids()
+    let list<cat.CatalogEntry> inf_entries ← cat.entries_in_suite(catalog, "inference")
+    mut list<string> present ← []
+    mut list<string> unexpected ← []
+    mut list<string> skipped_quant ← []
+
+    for from inf_entries let entry {
+        present.append(entry.id)
+        if entry.id ∈ quant_ids {
+            skipped_quant.append(entry.id)
+        }
+        elif entry.id ∉ expected {
+            unexpected.append(entry.id)
+        }
+    }
+
+    mut list<string> matched ← []
+    mut list<string> missing ← []
+
+    for from expected let id {
+        if id ∈ present {
+            matched.append(id)
+        }
+        else {
+            missing.append(id)
+        }
+    }
+
+    let bool complete ← missing.length() ≡ 0 and unexpected.length() ≡ 0
+    return ReconciliationReport { expected_ids ← expected, matched_ids ← matched, missing_ids ← missing, unexpected_ids ← unexpected, skipped_quant_ids ← skipped_quant.sorted(), complete ← complete }
+}
+
+fn append_memory_demands(mut list<mdl.WorkDemand> demands, InferenceWorkCount wc, mdl.EvidenceQuality evidence) → void {
+    let f64 weights ← total_weight_bytes(wc)
+    if weights ≻ 0.0 {
+        demands.append(mdl.memory_demand("weights", "dram", weights, mdl.QuantityUnit.Bytes, evidence, "required weight matrices and norm scales"))
+    }
+    if wc.kv_cached_read_bytes ≻ 0.0 {
+        demands.append(mdl.memory_demand("kv_cached_read", "dram", wc.kv_cached_read_bytes, mdl.QuantityUnit.Bytes, evidence, "cached KV context reads (separate from weights)"))
+    }
+    if wc.kv_write_bytes ≻ 0.0 {
+        demands.append(mdl.memory_demand("kv_write", "dram", wc.kv_write_bytes, mdl.QuantityUnit.Bytes, evidence, "newly produced KV cache rows"))
+    }
+    if wc.activation_io_bytes ≻ 0.0 {
+        demands.append(mdl.memory_demand("activation_io", "dram", wc.activation_io_bytes, mdl.QuantityUnit.Bytes, evidence, "logical boundary activation reads and writes"))
+    }
+    if wc.staging_bytes ≻ 0.0 {
+        demands.append(mdl.wasted_memory_demand("staging_buffers", "dram", wc.staging_bytes, mdl.QuantityUnit.Bytes, "intermediate split/partial/dense-mask staging traffic"))
+    }
+}
+
+fn append_compute_demands(mut list<mdl.WorkDemand> demands, InferenceWorkCount wc, mdl.EvidenceQuality evidence) → void {
+    let f64 flops ← total_useful_flops(wc)
+    if flops ≻ 0.0 {
+        demands.append(mdl.compute_demand("fp32_compute", "fp32", "fp32", "simd", false, flops, mdl.QuantityUnit.Flops, evidence, "projection, attention dot/scale, and linear auxiliary FLOPs"))
+    }
+    if wc.wasted_ops ≻ 0.0 {
+        demands.append(mdl.wasted_compute_demand("wasted_ops", "fp32", "fp32", "simd", false, wc.wasted_ops, mdl.QuantityUnit.Flops, "split-K combine, recomputed exp, or masked causal upper-triangle ops"))
+    }
+}
+
+@ public
+fn build_work_model(InferenceWorkCount wc) → mdl.WorkModel ⇥ InferenceModelError {
+    reject is_launch_overhead_class(wc.workload_class) or ¬ wc.bandwidth_grade_applicable throw err_launch("«§» is a launch-overhead probe; no bandwidth or throughput work model applies"(wc.workload_id))
+
+    let mdl.EvidenceQuality evidence ← when wc.bound_complete then mdl.EvidenceQuality.DerivedExact else mdl.EvidenceQuality.AnalyticBound
+    mut list<mdl.WorkDemand> demands ← []
+    append_memory_demands(mut demands, wc, evidence)
+    append_compute_demands(mut demands, wc, evidence)
+    require demands.length() ≻ 0 throw err_model("no work demands defined for «§»"(wc.workload_id))
+
+    let string note ← wc.unknown_bounds.join("; ")
+    let mdl.WorkPhase phase ← mdl.WorkPhase { name ← wc.work_unit, demands ← demands, required_serial ← true, dependency_reason ← "single logical workload unit", evidence ← evidence, assumptions ← wc.assumptions }
+    return mdl.WorkModel { name ← wc.workload_id, workload_id ← wc.workload_id, phases ← [phase], evidence ← evidence, assumptions ← wc.assumptions, uncertainty_note ← note }
+}
+
+@ public
+fn evaluate_inference(InferenceWorkCount wc, hw.HardwareProfile profile, f64 ∪ none elapsed_seconds, g.GradeMode mode, bool correct coalesce true, hw.ProfileKey ∪ none expected_key coalesce null) → InferenceEvaluation ⇥ InferenceModelError {
+    if is_launch_overhead_class(wc.workload_class) or ¬ wc.bandwidth_grade_applicable {
+        let string reason ← "launch-overhead latency probe: bandwidth grade not applicable (track latency/launch cost separately)"
+        return InferenceEvaluation { work ← wc, mode ← mode, band ← g.GradeBand.Unrated, qualifies ← false, is_unrated ← true, bandwidth_grade_applicable ← false, correctness_passed ← correct, label ← g.band_label(g.GradeBand.Unrated), color ← g.band_color(g.GradeBand.Unrated), badge ← g.band_badge(g.GradeBand.Unrated), reason ← reason, model_eval ← null }
+    }
+
+    let mdl.WorkModel model ← build_work_model(wc)
+    mut mdl.ModelEvaluation ∪ none eval ← null
+    do {
+        eval ← mdl.evaluate_model(model, profile, elapsed_seconds, mode, correct, expected_key)
+    }
+    catch err {
+        throw err_model(err.message)
+    }
+
+    if eval ⊨ none then throw err_model("missing model evaluation for «§»"(wc.workload_id))
+    let bool is_unrated ← eval.band ≡ g.GradeBand.Unrated
+    return InferenceEvaluation { work ← wc, mode ← mode, band ← eval.band, qualifies ← eval.qualifies, is_unrated ← is_unrated, bandwidth_grade_applicable ← true, correctness_passed ← eval.correctness_passed, label ← eval.label, color ← eval.color, badge ← eval.badge, reason ← eval.withholding_reason, model_eval ← eval }
+}
+
++++ faber test
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let mdl
+import from "./model_inference_core" let ic
+
+describe "catalog reconciliation (17 non-quantization inference IDs)" {
+    test "reconciles all 17 non-quantization inference IDs against live catalog" {
+        do {
+            let cat.Catalog catalog ← cat.load_catalog(".")
+            let ic.ReconciliationReport report ← ic.reconcile_catalog(catalog)
+            assert report.expected_ids.length() ≡ 17
+            assert report.matched_ids.length() ≡ 17
+            assert report.missing_ids.length() ≡ 0
+            assert report.unexpected_ids.length() ≡ 0
+            assert report.skipped_quant_ids.length() ≡ 6
+            assert report.complete
+
+            let list<ic.InferenceWorkCount> all_wc ← ic.all_non_quant_work_counts()
+            assert all_wc.length() ≡ 17
+            for from all_wc let wc {
+                assert ic.is_non_quant_inference_id(wc.workload_id)
+                assert ¬ ic.is_quantization_inference_id(wc.workload_id)
+            }
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "reconciles printed stdout byte and flop counts exactly" {
+        let ic.InferenceWorkCount qkv ← ic.qkv_glyph_work()
+        assert qkv.projection_weight_bytes ≡ 6144000.0
+        assert qkv.activation_io_bytes ≡ 10240.0
+        assert (qkv.printed_bytes_per_unit ⁇ 0.0) ≡ 6154240.0
+        assert (qkv.printed_flops_per_unit ⁇ 0.0) ≡ 3072000.0
+
+        let ic.InferenceWorkCount head ← ic.gemv_output_head_work()
+        assert head.projection_weight_bytes ≡ 188743680.0
+        assert head.activation_io_bytes ≡ 200448.0
+        assert (head.printed_bytes_per_unit ⁇ 0.0) ≡ 188944128.0
+        assert (head.printed_flops_per_unit ⁇ 0.0) ≡ 94371840.0
+
+        let ic.InferenceWorkCount layer ← ic.gemv_layer_work()
+        assert layer.projection_weight_bytes ≡ 39321600.0
+        assert layer.activation_io_bytes ≡ 67840.0
+        assert (layer.printed_bytes_per_unit ⁇ 0.0) ≡ 39389440.0
+        assert (layer.printed_flops_per_unit ⁇ 0.0) ≡ 19660800.0
+
+        let ic.InferenceWorkCount tok ← ic.gemv_token_work()
+        assert tok.projection_weight_bytes ≡ 1447034880.0
+        assert tok.activation_io_bytes ≡ 2371328.0
+        assert (tok.printed_bytes_per_unit ⁇ 0.0) ≡ 1449406208.0
+        assert (tok.printed_flops_per_unit ⁇ 0.0) ≡ 723517440.0
+
+        do {
+            let ic.InferenceWorkCount dtok ← ic.decode_token_work(64, false)
+            assert dtok.projection_weight_bytes ≡ 1447034880.0
+            assert dtok.norm_weight_bytes ≡ 249600.0
+            assert (dtok.printed_bytes_per_unit ⁇ 0.0) ≡ 1447034880.0
+            assert dtok.kv_write_bytes ≡ 81920.0
+            assert dtok.kv_cached_read_bytes ≡ 81920.0 * 63.0
+            assert dtok.kv_total_attn_read_bytes ≡ 81920.0 * 64.0
+            assert dtok.new_tokens ≡ 1
+            assert dtok.cached_context ≡ 63
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "split vs unsplit and layout equivalence" {
+    test "gemv-layer, gemv-layer-lane, and gemv-layer-split share identical useful math" {
+        let ic.InferenceWorkCount base ← ic.gemv_layer_work()
+        let ic.InferenceWorkCount lane ← ic.gemv_layer_lane_work()
+        let ic.InferenceWorkCount split ← ic.gemv_layer_split_work()
+
+        assert ic.same_useful_math(base, lane)
+        assert ic.same_useful_math(base, split)
+        assert base.launches_per_unit ≡ 7
+        assert lane.launches_per_unit ≡ 7
+        assert split.launches_per_unit ≡ 14
+        assert base.staging_bytes ≡ 0.0
+        assert split.staging_bytes ≡ 4423680.0
+        assert split.wasted_ops ≡ 544320.0
+    }
+
+    test "gemv-token and gemv-token-split share identical useful math" {
+        let ic.InferenceWorkCount base ← ic.gemv_token_work()
+        let ic.InferenceWorkCount split ← ic.gemv_token_split_work()
+
+        assert ic.same_useful_math(base, split)
+        assert base.launches_per_unit ≡ 225
+        assert split.launches_per_unit ≡ 450
+        assert base.staging_bytes ≡ 0.0
+        assert split.staging_bytes ≡ 166723584.0
+        assert split.wasted_ops ≡ 20514816.0
+    }
+
+    test "qkv-glyph, qkv-split, and qkv-stacked share identical useful math" {
+        let ic.InferenceWorkCount glyph ← ic.qkv_glyph_work()
+        let ic.InferenceWorkCount split ← ic.qkv_split_work()
+        let ic.InferenceWorkCount stacked ← ic.qkv_stacked_work()
+
+        assert ic.same_useful_math(glyph, split)
+        assert ic.same_useful_math(glyph, stacked)
+        assert split.staging_bytes ≡ 819200.0
+        assert split.wasted_ops ≡ 100800.0
+    }
+
+    test "attention-decode and attention-decode-split share identical useful math" {
+        do {
+            let ic.InferenceWorkCount unsplit ← ic.attention_decode_work(512)
+            let ic.InferenceWorkCount split ← ic.attention_decode_split_work(512)
+
+            assert ic.same_useful_math(unsplit, split)
+            assert unsplit.projection_weight_bytes ≡ 0.0
+            assert unsplit.kv_cached_read_bytes ≡ 2560.0 * 512.0
+            assert unsplit.attention_dot_flops ≡ 3840.0 * 512.0
+            assert unsplit.launches_per_unit ≡ 3
+            assert split.launches_per_unit ≡ 6
+            assert split.staging_bytes ≻ unsplit.staging_bytes
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "softmax-decode forms 0..3 share identical logical I/O and active elements" {
+        do {
+            let ic.InferenceWorkCount f0 ← ic.softmax_decode_work(64, 0)
+            let ic.InferenceWorkCount f1 ← ic.softmax_decode_work(64, 1)
+            let ic.InferenceWorkCount f2 ← ic.softmax_decode_work(64, 2)
+            let ic.InferenceWorkCount f3 ← ic.softmax_decode_work(64, 3)
+
+            assert ic.same_useful_math(f0, f1)
+            assert ic.same_useful_math(f1, f2)
+            assert ic.same_useful_math(f2, f3)
+            assert f0.launches_per_unit ≡ 3
+            assert f1.launches_per_unit ≡ 1
+            assert f0.staging_bytes ≡ 15600.0
+            assert f0.wasted_ops ≡ 15.0 * 57.0
+            assert f1.staging_bytes ≡ 0.0
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "prefill-layer prompt sensitivity and projection forms" {
+    test "two prompt lengths keep projection weight bytes unchanged and scale arithmetic FLOPs" {
+        do {
+            let ic.InferenceWorkCount p64 ← ic.prefill_layer_work(64, 0)
+            let ic.InferenceWorkCount p256 ← ic.prefill_layer_work(256, 0)
+
+            assert p64.projection_weight_bytes ≡ 39321600.0
+            assert p256.projection_weight_bytes ≡ p64.projection_weight_bytes
+            assert p64.norm_weight_bytes ≡ p256.norm_weight_bytes
+            assert p64.new_tokens ≡ 64
+            assert p256.new_tokens ≡ 256
+            assert p64.cached_context ≡ 0
+            assert p256.cached_context ≡ 0
+            assert p64.output_positions ≡ 64
+            assert p256.output_positions ≡ 256
+
+            # Projection FLOPs scale linearly (4x from T=64 to T=256).
+            assert p256.projection_flops ≡ p64.projection_flops * 4.0
+            # Causal attention dot FLOPs scale quadratically via T*(T+1)/2.
+            assert p64.attention_dot_flops ≡ 3840.0 * (64.0 * 65.0 * 0.5)
+            assert p256.attention_dot_flops ≡ 3840.0 * (256.0 * 257.0 * 0.5)
+            assert p256.attention_dot_flops ≻ p64.attention_dot_flops * 15.0
+            assert ic.total_useful_flops(p256) ≻ ic.total_useful_flops(p64)
+            assert p256.kv_write_bytes ≡ p64.kv_write_bytes * 4.0
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "prefill-layer forms 0 and 1 have identical useful math and track output_positions" {
+        do {
+            let ic.InferenceWorkCount f0 ← ic.prefill_layer_work(64, 0)
+            let ic.InferenceWorkCount f1 ← ic.prefill_layer_work(64, 1)
+            assert ic.same_useful_math(f0, f1)
+            assert f0.projection_form ≡ 0
+            assert f1.projection_form ≡ 1
+            assert f0.unknown_bounds.length() ≻ f1.unknown_bounds.length()
+
+            let ic.InferenceWorkCount last_only ← ic.prefill_layer_work(64, 1, 128, 1)
+            assert last_only.new_tokens ≡ 64
+            assert last_only.cached_context ≡ 128
+            assert last_only.total_context ≡ 192
+            assert last_only.output_positions ≡ 1
+            assert last_only.kv_cached_read_bytes ≡ 2560.0 * 128.0
+            assert last_only.kv_write_bytes ≡ 2560.0 * 64.0
+            assert last_only.activation_io_bytes ≺ f1.activation_io_bytes
+        }
+        catch err {
+            assert false
+        }
+    }
+}
+
+describe "launch-overhead probes remain unrated" {
+    test "launch-chain and launch-cost refuse bandwidth models and stay Unrated" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let ic.InferenceWorkCount chain ← ic.launch_chain_work()
+            let ic.InferenceWorkCount cost ← ic.launch_cost_work(9)
+
+            assert ¬ chain.bandwidth_grade_applicable
+            assert ¬ cost.bandwidth_grade_applicable
+            assert ic.is_launch_overhead_class(chain.workload_class)
+            assert ic.is_launch_overhead_class(cost.workload_class)
+
+            let ic.InferenceEvaluation chain_eval ← ic.evaluate_inference(chain, synth, 0.000001, g.GradeMode.Production)
+            let ic.InferenceEvaluation cost_eval ← ic.evaluate_inference(cost, synth, 0.000004, g.GradeMode.Research)
+
+            assert chain_eval.band ≡ g.GradeBand.Unrated
+            assert chain_eval.is_unrated
+            assert ¬ chain_eval.qualifies
+            assert ¬ chain_eval.bandwidth_grade_applicable
+            assert chain_eval.model_eval ⊨ none
+            assert chain_eval.reason.contains("launch-overhead")
+
+            assert cost_eval.band ≡ g.GradeBand.Unrated
+            assert cost_eval.is_unrated
+            assert ¬ cost_eval.qualifies
+            assert ¬ cost_eval.bandwidth_grade_applicable
+            assert cost_eval.model_eval ⊨ none
+        }
+        catch err {
+            assert false
+        }
+
+        mut bool chain_refused ← false
+        do {
+            let mdl.WorkModel ? ← ic.build_work_model(ic.launch_chain_work())
+        }
+        catch err {
+            match err {
+                case LaunchProbeUnrated let ? then chain_refused ← true
+                default then chain_refused ← false
+            }
+        }
+        assert chain_refused
+
+        mut bool cost_refused ← false
+        do {
+            let mdl.WorkModel ? ← ic.build_work_model(ic.launch_cost_work(0))
+        }
+        catch err {
+            match err {
+                case LaunchProbeUnrated let ? then cost_refused ← true
+                default then cost_refused ← false
+            }
+        }
+        assert cost_refused
+    }
+}
+
+describe "work model integration" {
+    test "gemv-output-head evaluates cleanly against synthetic hardware fixture" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let ic.InferenceWorkCount head ← ic.gemv_output_head_work()
+            # 188,944,128 B / 500 GB/s = 0.377888256 ms -> in 0.4 ms ~ 94.47% (Yellow in Production)
+            let ic.InferenceEvaluation eval ← ic.evaluate_inference(head, synth, 0.0004, g.GradeMode.Production)
+            assert eval.bandwidth_grade_applicable
+            assert eval.band ≡ g.GradeBand.Yellow
+            assert eval.qualifies
+            assert ¬ eval.is_unrated
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "gemv-token-split keeps useful bytes equal to gemv-token and logs split staging as wasted" {
+        do {
+            let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+            let mdl.WorkModel m_base ← ic.build_work_model(ic.gemv_token_work())
+            let mdl.WorkModel m_split ← ic.build_work_model(ic.gemv_token_split_work())
+            let mdl.TimeBound b_base ← mdl.compute_time_bound(m_base, synth)
+            let mdl.TimeBound b_split ← mdl.compute_time_bound(m_split, synth)
+
+            assert b_split.useful_bytes_nominal ≡ b_base.useful_bytes_nominal
+            assert b_split.useful_ops_nominal ≡ b_base.useful_ops_nominal
+            assert (b_split.t_min_nominal ⁇ -1.0) ≡ (b_base.t_min_nominal ⁇ -2.0)
+            assert b_split.wasted_bytes ≡ 166723584.0
+            assert b_split.wasted_ops ≡ 20514816.0
+        }
+        catch err {
+            assert false
+        }
+    }
+
+    test "decode-layer separates weights, KV write, cached KV read, and documents unknowns" {
+        do {
+            let ic.InferenceWorkCount dl ← ic.decode_layer_work(64)
+            assert dl.projection_weight_bytes ≡ 39321600.0
+            assert dl.norm_weight_bytes ≡ 7680.0
+            assert dl.kv_write_bytes ≡ 2560.0
+            assert dl.kv_cached_read_bytes ≡ 2560.0 * 63.0
+            assert dl.kv_total_attn_read_bytes ≡ 2560.0 * 64.0
+            assert ¬ dl.bound_complete
+            assert dl.unknown_bounds.length() ≻ 0
+        }
+        catch err {
+            assert false
+        }
+    }
+}
