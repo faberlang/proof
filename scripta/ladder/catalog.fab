@@ -222,19 +222,68 @@ fn unique_sorted(list<string> items) → list<string> {
     return out
 }
 
+fn extract_first_key_segment(string raw) → string {
+    let string trimmed ← raw.trim()
+    if trimmed.length() ≡ 0 then return ""
+
+    if trimmed.starts_with(«"») {
+        let string rest ← trimmed.slice(1, trimmed.length()) ⊥ ""
+        let signed end_q ← rest.find(«"») ⁇ (-1)
+        if end_q ≼ 0 then return ""
+        return rest.slice(0, end_q) ⊥ ""
+    }
+
+    let signed dot ← trimmed.find(".") ⁇ (-1)
+    if dot ≽ 0 {
+        let string head ← trimmed.slice(0, dot) ⊥ ""
+        return head.trim()
+    }
+
+    return trimmed
+}
+
+fn extract_section_root_key(string trimmed) → string {
+    let signed n ← trimmed.length()
+    if trimmed.starts_with("[[") and trimmed.ends_with("]]") and n ≻ 4 {
+        let string inner ← trimmed.slice(2, n - 2) ⊥ ""
+        return extract_first_key_segment(inner)
+    }
+
+    if trimmed.starts_with("[") and trimmed.ends_with("]") and n ≻ 2 {
+        let string inner ← trimmed.slice(1, n - 1) ⊥ ""
+        return extract_first_key_segment(inner)
+    }
+
+    return ""
+}
+
 fn parse_table_keys(value tbl) → list<string> {
     if ¬ value.is_map(tbl) then return empty
     let string dumped ← toml.stringify(tbl) ⊥ ""
     if dumped.length() ≡ 0 then return empty
     mut list<string> keys ← empty
+    mut bool in_section ← false
 
     for from dumped.split("\n") let line {
-        let signed eq ← line.find(" = ") ⁇ (-1)
+        let string trimmed ← line.trim()
+        if trimmed.length() ≡ 0 then continue
+
+        if trimmed.starts_with("[") and trimmed.ends_with("]") {
+            in_section ← true
+            let string sec_key ← extract_section_root_key(trimmed)
+            if sec_key.length() ≻ 0 {
+                keys.append(sec_key)
+            }
+            continue
+        }
+
+        if in_section then continue
+        let signed eq ← trimmed.find(" = ") ⁇ (-1)
         if eq ≺ 1 then continue
-        let string raw_key ← line.slice(0, eq) ⊥ ""
-        let string trimmed ← raw_key.trim().replace(«"», "")
-        if trimmed.length() ≻ 0 {
-            keys.append(trimmed)
+        let string raw_key ← trimmed.slice(0, eq) ⊥ ""
+        let string key ← raw_key.trim().replace(«"», "")
+        if key.length() ≻ 0 {
+            keys.append(key)
         }
     }
 
@@ -926,6 +975,80 @@ describe "catalog snapshot" {
         assert attn!optional_deps.length() ≡ 1
         assert attn!fixed_args.length() ≡ 1
         assert attn!fixed_args[0] ≡ "512"
+
+        let _ closure_pipe ← find_entry(cat, "bench:closure-pipeline")
+        assert closure_pipe ⊭ none
+        assert closure_pipe!target_restrictions.length() ≡ 1
+        assert closure_pipe!target_restrictions[0] ≡ "clif-jit"
+    }
+
+    test "reads nested table target restrictions across bench headers" {
+        let string root ← fixture_root()
+        let Catalog cat ← must_load(root)
+        let list<string> restricted ← [
+            "bench:async-await-chain",
+            "bench:closure-pipeline",
+            "bench:genus-particles",
+            "bench:recursion-tree",
+            "bench:workload-heat2d",
+            "bench:workload-life"
+        ]
+
+        for from restricted let id {
+            let _ entry ← find_entry(cat, id)
+            assert entry ⊭ none
+            assert entry!target_restrictions.length() ≡ 1
+            assert entry!target_restrictions[0] ≡ "clif-jit"
+        }
+    }
+
+    test "extracts nested, dotted, quoted, and scalar table keys via load_suite" {
+        let string tmp ← must_temp_dir("proof-catalog-keys-")
+        let string suite_dir ← path.join([tmp, "bench"])
+        let string case_dir ← path.join([suite_dir, "alpha"])
+        fs.create_dir(suite_dir) ⊥ pass
+        fs.create_dir(case_dir) ⊥ pass
+        fs.write_file(path.join([suite_dir, "corpus.toml"]), «version = 1
+group = "bench"
+[domains]
+numerics = ["integer"]
+») ⊥ pass
+        fs.write_file(path.join([case_dir, "main.fab"]), «+++ toml
+locale = "en"
+category = "integer"
+[case.targets]
+top = 1
+[case.targets.alpha]
+nested = 2
+[case.targets.beta.sub]
+deep = 3
+[case.targets."gamma.dotted".inner]
+val = 4
+[[case.targets.items]]
+name = "one"
++++ faber
+main { pass }
+») ⊥ pass
+
+        mut list<CatalogEntry> entries ← empty
+        do {
+            entries ← load_suite(tmp, "bench")
+        }
+        catch err {
+            fs.remove_tree(tmp) ⊥ pass
+            panic err.message
+        }
+        fs.remove_tree(tmp) ⊥ pass
+
+        assert entries.length() ≡ 1
+        assert entries[0].domain ≡ "numerics"
+        let list<string> keys ← entries[0].target_restrictions
+        assert keys.length() ≡ 5
+        assert keys[0] ≡ "alpha"
+        assert keys[1] ≡ "beta"
+        assert keys[2] ≡ "gamma.dotted"
+        assert keys[3] ≡ "items"
+        assert keys[4] ≡ "top"
     }
 }
 
