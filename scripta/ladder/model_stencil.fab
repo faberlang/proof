@@ -1,0 +1,1379 @@
++++ toml
+locale = "en"
+
++++ faber
+# Stencil work models and byte-traffic audit for all 13 stencil/ entries.
+# Derives compulsory traffic from grid shape, halo radius, element widths, and
+# required outputs at a named memory boundary, keeping algorithmic access rates
+# strictly separate from physical memory bandwidth and marking unknown cache
+# reuse explicitly.
+
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+
+@ public
+const unsigned DEFAULT_HEIGHT = 1132
+
+@ public
+const unsigned DEFAULT_WIDTH = 1227
+
+@ public
+const unsigned DEFAULT_GEO_HEIGHT = 72
+
+@ public
+const unsigned DEFAULT_GEO_WIDTH = 78
+
+@ public
+const unsigned DEFAULT_GEO_STEP = 16
+
+@ public
+const unsigned DEFAULT_HALO = 2
+
+@ public
+const unsigned VEC4_F32_BYTES = 16
+
+@ public
+const unsigned F32_BYTES = 4
+
+@ public
+const unsigned U8_BYTES = 1
+
+@ public
+const unsigned CLOCK_SLOTS = 24
+
+@ public
+const unsigned CLOCK_BUFFER_BYTES = 96
+
+@ public
+const string DEFAULT_BOUNDARY = "dram"
+
+@ public
+enum ReuseStatus {
+    NoReuse = 0,
+    UnknownCacheReuse = 1,
+    EdgeGuardedSparse = 2,
+    ReadOnlyLattice = 3,
+    LaunchLatencyBound = 4
+}
+
+@ public
+enum TrafficBasis {
+    Compulsory = 0,
+    Algorithmic = 1,
+    StateEquivalent = 2
+}
+
+@ public
+union StencilError {
+    @ shared
+    string message
+
+    UnknownCase,
+    InvalidGrid,
+    InvalidTime,
+    ModelFailure
+}
+
+@ public
+class GridShape {
+    let unsigned height
+    let unsigned width
+    let unsigned geo_height
+    let unsigned geo_width
+    let unsigned geo_step
+    let unsigned halo
+    let unsigned clock_slots
+}
+
+@ public
+class TrafficBreakdown {
+    let string case_name
+    let string entry_id
+    let string kernel_name
+    let string boundary
+    let GridShape shape
+    let unsigned cell_count
+    let unsigned state_plane_bytes
+    let unsigned elev_plane_bytes
+    let unsigned kinds_plane_bytes
+    let unsigned geo_lattice_bytes
+    let unsigned clock_buffer_bytes
+    let unsigned edge_cell_count
+    let unsigned edge_elev_bytes
+    let unsigned edge_kinds_bytes
+    let unsigned halo_radius
+    let unsigned state_read_taps
+    let unsigned geo_read_taps
+    let bool reads_elev
+    let bool reads_kinds
+    let bool reads_geo
+    let bool reads_state_directly
+    let bool writes_state
+    let bool in_place_state
+    let bool unused_bound_input
+    let bool launch_latency_bound
+    let unsigned clock_read_bytes
+    let unsigned clock_write_bytes
+    let unsigned clock_unique_bytes
+    let unsigned compulsory_read_bytes
+    let unsigned compulsory_write_bytes
+    let unsigned compulsory_bytes
+    let unsigned state_equivalent_bytes
+    let unsigned algorithmic_read_bytes
+    let unsigned algorithmic_write_bytes
+    let unsigned algorithmic_access_bytes
+    let unsigned declared_default_bytes
+    let unsigned declared_formula_bytes
+    let signed declared_minus_compulsory
+    let signed declared_minus_formula
+    let ReuseStatus reuse_status
+    let string reuse_note
+    let string output_note
+    let list<string> assumptions
+}
+
+@ public
+class CaseAudit {
+    let string entry_id
+    let string case_name
+    let unsigned declared_in_source
+    let unsigned declared_in_spec
+    let bool declared_matches_source
+    let bool formula_matches_declared
+    let unsigned compulsory_bytes
+    let unsigned algorithmic_access_bytes
+    let signed delta_vs_compulsory
+    let signed delta_vs_formula
+    let ReuseStatus reuse_status
+    let string finding
+}
+
+class StencilSpec {
+    let string case_name
+    let string kernel_name
+    let unsigned halo_radius
+    let unsigned state_read_taps
+    let unsigned geo_read_taps
+    let unsigned state_planes_in_compulsory
+    let bool reads_elev
+    let bool reads_kinds
+    let bool reads_geo
+    let bool reads_state_directly
+    let bool writes_state
+    let bool in_place_state
+    let bool unused_bound_input
+    let bool launch_latency_bound
+    let unsigned clock_read_slots
+    let unsigned clock_write_slots
+    let unsigned clock_unique_slots
+    let unsigned declared_default_bytes
+    let unsigned declared_formula_state_planes
+    let bool declared_formula_includes_aux
+    let ReuseStatus reuse_status
+    let string reuse_note
+    let string output_note
+}
+
+fn err_unknown(string msg) → StencilError {
+    return variant UnknownCase { message ← msg }
+}
+
+fn err_grid(string msg) → StencilError {
+    return variant InvalidGrid { message ← msg }
+}
+
+fn err_time(string msg) → StencilError {
+    return variant InvalidTime { message ← msg }
+}
+
+fn err_model(string msg) → StencilError {
+    return variant ModelFailure { message ← msg }
+}
+
+@ public
+fn stencil_case_names() → list<string> {
+    return [
+        "copy-state",
+        "stencil-views",
+        "stencil-guards",
+        "solver-recon",
+        "solver-hll",
+        "solver-axis",
+        "solver-rhs-core",
+        "solver-geo",
+        "solver-rhs",
+        "solver-stage1",
+        "solver-stage2",
+        "solver-reduce",
+        "solver-advance"
+    ]
+}
+
+@ public
+fn reuse_status_name(ReuseStatus status) → string {
+    match all status {
+        case ReuseStatus.NoReuse then return "no_reuse"
+        case ReuseStatus.UnknownCacheReuse then return "unknown_cache_reuse"
+        case ReuseStatus.EdgeGuardedSparse then return "edge_guarded_sparse"
+        case ReuseStatus.ReadOnlyLattice then return "read_only_lattice"
+        case ReuseStatus.LaunchLatencyBound then return "launch_latency_bound"
+    }
+}
+
+@ public
+fn traffic_basis_name(TrafficBasis basis) → string {
+    match all basis {
+        case TrafficBasis.Compulsory then return "compulsory"
+        case TrafficBasis.Algorithmic then return "algorithmic"
+        case TrafficBasis.StateEquivalent then return "state_equivalent"
+    }
+}
+
+fn is_unknown_reuse(ReuseStatus status) → bool {
+    match all status {
+        case ReuseStatus.NoReuse then return false
+        case ReuseStatus.UnknownCacheReuse then return true
+        case ReuseStatus.EdgeGuardedSparse then return true
+        case ReuseStatus.ReadOnlyLattice then return true
+        case ReuseStatus.LaunchLatencyBound then return false
+    }
+}
+
+@ public
+fn default_grid() → GridShape {
+    return GridShape {
+        height ← DEFAULT_HEIGHT,
+        width ← DEFAULT_WIDTH,
+        geo_height ← DEFAULT_GEO_HEIGHT,
+        geo_width ← DEFAULT_GEO_WIDTH,
+        geo_step ← DEFAULT_GEO_STEP,
+        halo ← DEFAULT_HALO,
+        clock_slots ← CLOCK_SLOTS
+    }
+}
+
+@ public
+fn validate_grid(GridShape shape) → GridShape ⇥ StencilError {
+    require shape.height ≻ 0 throw err_grid("grid height must be positive")
+    require shape.width ≻ 0 throw err_grid("grid width must be positive")
+    require shape.geo_height ≻ 0 throw err_grid("geo lattice height must be positive")
+    require shape.geo_width ≻ 0 throw err_grid("geo lattice width must be positive")
+    require shape.geo_step ≻ 0 throw err_grid("geo lattice step must be positive")
+    require shape.clock_slots ≽ 20 throw err_grid("clock buffer must hold at least 20 f32 slots (0..19)")
+    return shape
+}
+
+@ public
+fn edge_cell_count(GridShape shape) → unsigned {
+    let unsigned total ← shape.height * shape.width
+    let unsigned double_halo ← 2 * shape.halo
+    if shape.halo ≡ 0 then return 0
+    if shape.height ≼ double_halo or shape.width ≼ double_halo then return total
+
+    let unsigned interior_h ← shape.height - double_halo
+    let unsigned interior_w ← shape.width - double_halo
+    return total - interior_h * interior_w
+}
+
+@ public
+fn state_plane_bytes(GridShape shape) → unsigned {
+    return shape.height * shape.width * VEC4_F32_BYTES
+}
+
+@ public
+fn elev_plane_bytes(GridShape shape) → unsigned {
+    return shape.height * shape.width * F32_BYTES
+}
+
+@ public
+fn kinds_plane_bytes(GridShape shape) → unsigned {
+    return shape.height * shape.width * U8_BYTES
+}
+
+@ public
+fn geo_lattice_bytes(GridShape shape) → unsigned {
+    return shape.geo_height * shape.geo_width * 3 * VEC4_F32_BYTES
+}
+
+@ public
+fn clock_buffer_bytes(GridShape shape) → unsigned {
+    return shape.clock_slots * F32_BYTES
+}
+
+fn spec_copy_state() → StencilSpec {
+    return StencilSpec {
+        case_name ← "copy-state",
+        kernel_name ← "copy",
+        halo_radius ← 0,
+        state_read_taps ← 1,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 44446848,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.NoReuse,
+        reuse_note ← "single-pass stream copy: 1 vec4<f32> read + 1 write per cell",
+        output_note ← "full [H, W] vec4<f32> state copy"
+    }
+}
+
+fn spec_stencil_views() → StencilSpec {
+    return StencilSpec {
+        case_name ← "stencil-views",
+        kernel_name ← "stencil",
+        halo_radius ← 2,
+        state_read_taps ← 9,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 44446848,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.UnknownCacheReuse,
+        reuse_note ← "9-tap cross stencil cache reuse is unknown without cache capacity, line size, and tiling schedule",
+        output_note ← "full [H, W] vec4<f32> 9-point cross sum"
+    }
+}
+
+fn spec_stencil_guards() → StencilSpec {
+    return StencilSpec {
+        case_name ← "stencil-guards",
+        kernel_name ← "stencil",
+        halo_radius ← 2,
+        state_read_taps ← 9,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← true,
+        reads_kinds ← true,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 51391668,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← true,
+        reuse_status ← ReuseStatus.EdgeGuardedSparse,
+        reuse_note ← "9-tap state cache reuse is unknown; bed and kinds planes are read only inside 2-cell open-edge guards",
+        output_note ← "full [H, W] vec4<f32> 9-point sum with open-edge bed/kind ghosts"
+    }
+}
+
+fn spec_solver_recon() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-recon",
+        kernel_name ← "rung_recon",
+        halo_radius ← 1,
+        state_read_taps ← 3,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 44446848,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.UnknownCacheReuse,
+        reuse_note ← "3-tap x-axis MUSCL stencil cache reuse is unknown without cache line and tile evidence",
+        output_note ← "full [H, W] vec4<f32> summed reconstructed face values"
+    }
+}
+
+fn spec_solver_hll() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-hll",
+        kernel_name ← "rung_hll",
+        halo_radius ← 1,
+        state_read_taps ← 2,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 44446848,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.UnknownCacheReuse,
+        reuse_note ← "2-tap east-face HLL stencil cache reuse is unknown without cache line and tile evidence",
+        output_note ← "full [H, W] vec4<f32> east-face HLL flux (4th lane literal 0.0)"
+    }
+}
+
+fn spec_solver_axis() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-axis",
+        kernel_name ← "rung_axis",
+        halo_radius ← 2,
+        state_read_taps ← 5,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 44446848,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.UnknownCacheReuse,
+        reuse_note ← "5-tap x-axis RHS stencil cache reuse is unknown without cache line and tile evidence",
+        output_note ← "full [H, W] vec4<f32> single-axis RHS (4th lane literal 0.0)"
+    }
+}
+
+fn spec_solver_rhs_core() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-rhs-core",
+        kernel_name ← "rung_rhs_core",
+        halo_radius ← 2,
+        state_read_taps ← 9,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 44446848,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.UnknownCacheReuse,
+        reuse_note ← "9-tap two-axis core RHS cache reuse is unknown without cache line and tile evidence",
+        output_note ← "full [H, W] vec4<f32> two-axis RHS (4th lane literal 0.0)"
+    }
+}
+
+fn spec_solver_geo() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-geo",
+        kernel_name ← "rung_geo",
+        halo_radius ← 0,
+        state_read_taps ← 0,
+        geo_read_taps ← 12,
+        state_planes_in_compulsory ← 0,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← true,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← true,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 0,
+        declared_default_bytes ← 44446848,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.ReadOnlyLattice,
+        reuse_note ← "geo lattice reuse across cells is unknown (269568 B default fits in cache); src binding is unused in kernel body",
+        output_note ← "full [H, W] vec4<f32> bilinearly interpolated geo frame summary"
+    }
+}
+
+fn spec_solver_rhs() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-rhs",
+        kernel_name ← "rung_rhs",
+        halo_radius ← 2,
+        state_read_taps ← 9,
+        geo_read_taps ← 12,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← true,
+        reads_kinds ← true,
+        reads_geo ← true,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 4,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 4,
+        declared_default_bytes ← 51391668,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← true,
+        reuse_status ← ReuseStatus.EdgeGuardedSparse,
+        reuse_note ← "9-tap state and geo lattice cache reuse is unknown; elev/kinds and clock[CLK_THETA_RATE] are edge-guarded only",
+        output_note ← "full [H, W] vec4<f32> stage-1 RHS with open-edge ghosts and Euler force (4th lane 0.0)"
+    }
+}
+
+fn spec_solver_stage1() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-stage1",
+        kernel_name ← "stage1",
+        halo_radius ← 2,
+        state_read_taps ← 9,
+        geo_read_taps ← 12,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← true,
+        reads_kinds ← true,
+        reads_geo ← true,
+        reads_state_directly ← false,
+        writes_state ← true,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 5,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 5,
+        declared_default_bytes ← 51391668,
+        declared_formula_state_planes ← 2,
+        declared_formula_includes_aux ← true,
+        reuse_status ← ReuseStatus.EdgeGuardedSparse,
+        reuse_note ← "9-tap state and geo lattice cache reuse is unknown; elev/kinds and clock[CLK_THETA_RATE] are edge-guarded only",
+        output_note ← "full [H, W] vec4<f32> SSP-RK2 stage-1 state (h, hu, hv, z)"
+    }
+}
+
+fn spec_solver_stage2() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-stage2",
+        kernel_name ← "stage2",
+        halo_radius ← 2,
+        state_read_taps ← 9,
+        geo_read_taps ← 12,
+        state_planes_in_compulsory ← 2,
+        reads_elev ← true,
+        reads_kinds ← true,
+        reads_geo ← true,
+        reads_state_directly ← true,
+        writes_state ← true,
+        in_place_state ← true,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 8,
+        clock_write_slots ← 0,
+        clock_unique_slots ← 8,
+        declared_default_bytes ← 73614516,
+        declared_formula_state_planes ← 3,
+        declared_formula_includes_aux ← true,
+        reuse_status ← ReuseStatus.EdgeGuardedSparse,
+        reuse_note ← "stage stencil and geo lattice reuse unknown; state read+write in place; elev/kinds and clock[CLK_THETA_RATE] edge-guarded",
+        output_note ← "full [H, W] vec4<f32> in-place SSP-RK2 stage-2 updated state"
+    }
+}
+
+fn spec_solver_reduce() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-reduce",
+        kernel_name ← "wave_speed",
+        halo_radius ← 0,
+        state_read_taps ← 1,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 1,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← false,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← false,
+        clock_read_slots ← 0,
+        clock_write_slots ← 1,
+        clock_unique_slots ← 1,
+        declared_default_bytes ← 22223424,
+        declared_formula_state_planes ← 1,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.NoReuse,
+        reuse_note ← "single-pass max reduction over state writing scalar clock[CLK_SPEED] (4 B)",
+        output_note ← "4 B scalar max wave speed in clock[3]"
+    }
+}
+
+fn spec_solver_advance() → StencilSpec {
+    return StencilSpec {
+        case_name ← "solver-advance",
+        kernel_name ← "advance",
+        halo_radius ← 0,
+        state_read_taps ← 0,
+        geo_read_taps ← 0,
+        state_planes_in_compulsory ← 0,
+        reads_elev ← false,
+        reads_kinds ← false,
+        reads_geo ← false,
+        reads_state_directly ← false,
+        writes_state ← false,
+        in_place_state ← false,
+        unused_bound_input ← false,
+        launch_latency_bound ← true,
+        clock_read_slots ← 6,
+        clock_write_slots ← 17,
+        clock_unique_slots ← 18,
+        declared_default_bytes ← 0,
+        declared_formula_state_planes ← 0,
+        declared_formula_includes_aux ← false,
+        reuse_status ← ReuseStatus.LaunchLatencyBound,
+        reuse_note ← "single-lane dependent clock kernel (0 grid bytes); launch-latency bound, not DRAM-bandwidth bound",
+        output_note ← "17 written f32 clock slots (0,1,2,4,5,8..19) across 18 unique touched slots"
+    }
+}
+
+fn lookup_spec(string case_name) → StencilSpec ⇥ StencilError {
+    switch case_name {
+        case "copy-state" then return spec_copy_state()
+        case "stencil-views" then return spec_stencil_views()
+        case "stencil-guards" then return spec_stencil_guards()
+        case "solver-recon" then return spec_solver_recon()
+        case "solver-hll" then return spec_solver_hll()
+        case "solver-axis" then return spec_solver_axis()
+        case "solver-rhs-core" then return spec_solver_rhs_core()
+        case "solver-geo" then return spec_solver_geo()
+        case "solver-rhs" then return spec_solver_rhs()
+        case "solver-stage1" then return spec_solver_stage1()
+        case "solver-stage2" then return spec_solver_stage2()
+        case "solver-reduce" then return spec_solver_reduce()
+        case "solver-advance" then return spec_solver_advance()
+        default then throw err_unknown("unknown stencil case: «§»"(case_name))
+    }
+}
+
+fn build_assumptions(StencilSpec spec, string boundary, unsigned edge_cells, unsigned state_b, unsigned geo_b, unsigned clk_unique_b) → list<string> {
+    mut list<string> out ← [
+        "memory boundary=§; element widths: vec4<f32>=16 B, f32=4 B, u8=1 B"(boundary),
+        "output: §"(spec.output_note),
+        spec.reuse_note
+    ]
+    if spec.reads_elev or spec.reads_kinds {
+        out.append("open-edge guards read elev/kinds only on § border-ring cells (halo=§)"(edge_cells, spec.halo_radius))
+    }
+    if spec.reads_geo {
+        out.append("geo lattice compulsory footprint=§ B (12 vec4<f32> bilinear reads per cell algorithmically)"(geo_b))
+    }
+    if spec.unused_bound_input {
+        out.append("kernel binds src (§ B) only as the iteration domain; cell value c is never read in body"(state_b))
+    }
+    if clk_unique_b ≻ 0 {
+        out.append("clock buffer unique touched slots=§ B (full buffer has 24 f32 slots)"(clk_unique_b))
+    }
+    if spec.halo_radius ≻ 0 {
+        out.append("algorithmic access rate counts all § nominal state taps per cell and is distinct from physical memory bandwidth"(spec.state_read_taps))
+    }
+    return out
+}
+
+fn compute_compulsory_read_bytes(StencilSpec spec, unsigned state_b, unsigned edge_el_b, unsigned edge_kd_b, unsigned geo_b, unsigned clk_unique_b, unsigned clk_read_b) → unsigned {
+    mut unsigned total ← spec.state_planes_in_compulsory * state_b
+    if spec.reads_elev {
+        total ← total + edge_el_b
+    }
+    if spec.reads_kinds {
+        total ← total + edge_kd_b
+    }
+    if spec.reads_geo {
+        total ← total + geo_b
+    }
+    if spec.launch_latency_bound {
+        return total + clk_unique_b
+    }
+    return total + clk_read_b
+}
+
+fn compute_compulsory_write_bytes(StencilSpec spec, unsigned state_b, unsigned clk_write_b) → unsigned {
+    mut unsigned total ← 0
+    if spec.writes_state {
+        total ← total + state_b
+    }
+    if ¬ spec.launch_latency_bound {
+        total ← total + clk_write_b
+    }
+    return total
+}
+
+fn compute_algorithmic_read_bytes(StencilSpec spec, unsigned cells, unsigned state_b, unsigned edge_el_b, unsigned edge_kd_b, unsigned clk_read_b) → unsigned {
+    mut unsigned total ← spec.state_read_taps * state_b
+    if spec.reads_state_directly {
+        total ← total + state_b
+    }
+    if spec.reads_elev {
+        total ← total + edge_el_b
+    }
+    if spec.reads_kinds {
+        total ← total + edge_kd_b
+    }
+    if spec.reads_geo {
+        total ← total + spec.geo_read_taps * VEC4_F32_BYTES * cells
+    }
+    return total + clk_read_b
+}
+
+fn compute_declared_formula_bytes(StencilSpec spec, unsigned state_b, unsigned elev_b, unsigned kinds_b) → unsigned {
+    mut unsigned total ← spec.declared_formula_state_planes * state_b
+    if spec.declared_formula_includes_aux {
+        total ← total + elev_b + kinds_b
+    }
+    return total
+}
+
+fn compute_state_equivalent_bytes(StencilSpec spec, unsigned state_b) → unsigned {
+    if spec.launch_latency_bound then return 0
+    if ¬ spec.writes_state then return state_b
+    return 2 * state_b
+}
+
+fn signed_diff(unsigned a, unsigned b) → signed {
+    if a ≽ b then return (a - b) ↦ signed ⊥ 0
+
+    return -((b - a) ↦ signed ⊥ 0)
+}
+
+@ public
+fn compute_traffic(string case_name, GridShape shape, string boundary coalesce "dram") → TrafficBreakdown ⇥ StencilError {
+    let GridShape valid ← validate_grid(shape)
+    let StencilSpec spec ← lookup_spec(case_name)
+    let string norm_boundary ← boundary.trim().lowercase()
+    require norm_boundary.length() ≻ 0 throw err_grid("memory boundary must not be empty")
+
+    let unsigned cells ← valid.height * valid.width
+    let unsigned state_b ← state_plane_bytes(valid)
+    let unsigned elev_b ← elev_plane_bytes(valid)
+    let unsigned kinds_b ← kinds_plane_bytes(valid)
+    let unsigned geo_b ← geo_lattice_bytes(valid)
+    let unsigned clk_buf_b ← clock_buffer_bytes(valid)
+    let unsigned edge_cells ← edge_cell_count(valid)
+    let unsigned edge_el_b ← edge_cells * F32_BYTES
+    let unsigned edge_kd_b ← edge_cells * U8_BYTES
+    let unsigned clk_read_b ← spec.clock_read_slots * F32_BYTES
+    let unsigned clk_write_b ← spec.clock_write_slots * F32_BYTES
+    let unsigned clk_unique_b ← spec.clock_unique_slots * F32_BYTES
+
+    let unsigned comp_read ← compute_compulsory_read_bytes(spec, state_b, edge_el_b, edge_kd_b, geo_b, clk_unique_b, clk_read_b)
+    let unsigned comp_write ← compute_compulsory_write_bytes(spec, state_b, clk_write_b)
+    let unsigned comp_total ← comp_read + comp_write
+    let unsigned alg_read ← compute_algorithmic_read_bytes(spec, cells, state_b, edge_el_b, edge_kd_b, clk_read_b)
+    let unsigned alg_write ← (when spec.writes_state then state_b else 0) + clk_write_b
+    let unsigned alg_total ← alg_read + alg_write
+    let unsigned formula_b ← compute_declared_formula_bytes(spec, state_b, elev_b, kinds_b)
+    let unsigned state_equiv ← compute_state_equivalent_bytes(spec, state_b)
+    let signed delta_comp ← signed_diff(spec.declared_default_bytes, comp_total)
+    let signed delta_formula ← signed_diff(spec.declared_default_bytes, formula_b)
+    let list<string> notes ← build_assumptions(spec, norm_boundary, edge_cells, state_b, geo_b, clk_unique_b)
+
+    return TrafficBreakdown {
+        case_name ← spec.case_name,
+        entry_id ← "stencil:§"(spec.case_name),
+        kernel_name ← spec.kernel_name,
+        boundary ← norm_boundary,
+        shape ← valid,
+        cell_count ← cells,
+        state_plane_bytes ← state_b,
+        elev_plane_bytes ← elev_b,
+        kinds_plane_bytes ← kinds_b,
+        geo_lattice_bytes ← geo_b,
+        clock_buffer_bytes ← clk_buf_b,
+        edge_cell_count ← edge_cells,
+        edge_elev_bytes ← edge_el_b,
+        edge_kinds_bytes ← edge_kd_b,
+        halo_radius ← spec.halo_radius,
+        state_read_taps ← spec.state_read_taps,
+        geo_read_taps ← spec.geo_read_taps,
+        reads_elev ← spec.reads_elev,
+        reads_kinds ← spec.reads_kinds,
+        reads_geo ← spec.reads_geo,
+        reads_state_directly ← spec.reads_state_directly,
+        writes_state ← spec.writes_state,
+        in_place_state ← spec.in_place_state,
+        unused_bound_input ← spec.unused_bound_input,
+        launch_latency_bound ← spec.launch_latency_bound,
+        clock_read_bytes ← clk_read_b,
+        clock_write_bytes ← clk_write_b,
+        clock_unique_bytes ← clk_unique_b,
+        compulsory_read_bytes ← comp_read,
+        compulsory_write_bytes ← comp_write,
+        compulsory_bytes ← comp_total,
+        state_equivalent_bytes ← state_equiv,
+        algorithmic_read_bytes ← alg_read,
+        algorithmic_write_bytes ← alg_write,
+        algorithmic_access_bytes ← alg_total,
+        declared_default_bytes ← spec.declared_default_bytes,
+        declared_formula_bytes ← formula_b,
+        declared_minus_compulsory ← delta_comp,
+        declared_minus_formula ← delta_formula,
+        reuse_status ← spec.reuse_status,
+        reuse_note ← spec.reuse_note,
+        output_note ← spec.output_note,
+        assumptions ← notes
+    }
+}
+
+fn compulsory_evidence(TrafficBreakdown t) → m.EvidenceQuality {
+    if t.launch_latency_bound then return m.EvidenceQuality.Estimated
+    if is_unknown_reuse(t.reuse_status) then return m.EvidenceQuality.AnalyticBound
+    return m.EvidenceQuality.DerivedExact
+}
+
+fn demands_for_compulsory(TrafficBreakdown t) → list<m.WorkDemand> {
+    mut list<m.WorkDemand> out ← []
+    let m.EvidenceQuality ev ← compulsory_evidence(t)
+
+    if t.compulsory_read_bytes ≻ 0 {
+        out.append(m.memory_demand("compulsory_reads", t.boundary, t.compulsory_read_bytes ↦ f64, m.QuantityUnit.Bytes, ev, t.reuse_note))
+    }
+    if t.compulsory_write_bytes ≻ 0 {
+        out.append(m.memory_demand("compulsory_writes", t.boundary, t.compulsory_write_bytes ↦ f64, m.QuantityUnit.Bytes, ev, "required output bytes at §"(t.boundary)))
+    }
+    if t.unused_bound_input {
+        out.append(m.wasted_memory_demand("unused_src_binding", t.boundary, t.state_plane_bytes ↦ f64, m.QuantityUnit.Bytes, "src tensor is bound only as the lane iteration domain; cell value is unused"))
+    }
+    return out
+}
+
+fn demands_for_algorithmic(TrafficBreakdown t) → list<m.WorkDemand> {
+    mut list<m.WorkDemand> out ← []
+    let string note ← "algorithmic access bytes (distinct from physical memory bandwidth); §"(t.reuse_note)
+    if t.algorithmic_read_bytes ≻ 0 {
+        out.append(m.memory_demand("algorithmic_reads", t.boundary, t.algorithmic_read_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.AnalyticBound, note))
+    }
+    if t.algorithmic_write_bytes ≻ 0 {
+        out.append(m.memory_demand("algorithmic_writes", t.boundary, t.algorithmic_write_bytes ↦ f64, m.QuantityUnit.Bytes, m.EvidenceQuality.AnalyticBound, "nominal output store bytes (distinct from physical memory bandwidth)"))
+    }
+    return out
+}
+
+fn demands_for_state_equiv(TrafficBreakdown t) → list<m.WorkDemand> {
+    if t.state_equivalent_bytes ≡ 0 then return demands_for_compulsory(t)
+    let m.EvidenceQuality ev ← when is_unknown_reuse(t.reuse_status) then m.EvidenceQuality.AnalyticBound else m.EvidenceQuality.DerivedExact
+    return [m.memory_demand("state_equivalent_io", t.boundary, t.state_equivalent_bytes ↦ f64, m.QuantityUnit.Bytes, ev, "shared state+output footprint for equivalent-output comparison across views and guards")]
+}
+
+fn model_demands(TrafficBreakdown t, TrafficBasis basis) → list<m.WorkDemand> {
+    match all basis {
+        case TrafficBasis.Algorithmic then return demands_for_algorithmic(t)
+        case TrafficBasis.StateEquivalent then return demands_for_state_equiv(t)
+        case TrafficBasis.Compulsory then return demands_for_compulsory(t)
+    }
+}
+
+fn model_evidence(TrafficBreakdown t, TrafficBasis basis) → m.EvidenceQuality {
+    match all basis {
+        case TrafficBasis.Algorithmic then return m.EvidenceQuality.AnalyticBound
+        case TrafficBasis.StateEquivalent {
+            if is_unknown_reuse(t.reuse_status) then return m.EvidenceQuality.AnalyticBound
+            return m.EvidenceQuality.DerivedExact
+        }
+        case TrafficBasis.Compulsory then return compulsory_evidence(t)
+    }
+}
+
+fn model_uncertainty(TrafficBreakdown t, TrafficBasis basis) → string {
+    match all basis {
+        case TrafficBasis.Algorithmic then return "algorithmic access rate is distinct from physical memory bandwidth; cache reuse is unknown"
+        case TrafficBasis.StateEquivalent {
+            if is_unknown_reuse(t.reuse_status) then return t.reuse_note
+            return ""
+        }
+        case TrafficBasis.Compulsory {
+            if t.launch_latency_bound or is_unknown_reuse(t.reuse_status) then return t.reuse_note
+            return ""
+        }
+    }
+}
+
+@ public
+fn build_work_model(string case_name, GridShape shape, string boundary coalesce "dram", TrafficBasis ∪ none basis coalesce null) → m.WorkModel ⇥ StencilError {
+    let TrafficBreakdown t ← compute_traffic(case_name, shape, boundary)
+    let TrafficBasis resolved_basis ← basis ⁇ TrafficBasis.Compulsory
+    let list<m.WorkDemand> demands ← model_demands(t, resolved_basis)
+    let m.EvidenceQuality ev ← model_evidence(t, resolved_basis)
+    let string uncertainty ← model_uncertainty(t, resolved_basis)
+
+    let m.WorkPhase phase ← m.WorkPhase {
+        name ← t.kernel_name,
+        demands ← demands,
+        required_serial ← true,
+        dependency_reason ← "",
+        evidence ← ev,
+        assumptions ← t.assumptions
+    }
+    let string basis_tag ← traffic_basis_name(resolved_basis)
+    return m.WorkModel {
+        name ← "stencil/§ (§)"(t.case_name, basis_tag),
+        workload_id ← t.entry_id,
+        phases ← [phase],
+        evidence ← ev,
+        assumptions ← t.assumptions,
+        uncertainty_note ← uncertainty
+    }
+}
+
+@ public
+fn build_equivalent_stencil_pair_models(GridShape shape, string boundary coalesce "dram") → list<m.WorkModel> ⇥ StencilError {
+    return [
+        build_work_model("copy-state", shape, boundary, TrafficBasis.StateEquivalent),
+        build_work_model("stencil-views", shape, boundary, TrafficBasis.StateEquivalent),
+        build_work_model("stencil-guards", shape, boundary, TrafficBasis.StateEquivalent)
+    ]
+}
+
+@ public
+fn compulsory_bandwidth(TrafficBreakdown t, f64 elapsed_seconds) → f64 ⇥ StencilError {
+    require elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 throw err_time("elapsed_seconds must be positive and finite")
+    return (t.compulsory_bytes ↦ f64) ÷ elapsed_seconds
+}
+
+@ public
+fn algorithmic_access_rate(TrafficBreakdown t, f64 elapsed_seconds) → f64 ⇥ StencilError {
+    require elapsed_seconds.finite() and elapsed_seconds ≻ 0.0 throw err_time("elapsed_seconds must be positive and finite")
+    return (t.algorithmic_access_bytes ↦ f64) ÷ elapsed_seconds
+}
+
+@ public
+fn parse_declared_bytes_from_source(string source_text) → unsigned ∪ none {
+    let list<string> lines ← source_text.split("\n")
+    mut bool in_stdout ← false
+    mut unsigned ∪ none fallback ← null
+
+    for from lines let raw {
+        let string line ← raw.trim()
+        if line.starts_with("+++ text stdout") {
+            in_stdout ← true
+            continue
+        }
+        if line.starts_with("+++ ") {
+            in_stdout ← false
+            continue
+        }
+        if line.starts_with("bytes_per_unit ") {
+            let string num_text ← line.slice(15, line.length()) ⊥ ""
+            let string trimmed ← num_text.trim()
+            let signed parsed_s ↤ trimmed ⊥ -1
+            if parsed_s ≽ 0 {
+                let unsigned parsed ← parsed_s ↦ unsigned ⊥ 0
+                if in_stdout then return parsed
+                fallback ← parsed
+            }
+        }
+    }
+
+    return fallback
+}
+
+fn describe_audit_finding(TrafficBreakdown t, bool matches_source, bool matches_formula) → string {
+    if ¬ matches_source then return "spec declared bytes differ from source bytes_per_unit"
+    if t.launch_latency_bound then return "launch-latency bound (0 grid bytes; 72 B unique clock slots)"
+    if t.unused_bound_input then return "src binding unused in body; compulsory omits state plane"
+    if ¬ matches_formula then return "declared bytes differ from full-plane formula by § B"(t.declared_minus_formula)
+    if t.declared_minus_compulsory ≢ 0 then return "declared vs compulsory delta is § B (§)"(t.declared_minus_compulsory, reuse_status_name(t.reuse_status))
+    return "declared matches compulsory (§)"(reuse_status_name(t.reuse_status))
+}
+
+@ public
+fn audit_case(string case_name, unsigned source_declared_bytes, GridShape shape, string boundary coalesce "dram") → CaseAudit ⇥ StencilError {
+    let TrafficBreakdown t ← compute_traffic(case_name, shape, boundary)
+    let bool matches_src ← source_declared_bytes ≡ t.declared_default_bytes
+    let bool matches_formula ← t.declared_default_bytes ≡ t.declared_formula_bytes
+    let string finding ← describe_audit_finding(t, matches_src, matches_formula)
+    return CaseAudit {
+        entry_id ← t.entry_id,
+        case_name ← t.case_name,
+        declared_in_source ← source_declared_bytes,
+        declared_in_spec ← t.declared_default_bytes,
+        declared_matches_source ← matches_src,
+        formula_matches_declared ← matches_formula,
+        compulsory_bytes ← t.compulsory_bytes,
+        algorithmic_access_bytes ← t.algorithmic_access_bytes,
+        delta_vs_compulsory ← t.declared_minus_compulsory,
+        delta_vs_formula ← t.declared_minus_formula,
+        reuse_status ← t.reuse_status,
+        finding ← finding
+    }
+}
+
+@ public
+fn grade_stencil(string case_name, GridShape shape, hw.HardwareProfile profile, f64 elapsed_seconds, g.GradeMode mode, string boundary coalesce "dram", bool correct coalesce true) → m.ModelEvaluation ⇥ StencilError {
+    let m.WorkModel model ← build_work_model(case_name, shape, boundary, TrafficBasis.Compulsory)
+    do {
+        return m.evaluate_model(model, profile, elapsed_seconds, mode, correct)
+    }
+    catch err {
+        throw err_model(err.message)
+    }
+}
+
+@ public
+fn format_traffic_summary(TrafficBreakdown t) → string {
+    return "§ [§] boundary=§ compulsory=§B algorithmic=§B declared=§B delta_comp=§B reuse=§"(t.case_name, t.kernel_name, t.boundary, t.compulsory_bytes, t.algorithmic_access_bytes, t.declared_default_bytes, t.declared_minus_compulsory, reuse_status_name(t.reuse_status))
+}
+
++++ faber test
+import from "faber:fs"
+import from "faber:fs/path"
+import from "./catalog" let cat
+import from "./grade" let g
+import from "./hardware" let hw
+import from "./model" let m
+import from "./model_stencil" let st
+
+fn repo_root() → string {
+    if fs.is_regular("stencil/corpus.toml") then return "."
+    if fs.is_regular("../../stencil/corpus.toml") then return "../.."
+    panic "unable to locate repository root for stencil model tests"
+}
+
+fn must_load_catalog(string root) → cat.Catalog {
+    do {
+        return cat.load_catalog(root)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_traffic(string name, st.GridShape shape) → st.TrafficBreakdown {
+    do {
+        return st.compute_traffic(name, shape)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_model(string name, st.GridShape shape, st.TrafficBasis basis) → m.WorkModel {
+    do {
+        return st.build_work_model(name, shape, st.DEFAULT_BOUNDARY, basis)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_read_text(string file_path) → string {
+    do {
+        return fs.read_file<string>(file_path)
+    }
+    catch err {
+        panic "failed to read §: §"(file_path, err)
+    }
+}
+
+fn must_audit(string name, unsigned declared, st.GridShape shape) → st.CaseAudit {
+    do {
+        return st.audit_case(name, declared, shape)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_parse_declared(string text, string name) → unsigned {
+    let unsigned ∪ none parsed ← st.parse_declared_bytes_from_source(text)
+    if parsed ⊨ none then panic "missing bytes_per_unit in §"(name)
+    return parsed
+}
+
+fn must_eval_model(m.WorkModel model, hw.HardwareProfile profile, f64 elapsed, g.GradeMode mode) → m.ModelEvaluation {
+    do {
+        return m.evaluate_model(model, profile, elapsed, mode)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_rate_compulsory(st.TrafficBreakdown t, f64 elapsed) → f64 {
+    do {
+        return st.compulsory_bandwidth(t, elapsed)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_rate_algorithmic(st.TrafficBreakdown t, f64 elapsed) → f64 {
+    do {
+        return st.algorithmic_access_rate(t, elapsed)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn must_grade(string name, st.GridShape shape, hw.HardwareProfile profile, f64 elapsed, g.GradeMode mode) → m.ModelEvaluation {
+    do {
+        return st.grade_stencil(name, shape, profile, elapsed, mode)
+    }
+    catch err {
+        panic err.message
+    }
+}
+
+fn small_grid() → st.GridShape {
+    return st.GridShape {
+        height ← 6,
+        width ← 8,
+        geo_height ← 3,
+        geo_width ← 4,
+        geo_step ← 4,
+        halo ← 2,
+        clock_slots ← 24
+    }
+}
+
+describe "catalog reconciliation across all 13 stencil entries" {
+    test "matches live catalog stencil entries and all source bytes_per_unit declarations" {
+        let string root ← repo_root()
+        let cat.Catalog catalog ← must_load_catalog(root)
+        let list<string> expected ← st.stencil_case_names()
+        mut list<string> found ← []
+
+        for from catalog.entries let entry {
+            if entry.suite ≢ "stencil" then continue
+            found.append(entry.name)
+            let string src_path ← path.join([root, entry.header_path])
+            let string src_text ← must_read_text(src_path)
+            let unsigned src_bytes ← must_parse_declared(src_text, entry.name)
+            let st.CaseAudit audit ← must_audit(entry.name, src_bytes, st.default_grid())
+            assert audit.declared_matches_source
+            assert audit.entry_id ≡ entry.id
+        }
+
+        assert found.length() ≡ 13
+        assert found.sorted() ≡ expected.sorted()
+    }
+
+    test "flags solver-stage2 576 B formula mismatch, solver-geo unused src, and solver-reduce clock write" {
+        let st.GridShape d ← st.default_grid()
+        let st.TrafficBreakdown stage2 ← must_traffic("solver-stage2", d)
+        assert stage2.declared_default_bytes ≡ 73614516
+        assert stage2.declared_formula_bytes ≡ 73615092
+        assert stage2.declared_minus_formula ≡ -576
+        assert stage2.compulsory_bytes ≡ 66986972
+
+        let st.TrafficBreakdown geo ← must_traffic("solver-geo", d)
+        assert geo.unused_bound_input
+        assert geo.compulsory_bytes ≡ 22492992
+        assert geo.declared_minus_compulsory ≡ 21953856
+
+        let st.TrafficBreakdown red ← must_traffic("solver-reduce", d)
+        assert red.compulsory_bytes ≡ 22223428
+        assert red.declared_minus_compulsory ≡ -4
+
+        let st.TrafficBreakdown adv ← must_traffic("solver-advance", d)
+        assert adv.launch_latency_bound
+        assert adv.declared_default_bytes ≡ 0
+        assert adv.compulsory_bytes ≡ 72
+        assert adv.algorithmic_access_bytes ≡ 92
+        assert st.reuse_status_name(adv.reuse_status) ≡ "launch_latency_bound"
+    }
+
+    test "reconciles default A2 grid plane sizes and compulsory totals for all 13 cases" {
+        let st.GridShape d ← st.default_grid()
+        assert st.state_plane_bytes(d) ≡ 22223424
+        assert st.elev_plane_bytes(d) ≡ 5555856
+        assert st.kinds_plane_bytes(d) ≡ 1388964
+        assert st.geo_lattice_bytes(d) ≡ 269568
+        assert st.edge_cell_count(d) ≡ 9420
+
+        assert must_traffic("copy-state", d).compulsory_bytes ≡ 44446848
+        assert must_traffic("stencil-views", d).compulsory_bytes ≡ 44446848
+        assert must_traffic("stencil-guards", d).compulsory_bytes ≡ 44493948
+        assert must_traffic("solver-recon", d).compulsory_bytes ≡ 44446848
+        assert must_traffic("solver-hll", d).compulsory_bytes ≡ 44446848
+        assert must_traffic("solver-axis", d).compulsory_bytes ≡ 44446848
+        assert must_traffic("solver-rhs-core", d).compulsory_bytes ≡ 44446848
+        assert must_traffic("solver-geo", d).compulsory_bytes ≡ 22492992
+        assert must_traffic("solver-rhs", d).compulsory_bytes ≡ 44763532
+        assert must_traffic("solver-stage1", d).compulsory_bytes ≡ 44763536
+        assert must_traffic("solver-stage2", d).compulsory_bytes ≡ 66986972
+        assert must_traffic("solver-reduce", d).compulsory_bytes ≡ 22223428
+        assert must_traffic("solver-advance", d).compulsory_bytes ≡ 72
+    }
+}
+
+describe "hand-checked small synthetic grid" {
+    test "hand-checks copy-state, solver-hll, solver-rhs, and solver-stage2 on 6x8 grid" {
+        let st.GridShape s ← small_grid()
+        assert s.height * s.width ≡ 48
+        assert st.state_plane_bytes(s) ≡ 768
+        assert st.edge_cell_count(s) ≡ 40
+        assert st.geo_lattice_bytes(s) ≡ 576
+
+        let st.TrafficBreakdown copy ← must_traffic("copy-state", s)
+        assert copy.compulsory_read_bytes ≡ 768
+        assert copy.compulsory_write_bytes ≡ 768
+        assert copy.compulsory_bytes ≡ 1536
+        assert copy.algorithmic_access_bytes ≡ 1536
+        assert st.reuse_status_name(copy.reuse_status) ≡ "no_reuse"
+
+        let st.TrafficBreakdown hll ← must_traffic("solver-hll", s)
+        assert hll.compulsory_bytes ≡ 1536
+        assert hll.algorithmic_read_bytes ≡ 1536
+        assert hll.algorithmic_write_bytes ≡ 768
+        assert hll.algorithmic_access_bytes ≡ 2304
+        assert st.reuse_status_name(hll.reuse_status) ≡ "unknown_cache_reuse"
+
+        # rhs: 768 (src) + 160 (edge elev) + 40 (edge kinds) + 576 (geo) + 16 (clock) + 768 (dst) = 2328
+        let st.TrafficBreakdown rhs ← must_traffic("solver-rhs", s)
+        assert rhs.edge_elev_bytes ≡ 160
+        assert rhs.edge_kinds_bytes ≡ 40
+        assert rhs.clock_read_bytes ≡ 16
+        assert rhs.compulsory_bytes ≡ 2328
+        assert st.reuse_status_name(rhs.reuse_status) ≡ "edge_guarded_sparse"
+
+        # stage2: 2*768 (stage + u0) + 160 + 40 + 576 + 32 (clock) + 768 (in-place write) = 3112
+        let st.TrafficBreakdown stage2 ← must_traffic("solver-stage2", s)
+        assert stage2.clock_read_bytes ≡ 32
+        assert stage2.compulsory_bytes ≡ 3112
+        assert stage2.in_place_state
+        assert stage2.algorithmic_read_bytes ≡ 9 * 768 + 768 + 160 + 40 + 12 * 16 * 48 + 32
+        assert stage2.algorithmic_write_bytes ≡ 768
+    }
+
+    test "border ring equals full grid when height or width <= 2*halo" {
+        let st.GridShape tiny ← st.GridShape {
+            height ← 4,
+            width ← 4,
+            geo_height ← 2,
+            geo_width ← 2,
+            geo_step ← 2,
+            halo ← 2,
+            clock_slots ← 24
+        }
+        assert st.edge_cell_count(tiny) ≡ 16
+    }
+}
+
+describe "useful work equivalence and reuse separation" {
+    test "preserves identical useful work across copy-state, stencil-views, and stencil-guards" {
+        let st.GridShape d ← st.default_grid()
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let list<m.WorkModel> models ↤ st.build_equivalent_stencil_pair_models(d) ⊥ []
+        assert models.length() ≡ 3
+
+        let m.ModelEvaluation ev_copy ← must_eval_model(models[0], synth, 0.0001, g.GradeMode.Production)
+        let m.ModelEvaluation ev_views ← must_eval_model(models[1], synth, 0.0001, g.GradeMode.Production)
+        let m.ModelEvaluation ev_guards ← must_eval_model(models[2], synth, 0.0001, g.GradeMode.Production)
+
+        assert ev_copy.bound.useful_bytes_nominal ≈ 44446848.0
+        assert ev_views.bound.useful_bytes_nominal ≈ 44446848.0
+        assert ev_guards.bound.useful_bytes_nominal ≈ 44446848.0
+        assert (ev_copy.bound.t_min_nominal ⁇ -1.0) ≈ (ev_views.bound.t_min_nominal ⁇ -2.0)
+        assert (ev_views.bound.t_min_nominal ⁇ -1.0) ≈ (ev_guards.bound.t_min_nominal ⁇ -2.0)
+        assert ev_views.uncertainty_notes.length() ≻ 0
+        assert ev_guards.uncertainty_notes.length() ≻ 0
+    }
+
+    test "keeps algorithmic access rate distinct from compulsory physical bandwidth" {
+        let st.GridShape d ← st.default_grid()
+        let st.TrafficBreakdown views ← must_traffic("stencil-views", d)
+        let f64 bw ← must_rate_compulsory(views, 0.001)
+        let f64 alg ← must_rate_algorithmic(views, 0.001)
+        assert alg ≈ 5.0 * bw
+
+        let m.WorkModel alg_model ← must_model("stencil-views", d, st.TrafficBasis.Algorithmic)
+        assert alg_model.name ≡ "stencil/stencil-views (algorithmic)"
+        assert alg_model.uncertainty_note.contains("distinct from physical memory bandwidth")
+    }
+
+    test "grades solver-geo excluding unused src binding as wasted work" {
+        let st.GridShape d ← st.default_grid()
+        let hw.HardwareProfile synth ← hw.synthetic_accel_fixture()
+        let m.ModelEvaluation ev ← must_grade("solver-geo", d, synth, 0.0001, g.GradeMode.Production)
+        assert ev.bound.useful_bytes_nominal ≈ 22492992.0
+        assert ev.bound.wasted_bytes ≈ 22223424.0
+        assert ev.bound.complete
+    }
+
+    test "marks unknown reuse explicitly and formats readable summaries" {
+        let st.GridShape d ← st.default_grid()
+        let st.TrafficBreakdown views ← must_traffic("stencil-views", d)
+        let m.WorkModel model ← must_model("stencil-views", d, st.TrafficBasis.Compulsory)
+        assert st.reuse_status_name(views.reuse_status) ≡ "unknown_cache_reuse"
+        assert model.uncertainty_note.contains("unknown")
+        assert st.format_traffic_summary(views).contains("compulsory=44446848B")
+        assert st.format_traffic_summary(views).contains("algorithmic=222234240B")
+    }
+}
+
+describe "validation errors" {
+    test "rejects unknown case names and invalid grids" {
+        mut bool saw_unknown ← false
+        do {
+            let _ ? ← st.compute_traffic("no-such-case", st.default_grid())
+        }
+        catch err {
+            match err {
+                case UnknownCase let ? { saw_unknown ← true }
+                default { pass }
+            }
+        }
+        assert saw_unknown
+
+        mut bool saw_bad_grid ← false
+        let st.GridShape bad ← st.GridShape {
+            height ← 0,
+            width ← 8,
+            geo_height ← 3,
+            geo_width ← 4,
+            geo_step ← 4,
+            halo ← 2,
+            clock_slots ← 24
+        }
+        do {
+            let _ ? ← st.compute_traffic("copy-state", bad)
+        }
+        catch err {
+            match err {
+                case InvalidGrid let ? { saw_bad_grid ← true }
+                default { pass }
+            }
+        }
+        assert saw_bad_grid
+    }
+}
