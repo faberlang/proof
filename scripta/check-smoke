@@ -1,129 +1,870 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env fsh
++++ toml
+locale = "en"
 
-DEVICE="cpu"
-MODE="edge"
-LIBRARY_HOME=""
++++ faber
+import from "faber:console"
+import from "faber:fs"
+import from "faber:json"
+import from "faber:process"
+import from "faber:value"
 
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --device)
-      DEVICE="${2:?missing value for --device}"
-      shift 2
-      ;;
-    --mode)
-      MODE="${2:?missing value for --mode}"
-      shift 2
-      ;;
-    --library-home)
-      LIBRARY_HOME="${2:?missing value for --library-home}"
-      shift 2
-      ;;
-    *)
-      echo "usage: $0 [--device cpu|metal] [--mode edge|nightly] [--library-home <dir>]" >&2
-      exit 64
-      ;;
-  esac
-done
+const list<string> SINGLED_OUT_GUARDS = [
+    "workload-heat2d/main.fab",
+    "workload-life/main.fab",
+    "async-await-chain/main.fab",
+    "closure-pipeline/main.fab",
+    "genus-particles/main.fab",
+    "recursion-tree/main.fab"
+]
 
-if [ -z "$LIBRARY_HOME" ] && [ -d "../gradus/src" ]; then
-  LIBRARY_HOME="$(cd .. && pwd)"
-fi
+const list<string> CPU_VISIBILITY_SUITES = [
+    "simulations",
+    "inference",
+    "training",
+    "stencil",
+    "bench-gpu"
+]
 
-case "$DEVICE" in
-  cpu|metal) ;;
-  *)
-    echo "unsupported device: $DEVICE (expected cpu or metal)" >&2
-    exit 64
-    ;;
-esac
+const list<string> METAL_VISIBILITY_SUITES = [
+    "inference",
+    "training",
+    "stencil",
+    "simulations",
+    "bench-gpu"
+]
 
-case "$MODE" in
-  edge|nightly) ;;
-  *)
-    echo "unsupported mode: $MODE (expected edge or nightly)" >&2
-    exit 64
-    ;;
-esac
-
-FABER="${FABER_BIN:-faber}"
-"$FABER" --version
-"$FABER" targets
-
-report_suite() {
-  local suite=$1
-  local dev=$2
-  local jsonl="/tmp/proof-smoke-${suite}-${dev}-$$.jsonl"
-  local err="/tmp/proof-smoke-${suite}-${dev}-$$.err"
-  local rc=0
-  if [ -n "$LIBRARY_HOME" ]; then
-    "$FABER" corpus "$suite" --library-home "$LIBRARY_HOME" --target clif-jit --device "$dev" > "$jsonl" 2> "$err" || rc=$?
-  else
-    "$FABER" corpus "$suite" --target clif-jit --device "$dev" > "$jsonl" 2> "$err" || rc=$?
-  fi
-  local summary
-  summary=$(tail -n 1 "$err")
-  echo "[$suite/$dev] $summary"
-  if [ "$suite/$dev" = "bench/cpu" ] && [ "$rc" -eq 0 ]; then
-    # Corpus can report a case timeout in JSONL while exiting zero.
-    python3 - "$jsonl" <<'PY' || rc=$?
-import json
-import sys
-
-checks = {f"{name}/main.fab": [] for name in (
-    "workload-heat2d", "workload-life",
-    "async-await-chain", "closure-pipeline", "genus-particles", "recursion-tree",
-)}
-with open(sys.argv[1], encoding="utf-8") as report:
-    for line in report:
-        row = json.loads(line)
-        case_id = row.get("case")
-        if row.get("type") == "case" and case_id in checks:
-            checks[case_id].append(row.get("status"))
-
-failed = [case_id for case_id, statuses in checks.items() if statuses != ["pass"]]
-for case_id in failed:
-    print(f"[bench/cpu] missing or failed CLIF-JIT regression case: {case_id}", file=sys.stderr)
-sys.exit(bool(failed))
-PY
-  fi
-  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    echo "- \`$suite\` (\`$dev\`): \`$summary\`" >> "$GITHUB_STEP_SUMMARY"
-  fi
-  rm -f "$jsonl" "$err"
-  return "$rc"
+class CliOptions {
+    let string device
+    let string mode
+    let string library_home
 }
 
-if [ "$DEVICE" = "cpu" ]; then
-  # bench is the strict cross-target CPU correctness gate
-  report_suite bench cpu
-  # h264-encoder native conversation-vs-serial byte-identity gate
-  h264_dir="/tmp/proof-h264-conv-$$"
-  rm -rf "$h264_dir"
-  "$FABER" build --target rust simulations/h264-encoder/conversation-smoke -o "$h264_dir" >/dev/null
-  h264_out=$("$h264_dir/h264-encoder-conversation-smoke")
-  rm -rf "$h264_dir"
-  if [ "$h264_out" != $'true\ntrue' ]; then
-    echo "[h264-conversation-smoke] expected true/true, got: $h264_out" >&2
-    exit 1
-  fi
-  echo "[h264-conversation-smoke] byte-identical stream and reconstruction (true/true)"
-  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-    echo "- \`h264-encoder/conversation-smoke\` (\`rust\`): \`byte-identical (true/true)\`" >> "$GITHUB_STEP_SUMMARY"
-  fi
-  # Run the remaining suites for visibility without masking upstream compiler lag
-  for suite in simulations inference training stencil bench-gpu; do
-    if [ -f "$suite/corpus.toml" ]; then
-      report_suite "$suite" cpu || true
-    fi
-  done
-else
-  for suite in inference training stencil simulations bench-gpu; do
-    if [ -f "$suite/corpus.toml" ]; then
-      report_suite "$suite" metal || true
-    fi
-  done
-  if [ "$MODE" = "nightly" ] && [ -f "bench/corpus.toml" ]; then
-    report_suite bench cpu
-  fi
-fi
+class CaptureResult {
+    let signed status
+    let string stdout
+    let string stderr
+}
+
+class ValidationState {
+    mut unsigned summary_count = 0
+    mut unsigned case_rows = 0
+    mut unsigned passed_rows = 0
+    mut unsigned failed_rows = 0
+    mut signed summary_cases = -1
+    mut signed summary_passed = -1
+    mut signed summary_failed = -1
+    mut list<string> errors = empty
+    mut map<string, unsigned> seen = empty
+}
+
+fn usage_text() → string {
+    return "usage: check-smoke [--device cpu|metal] [--mode edge|nightly] [--library-home <dir>]"
+}
+
+fn require_flag_value(list<string> args, signed index, string flag) → string ⇥ string {
+    let signed next ← index + 1
+
+    if next ≽ args.length() then throw "missing value for §"(flag)
+
+    return args[next]
+}
+
+fn validate_cli_values(string device, string mode) → void ⇥ string {
+    if device ∉ ["cpu", "metal"] then throw "unsupported device: § (expected cpu or metal)"(device)
+
+    if mode ∉ ["edge", "nightly"] then throw "unsupported mode: § (expected edge or nightly)"(mode)
+}
+
+fn parse_args(list<string> args) → CliOptions ⇥ string {
+    mut string device ← "cpu"
+    mut string mode ← "edge"
+    mut string library_home ← ""
+    mut signed i ← 0
+
+    for ∞ while i ≺ args.length() {
+        let string arg ← args[i]
+
+        switch arg {
+            case "--device" {
+                device ← require_flag_value(args, i, arg)
+                i ← i + 2
+            }
+            case "--mode" {
+                mode ← require_flag_value(args, i, arg)
+                i ← i + 2
+            }
+            case "--library-home" {
+                library_home ← require_flag_value(args, i, arg)
+                i ← i + 2
+            }
+            default then throw usage_text()
+        }
+    }
+
+    validate_cli_values(device, mode)
+    return CliOptions { device ← device, mode ← mode, library_home ← library_home }
+}
+
+fn resolve_library_home(string explicit_home) → string {
+    if explicit_home ≢ "" then return explicit_home
+
+    if fs.is_directory("../gradus/src") then return fs.resolve("..")
+
+    return ""
+}
+
+fn faber_executable() → string {
+    let string ∪ none configured ← process.read_env("FABER_BIN")
+
+    if configured ⊨ none then return "faber"
+
+    if configured ≡ "" then return "faber"
+
+    return configured
+}
+
+fn last_line(string text) → string {
+    let list<string> lines ← text.split("\n")
+    mut string result ← ""
+
+    for from lines let line {
+        let string trimmed ← line.trim()
+
+        if trimmed ≢ "" {
+            result ← trimmed
+        }
+    }
+
+    return result
+}
+
+fn strip_trailing_newlines(string text) → string {
+    mut string out ← text
+
+    for ∞ while out.ends_with("\n") or out.ends_with("\r") {
+        let unsigned len ← out.length()
+        out ← out.slice(0, len - 1) ⊥ out
+    }
+
+    return out
+}
+
+@ public
+fn discover_expected_cases(string suite_dir) → list<string> ⇥ string {
+    if ¬ fs.is_directory(suite_dir) then throw "[bench/cpu] missing suite directory: §"(suite_dir)
+
+    let list<string> entries ← fs.list_dir(suite_dir) ⊥ []
+    mut list<string> cases ← empty
+
+    for from entries let entry {
+        let string candidate ← fs.join([suite_dir, entry, "main.fab"])
+
+        if fs.is_regular(candidate) {
+            cases.append("§/main.fab"(entry))
+        }
+    }
+
+    if cases.length() ≡ 0 then throw "[bench/cpu] no benchmark cases found in §"(suite_dir)
+
+    return cases.sorted()
+}
+
+fn read_string_field(value obj, string key) → string ∪ none {
+    let value field ← value.get(obj, key)
+
+    if ¬ value.is_string(field) then return null
+
+    do {
+        return field ↦ string
+    }
+    catch err {
+        return null
+    }
+}
+
+fn read_int_field(value obj, string key) → signed ∪ none {
+    let value field ← value.get(obj, key)
+
+    if ¬ value.is_int(field) then return null
+
+    do {
+        return field ↦ signed
+    }
+    catch err {
+        return null
+    }
+}
+
+fn record_case_problem(mut ValidationState state, string case_id, string detail) → void {
+    if case_id ∈ SINGLED_OUT_GUARDS {
+        state.errors.append("[bench/cpu] missing or failed CLIF-JIT regression case: § (§)"(case_id, detail))
+        return
+    }
+
+    state.errors.append("[bench/cpu] §: §"(detail, case_id))
+}
+
+fn validate_case_row(value row, unsigned line_no, set<string> expected, mut ValidationState state) → void {
+    let string ∪ none case_id ← read_string_field(row, "case")
+
+    if case_id ⊨ none {
+        state.errors.append("[bench/cpu] case row at line § missing string 'case' field"(line_no))
+        return
+    }
+
+    let string ∪ none status ← read_string_field(row, "status")
+
+    if status ⊨ none {
+        record_case_problem(mut state, case_id, "missing string status at line §"(line_no))
+        return
+    }
+
+    state.case_rows ↑
+    let unsigned prev ← state.seen.get(case_id) ⁇ 0
+    state.seen[case_id] ← prev + 1
+
+    if prev ≻ 0 {
+        record_case_problem(mut state, case_id, "duplicate row")
+    }
+
+    if case_id ∉ expected {
+        state.errors.append("[bench/cpu] unexpected host case: §"(case_id))
+    }
+
+    if status ≡ "pass" {
+        state.passed_rows ↑
+        return
+    }
+
+    state.failed_rows ↑
+    let string reason ← read_string_field(row, "reason") ⁇ ""
+
+    if reason ≢ "" {
+        record_case_problem(mut state, case_id, "failed host case (status=§, reason=§)"(status, reason))
+        return
+    }
+
+    record_case_problem(mut state, case_id, "failed host case (status=§)"(status))
+}
+
+fn check_summary_value(mut ValidationState state, string label, signed actual, signed expected) → void {
+    if actual ≢ expected {
+        state.errors.append("[bench/cpu] summary mismatch for §: expected §, got §"(label, expected, actual))
+    }
+}
+
+fn validate_summary_row(value row, unsigned line_no, unsigned expected_count, mut ValidationState state) → void {
+    state.summary_count ↑
+
+    if state.summary_count ≻ 1 {
+        state.errors.append("[bench/cpu] duplicate summary row at line §"(line_no))
+    }
+
+    let signed ∪ none cases ← read_int_field(row, "cases")
+
+    if cases ⊨ none {
+        state.errors.append("[bench/cpu] truncated summary row at line §"(line_no))
+        return
+    }
+
+    let signed ∪ none passed ← read_int_field(row, "passed")
+
+    if passed ⊨ none {
+        state.errors.append("[bench/cpu] truncated summary row at line §"(line_no))
+        return
+    }
+
+    let signed ∪ none failed ← read_int_field(row, "failed")
+
+    if failed ⊨ none {
+        state.errors.append("[bench/cpu] truncated summary row at line §"(line_no))
+        return
+    }
+
+    let signed ∪ none refused ← read_int_field(row, "refused")
+
+    if refused ⊨ none {
+        state.errors.append("[bench/cpu] truncated summary row at line §"(line_no))
+        return
+    }
+
+    let signed ∪ none not_applicable ← read_int_field(row, "not_applicable")
+
+    if not_applicable ⊨ none {
+        state.errors.append("[bench/cpu] truncated summary row at line §"(line_no))
+        return
+    }
+
+    let string ∪ none status ← read_string_field(row, "status")
+
+    if status ⊨ none {
+        state.errors.append("[bench/cpu] truncated summary row at line §"(line_no))
+        return
+    }
+
+    state.summary_cases ← cases
+    state.summary_passed ← passed
+    state.summary_failed ← failed
+    let signed want ← expected_count ↦ signed ⊥ -1
+    check_summary_value(mut state, "cases", cases, want)
+    check_summary_value(mut state, "passed", passed, want)
+    check_summary_value(mut state, "failed", failed, 0)
+    check_summary_value(mut state, "refused", refused, 0)
+    check_summary_value(mut state, "not_applicable", not_applicable, 0)
+
+    if status ≢ "pass" {
+        state.errors.append("[bench/cpu] summary status expected pass, got §"(status))
+    }
+}
+
+fn validate_jsonl_line(string line, unsigned line_no, set<string> expected, unsigned expected_count, mut ValidationState state) → void {
+    let json ∪ none parsed ← json.try_parse(line)
+
+    if parsed ⊨ none {
+        state.errors.append("[bench/cpu] invalid JSONL row at line §"(line_no))
+        return
+    }
+
+    let value row ← parsed ↦ value
+    let string ∪ none row_type ← read_string_field(row, "type")
+
+    if row_type ⊨ none {
+        state.errors.append("[bench/cpu] JSONL row at line § missing string 'type' field"(line_no))
+        return
+    }
+
+    if row_type ≡ "case" {
+        validate_case_row(row, line_no, expected, mut state)
+        return
+    }
+
+    if row_type ≡ "summary" {
+        validate_summary_row(row, line_no, expected_count, mut state)
+        return
+    }
+
+    state.errors.append("[bench/cpu] unexpected JSONL row type at line §"(line_no))
+}
+
+fn check_missing_and_counts(list<string> expected_cases, mut ValidationState state) → void {
+    for from expected_cases let case_id {
+        let unsigned count ← state.seen.get(case_id) ⁇ 0
+
+        if count ≡ 0 {
+            record_case_problem(mut state, case_id, "missing host case")
+        }
+    }
+
+    if state.summary_count ≡ 0 {
+        state.errors.append("[bench/cpu] missing or truncated summary row")
+        return
+    }
+
+    if state.summary_cases ≽ 0 {
+        let signed observed ← state.case_rows ↦ signed ⊥ -1
+        let signed passed ← state.passed_rows ↦ signed ⊥ -1
+        let signed failed ← state.failed_rows ↦ signed ⊥ -1
+        let signed want_cases ← state.summary_cases
+        let signed want_passed ← state.summary_passed
+        let signed want_failed ← state.summary_failed
+        check_summary_value(mut state, "observed case rows", observed, want_cases)
+        check_summary_value(mut state, "observed passed rows", passed, want_passed)
+        check_summary_value(mut state, "observed failed rows", failed, want_failed)
+    }
+}
+
+@ public
+fn validate_bench_receipt(string jsonl, list<string> expected_cases, signed exit_code) → list<string> {
+    if exit_code ≢ 0 then return ["[bench/cpu] corpus command exited with status §"(exit_code)]
+
+    if expected_cases.length() ≡ 0 then return ["[bench/cpu] expected host case list is empty"]
+
+    mut set<string> expected ← empty
+
+    for from expected_cases let case_id {
+        expected.add(case_id)
+    }
+
+    mut ValidationState state ← ValidationState {
+        summary_count ← 0,
+        case_rows ← 0,
+        passed_rows ← 0,
+        failed_rows ← 0,
+        summary_cases ← -1,
+        summary_passed ← -1,
+        summary_failed ← -1,
+        errors ← empty,
+        seen ← empty
+    }
+    let list<string> lines ← jsonl.split("\n")
+
+    for from lines at [idx] let raw_line {
+        let string line ← raw_line.trim()
+
+        if line ≢ "" {
+            validate_jsonl_line(line, idx + 1, expected, expected_cases.length(), mut state)
+        }
+    }
+
+    check_missing_and_counts(expected_cases, mut state)
+    return state.errors
+}
+
+fn run_capture(list<string> cmd) → CaptureResult ⇥ string {
+    let value result ← process.capture(cmd) ⊥ null
+
+    if value.is_null(result) then throw "failed to run command: §"(cmd[0])
+
+    let signed status ← read_int_field(result, "status") ⁇ -1
+    let string stdout ← read_string_field(result, "stdout") ⁇ ""
+    let string stderr ← read_string_field(result, "stderr") ⁇ ""
+    return CaptureResult { status ← status, stdout ← stdout, stderr ← stderr }
+}
+
+fn emit_out(string msg) → void {
+    console.write_partial(msg) ⊥ pass
+}
+
+fn emit_err_line(string msg) → void {
+    console.warn_line(msg) ⊥ pass
+}
+
+fn emit_err_raw(string msg) → void {
+    let string clean ← strip_trailing_newlines(msg)
+
+    if clean ≢ "" {
+        console.warn_line(clean) ⊥ pass
+    }
+}
+
+fn run_and_print(list<string> cmd) → signed {
+    do {
+        let CaptureResult res ← run_capture(cmd)
+
+        if res.stdout ≢ "" {
+            emit_out(res.stdout)
+        }
+
+        if res.stderr ≢ "" {
+            emit_err_raw(res.stderr)
+        }
+
+        return res.status
+    }
+    catch err {
+        emit_err_line("§"(err))
+        return 1
+    }
+}
+
+fn append_step_summary(string line) → void {
+    let string ∪ none summary_path ← process.read_env("GITHUB_STEP_SUMMARY")
+
+    if summary_path ⊨ none then return
+
+    if summary_path ≡ "" then return
+
+    fs.append(summary_path, "§\n"(line)) ⊥ pass
+}
+
+fn corpus_command(string suite, string dev, string faber_bin, string library_home) → list<string> {
+    mut list<string> cmd ← [faber_bin, "corpus", suite]
+
+    if library_home ≢ "" {
+        cmd.append("--library-home")
+        cmd.append(library_home)
+    }
+
+    cmd.append("--target")
+    cmd.append("clif-jit")
+    cmd.append("--device")
+    cmd.append(dev)
+    return cmd
+}
+
+fn print_errors(list<string> errors) → void {
+    for from errors let err {
+        emit_err_line(err)
+    }
+}
+
+fn validate_bench_result(string suite, string jsonl, signed exit_code) → list<string> {
+    if exit_code ≢ 0 then return ["[bench/cpu] corpus command exited with status §"(exit_code)]
+
+    do {
+        let list<string> expected ← discover_expected_cases(suite)
+        return validate_bench_receipt(jsonl, expected, exit_code)
+    }
+    catch err {
+        return ["§"(err)]
+    }
+}
+
+fn report_suite(string suite, string dev, string faber_bin, string library_home) → signed {
+    let list<string> cmd ← corpus_command(suite, dev, faber_bin, library_home)
+    mut CaptureResult res ← CaptureResult { status ← 1, stdout ← "", stderr ← "" }
+
+    do {
+        res ← run_capture(cmd)
+    }
+    catch err {
+        emit_err_line("[§/§] §"(suite, dev, err))
+        return 1
+    }
+
+    let string summary ← last_line(res.stderr)
+    emit_out("[§/§] §\n"(suite, dev, summary))
+    mut signed rc ← res.status
+
+    if suite ≡ "bench" and dev ≡ "cpu" {
+        let list<string> errors ← validate_bench_result(suite, res.stdout, rc)
+
+        if errors.length() ≻ 0 {
+            print_errors(errors)
+
+            if rc ≡ 0 {
+                rc ← 1
+            }
+        }
+    }
+
+    append_step_summary("- `§` (`§`): `§`"(suite, dev, summary))
+    return rc
+}
+
+fn run_h264_smoke(string faber_bin) → bool {
+    let string ∪ none tmp_dir ← fs.create_temp_dir("", "proof-h264-conv-") ⊥ null
+
+    if tmp_dir ⊨ none {
+        emit_err_line("[h264-conversation-smoke] failed to create temp dir")
+        return false
+    }
+
+    let list<string> build_cmd ← [
+        faber_bin,
+        "build",
+        "--target",
+        "rust",
+        "simulations/h264-encoder/conversation-smoke",
+        "-o",
+        tmp_dir
+    ]
+    mut CaptureResult build_res ← CaptureResult { status ← 1, stdout ← "", stderr ← "" }
+
+    do {
+        build_res ← run_capture(build_cmd)
+    }
+    catch err {
+        fs.remove_tree(tmp_dir) ⊥ pass
+        emit_err_line("[h264-conversation-smoke] §"(err))
+        return false
+    }
+
+    if build_res.status ≢ 0 {
+        if build_res.stderr ≢ "" {
+            emit_err_raw(build_res.stderr)
+        }
+
+        fs.remove_tree(tmp_dir) ⊥ pass
+        return false
+    }
+
+    let string binary ← fs.join([tmp_dir, "h264-encoder-conversation-smoke"])
+    mut CaptureResult run_res ← CaptureResult { status ← 1, stdout ← "", stderr ← "" }
+
+    do {
+        run_res ← run_capture([binary])
+    }
+    catch err {
+        fs.remove_tree(tmp_dir) ⊥ pass
+        emit_err_line("[h264-conversation-smoke] §"(err))
+        return false
+    }
+
+    fs.remove_tree(tmp_dir) ⊥ pass
+
+    if run_res.status ≢ 0 {
+        emit_err_line("[h264-conversation-smoke] exited with status §"(run_res.status))
+        return false
+    }
+
+    let string actual ← strip_trailing_newlines(run_res.stdout)
+
+    if actual ≢ "true\ntrue" {
+        emit_err_line("[h264-conversation-smoke] expected true/true, got: §"(actual))
+        return false
+    }
+
+    emit_out("[h264-conversation-smoke] byte-identical stream and reconstruction (true/true)\n")
+    append_step_summary("- `h264-encoder/conversation-smoke` (`rust`): `byte-identical (true/true)`")
+    return true
+}
+
+fn run_visibility_suites(list<string> suites, string dev, string faber_bin, string library_home) → void {
+    for from suites let suite {
+        if fs.is_regular("§/corpus.toml"(suite)) {
+            let signed ? ← report_suite(suite, dev, faber_bin, library_home)
+        }
+    }
+}
+
+fn run_smoke(CliOptions opts, string faber_bin, string library_home) → signed {
+    let signed ver_rc ← run_and_print([faber_bin, "--version"])
+
+    if ver_rc ≢ 0 then return ver_rc
+
+    let signed tgt_rc ← run_and_print([faber_bin, "targets"])
+
+    if tgt_rc ≢ 0 then return tgt_rc
+
+    if opts.device ≡ "cpu" {
+        let signed bench_rc ← report_suite("bench", "cpu", faber_bin, library_home)
+
+        if bench_rc ≢ 0 then return bench_rc
+
+        if ¬ run_h264_smoke(faber_bin) then return 1
+
+        run_visibility_suites(CPU_VISIBILITY_SUITES, "cpu", faber_bin, library_home)
+        return 0
+    }
+
+    run_visibility_suites(METAL_VISIBILITY_SUITES, "metal", faber_bin, library_home)
+
+    if opts.mode ≡ "nightly" and fs.is_regular("bench/corpus.toml") {
+        return report_suite("bench", "cpu", faber_bin, library_home)
+    }
+
+    return 0
+}
+
+main {
+    do {
+        let CliOptions opts ← parse_args(process.argv())
+        let string library_home ← resolve_library_home(opts.library_home)
+        let string faber_bin ← faber_executable()
+        let signed rc ← run_smoke(opts, faber_bin, library_home)
+
+        if rc ≢ 0 {
+            process.exit_process(rc)
+        }
+    }
+    catch err {
+        emit_err_line("§"(err))
+        process.exit_process(64)
+    }
+}
+
++++ faber test
+import from "faber:fs"
+
+fn guard_cases() → list<string> {
+    return [
+        "workload-heat2d/main.fab",
+        "workload-life/main.fab",
+        "async-await-chain/main.fab",
+        "closure-pipeline/main.fab",
+        "genus-particles/main.fab",
+        "recursion-tree/main.fab"
+    ]
+}
+
+fn case_row(string case_id, string status, string reason coalesce "") → string {
+    if reason ≡ "" {
+        return «{"type":"case","case":"§","status":"§"}»(case_id, status)
+    }
+
+    return «{"type":"case","case":"§","status":"§","reason":"§"}»(case_id, status, reason)
+}
+
+fn summary_row(signed total, signed passed, signed failed, string status coalesce "pass") → string {
+    return «{"type":"summary","cases":§,"passed":§,"failed":§,"refused":0,"not_applicable":0,"status":"§"}»(total, passed, failed, status)
+}
+
+fn expected_fixture() → list<string> {
+    return [
+        "alpha-case/main.fab",
+        "async-await-chain/main.fab",
+        "closure-pipeline/main.fab",
+        "genus-particles/main.fab",
+        "recursion-tree/main.fab",
+        "workload-heat2d/main.fab",
+        "workload-life/main.fab"
+    ]
+}
+
+fn all_passing_rows(list<string> cases) → list<string> {
+    mut list<string> rows ← empty
+
+    for from cases let case_id {
+        rows.append(case_row(case_id, "pass"))
+    }
+
+    return rows
+}
+
+describe "validate_bench_receipt" {
+    test "accepts a clean complete receipt" {
+        let list<string> expected ← expected_fixture()
+        mut list<string> lines ← all_passing_rows(expected)
+        lines.append(summary_row(expected.length(), expected.length(), 0))
+        let list<string> errors ← validate_bench_receipt(lines.join("\n"), expected, 0)
+        assert errors.length() ≡ 0
+    }
+
+    test "rejects an exit-zero failed row outside the six controls" {
+        let list<string> expected ← expected_fixture()
+        mut list<string> lines ← empty
+
+        for from expected let case_id {
+            if case_id ≡ "alpha-case/main.fab" {
+                lines.append(case_row(case_id, "fail", "checksum mismatch"))
+            }
+            else {
+                lines.append(case_row(case_id, "pass"))
+            }
+        }
+
+        lines.append(summary_row(expected.length(), expected.length() - 1, 1, "fail"))
+        let list<string> errors ← validate_bench_receipt(lines.join("\n"), expected, 0)
+        assert errors.length() ≻ 0
+        assert errors.any(fn (string e) ∴ e.contains("alpha-case/main.fab"))
+    }
+
+    test "rejects an exit-zero failed row even when summary claims pass" {
+        let list<string> expected ← expected_fixture()
+        mut list<string> lines ← empty
+
+        for from expected let case_id {
+            if case_id ≡ "alpha-case/main.fab" {
+                lines.append(case_row(case_id, "fail", "timeout"))
+            }
+            else {
+                lines.append(case_row(case_id, "pass"))
+            }
+        }
+
+        lines.append(summary_row(expected.length(), expected.length(), 0, "pass"))
+        let list<string> errors ← validate_bench_receipt(lines.join("\n"), expected, 0)
+        assert errors.any(fn (string e) ∴ e.contains("alpha-case/main.fab"))
+        assert errors.any(fn (string e) ∴ e.contains("observed passed rows"))
+        assert errors.any(fn (string e) ∴ e.contains("observed failed rows"))
+    }
+
+    test "preserves singled-out regression control messages on timeout" {
+        let list<string> expected ← expected_fixture()
+
+        for from guard_cases() let guard_id {
+            mut list<string> lines ← empty
+
+            for from expected let case_id {
+                if case_id ≡ guard_id {
+                    lines.append(case_row(case_id, "fail", "timeout: clif-jit did not finish within 5s"))
+                }
+                else {
+                    lines.append(case_row(case_id, "pass"))
+                }
+            }
+
+            lines.append(summary_row(expected.length(), expected.length() - 1, 1, "fail"))
+            let list<string> errors ← validate_bench_receipt(lines.join("\n"), expected, 0)
+            assert errors.any(fn (string e) capture ∴ e.contains("regression case: §"(guard_id)))
+        }
+    }
+
+    test "rejects duplicate rows" {
+        let list<string> expected ← expected_fixture()
+        mut list<string> lines ← all_passing_rows(expected)
+        lines.append(case_row("alpha-case/main.fab", "pass"))
+        lines.append(summary_row(expected.length(), expected.length(), 0))
+        let list<string> errors ← validate_bench_receipt(lines.join("\n"), expected, 0)
+        assert errors.any(fn (string e) ∴ e.contains("duplicate row") and e.contains("alpha-case/main.fab"))
+    }
+
+    test "rejects missing rows" {
+        let list<string> expected ← expected_fixture()
+        mut list<string> lines ← empty
+
+        for from expected let case_id {
+            if case_id ≢ "alpha-case/main.fab" {
+                lines.append(case_row(case_id, "pass"))
+            }
+        }
+
+        lines.append(summary_row(expected.length(), expected.length() - 1, 0))
+        let list<string> errors ← validate_bench_receipt(lines.join("\n"), expected, 0)
+        assert errors.any(fn (string e) ∴ e.contains("missing host case") and e.contains("alpha-case/main.fab"))
+    }
+
+    test "rejects missing and duplicate singled-out guard rows" {
+        let list<string> expected ← expected_fixture()
+        mut list<string> missing_lines ← empty
+
+        for from expected let case_id {
+            if case_id ≢ "workload-heat2d/main.fab" {
+                missing_lines.append(case_row(case_id, "pass"))
+            }
+        }
+
+        missing_lines.append(summary_row(expected.length(), expected.length() - 1, 0))
+        let list<string> missing_errors ← validate_bench_receipt(missing_lines.join("\n"), expected, 0)
+        assert missing_errors.any(fn (string e) ∴ e.contains("regression case: workload-heat2d/main.fab"))
+
+        mut list<string> dup_lines ← all_passing_rows(expected)
+        dup_lines.append(case_row("workload-heat2d/main.fab", "pass"))
+        dup_lines.append(summary_row(expected.length(), expected.length(), 0))
+        let list<string> dup_errors ← validate_bench_receipt(dup_lines.join("\n"), expected, 0)
+        assert dup_errors.any(fn (string e) ∴ e.contains("regression case: workload-heat2d/main.fab"))
+    }
+
+    test "rejects truncated summary row" {
+        let list<string> expected ← expected_fixture()
+        let list<string> missing_summary ← all_passing_rows(expected)
+        let list<string> missing_errors ← validate_bench_receipt(missing_summary.join("\n"), expected, 0)
+        assert missing_errors.any(fn (string e) ∴ e.contains("missing or truncated summary"))
+
+        mut list<string> cut_json ← all_passing_rows(expected)
+        cut_json.append(«{"type":"summary","cases":7,"pass»)
+        let list<string> cut_errors ← validate_bench_receipt(cut_json.join("\n"), expected, 0)
+        assert cut_errors.any(fn (string e) ∴ e.contains("invalid JSONL row"))
+        assert cut_errors.any(fn (string e) ∴ e.contains("missing or truncated summary"))
+
+        mut list<string> partial_fields ← all_passing_rows(expected)
+        partial_fields.append(«{"type":"summary","cases":7}»)
+        let list<string> partial_errors ← validate_bench_receipt(partial_fields.join("\n"), expected, 0)
+        assert partial_errors.any(fn (string e) ∴ e.contains("truncated summary row"))
+    }
+
+    test "rejects nonzero command exit" {
+        let list<string> expected ← expected_fixture()
+        mut list<string> lines ← all_passing_rows(expected)
+        lines.append(summary_row(expected.length(), expected.length(), 0))
+        let list<string> errors ← validate_bench_receipt(lines.join("\n"), expected, 2)
+        assert errors.length() ≡ 1
+        assert errors[0].contains("status 2")
+    }
+}
+
+describe "discover_expected_cases" {
+    test "derives sorted case IDs from main.fab subdirectories" {
+        let string tmp_dir ← fs.create_temp_dir("", "check-smoke-discover-") ⊥ ""
+        assert tmp_dir ≢ ""
+
+        do {
+            fs.create_dir(fs.join([tmp_dir, "zeta"]))
+            fs.write_file(fs.join([tmp_dir, "zeta", "main.fab"]), "main { pass }\n")
+            fs.create_dir(fs.join([tmp_dir, "alpha"]))
+            fs.write_file(fs.join([tmp_dir, "alpha", "main.fab"]), "main { pass }\n")
+            fs.create_dir(fs.join([tmp_dir, "ignored"]))
+            fs.write_file(fs.join([tmp_dir, "ignored", "notes.txt"]), "skip\n")
+            let list<string> found ← discover_expected_cases(tmp_dir)
+            assert found ≅ ["alpha/main.fab", "zeta/main.fab"]
+        }
+        catch err {
+            fs.remove_tree(tmp_dir) ⊥ pass
+            assert false
+        }
+
+        fs.remove_tree(tmp_dir) ⊥ pass
+    }
+}
