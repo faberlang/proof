@@ -421,14 +421,14 @@ def main() -> int:
         for row_name, src, expected_row in HOST_MATRIX_PROBES:
             p = tmpdir / f"host_{row_name}.fab"
             p.write_text(src, encoding="utf-8")
-            for target, exp in zip(HOST_TARGETS, expected_row):
+            for target, exp in zip(HOST_TARGETS, expected_row, strict=True):
                 needle = EMITTED_CODE_NEEDLES.get((row_name, target))
                 tasks.append((f"host:{row_name}:{target}", ["emit", "-t", target], p, exp, needle))
 
         for row_name, src, expected_row in KIR_MATRIX_PROBES:
             p = tmpdir / f"kir_{row_name}.fab"
             p.write_text(src, encoding="utf-8")
-            for target, exp in zip(KIR_TARGETS, expected_row):
+            for target, exp in zip(KIR_TARGETS, expected_row, strict=True):
                 tasks.append((f"kir:{row_name}:{target}", ["emit", "-t", "kir", "--kir-target", target], p, exp, None))
 
         for name, src, expected_rc, needle in KIR_CPU_RUN_PROBES:
@@ -492,6 +492,16 @@ def main() -> int:
 
     unavailable_wasm = sum(item[3] == "UNAVAILABLE_WASM_E1933" for item in tasks)
     unavailable_sexp = sum(item[3] == "UNAVAILABLE_SEXP" for item in tasks)
+    # Check the aggregate counts in Section 7 as well as each individual result.
+    host = [task[3] for task in tasks if task[0].startswith("host:")]
+    emitted = host.count("OK")
+    unavailable = unavailable_wasm + unavailable_sexp
+    restricted = len(host) - emitted - unavailable
+    counts = f"{emitted} produced output and {restricted} encountered a compiler or target restriction"
+    section = Path(__file__).resolve().parents[1] / "sections/07-targets-diagnostics-tradeoffs.tex"
+    if len(host) != 220 or unavailable != 41 or counts not in section.read_text(encoding="utf-8"):
+        raise RuntimeError(f"host matrix and Section 7 disagree: {counts}, {unavailable} unavailable")
+    print(f"[build] Host matrix: {counts}, {unavailable} unavailable.")
     print(f"[build] Verified {len(tasks)} probes: {unavailable_wasm} wasm plugin incompatibilities, "
           f"{unavailable_sexp} missing sexp plugins, and "
           f"{len(tasks) - unavailable_wasm - unavailable_sexp} other asserted outcomes.")
