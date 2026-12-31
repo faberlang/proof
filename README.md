@@ -10,9 +10,9 @@ Built automatically from LaTeX sources and published inline via [GitHub Pages](h
 
 | # | Title | Version | PDF |
 | :---: | --- | --- | --- |
-| `00` | [Introducing Faber](papers/00-introducing-faber/README.md) | Rev 2 (`1.33.0`, living) | [00-introducing-faber.pdf](https://faberlang.github.io/proof/papers/00-introducing-faber.pdf) |
+| `00` | [Introducing Faber](papers/00-introducing-faber/README.md) | Rev 3 (`1.45.0`, living) | [00-introducing-faber.pdf](https://faberlang.github.io/proof/papers/00-introducing-faber.pdf) |
 | `01` | [Single-Source GPU Computing from Laptop to 8× B300](papers/01-single-source-gpu-scaling/README.md) | Rev 2 (`faber 1.33.0`) | [01-single-source-gpu-scaling.pdf](https://faberlang.github.io/proof/papers/01-single-source-gpu-scaling.pdf) |
-| `03` | [One Sign, One Job: Lexical Semiotics, Mathematical Glyphs, and Positional Keywords in Faber](papers/03-lexical-semiotics/README.md) | `faber 1.33.0` | [03-lexical-semiotics.pdf](https://faberlang.github.io/proof/papers/03-lexical-semiotics.pdf) |
+| `03` | [One Sign, One Job: Lexical Semiotics, Mathematical Glyphs, and Positional Keywords in Faber](papers/03-lexical-semiotics/README.md) | `faber 1.45.0` | [03-lexical-semiotics.pdf](https://faberlang.github.io/proof/papers/03-lexical-semiotics.pdf) |
 
 ## Install `faber`
 

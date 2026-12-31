@@ -1,35 +1,30 @@
-\section{Current Status, Boundaries, and Companion Papers}
+\section{Status, Boundaries, and Companion Papers}
 \label{sec:status}
 
-Faber is an experimental pre-2.0 language in its discovery edition (\code{balbus}; Rev.~2 reflects Faber~\code{1.33.0}): syntax, IR schemas, and standard library modules evolve without legacy compatibility shims prior to edition stabilization (\code{hyginus}). Table~\ref{tab:status} summarizes what executes natively today versus what remains compile-only, refused by name, or planned.
+This revision describes Faber 1.45.0, an experimental language whose syntax and implementation continue to evolve. Table~\ref{tab:status} separates selected available facilities from limitations relevant to interpretation of the examples.
 
 \begin{table}[h]
 \centering
-\caption{Implementation maturity boundary at Faber~\code{1.33.0} (\code{balbus} discovery edition).}
+\caption{Selected implementation boundaries in Faber 1.45.0.}
 \label{tab:status}
 \footnotesize
 \begin{tabularx}{\linewidth}{@{}lXX@{}}
 \toprule
-\textbf{Subsystem} & \textbf{Runs on Hardware Today} & \textbf{Compile-Only, Refused, or Planned} \\
+\textbf{Area} & \textbf{Available facilities} & \textbf{Boundary} \\
 \midrule
-Host \& Memory & Native Cranelift JIT/AOT and \code{fsh} shell; root arena, bounded inline containers, frame-scoped tensor recycling, \code{inf} pooling; synchronous \code{call}/\code{@ answer} route conversations (JIT, AOT, interpreter, Rust/Go/TS). & Child arena regions for mid-run reclamation of unbounded lists/maps/strings (limits daemon workloads); concurrent handler scheduling; static ring channels (\code{channel<O, R, size N>}), interrupt routes, and \code{static async}. \\
+Host and memory & Native host execution, root allocation, opt-in scoped arenas, tensor recycling, and direct route replies. & Ordinary root allocations may remain until exit; arena eligibility is restricted and route handlers currently dispatch synchronously. \\
 \addlinespace[3pt]
-Numerics & Arbitrary-width host integers (\code{signed[W]}/\code{unsigned[W]}/\code{bits[W]} up to 65,535 bits) and ranged float/int store policies; \code{float[S,E,M]}, \code{UE8M0}, \code{decimal[W,S]}, \code{cf32}/\code{cf64} (including CPU complex tensors), and shaped \code{↠}/\code{↞} casts. & \code{saturating<float>}, ranged float cells, \code{complex<T>}, and $>64$-bit integers inside GPU kernels (refused by name); non-IEEE FP8 encodings (handled explicitly in Gradus). \\
+Language & Fourteen sealed reader locales, locale conversion, static facts, finite spaces and typed points. & A space is not tensor storage; support for particular operations and targets must be checked separately. \\
 \addlinespace[3pt]
-Language \& Locales & 13 sealed locale packs with full diagnostic translations and lossless \code{faber convert}; unified range/null narrowing and proven-index lowering; scoped \code{<via P>} policy dispatch; canonical S-expression \code{faber emit --target hir|mir|kir} and \code{faber-emit-*} plugins. & Tensor window values/\code{⇇} destinations and \code{return thread} (not yet lowered); non-Cranelift field-map lowering; cross-module ordinary kernel helpers. \\
+Devices & Structured kernels and CPU and accelerator execution paths. & Hardware, installed components, and target-specific lowering determine availability. CPU results do not measure GPU performance. \\
 \addlinespace[3pt]
-Kernels \& Devices & \code{KIR} execution on multicore CPU workers, Apple Metal, and NVIDIA CUDA PTX (with pooled device residency and separate CUDA transfer stream); cooperative \code{thread group}, indexed \code{.gather()}/\code{.scatter<via>}, fused causal \code{.attention}, and partitioned cluster execution. & AMD AMDGCN (LLVM IR and early native \code{gfx942} HSACO encoder, unbenchmarked on discrete AMD hardware); WebGPU WGSL via external \code{faber-emit-wgsl} plugin; overlapping independent compute launches; host-side \code{for ... thread} outside kernels (sequential on Cranelift); non-causal \code{.attention}. \\
-\addlinespace[3pt]
-Autodiff \& Suites & \code{AIR} compile-time reverse-mode VJP companions; validated StableHLO MLIR export (emit-only); physical simulations, systems workloads, Gradus CPU/Metal quantization and decode suites, and Proof GPU inference/training benchmarks. & Stable user-facing gradient request surface (currently experimental); record-shaped device AD gradients (host/CPU only); unrolled-loop AD optimizations; TPU runtime execution; CUDA comparators for Gradus quantization and multi-node cluster throughput benchmarks. \\
+Differentiation & Compile-time derivative generation for eligible computations; optional StableHLO export path. & The gradient surface is experimental; emitted output is not evidence of execution on a target. \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-\paragraph{Open-core distribution and reproducibility}
-Faber follows an \textbf{open-core compiler model}. The public \code{faber} repository (\url{https://github.com/faberlang/faber}, dual-licensed MIT / Apache-2.0, exported from the Radix compiler workspace) contains the entire core needed to inspect, audit, build, and execute host programs from source: lexer, parser, diagnostics, type checker, static-fact passes, \code{HIR}, \code{MIR}, \code{KIR} core and lowering (enabling public compile-only \code{faber emit --target kir}), canonical formatter and locale converter, opt-in reference MIR interpreter (\code{--features interpreter}, omitted from release binaries), C11 backend, native Cranelift backend with its root-arena host runtime, canonical grammar, all 13 sealed locale packs, the \code{norma:*} standard library, and the conformance corpus. Hardware \code{KIR} printers and device runtimes (including native \code{--device cpu}, \code{--device metal}, and \code{--device cuda} execution), \code{AIR} lowering, and in-tree secondary target emitters (Rust, Go, TypeScript, Swift, Python, WebAssembly, StableHLO, Racket) remain private source in Radix and ship in official prebuilt binaries (\url{https://github.com/faberlang/releases}) for macOS (Apple silicon) and Linux (x86-64). Open-source source builds can therefore check, format, convert, run native Cranelift host programs, export validated \code{KIR} S-expression documents for external \code{faber-emit-*} backends, and execute kernels through the opt-in MIR interpreter without vendor lock-in—while native device execution uses the prebuilt release binaries. Alongside the compiler core, \textbf{Gradus}, \textbf{Proof} (including Paper~00 sources), and the language documentation (\url{https://faberlang.org}) are public.
+\paragraph{Source and reproducibility}
+The public \code{faber} repository (\url{https://github.com/faberlang/faber}) distributes compiler and device source under its stated licenses; official prebuilt binaries are published at \url{https://github.com/faberlang/releases}. The public Proof repository supplies this paper's source and examples. A verified local build checks and executes each embedded listing, compares English and Simplified Chinese CPU outputs, and checks listings extracted from the PDF. The explicitly unverified build omits compiler execution. These checks establish the tested examples' behavior on the selected compiler, not parity across every target.
 
-\paragraph{What Paper~00 intentionally does not claim}
-This paper presents Faber's design premise, core semantics, and system architecture. Local builds via \code{scripta/build} run verified by default—requiring a usable \code{faber} compiler and \code{pdftotext}, checking and executing every embedded listing, asserting EN/ZH output parity, and re-checking each listing after PDF text extraction to guard against glyph corruption—whereas \code{--unverified} skips compiler execution (published PDFs built without compiler verification are not independently compiler-verified unless rebuilt locally with \code{scripta/build}). Paper~00 does \emph{not} claim empirical proof that LLM authoring or human diff review is faster or more accurate in Faber than in Rust, Python, or Mojo; controlled multi-model pass@1, semantic-correctness, token-budget, and human comprehension studies are scoped for a dedicated future report. Likewise, Paper~00 omits throughput tables so this overview remains durable across commits.
-
-\paragraph{The numbered paper series}
-Deep technical dives and pinned, single-snapshot empirical evaluations are published as separate numbered reports alongside this living overview—starting with \textbf{Paper~01} (\emph{Single-Source GPU Computing from Laptop to 8$\times$ B300}), with further reports covering destination-owned numerics, compile-time autodiff, and empirical authoring studies as subsystems mature.
+\paragraph{Scope of the claims}
+The proposed benefits for automated authorship and human review remain hypotheses, not measured outcomes. This overview omits throughput tables. The numbered companion reports include pinned, historical studies; their observations apply to the compiler versions and hardware identified in those reports. Paper~01 studies single-source GPU computing, Paper~04, \emph{One Canonical AST, Fourteen Sealed Locales}, describes the locale design, and Paper~05 discusses the compiler representations.

@@ -1,6 +1,6 @@
 # Paper 00: Introducing Faber
 
-Living technical overview of the **Faber** programming language: its post-keyboard design premise (*an LLM writes the code, a human reads it*), surface regularity, sealed multi-locale surfaces, value and memory lifecycle, destination-owned numerics, predictable local static facts, and four-IR ecosystem architecture.
+Rev. 3 (Faber 1.45.0), a living technical overview of the **Faber** programming language: its post-keyboard design premise (*an LLM writes the code, a human reads it*), surface regularity, sealed multi-locale surfaces, value and memory lifecycle, destination-owned numerics, predictable local static facts, and purpose-built compiler representations.
 
 **Read online:** [00-introducing-faber.pdf](https://faberlang.github.io/proof/papers/00-introducing-faber.pdf) (built and published automatically via GitHub Pages).
 

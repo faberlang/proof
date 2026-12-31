@@ -1,6 +1,6 @@
 # Paper 07: Destination-Owned Numerics: Exact Intermediates, Store Policies, and Parameterized Floating Point
 
-**Pinned Language & Numeric-Semantics Report (`faber 1.33.0`, `2026-12-07`)**
+**Pinned Language & Numeric-Semantics Report (`faber 1.45.0`, `2026-12-31`)**
 
 **Read online:** [07-destination-owned-numerics.pdf](https://faberlang.github.io/proof/papers/07-destination-owned-numerics.pdf) (built and published automatically via [GitHub Pages](https://faberlang.github.io/proof/)).
 
@@ -16,8 +16,8 @@ Requires [`tectonic`](https://tectonic-typesetting.github.io/) (or `xelatex` + `
 
 A verified build:
 1. Runs `faber check --deny-warnings` on every `examples/*.fab` file.
-2. Executes every example (`--device cpu` and `--device cpu --deterministic` for the kernel listing `03_host_vs_kernel_floats.fab`; `--device metal` was additionally verified separately on Apple Silicon hardware) and asserts exact verbatim `stdout`.
-3. Runs `scripta/verify-prose-probes.py` to live-verify compile-time refusal codes, runtime traps, behavioral witnesses, all six disclosed `faber 1.33.0` compiler defects, and the full 10-host × 22-feature plus 5-kernel × 15-feature capability matrices (including emitted-code checks for `OK*`/`OK†`/`OK‡` cells) against `faber 1.33.0`.
+2. Executes every example (`--device cpu` and `--device cpu --deterministic` for the kernel listing `03_host_vs_kernel_floats.fab`) and asserts exact verbatim `stdout`.
+3. Runs `scripta/verify-prose-probes.py` for diagnostic, behavioral, and target probes against `faber 1.45.0`. The manuscript distinguishes current results from the historical 1.33.0 census.
 4. Compiles `main.tex` via `tectonic` (or `xelatex` + `bibtex`) and fails on any `Missing character`, undefined citation/reference, `Overfull \hbox`, or `Overfull \vbox`.
 5. Extracts text from the compiled PDF with `pdftotext` and verifies every embedded `.fab` listing matches source codepoint-verbatim per trimmed line and re-passes `faber check --deny-warnings`.
 6. Runs `../../scripta/check-public-hygiene`.

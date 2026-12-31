@@ -1,6 +1,6 @@
 # Paper 03: One Sign, One Job: Lexical Semiotics, Mathematical Glyphs, and Positional Keywords in Faber
 
-**Pinned Language Design & Front-End Report (`faber 1.33.0`, `2026-12-07`)**
+**Pinned Language Design & Front-End Report (`faber 1.45.0`, `2026-12-31`)**
 
 **Read online:** [03-lexical-semiotics.pdf](https://faberlang.github.io/proof/papers/03-lexical-semiotics.pdf) (built and published automatically via [GitHub Pages](https://faberlang.github.io/proof/)).
 

@@ -67,13 +67,13 @@ def main() -> int:
         return 1
 
     # Guard against xeCJK deleting mandatory spaces inside inline Chinese code spans.
-    for collapsed in ("整数经由", "经由向下取整", "@ 内核函数"):
+    for collapsed in ("设有符号", "有符号经由", "经由向下取整", "@ 内核函数"):
         if collapsed in pdf_text:
             print(f"error: xeCJK collapsed mandatory space in inline CJK code span ({collapsed!r})", file=sys.stderr)
             return 1
 
     normalized_text = re.sub(r"\s+", " ", pdf_text)
-    for expected in ("整数 经由", "经由 向下取整", "@ 内核 函数"):
+    for expected in ("设 有符号", "有符号 经由", "经由 向下取整"):
         if expected not in normalized_text:
             print(
                 f"error: expected spaced inline CJK code span missing from extracted PDF text ({expected!r})",

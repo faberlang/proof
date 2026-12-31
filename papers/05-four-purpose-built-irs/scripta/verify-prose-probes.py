@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Live-verify Paper 05 prose claims, IR S-expression schema headers,
-embedded KIR Table 5 target JSON descriptors, Figure 2-4 output anchors,
-in-file HIR cache freshness/tampering checks, all Table 6 fail-closed refusal
-diagnostics, and external faber-emit-* plugin handshakes against `faber 1.33.0`.
+"""Check Paper 05 IR schemas, target profiles, cache integrity, selected
+acceptance and refusal cases, and mock plugin handshakes against Faber 1.45.0.
+Report optional emitters that are unavailable separately from feature behavior.
 """
 
 from __future__ import annotations
@@ -30,6 +29,9 @@ def run(
     return subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=cwd)
 
 
+unavailable_probes: list[str] = []
+
+
 def assert_res(
     label: str,
     res: subprocess.CompletedProcess[str],
@@ -38,6 +40,19 @@ def assert_res(
     must_contain: list[str] | None = None,
 ) -> None:
     combined = res.stdout + "\n" + res.stderr
+    # An optional external emitter may be absent from the release installation.
+    # Assert its precise absence for each input; retain the original content or
+    # refusal assertions below for installations that provide the emitter.
+    optional = {"emit-sexp": "sexp", "fma-sexp": "sexp", "sexp-i128": "sexp",
+                "stablehlo-emit": "stablehlo", "stablehlo-main-refusal": "stablehlo",
+                "stablehlo-hostfn-refusal": "stablehlo", "stablehlo-string-refusal": "stablehlo",
+                "metal-text": "metal-text", "f64-metal-text": "metal-text"}
+    if label in optional and res.returncode == 69:
+        expected = f"no executable `faber-emit-{optional[label]}`"
+        if expected not in combined:
+            raise AssertionError(f"[{label}] unexpected unavailable diagnostic: {combined}")
+        unavailable_probes.append(label)
+        return
     if res.returncode != rc:
         raise AssertionError(
             f"[{label}] expected exit {rc}, got {res.returncode}\n"
@@ -90,7 +105,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="paper05-probes-") as td:
         tmp = Path(td)
 
-        # 1. Pure multi-target probe (Figures 3 & 4 anchors: HIR schema 157, MIR schema 2, Racket sexp)
+        # 1. Pure multi-target probe (Figures 3 & 4 anchors: HIR schema 173, MIR schema 2, Racket sexp)
         clean_fab = tmp / "clamp_step.fab"
         clean_fab.write_text(
             "@ public\n"
@@ -110,8 +125,8 @@ def main() -> int:
             run([faber, "emit", "-t", "hir", str(clean_fab)]),
             rc=0,
             must_contain=[
-                "+++ sexp hir sha256:91dfd6e8fd406638effe311b80488d52d70552117df909b2fe6f39b411b3d772",
-                "(header 157 7637414796451477971)",
+                "+++ sexp hir sha256:7acf0c4a6baf7d8f4a747639e00c05071a0224e305f742cbcdb4bf858e81f8c9",
+                "(header 173 12096131061528053179)",
                 '"clamp_step.fab"',
             ],
         )
@@ -130,6 +145,20 @@ def main() -> int:
             must_contain=["#lang racket", "(let loop ((p0 'b0))", "(faber-trap (string-append (format"],
         )
         pos_probes += 1
+
+        assert_res("emit-air", run([faber, "emit", "-t", "air", str(ex1)]), rc=0,
+                   must_contain=["+++ sexp air", "(schema 1)"])
+        assert_res("emit-lir", run([faber, "emit", "-t", "lir", str(ex1)]), rc=0,
+                   must_contain=["+++ sexp lir", "(schema 1)"])
+        reflection = run([faber, "emit", "-t", "metal", "--reflection", str(ex3)])
+        assert_res("metal-reflection", reflection, rc=0)
+        metadata = json.loads(reflection.stdout)
+        check(metadata["schema_version"] == 1 and metadata["target"] == "metal", "reflection header mismatch")
+        resources = metadata["kernels"][0]["resources"]
+        check([(r["source_name"], r["role"], r["buffer_byte_len"]) for r in resources] ==
+              [("xs", "input", 20), ("scale", "input", 4), ("bias", "input", 4), ("out", "output", 20)],
+              f"reflection resources mismatch: {resources}")
+        pos_probes += 3
 
         # 2. In-file HIR --cache and --verify-hir (fresh, stale source, tampered payload)
         cached = tmp / "cached_ex1.fab"
@@ -157,9 +186,8 @@ def main() -> int:
                    must_contain=['"schema_version":2'])
         pos_probes += 1
 
-        assert_res("air-hir-refusal", run([faber, "check", "--deny-warnings", str(ex2)]), rc=65,
-                   must_contain=["E1667"])
-        ref_probes += 1
+        assert_res("air-check", run([faber, "check", "--deny-warnings", str(ex2)]), rc=0)
+        pos_probes += 1
 
         pure_air = tmp / "pure_air.fab"
         pure_air.write_text(
@@ -262,7 +290,7 @@ def main() -> int:
                 1024,
                 65536,
                 False,
-                True,
+                False,
                 "ocml",
                 [
                     {"elem": "f32", "bits": 32, "acc": "f32", "tier": "default", "shape": {"m": 16, "n": 16, "k": 4}, "precision": "exact"},
@@ -333,12 +361,12 @@ def main() -> int:
         assert_res(
             f"device-select-{absent_dev}",
             run([faber, "run", "--device", absent_dev, str(ex3)]),
-            rc=1,
+            rc=69,
             must_contain=["E0477", "no runtime registered"],
         )
         ref_probes += 1
 
-        # f64 kernel profile asymmetry (3 positive, 3 refusals)
+        # f64 kernel profile asymmetry and optional metal-text
         f64_kern = tmp / "f64_kern.fab"
         f64_kern.write_text(
             "@ public\n"
@@ -354,14 +382,14 @@ def main() -> int:
             "}\n",
             encoding="utf-8",
         )
-        for p in ("cranelift", "nvptx", "amdgcn"):
+        for p in ("cranelift", "nvptx"):
             assert_res(f"f64-ok-{p}", run([faber, "emit", "-t", "kir", "--kir-target", p, str(f64_kern)]), rc=0)
             pos_probes += 1
-        for p in ("metal", "wgsl"):
-            assert_res(f"f64-refuse-{p}", run([faber, "emit", "-t", "kir", "--kir-target", p, str(f64_kern)]), rc=1,
+        for p in ("amdgcn", "metal", "wgsl"):
+            assert_res(f"f64-refuse-{p}", run([faber, "emit", "-t", "kir", "--kir-target", p, str(f64_kern)]), rc=65,
                        must_contain=["E0478"])
             ref_probes += 1
-        assert_res("f64-metal-text", run([faber, "emit", "-t", "metal-text", str(f64_kern)]), rc=1,
+        assert_res("f64-metal-text", run([faber, "emit", "-t", "metal-text", str(f64_kern)]), rc=65,
                    must_contain=["E0500", "f64"])
         ref_probes += 1
 
@@ -382,12 +410,12 @@ def main() -> int:
             encoding="utf-8",
         )
         assert_res("i128-kir-emit", run([faber, "emit", "-t", "kir", "--kir-target", "cranelift", str(i128_kern)]),
-                   rc=1, must_contain=["E1747"])
+                   rc=65, must_contain=["E1747"])
         assert_res("i128-cpu-run", run([faber, "run", "--device", "cpu", str(i128_kern)]),
-                   rc=69, must_contain=["E0478", "ABI synthesis failed", "i128"])
+                   rc=65, must_contain=["E0478", "ABI synthesis failed", "i128"])
         ref_probes += 2
 
-        # Kernel front-end refusals (5 checks: E0695, E0679+E0680, E0684, E1561, E1037)
+        # Kernel front-end refusals and accepted lane exit
         k_unbounded = tmp / "k_unbounded.fab"
         k_unbounded.write_text(
             "kernel k(mut tensor<f32, [4]> out) → void {\n"
@@ -398,8 +426,8 @@ def main() -> int:
         assert_res("k-unbounded", run([faber, "check", str(k_unbounded)]), rc=65, must_contain=["E0695"])
 
         k_str_int = tmp / "k_str_int.fab"
-        k_str_int.write_text("kernel k(string s) → int { return 0 }\n", encoding="utf-8")
-        assert_res("k-str-int", run([faber, "check", str(k_str_int)]), rc=65, must_contain=["E0679", "E0680"])
+        k_str_int.write_text("kernel k(string s) → signed { return 0 }\n", encoding="utf-8")
+        assert_res("k-str-int", run([faber, "check", str(k_str_int)]), rc=65, must_contain=["E0679", "E1916"])
 
         k_ranged = tmp / "k_ranged.fab"
         k_ranged.write_text(
@@ -431,19 +459,20 @@ def main() -> int:
             "}\n",
             encoding="utf-8",
         )
-        assert_res("k-return-thread", run([faber, "check", str(k_ret_thread)]), rc=65, must_contain=["E1037"])
-        ref_probes += 5
+        assert_res("k-return-thread", run([faber, "check", str(k_ret_thread)]), rc=0)
+        ref_probes += 4
+        pos_probes += 1
 
-        # FMA, wide-int sexp, and ranged-float TS target refusals (4 + 1 + 1 = 6 refusals)
+        # FMA and wide-int refusals; ranged-float TS emission
         fma_fab = tmp / "fma.fab"
         fma_fab.write_text(
             "@ public\n"
             "fn f(f64 a, f64 b, f64 c) → f64 { return a.fma(b, c) }\n",
             encoding="utf-8",
         )
-        assert_res("fma-ts", run([faber, "emit", "-t", "ts", str(fma_fab)]), rc=65, must_contain=["E1765"])
+        assert_res("fma-ts", run([faber, "emit", "-t", "ts", str(fma_fab)]), rc=70, must_contain=["target_refusal", "fused multiply-add"])
         assert_res("fma-py", run([faber, "emit", "-t", "python", str(fma_fab)]), rc=65, must_contain=["E1765"])
-        assert_res("fma-wasm", run([faber, "emit", "-t", "wasm-text", str(fma_fab)]), rc=65, must_contain=["E1765"])
+        assert_res("fma-wasm", run([faber, "emit", "-t", "wasm-text", str(fma_fab)]), rc=70, must_contain=["E1933", "169", "173"])
         assert_res("fma-sexp", run([faber, "emit", "-t", "sexp", str(fma_fab)]), rc=65, must_contain=["E0002"])
         ref_probes += 4
 
@@ -461,9 +490,9 @@ def main() -> int:
             "}\n",
             encoding="utf-8",
         )
-        assert_res("ts-ranged-float", run([faber, "check", "-t", "ts", str(ts_ranged)]), rc=65,
-                   must_contain=["E1765", "HirTypeScript"])
-        ref_probes += 1
+        assert_res("ts-ranged-float", run([faber, "emit", "-t", "ts", str(ts_ranged)]), rc=0,
+                   must_contain=["Number.isNaN", "__r < 0", "__r > 1.0"])
+        pos_probes += 1
 
         # 6. External faber-emit-* plugin protocol probes (3 positive stdin-verifying + 1 targets probe + 5 refusals)
         cat_bin = shutil.which("cat")
@@ -478,13 +507,13 @@ def main() -> int:
             "demo",
             f"""#!/bin/sh
 if [ "$1" = "capabilities" ]; then
-  printf '{{"protocol_version":1,"target":"demo","input_tiers":[{{"tier":"hir","schema_version":157}}]}}\\n'
+  printf '{{"protocol_version":1,"target":"demo","input_tiers":[{{"tier":"hir","schema_version":173}}]}}\\n'
   exit 0
 fi
 payload="$({cat_cmd})"
 printf '%s' "$payload" | {grep_cmd} -Fq '+++ sexp hir' || exit 2
-printf '%s' "$payload" | {grep_cmd} -Fq '(header 157 7637414796451477971)' || exit 2
-printf '; demo verified hir 157\\n'
+printf '%s' "$payload" | {grep_cmd} -Fq '(header 173 12096131061528053179)' || exit 2
+printf '; demo verified hir 173\\n'
 """,
         )
         write_plugin(
@@ -526,7 +555,7 @@ printf '{"protocol_version":1,"target":"stale","input_tiers":[{"tier":"hir","sch
             bindir,
             "badproto",
             """#!/bin/sh
-printf '{"protocol_version":2,"target":"badproto","input_tiers":[{"tier":"hir","schema_version":157}]}\\n'
+printf '{"protocol_version":2,"target":"badproto","input_tiers":[{"tier":"hir","schema_version":173}]}\\n'
 """,
         )
         write_plugin(
@@ -534,7 +563,7 @@ printf '{"protocol_version":2,"target":"badproto","input_tiers":[{"tier":"hir","
             "refuser",
             f"""#!/bin/sh
 if [ "$1" = "capabilities" ]; then
-  printf '{{"protocol_version":1,"target":"refuser","input_tiers":[{{"tier":"hir","schema_version":157}}]}}\\n'
+  printf '{{"protocol_version":1,"target":"refuser","input_tiers":[{{"tier":"hir","schema_version":173}}]}}\\n'
   exit 0
 fi
 {cat_cmd} >/dev/null
@@ -554,7 +583,7 @@ exit 65
         plugin_env["PATH"] = str(bindir)
 
         assert_res("plugin-hir", run([faber, "emit", "-t", "demo", str(clean_fab)], env=plugin_env), rc=0,
-                   must_contain=["; demo verified hir 157"])
+                   must_contain=["; demo verified hir 173"])
         assert_res("plugin-mir", run([faber, "emit", "-t", "mirdemo", str(clean_fab)], env=plugin_env), rc=0,
                    must_contain=["; mirdemo verified mir 2"])
         assert_res("plugin-kir", run([faber, "emit", "-t", "kirdemo", str(ex3)], env=plugin_env), rc=0,
@@ -570,18 +599,18 @@ exit 65
         pos_probes += 1
 
         assert_res("plugin-stale", run([faber, "emit", "-t", "stale", str(clean_fab)], env=plugin_env), rc=70,
-                   must_contain=["153", "157"])
+                   must_contain=["153", "173"])
         assert_res("plugin-badproto", run([faber, "emit", "-t", "badproto", str(clean_fab)], env=plugin_env), rc=70,
                    must_contain=["protocol version 2"])
         assert_res("plugin-refuser", run([faber, "emit", "-t", "refuser", str(clean_fab)], env=plugin_env), rc=65,
                    must_contain=["unsupported_type"])
-        assert_res("plugin-wgsl-text", run([faber, "emit", "-t", "wgsl-text", str(ex3)], env=plugin_env), rc=69,
-                   must_contain=["faber-emit-wgsl"])
+        assert_res("plugin-wgsl-text", run([faber, "emit", "-t", "wgsl-text", str(ex3)], env=plugin_env), rc=70,
+                   must_contain=["E1933", "169", "173"])
         assert_res("plugin-missing", run([faber, "emit", "-t", "nonexistent_plugin_probe", str(clean_fab)], env=plugin_env), rc=69,
                    must_contain=["faber-emit-nonexistent_plugin_probe"])
         ref_probes += 5
 
-        # 7. Package FHIR bundle build (schema 1 / unit 157)
+        # 7. Package FHIR bundle build (schema 1 / unit 173)
         pkg_dir = tmp / "fhir_pkg"
         (pkg_dir / "src").mkdir(parents=True)
         (pkg_dir / "faber.toml").write_text(
@@ -593,13 +622,13 @@ exit 65
         assert_res("build-fhir", run([faber, "build", "-t", "fhir", str(pkg_dir)]), rc=0)
         manifest = (pkg_dir / "target" / "faber-hir" / "faber-hir.toml").read_text(encoding="utf-8")
         check(
-            "bundle_schema_version = 1" in manifest and "unit_schema_version = 157" in manifest,
+            "bundle_schema_version = 1" in manifest and "unit_schema_version = 173" in manifest,
             f"FHIR manifest missing expected schema versions:\n{manifest}",
         )
         pos_probes += 1
 
     total = pos_probes + ref_probes
-    print(f"[build] Verified all {total} live Paper 05 probes ({pos_probes} positive, {ref_probes} fail-closed refusals).")
+    print(f"[build] Checked {total} Paper 05 probe inputs; {len(unavailable_probes)} reported optional emitters unavailable: {', '.join(unavailable_probes)}.")
     return 0
 
 
