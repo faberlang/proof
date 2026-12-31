@@ -43,19 +43,18 @@ Common Lisp's \code{loop} macro~\cite{steele1990cltl2} pioneered English-like cl
     Liquid Haskell / SPARK~\cite{vazou2014refinement,chapman2024spark} & Refinement predicates & Interprocedural SMT (Z3/Why3) & Typeclasses / generics & Strictly stronger interprocedural verification; carries solver dependency \& instability~\cite{zhou2023mariposa}. \\
     Zig~\cite{zig2026reference} & Optional unwrap (\code{\|v\|}) & Runtime safety checks & Unstratified \code{comptime} & Maximum metaprogramming generality; generic bodies checked lazily at instantiation. \\
     Futhark~\cite{henriksen2017futhark,bailly2023futhark} & None (functional) & Syntactic size-dependent types & Module parameters & Stronger nested GPU SOAC fusion; pure array DSL rather than imperative + local-fact host language. \\
-    \textbf{Faber (\code{1.33.0})} & Unified null/union + interval + versioned length & Local contract (\code{E1137}) + GPU kernel elision & Stratified \code{<via P>} (def-time exhaustive) & Deterministic solver-free local facts; strictly intraprocedural, host Cranelift retains runtime checks. \\
+    \textbf{Faber (\code{1.45.0})} & Unified null/union + interval + versioned length & Local contract (\code{E1137}) + GPU kernel elision & Stratified \code{<via P>} (def-time exhaustive) & Deterministic solver-free local facts; intraprocedural; source discharge is distinct from codegen. \\
     \bottomrule
   \end{tabularx}
   \caption{Architectural comparison across narrowing, bounds verification, and compile-time policy specialization.}
   \label{tab:related-matrix}
 \end{table}
 
-\subsection{Preempting Five Common Skeptical Objections}
+\subsection{Scope of the Comparison}
 
-\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
-  \item \emph{``Why not use Wuffs, an SMT verifier (Liquid Haskell, Dafny, SPARK), or Rust slice iterators + LLVM BCE?''} Each dominates in its own regime. Wuffs excels at zero-check C-transpiled parsers (and already elides CPU bounds checks today); SMT-backed or dependent verifiers~\cite{chapman2024spark,demoura2021lean4} dominate interprocedural functional verification; and Rust slice iterators cover sequential CPU traversals cleanly. Faber targets the gap where a general-purpose host-plus-GPU language wants deterministic, zero-solver compilation \emph{and} compile-time contractual feedback across nullability, mutable collections, and multi-index GPU kernels.
-  \item \emph{``Is \code{<via P>} different from Rust ZST markers, C++ enum NTTPs, or Zig \code{comptime}?''} Not in generated machine code---all four specialize to branch-free code. The difference is linguistic: \code{<via P>} checks finite enum or inline domains exhaustively at definition time without marker-struct boilerplate and forwards directly into built-in \code{reduce}, \code{scan}, \code{sort}, and conversion clauses.
-  \item \emph{``Doesn't versioned length invalidation break down on aliasing, helpers, and even \code{pure} user functions?''} Yes---by design it fails closed rather than trusting stale bounds. In \code{faber 1.33.0}, call invalidation consults only the read-only intrinsic registry, so even \code{pure} user calls invalidate list live lengths (a straightforward future precision upgrade rather than a soundness limitation). When a proof cannot cross a call or field indirection, the programmer re-establishes a local guard or explicitly picks \code{xs.get(i)} or \code{xs.at(i) ⊥ default}.
-  \item \emph{``Why stratify \code{<Type, size, via>} instead of unified \code{comptime} or dependent types?''} Stratification enforces phase separation: types govern representation, \code{size} governs extents (bridging \code{const size} and runtime \code{let size}), and \code{via} ranges over closed finite policies. That buys early definition-time checking and clean diagnostics at the explicit cost of giving up arbitrary type-level computation.
-  \item \emph{``Isn't unified \code{for}/\code{reduce}/\code{scan}/\code{sort} just Common Lisp \code{loop} with Unicode?''} Common Lisp \code{loop}~\cite{steele1990cltl2} is the acknowledged ancestor of clause-based iteration. Faber differs in three non-cosmetic ways: loop heads are typed AST constructs that emit narrowing and interval facts, clauses forward compile-time \code{<via P>} policies, and reduction/scan bodies enforce static purity and GPU-lowering contracts.
-\end{enumerate}
+The distinctions in Table~\ref{tab:related-matrix} concern where information enters the compiler and which component consumes it. A program can use an iterator to avoid writing an index, a refinement to state a relationship between values, or a guard that a compiler recognizes locally. These techniques impose different obligations on the caller and can coexist in one language.
+
+Faber separates type arguments, size arguments and policy arguments. A size can determine the shape of an array. A policy selects an operation, such as a reduction, from a declared set. The distinction gives a generic definition a finite set of alternatives to check. It also limits the computations that can serve as policy arguments.
+
+The shared iteration grammar has a precedent in Common Lisp's \code{loop}~\cite{steele1990cltl2}. The aspect of interest here is how a loop clause contributes information to a proof. For example, a lockstep traversal constrains the lengths of its sources. The compiler can use that fact when it checks the body, subject to the invalidation rules of Section~\ref{sec:narrowing}.
+\FloatBarrier

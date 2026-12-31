@@ -213,6 +213,15 @@ exit "${{HYGIENE_RC:-0}}"
             text=True,
         )
 
+    def test_output_and_log_overrides_preserve_default_publication(self) -> None:
+        pdf = self.tmp / "custom output.pdf"
+        log = self.tmp / "custom build.log"
+        result = self.run_build(PAPER_PDF_OUT=str(pdf), PAPER_BUILD_LOG=str(log))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(pdf.read_text(encoding="utf-8"), NEW_PDF)
+        self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
+        self.assertIn("no missing glyphs", log.read_text(encoding="utf-8"))
+
     def test_verified_build_passes_faber_to_the_listing_verifier(self) -> None:
         result = self.run_build()
 

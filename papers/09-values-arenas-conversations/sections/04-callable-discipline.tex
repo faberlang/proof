@@ -12,7 +12,7 @@ A common misconception is that purity, immutability, and allocation discipline c
 
 \begin{table}[htbp]
 \centering
-\caption{Orthogonal contracts and live-verified refusal codes for Faber's four postfix callable and block qualifiers (\code{faber 1.33.0}).}
+\caption{Orthogonal contracts and refusal codes for Faber's four postfix callable and block qualifiers (selected probes on \code{faber 1.45.0}).}
 \label{tab:callable-qualifiers}
 \footnotesize
 \setlength{\tabcolsep}{5pt}
@@ -23,7 +23,7 @@ A common misconception is that purity, immutability, and allocation discipline c
 \code{capture} (opt-in on closures) &
 Default (omitted) forbids referencing any outer function/method/block binding inside a closure or passing a capturing closure to a capture-free function type. &
 Module-level functions, types, and namespaces need no \code{capture}. Adding \code{capture} allows outer lexical reads/writes (subject to \code{pure}/\code{readonly}). &
-\code{E0887} (missing \code{capture}); \code{E0877} + \code{E0825} (coercion mismatch); \code{E1811} (\code{static capture}). \\
+\code{E0887} (missing \code{capture}); \code{E0877} (coercion mismatch); \code{E1811} (\code{static capture}). \\
 \addlinespace[4pt]
 \code{pure} &
 Host I/O and \code{call} routes (\code{E0981}); calling non-\code{pure} callables (\code{E0982}); \code{async}/\code{generator}/\code{await}/\code{yield} (\code{E0979}); mutating outer captured bindings in \code{pure capture} closures or \code{do pure} blocks (\code{E0980}). &
@@ -36,14 +36,14 @@ Host I/O (\code{readonly} does \emph{not} imply \code{pure}) and mutating fresh 
 \code{E0987}, \code{E0988}. \\
 \addlinespace[4pt]
 \code{static} &
-Dynamic host-collection and variable-size types (\code{E1809}): unbounded \code{list}/\code{queue}/\code{stack}/\code{heap}/\code{map}/\code{ledger}/\code{set}, open-ended ranged lists, unbounded \code{string}/\code{ascii} (including literals), \code{json}, \code{regex}, \code{value}, \code{unknown}, \code{inf}, \code{promise}, \code{iterator}, \code{interface} boxing, and \code{call} routes; non-\code{static} calls (\code{E1810}); \code{static capture} (\code{E1811}); \code{static async} (\code{E1812}). &
-Tier~1 scalars/vectors/matrices (excluding heap-backed \code{inf}) and \textbf{Tier~2 bounded buffers} (e.g., \code{list<int, [4]>}). \emph{Audit caveat:} in \code{1.33.0}, \code{static} also still admits \code{class} (with non-allocating fields), \code{tensor}, \code{sparse}, and \code{pages[N]}. &
+Dynamic host-collection and variable-size types (\code{E1809}): unbounded \code{list}/\code{queue}/\code{stack}/\code{heap}/\code{map}/\code{ledger}/\code{set}, open-ended ranged lists, unbounded \code{string}/\code{ascii}, \code{json}, \code{regex}, \code{value}, \code{unknown}, \code{inf}, \code{async}, \code{generator}, \code{interface} boxing, and \code{call} routes; non-\code{static} calls (\code{E1810}); \code{static capture} (\code{E1811}); \code{static async} (\code{E1812}). &
+Tier~1 scalars/vectors/matrices (excluding heap-backed \code{inf}) and \textbf{Tier~2 bounded buffers} (e.g., \code{list<signed, [4]>}). &
 \code{E1809}, \code{E1810}, \code{E1811}, \code{E1812}. \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
-Two pairings illustrate this orthogonality cleanly. First, \code{Meter.add} in Listing~\ref{lst:callable-discipline} is declared \code{pure static} even though it mutates \code{self.count}: \code{pure} rules out ambient host effects and hidden outer-state mutation, not deterministic in-place mutation of an explicit receiver or \code{mut} parameter (paralleling weak purity in D~\cite{dlang2025spec} and \code{func} in Nim~\cite{nim2025manual}). Conversely, a \code{readonly} function may log via \code{console.out} while guaranteeing that neither its receiver nor its arguments are mutated. Second, \code{static} connects directly back to \S\ref{sec:three-tier}: Tier~2 bounded buffers such as \code{list<int, [4]>} pass inside \code{static} functions and \code{do static} blocks, whereas unbounded Tier~3 collections and unbounded \code{string}/\code{ascii} values (even constant literals such as \code{"hi"}) fail immediately with \code{E1809}. Note one important \code{1.33.0} boundary surfaced by live probing: while \code{static} rules out dynamic host collections, strings, \code{inf}, promises, iterators, interface boxing, \code{call} routes, and capturing closures, it is not yet a blanket zero-arena-allocation proof—constructing a \code{class} with non-allocating fields, a host \code{tensor}, a \code{sparse} tensor, or \code{pages[N]} is currently admitted inside \code{static} (Table~\ref{tab:limitations}). Closures are capture-free by default, making environment allocation and lexical dependencies visible in both closure literals and higher-order function types.
+Two pairings illustrate this orthogonality cleanly. First, \code{Meter.add} in Listing~\ref{lst:callable-discipline} is declared \code{pure static} even though it mutates \code{self.count}: \code{pure} rules out ambient host effects and hidden outer-state mutation, not deterministic in-place mutation of an explicit receiver or \code{mut} parameter (paralleling weak purity in D~\cite{dlang2025spec} and \code{func} in Nim~\cite{nim2025manual}). Conversely, a \code{readonly} function may log via \code{console.out} while guaranteeing that neither its receiver nor its arguments are mutated. Second, \code{static} connects directly back to \S\ref{sec:three-tier}: Tier~2 bounded buffers such as \code{list<signed, [4]>} pass inside \code{static} functions and \code{do static} blocks, whereas unbounded Tier~3 collections and unbounded dynamic \code{string}/\code{ascii} values may be refused with \code{E1809}. In the pinned probes a string literal is accepted, while class and tensor construction are refused with \code{E1809}. These checks do not establish a general claim about every backend allocation. Closures are capture-free by default, making environment allocation and lexical dependencies visible in both closure literals and higher-order function types.
 
 \subsection{Same-Module Fixed-Point Inference vs.\ Explicit Boundaries}
 \label{sec:callable-inference}
@@ -56,7 +56,7 @@ Annotating every private helper with \code{pure static} would create tedious syn
 
 \begin{listing}[htbp]
 \VerbatimInput{examples/03_callable_discipline.fab}
-\caption{Live-verified postfix callable and block discipline (\code{examples/03\_callable\_discipline.fab}), demonstrating \code{readonly}, \code{pure static} receiver mutation, \code{capture} opt-in, intra-module fixed-point inference on unmarked \code{dbl}, and composable \code{do pure readonly static}. Verified on \code{faber 1.33.0}; exact stdout: \code{base=15 off=22 folded=23}.}
+\caption{Live-verified postfix callable and block discipline (\code{examples/03\_callable\_discipline.fab}), demonstrating \code{readonly}, \code{pure static} receiver mutation, \code{capture} opt-in, intra-module fixed-point inference on unmarked \code{dbl}, and composable \code{do pure readonly static}. Verified on \code{faber 1.45.0}; exact stdout: \code{base=15 off=22 folded=23}.}
 \label{lst:callable-discipline}
 \end{listing}
 
@@ -65,7 +65,7 @@ Annotating every private helper with \code{pure static} would create tedious syn
 
 The same effect discipline governs structured loop expressions and device regions:
 \begin{itemize}[leftmargin=1.5em,itemsep=2pt,topsep=3pt]
-  \item \textbf{Reductions and scans:} Bodies of \code{reduce via} and \code{scan via} are checked as pure fold terms—refusing host I/O and outer writes with \code{E0992}, and refusing \emph{all} host function calls (even \code{pure static} helpers) with \code{E0991} (admitting only device intrinsics, fragments, and private kernel helpers). Carried-state reductions (\code{reduce ... carry ...}) similarly forbid host effects and outer writes (\code{E0992}) while admitting \code{pure static} host helpers.
-  \item \textbf{Device and eligibility blocks:} \code{do device} enforces a device-resident region (rejecting built-in host I/O statements with \code{E0678} and dynamic allocations with \code{E0679}), and \code{do batch} defers kernel fault delivery to block exit. \code{do eligible} is accepted by the front end to mark candidate GPU-offload blocks, though full runtime GPU-placement lowering remains incomplete in \code{1.33.0}; similarly, cross-module kernel helpers are not yet supported even when marked \code{@ public} with \code{pure static}.
+  \item \textbf{Reductions and scans:} Fold bodies are subject to effect restrictions. A pure static helper call accepted by 1.45 illustrates that the earlier blanket refusal of host helper calls no longer applies.
+  \item \textbf{Device and eligibility blocks:} \code{do device} applies device-residency restrictions, while \code{do batch} defers kernel fault delivery to block exit. Placement support depends on the chosen target and runtime.
   \item \textbf{Absence of effect polymorphism:} Unlike row-polymorphic algebraic effect systems such as Koka~\cite{leijen2017koka}, Faber has no effect variables. A public higher-order combinator such as \code{map} cannot be simultaneously polymorphic over \code{pure} and impure callbacks through one signature. In practice, built-in structured iteration forms (\code{for}, \code{reduce via}, \code{scan via}) absorb many loops that functional languages express via higher-order callbacks, and same-module inference plus localized \code{do pure}/\code{do static} blocks reduce local annotation noise—while generic user-defined higher-order APIs remain genuinely monomorphic in their qualifier signature.
 \end{itemize}

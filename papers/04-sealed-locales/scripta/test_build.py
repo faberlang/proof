@@ -177,7 +177,7 @@ printf '\\\\begin{thebibliography}{1}\\n\\\\bibitem{naur1963algol60} Naur.\\n\\\
             self.bindir / "faber",
             """#!/bin/sh
 case "$1" in
-  --version) echo "${FABER_VERSION_STR:-faber 1.33.0}"; exit "${FABER_VERSION_RC:-0}" ;;
+  --version) echo "${FABER_VERSION_STR:-faber 1.45.0}"; exit "${FABER_VERSION_RC:-0}" ;;
   check) exit "${FABER_CHECK_RC:-0}" ;;
   convert) printf 'main {}\\n'; exit "${FABER_CONVERT_RC:-0}" ;;
   test) echo 'test result: ok. 1 passed; 0 failed; 0 blocked; 0 skipped'; exit 0 ;;
@@ -258,7 +258,7 @@ exit "${{HYGIENE_RC:-0}}"
     def test_verified_build_rejects_wrong_faber_version(self) -> None:
         result = self.run_build(FABER_VERSION_STR="faber 1.32.0")
         self.assertEqual(result.returncode, 69)
-        self.assertIn("faber 1.33.0", result.stderr)
+        self.assertIn("faber 1.45.0", result.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
     def test_verified_build_refuses_without_faber(self) -> None:

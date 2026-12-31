@@ -11,7 +11,7 @@ Faber separates nominal identity, behavioral polymorphism, closed algebraic vari
   \item \textbf{Nominal \code{class}:} Every field declares an explicit modifier (\code{let} write-once, \code{mut} reassignable, or type-level compile-time \code{const T X = expr}, including associated interface sizes \code{const size N = 4}) and constructs with runtime \code{←}/\code{↤} initializers (\code{Point \{ x ← 1, y ← 2 \}}).
   \item \textbf{Behavioral \code{interface} and \code{∩} bounds:} Classes adopt explicit interfaces (\code{class Matrix implements Printable ∩ Normed}), and generic type parameters compose multiple interface requirements with set intersection (\code{<T implements A ∩ B>}).
   \item \textbf{Closed algebraic \code{union} and \code{enum}:} Tagged payload variants (\code{union}) and discrete member sets (\code{enum}) participate in exhaustive \code{match} dispatch alongside ad-hoc closed type unions (\code{A ∪ B}).
-  \item \textbf{Structural \code{record<...>}:} Anonymous labeled records (\code{record<x: int, y: f64>}, distinct from positional labeled \code{tuple<...>}) compare structurally by label and value regardless of field order and convert field-for-field in either direction (\code{r ↦ Point}, \code{p ↦ record<...>}) with any \code{class} sharing the exact field set.
+  \item \textbf{Structural \code{record<...>}:} Anonymous labeled records (\code{record<x: signed, y: f64>}, distinct from positional labeled \code{tuple<...>}) compare structurally by label and value regardless of field order and convert field-for-field in either direction (\code{r ↦ Point}, \code{p ↦ record<...>}) with any \code{class} sharing the exact field set.
 \end{itemize}
 
 \subsection{Explicit Absence, Indexing, Contracts, and \code{⇥} Errors}
@@ -33,26 +33,28 @@ Rather than imposing lifetime parameters (\code{'a}) on every signature or deleg
 \end{enumerate}
 
 \paragraph{Host memory allocation, reclamation, and current limits}
-On the native Cranelift host runtime, every program creates one stack-owned \textbf{root arena} in \code{main} and passes it explicitly down the call chain with no global or thread-local allocator state. General non-tensor containers (lists, maps, records, strings) bump-allocate out of root-owned chunks and release in one sweep at program exit, while arbitrary-precision \code{inf} slots pool and recycle mid-run. Host tensor storage uses frame-scoped generational handles backed by a dedicated arena free list so unreachable tensors are dropped and their backing buffers recycled at call-frame exit rather than leaking across iterations; GPU routes pair this with pooled device residency so fixed-shape loops reuse buffers with zero driver allocations after iteration~1. \textbf{Current limitation:} child arena regions for reclaiming general unbounded non-tensor containers mid-run are not yet implemented, so a long-running host loop that allocates unbounded lists, strings, or maps grows until program exit—Faber currently targets batch, CLI, simulation, and tensor/kernel workloads rather than long-lived network daemons (planned scoped request arenas will release non-escaping allocations per scope without lifetime annotations).
+On the native host, ordinary non-tensor allocations generally remain in the root arena until program exit. Opt-in \code{arena} functions and methods use scratch allocation reclaimed on return, promoting escaping values to the parent arena. This facility has eligibility restrictions, including generic and async functions. Tensor backing storage has a separate recycling lifecycle. Long-running programs must still account for allocations outside scoped arenas.
 
-\subsection{Conversations as the Effect and Concurrency Boundary (\code{call} / \code{@ answer})}
+\subsection{Finite Spaces, Points, and Tensor Storage}
+
+A \code{space} describes a finite domain of ordered axes; a \code{point<Patches>} carries one admitted member's axis values. The predicate in Figure~\ref{fig:space} removes the member with edge 4. Iteration prints 2 and 8. A space is distinct from a tensor: the domain describes members, while a tensor stores values in shaped storage. The axis values here are not tensor indices, and the example does not imply an automatic mapping between the two.
+
+\begin{figure}[h]
+\VerbatimInput{examples/08_space.fab}
+\caption{A finite space with one excluded point. The loop binds a point and reads its axis value.}
+\label{fig:space}
+\end{figure}
+
+\subsection{Typed Route Conversations}
 \label{sec:conversations}
 
-Rather than scattering raw thread-spawning, shared-memory mutexes, and ad-hoc foreign-function callbacks across host code, Faber models both \emph{external effects} and \emph{isolated host services} through one abstraction: typed \textbf{conversations} between \code{call} (Latin \code{ad}) and \code{@ answer} (Latin \code{@ responsum}) over named routes (\code{'prefix:name'}).
+Routes provide typed communication between callers and handlers. Figure~\ref{fig:conversations} declares an \code{answer} and uses \code{call} to obtain its reply directly. The example prints 42 on the verified CPU host. A caller uses \code{open} when it needs a channel for a conversation with multiple frames; streams represent asynchronous sequences. Current host handler dispatch is synchronous, so the route abstraction alone does not establish concurrent execution.
 
 \begin{figure}[h]
 \VerbatimInput{examples/07_call_answer.fab}
-\caption{Live-verified typed conversation (\code{examples/07\_call\_answer.fab}). Annotating \code{double\_val} with \code{@ answer 'math:double'} registers the unique program-wide handler for that route; \code{call 'math:double' (21)} produces a typed \code{channel<int, int>} handle materialized via \code{↤} to print \code{42} on the Cranelift JIT and AOT native backends.}
+\caption{A typed route handler and direct reply.}
 \label{fig:conversations}
 \end{figure}
-
-Every \code{call} evaluates to an opaque \code{channel<O, R>} handle, where \code{O} is the opener value sent by the caller and \code{R} is the reply item type returned (Figure~\ref{fig:conversations}). Callers materialize a reply via conversion (\code{let R r ↤ ch}) or stream frames through typed \code{send<O>()} and \code{receive<R>()} views. Built-in host I/O and native runtime capabilities are answered by the host runtime across reserved routes (providing the controlled boundary to native/C libraries without raw unchecked \code{extern "C"} pointers), while \code{@ answer 'prefix:name'} binds a top-level Faber function into one program-wide static route table where duplicate routes are a compile error.
-
-Two design invariants follow directly from this model:
-\begin{itemize}[leftmargin=*,nosep]
-  \item \textbf{Isolated by construction:} Faber forbids module-level mutable bindings, and route boundaries marshal isolated frame values rather than sharing mutable arena handles between caller and handler—eliminating shared-memory data races without a separate lock or mutex primitive family. (On the current Cranelift host runtime, \code{@ answer} handlers dispatch synchronously on the caller's thread; true concurrent scheduling and static zero-allocation ring channels remain planned, \S\ref{sec:status}.)
-  \item \textbf{Honest cost boundary:} Every \code{call} crosses the conversation router explicitly—there is no hidden fast path pretending a cross-boundary effect is free. Ordinary function calls remain the zero-overhead local path.
-\end{itemize}
 
 \subsection{Callable Signature Anatomy, Modifiers, and Control Flow}
 
@@ -63,10 +65,10 @@ Mainstream languages often pile visibility, concurrency, unsafety, and linkage a
 \toprule
 \textbf{Slot} & \textbf{Syntax Example} & \textbf{Role} \\
 \midrule
-Annotations (above) & \code{@ public}, \code{@ answer 'svc:op'}, \code{@ conversion} & External visibility, route wiring, and contracts \\
+Annotations (above) & \code{@ public}, \code{@ conversion} & External visibility and conversion contracts \\
 Header (prefix) & \code{fn name<T, size N, via P>(params)} & Kind (\code{fn}/\code{kernel}), name, stratified/constrained generics, typed params \\
 Discipline (postfix) & \code{pure}, \code{static}, \code{readonly}, \code{capture} & Side-effect, allocation, mutation, and closure-capture bounds \\
-Posture (postfix) & \code{async}, \code{generator}, \code{async generator} & Runtime execution mode (\code{relaxed}/\code{unsafe} on kernels) \\
+Posture (postfix) & \code{async}, \code{generator}, \code{stream} & Runtime execution mode (\code{relaxed}/\code{unsafe} on kernels) \\
 Outcome channels & \code{→ ReturnType ⇥ ErrorType} & Normal return value and typed recoverable failure \\
 \bottomrule
 \end{tabularx}
@@ -74,4 +76,4 @@ Outcome channels & \code{→ ReturnType ⇥ ErrorType} & Normal return value and
 
 Closures are \emph{capture-free by default}: reading an outer runtime binding is rejected unless opted in via the postfix modifier \code{capture}, while \code{pure} (side-effect-free), \code{static} (allocation-free), and \code{readonly} occupy the same postfix discipline slot across functions, methods, closures, and function types (and compose on blocks via \code{do pure}, \code{do readonly}, \code{do static}). Same-module unlabeled call chains infer \code{pure} and \code{static} automatically. Putting external metadata above the declaration and behavioral contracts in one fixed postfix slot keeps the function name anchored on the left for human scanning while giving the compiler explicit machine-checkable guarantees—allowing the compiler to qualify and inline eligible same-module \code{pure static} helpers into \code{kernel} bodies without C++/CUDA-style \mbox{\texttt{\_\_host\_\_}} / \mbox{\texttt{\_\_device\_\_}} duplication (under the kernel's numeric rules, \S\ref{sec:numerics}; cross-module ordinary kernel helpers remain unsupported).
 
-Iteration, data-parallel queries, dispatch, and async awaiting follow the same uniformity rule: \code{for} loops share one clause head across collection iteration (\code{for from xs let x}), counted ranges (\code{for exclusive n let i}), lockstep \code{with}, coordinates (\code{at [r, c]}), \code{while}/\code{until} guards, \code{if} filters, host unbounded loops (\code{for ∞ while cond}), and device \code{thread lane}/\code{thread group} loops. Shaped reductions (\code{∑}, \code{reduce via op}), prefix scans (\code{scan via op}), and stable keyed sorts (\code{sort via asc|desc}) reuse the same \code{from}/\code{at}/\code{if}/\code{∴} clause vocabulary and accept \code{<via P>} policy generics directly. Closed sets (unions, enums, bounded policies) dispatch via exhaustive \code{match}, while open scalar/string dispatch uses \code{switch}. Finally, \code{async} calls yield \code{promise<T>} (or \code{promise<T ⇥ E>}, diagnosed if discarded unhandled) and await strictly at statement boundaries—via \code{let T x ← await fut} (including destructuring), the single-name shorthand \code{let T x ↢ fut}, \code{await fut}, \code{return await fut}, or \code{yield await fut}—never inside nested sub-expressions.
+Iteration, data-parallel queries, dispatch, and async awaiting follow the same uniformity rule: \code{for} loops share one clause head across collection iteration (\code{for from xs let x}), counted ranges (\code{for exclusive n let i}), lockstep \code{with}, coordinates (\code{at [r, c]}), \code{while}/\code{until} guards, \code{if} filters, host unbounded loops (\code{for ∞ while cond}), and device \code{thread lane}/\code{thread group} loops. Shaped reductions (\code{∑}, \code{reduce via op}), prefix scans (\code{scan via op}), and stable keyed sorts (\code{sort via asc|desc}) reuse the same \code{from}/\code{at}/\code{if}/\code{∴} clause vocabulary and accept \code{<via P>} policy generics directly. Closed sets (unions, enums, bounded policies) dispatch via exhaustive \code{match}, while open scalar/string dispatch uses \code{switch}. Finally, \code{async} calls yield \code{async<T>} (or \code{async<T ⇥ E>}, diagnosed if discarded unhandled) and await strictly at statement boundaries—via \code{let T x ← await fut} (including destructuring), the single-name shorthand \code{let T x ↢ fut}, \code{await fut}, \code{return await fut}, or \code{yield await fut}—never inside nested sub-expressions.

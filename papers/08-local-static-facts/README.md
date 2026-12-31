@@ -1,6 +1,6 @@
 # Paper 08: Local Static Facts Without an SMT Solver: Unified Narrowing, Proven Indexing, and Policy Generics
 
-**Pinned Language & Static-Analysis Report (`faber 1.33.0`, `2026-12-07`)**
+**Pinned Language & Static-Analysis Report (`faber 1.45.0`, `2026-12-31`)**
 
 **Read online:** [08-local-static-facts.pdf](https://faberlang.github.io/proof/papers/08-local-static-facts.pdf) (built and published automatically via [GitHub Pages](https://faberlang.github.io/proof/)).
 
@@ -17,7 +17,7 @@ Requires [`tectonic`](https://tectonic-typesetting.github.io/) (or `xelatex` + `
 A verified build:
 1. Runs `faber check --deny-warnings` on every `examples/*.fab` file.
 2. Executes every example and asserts exact verbatim `stdout` (including `--device cpu` parity on `examples/05_unified_iteration.fab`).
-3. Runs `scripta/verify-prose-probes.py` to live-verify every cited diagnostic code, narrowing/invalidation boundary, GPU Metal shader proven-index check elision, and branch-free policy monomorphization against `faber 1.33.0`.
+3. Runs `scripta/verify-prose-probes.py` to check selected diagnostic, narrowing, invalidation, and lowering examples against `faber 1.45.0`.
 4. Compiles `main.tex` via `tectonic` (or `xelatex` + `bibtex`) and fails on any `Missing character`, undefined citation/reference, or `Overfull \hbox`.
 5. Extracts text from the compiled PDF with `pdftotext` and verifies every embedded `.fab` listing matches source codepoint-verbatim per trimmed line and re-passes `faber check --deny-warnings`.
 6. Runs `../../scripta/check-public-hygiene`.

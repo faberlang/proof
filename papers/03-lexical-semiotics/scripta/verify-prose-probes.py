@@ -13,64 +13,69 @@ import tempfile
 # Every Table 4 diagnostic row (plus Section 5.1 newline error probes):
 # (probe_name, source, expected_codes, require_nonzero_exit)
 DIAG_PROBES: list[tuple[str, str, tuple[str, ...], bool]] = [
-    ("assign_eq", "main { mut int x ← 1; x = 5 }", ("E0397",), True),
-    ("compound_plus_eq", "main { mut int x ← 1; x += 1 }", ("E0397",), True),
+    ("confusable_names", "main { let signed cope ← 1\n let signed соре ← 2\n let signed total ← cope + соре }", ("W0067",), False),
+    ("assignment_multiline_ascii_eq", "main {\n mut signed x ← 1\n x = 2\n}", ("E1917",), True),
+    ("duplicate_license", "+++ toml\nlocale = \"en\"\n+++ license mit\nMIT\n+++ license mit\nMIT\n+++ faber\nmain {}", ("E0454",), True),
+    ("assign_eq", "main { mut signed x ← 1; x = 5 }", ("E0397",), True),
+    ("compound_plus_eq", "main { mut signed x ← 1; x += 1 }", ("E0397",), True),
     ("ascii_eq", "main { let bool b ← 1 == 2 }", ("E0381",), True),
     ("ascii_neq", "main { let bool b ← 1 != 2 }", ("E0381",), True),
     ("ascii_lt", "main { let bool b ← 1 < 2 }", ("E0381",), True),
     ("ascii_bang", "main { let bool b ← !true }", ("E1851",), True),
-    ("ascii_arrow", "main { let int x <- 5 }", ("E1851",), True),
+    ("ascii_arrow", "main { let signed x <- 5 }", ("E1851",), True),
     ("ascii_and", "main { let bool b ← true && false }", ("E0080",), True),
     ("ascii_or", "main { let bool b ← true || false }", ("E0080",), True),
-    ("ascii_ret_arrow", "fn f(int a) -> int { return a }\nmain { }", ("E0327",), True),
-    ("ternary_q_colon", "main { let int x ← true ? 1 : 2 }", ("E0383",), True),
-    ("nullable_suffix", "fn f(int? x) → int { return 0 }\nmain { }", ("E0428",), True),
-    ("dotdot_range", "main { let _ r ← 0..5 }", ("E0141",), True),
-    ("slash_comment", "main { // hi\n let int x ← 1 }", ("E0082",), True),
-    ("block_comment", "main { /* hi */ let int x ← 1 }", ("E0081",), True),
+    ("ascii_ret_arrow", "fn f(signed a) -> signed { return a }\nmain { }", ("E0327",), True),
+    ("ternary_q_colon", "main { let signed x ← true ? 1 : 2 }", ("E0383",), True),
+    ("nullable_suffix", "fn f(signed? x) → signed { return 0 }\nmain { }", ("E0428",), True),
+    ("dotdot_range", "main { let _ r ← 0..5 }", ("E1919",), True),
+    ("slash_comment", "main { // hi\n let signed x ← 1 }", ("E0082",), True),
+    ("block_comment", "main { /* hi */ let signed x ← 1 }", ("E0081",), True),
     ("escaped_quote_warn", 'main { let string s ← "she said \\"hi\\"" }', ("W0055",), False),
-    ("var_typed", "main { var int x ← 5 }", ("E0324",), True),
-    ("var_untyped_analysis", "main { var x ← 5 }", ("E0510",), True),
+    ("var_typed", "main { var signed x ← 5 }", ("E0324",), True),
+    ("var_untyped_analysis", "main { var x ← 5 }", ("E0324",), True),
     ("let_missing_type", "main { let x ← 5 }", ("E0288",), True),
-    ("const_runtime_arrow", "main { const int c ← 1 }", ("E0310",), True),
-    ("const_runtime_eq", "fn f(int a) → int { const int c = a\n return c }\nmain { }", ("E1632",), True),
-    ("underscore_name", "main { let int _ ← 1 }", ("E0323",), True),
-    ("underscore_loop_binder", "main { let list<int> xs ← [1]\n for from xs let _ { } }", ("E0259",), True),
+    ("const_runtime_arrow", "main { const signed c ← 1 }", ("E0310",), True),
+    ("const_runtime_eq", "fn f(signed a) → signed { const signed c = a\n return c }\nmain { }", ("E1632",), True),
+    ("underscore_name", "main { let signed _ ← 1 }", ("E0323",), True),
+    ("underscore_loop_binder", "main { let list<signed> xs ← [1]\n for from xs let _ { } }", ("E0259",), True),
     ("qmark_type", "main { let ? x ← 1 }", ("E0421",), True),
-    ("mut_qmark", "main { mut int ? ← 1 }", ("E0302",), True),
-    ("ref_qmark", "main { let int x ← 1\n ref int ? ← x }", ("E0307",), True),
-    ("read_qmark", "main { let int y ← ? }", ("E0397",), True),
+    ("mut_qmark", "main { mut signed ? ← 1 }", ("E0302",), True),
+    ("ref_qmark", "main { let signed x ← 1\n ref signed ? ← x }", ("E0307",), True),
+    ("read_qmark", "main { let signed y ← ? }", ("E1920",), True),
     ("empty_list_hole", "main { let list<_> xs ← [] }", ("E1328",), True),
-    ("int_to_f64_store", "fn f(int n) → f64 { let f64 x ← n\n return x }\nmain { }", ("E0905", "E0900"), True),
-    ("missing_mut_echo", "fn bump(mut list<int> xs) { xs.append(1) }\nmain { mut list<int> xs ← [1]\n bump(xs) }", ("E1550",), True),
-    ("missing_size_echo", "fn mk<T, size N>(list<T> xs) → int { return N }\nmain { let int n ← mk<int, 2>([1]) }", ("E1570",), True),
-    ("bare_policy_hole", "enum Mode { Fast, Safe }\nclass Box<via P ∈ Mode> { let int v }\nfn take<via P ∈ Mode>(Box<via P> b) → int { return b.v }\nmain { let Box<via Fast> b ← Box<via Fast> { v ← 1 }\n let int n ← take<_>(b) }", ("E0705",), True),
-    ("unsolved_policy_hole", "enum Mode { Fast, Safe }\nfn tag<via P ∈ Mode>(int x) → int { return x }\nmain { let int n ← tag<via _>(1) }", ("E0706",), True),
-    ("schema_two_columns_same_line", "schema S { column int a column int b }\nmain { }", ("E1671",), True),
-    ("unbraced_annotation_same_line", "@ public fn f() → int { return 1 }\nmain { }", ("E0353",), True),
-    ("throw_newline_unreachable", 'fn f() → int ⇥ string { throw "e"\n if true { return 1 }\n return 0 }\nmain { }', ("W0016",), False),
-    ("panic_newline_unreachable", 'fn f() → int { panic "m"\n if true { return 1 }\n return 0 }\nmain { }', ("W0016",), False),
-    ("return_newline_void", "fn f() → int { return\n 1 }\nmain { }", ("E1040", "W0016"), True),
-    ("await_expr_same_line", "fn f(promise<int> p) async → int { let int x ← 1 + await p\n return x }\nmain { }", ("E1850",), True),
-    ("cross_line_call_capture", "fn f() → int { return 1 }\nmain { let int x ← f()\n (1 + 2) }", ("E1314",), True),
+    ("int_to_f64_store", "fn f(signed n) → f64 { let f64 x ← n\n return x }\nmain { }", ("E0905",), True),
+    ("missing_mut_echo", "fn bump(mut list<signed> xs) { xs.append(1) }\nmain { mut list<signed> xs ← [1]\n bump(xs) }", ("E1550",), True),
+    ("missing_size_echo", "fn mk<T, size N>(list<T> xs) → signed { return N }\nmain { let signed n ← mk<signed, 2>([1]) }", ("E1570",), True),
+    ("bare_policy_hole", "enum Mode { Fast, Safe }\nclass Box<via P ∈ Mode> { let signed v }\nfn take<via P ∈ Mode>(Box<via P> b) → signed { return b.v }\nmain { let Box<via Fast> b ← Box<via Fast> { v ← 1 }\n let signed n ← take<_>(b) }", ("E0705",), True),
+    ("unsolved_policy_hole", "enum Mode { Fast, Safe }\nfn tag<via P ∈ Mode>(signed x) → signed { return x }\nmain { let signed n ← tag<via _>(1) }", ("E0706",), True),
+    ("schema_two_columns_same_line", "schema S { column signed a column signed b }\nmain { }", ("E1671",), True),
+    ("unbraced_annotation_same_line", "@ public fn f() → signed { return 1 }\nmain { }", ("E0353",), True),
+    ("throw_newline_unreachable", 'fn f() → signed ⇥ string { throw "e"\n if true { return 1 }\n return 0 }\nmain { }', ("W0016",), False),
+    ("panic_newline_unreachable", 'fn f() → signed { panic "m"\n if true { return 1 }\n return 0 }\nmain { }', ("W0016",), False),
+    ("return_newline_void", "fn f() → signed { return\n 1 }\nmain { }", ("E1040", "W0016"), True),
+    ("await_expr_same_line", "fn f(promise<signed> p) async → signed { let signed x ← 1 + await p\n return x }\nmain { }", ("E1850",), True),
+    ("cross_line_call_capture", "fn f() → signed { return 1 }\nmain { let signed x ← f()\n (1 + 2) }", ("E1314", "W0069"), True),
 ]
 
 PASS_PROBES: list[tuple[str, str]] = [
-    ("schema_single_col_same_line", "schema S { column int id }\nmain { }"),
-    ("guarded_throw_same_line", 'fn f() → int ⇥ string { throw "e" if true\n return 1 }\nmain { let int ? ← f() ⊥ 0 }'),
-    ("guarded_panic_same_line", 'fn f() → int { panic "m" if false\n return 1 }\nmain { let int ? ← f() }'),
-    ("ternary_check_ballot", "main { let int ? ← true ✓ 1 ✗ 2 }"),
+    ("distinct_licenses", "+++ toml\nlocale = \"en\"\n+++ license mit\nMIT\n+++ license apache-2.0\nApache\n+++ faber\nmain {}"),
+    ("license_after_faber", "+++ faber\nmain {}\n+++ license mit\nMIT"),
+    ("schema_single_col_same_line", "schema S { column signed id }\nmain { }"),
+    ("guarded_throw_same_line", 'fn f() → signed ⇥ string { throw "e" if true\n return 1 }\nmain { let signed ? ← f() ⊥ 0 }'),
+    ("guarded_panic_same_line", 'fn f() → signed { panic "m" if false\n return 1 }\nmain { let signed ? ← f() }'),
+    ("ternary_check_ballot", "main { let signed ? ← true ✓ 1 ✗ 2 }"),
 ]
 
 RUN_PROBES: list[tuple[str, str, bytes]] = [
     (
         "cross_line_dot_capture",
-        'import from "norma:console"\nmain {\n    let int n ← "hi"\n    .length()\n    console.out ⇇ "§\\n"(n)\n}',
+        'import from "norma:console"\nmain {\n    let signed n ← "hi"\n    .length()\n    console.out ⇇ "§\\n"(n)\n}',
         b"2\n",
     ),
     (
         "cross_line_index_capture",
-        'import from "norma:console"\nmain {\n    let int n ← [10, 20]\n    [1]\n    console.out ⇇ "§\\n"(n)\n}',
+        'import from "norma:console"\nmain {\n    let signed n ← [10, 20]\n    [1]\n    console.out ⇇ "§\\n"(n)\n}',
         b"20\n",
     ),
 ]
@@ -91,6 +96,9 @@ def main() -> int:
             out = proc.stdout + proc.stderr
             if require_nonzero and proc.returncode == 0:
                 print(f"error: diagnostic probe `{name}` unexpectedly exited 0 (expected {expected_codes})", file=sys.stderr)
+                return 1
+            if not require_nonzero and proc.returncode != 0:
+                print(f"error: warning probe `{name}` failed (rc={proc.returncode}): {out.strip()}", file=sys.stderr)
                 return 1
             for code in expected_codes:
                 if code not in out:

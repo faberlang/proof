@@ -28,19 +28,19 @@ Faber's parameterized family separates cleanly into two encoding regimes determi
 \setlength{\tabcolsep}{4.5pt}
 \begin{tabularx}{\linewidth}{@{}L{2.4cm}L{1.8cm}C{0.9cm}L{1.9cm}X@{}}
 \toprule
-\textbf{Type / Format} & \textbf{Alias} & \textbf{Bias} & \textbf{Max Finite} & \textbf{Special Values \& Status in \code{faber 1.33.0}} \\
+\textbf{Type / Format} & \textbf{Alias} & \textbf{Bias} & \textbf{Max Finite} & \textbf{Special Values \& Status in \code{faber 1.45.0}} \\
 \midrule
 \code{float[1, 5, 10]} & \code{f16} & 15 & $65504$ & IEEE $\pm 0, \pm\infty$, NaN; host \& 4 kernel profiles \\
 \code{float[1, 8, 7]} & \code{bf16} & 127 & $3.39 \times 10^{38}$ & IEEE $\pm 0, \pm\infty$, NaN; host \& 4 kernel profiles \\
 \code{float[1, 8, 23]} & \code{f32} & 127 & $3.40 \times 10^{38}$ & IEEE $\pm 0, \pm\infty$, NaN; all host \& kernel profiles \\
-\code{float[1, 11, 52]} & \code{f64} & 1023 & $1.80 \times 10^{308}$ & IEEE $\pm 0, \pm\infty$, NaN; host \& CPU/NVPTX/AMDGCN \\
+\code{float[1, 11, 52]} & \code{f64} & 1023 & $1.80 \times 10^{308}$ & IEEE $\pm 0, \pm\infty$, NaN; host \& CPU/NVPTX \\
 \code{float[1, 4, 3]} & \code{float[4, 3]} & 7 & $240.0$ (\code{0x77}) & IEEE-style: has $\pm\infty$ (\code{0x78}); host \code{clif}/\code{faber} only \\
-\emph{OCP \code{E4M3FN}} & \emph{(library)} & 7 & $448.0$ (\code{0x7e}) & Finite-only, no $\infty$~\cite{micikevicius2022fp8}; decoded in Gradus via \code{bits[8]} \\
+\emph{OCP \code{E4M3FN}} & \emph{(library)} & 7 & $448.0$ (\code{0x7e}) & Finite-only, no $\infty$~\cite{micikevicius2022fp8}; decoded in library code via \code{bits[8]} \\
 \code{float[0, 8, 0]} & \emph{(UE8M0)} & 127 & $2^{127}$ (\code{0xfe}) & OCP power-of-two scale; \code{0xff}=NaN, no $0$/$\infty$; host \code{clif}/\code{faber} \\
 \code{float[0, 1, 0]} & — & 0 & $1.0$ (\code{0x0}) & Minimal legal format; \code{0x1}=NaN; host \code{clif}/\code{faber} \\
 \bottomrule
 \end{tabularx}
-\caption{Parameterized \code{float[S, E, M]} encoding instances in \code{faber 1.33.0}, contrasting compiler-native IEEE-style \code{float[4, 3]} with finite-only OCP \code{E4M3FN} (implemented in library code). Kernel targets NVPTX (NVIDIA PTX) and AMDGCN (AMD GPU) are detailed in Table~\ref{tab:kernel-matrix}.}
+\caption{Parameterized \code{float[S, E, M]} encoding instances in \code{faber 1.45.0}, contrasting compiler-native IEEE-style \code{float[4, 3]} with finite-only OCP \code{E4M3FN} (implemented in library code). Target-specific admission and execution must be checked separately.}
 \label{tab:param-floats}
 \end{table}
 
@@ -49,7 +49,7 @@ Faber's parameterized family separates cleanly into two encoding regimes determi
 
 A frequent question from ML engineers is why \code{float[4, 3]} adopts IEEE-style special values (max finite \code{240.0} at \code{0x77}, overflowing \code{248.0} and \code{256.0} to \code{+inf} at \code{0x78}) rather than Micikevicius et al.'s finite-only FP8 \code{E4M3FN} format (``finite, no infinity'')~\cite{micikevicius2022fp8}—which omits infinity, reserves only \code{S.1111.111} for \code{NaN}, and extends max finite to \code{448.0}—or the unratified IEEE P3109 working-group draft~\cite{ieee:p3109} (which parameterizes formats by bitwidth $K$, precision $P$, signedness $\Sigma$, and domain $\Delta$, repurposing \code{-0} as a single canonical \code{NaN}).
 
-Faber draws a deliberate compiler-vs.-library boundary. Baking vendor-specific finite-only bit-encoding exceptions (\code{E4M3FN}, unsigned-zero \code{E4M3FNUZ}, 4-bit block-scaled \code{MXFP4} and \code{NVFP4}, or pre-standard P3109 modes) into the core type system couples the language to rapidly churning hardware formats. Instead, the compiler provides uniform IEEE-style \code{float[S, E, M]} plus exponent-only $M=0$ scales (\code{float[0, 8, 0]}), exact-width bit-vectors \code{bits[W]}, exact-width bitcasts, and elementwise tensor casts (\code{t ↠ Elem} and destination-directed \code{let T dst ↞ src}). Pure-Faber libraries such as Gradus implement finite-only \code{E4M3FN}, \code{MXFP4}, and \code{NVFP4} cleanly atop \code{bits[W]} and \code{float[0, 8, 0]} without adding format-specific special cases to the compiler. Listing~\ref{lst:param-floats} verifies alias unification, \code{float[4, 3]} overflow to \code{0x78}, \code{UE8M0} scaling via \code{.ldexp(2)}, and \code{↠}/\code{↞} tensor casts. Note that in \code{faber 1.33.0}, non-standard parameterized widths (\code{float[4, 3]}, \code{float[0, 8, 0]}) execute on the host Cranelift backend and are currently refused in device kernels (\code{E0478}) and non-Cranelift host emitters (\code{E1765}).
+Faber draws a deliberate compiler-vs.-library boundary. Baking vendor-specific finite-only bit-encoding exceptions (\code{E4M3FN}, unsigned-zero \code{E4M3FNUZ}, 4-bit block-scaled \code{MXFP4} and \code{NVFP4}, or pre-standard P3109 modes) into the core type system couples the language to rapidly churning hardware formats. Instead, the compiler provides uniform IEEE-style \code{float[S, E, M]} plus exponent-only $M=0$ scales (\code{float[0, 8, 0]}), exact-width bit-vectors \code{bits[W]}, exact-width bitcasts, and elementwise tensor casts (\code{t ↠ Elem} and destination-directed \code{let T dst ↞ src}). Pure-Faber libraries can implement finite-only \code{E4M3FN}, \code{MXFP4}, and \code{NVFP4} cleanly atop \code{bits[W]} and \code{float[0, 8, 0]} without adding format-specific special cases to the compiler. Listing~\ref{lst:param-floats} verifies alias unification, \code{float[4, 3]} overflow to \code{0x78}, \code{UE8M0} scaling via \code{.ldexp(2)}, and \code{↠}/\code{↞} tensor casts. Target support for non-standard widths depends on the selected backend.
 
 \begin{listing}[htbp]
 \VerbatimInput{examples/04_parameterized_floats.fab}

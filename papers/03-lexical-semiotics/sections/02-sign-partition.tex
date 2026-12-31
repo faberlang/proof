@@ -1,7 +1,7 @@
 \section{Sign Partition: Universal Glyphs vs.\ Localized Words}
 \label{sec:partition}
 
-Faber divides its lexical surface into two disjoint strata: \emph{structural operators, directional arrows, holes, and delimiters} take universal mathematical and engineering glyphs, while \emph{declarative heads, control clauses, types, and bindings} take localized word spellings. In the compiler's reader locale registry, thirteen language packs---Arabic (\code{ar}), German (\code{de}), English (\code{en}), Spanish (\code{es}), French (\code{fr}), Hindi (\code{hi}), Latin (\code{la}), Brazilian Portuguese (\code{pt-BR}), Russian (\code{ru}), Thai (\code{th-TH}), Vietnamese (\code{vi}), Simplified Chinese (\code{zh-Hans}), and Traditional Chinese (\code{zh-Hant})---project onto one canonical semantic intermediate representation, with \code{en} and \code{la} maintained as core packs and eleven packs maintained as translations. Because operator glyphs are invariant across all thirteen packs, mathematical and structural relationships read identically regardless of the reader's natural language.
+Faber divides its lexical surface into two disjoint strata: \emph{structural operators, directional arrows, holes, and delimiters} take universal mathematical and engineering glyphs, while \emph{declarative heads, control clauses, types, and bindings} take localized word spellings. In the compiler's reader locale registry, fourteen language packs---Arabic (\code{ar}), German (\code{de}), English (\code{en}), Spanish (\code{es}), French (\code{fr}), Hebrew (\code{he}), Hindi (\code{hi}), Latin (\code{la}), Brazilian Portuguese (\code{pt-BR}), Russian (\code{ru}), Thai (\code{th-TH}), Vietnamese (\code{vi}), Simplified Chinese (\code{zh-Hans}), and Traditional Chinese (\code{zh-Hant})---project onto one canonical semantic intermediate representation, with \code{en} and \code{la} maintained as core packs and twelve packs maintained as translations. Because operator glyphs are invariant across all fourteen packs, mathematical and structural relationships read identically regardless of the reader's natural language.
 
 Figure~\ref{fig:frontend-pipeline} summarizes the five pipeline stages (\emph{Pre-lex}, \emph{Lex}, \emph{Side Table}, \emph{Parse}, and \emph{Analysis}) and the four diagnostic phases referenced throughout this report (\emph{Pre-lex}, \emph{Lex}, \emph{Parse}, and \emph{Analysis}).
 
@@ -14,7 +14,7 @@ Figure~\ref{fig:frontend-pipeline} summarizes the five pipeline stages (\emph{Pr
   arr/.style={-{Stealth[length=4.5pt]}, semithick, draw=black!75}
 ]
   \node[box] (pre) at (0.0, 0) {\textbf{1. Pre-lex}\\{\scriptsize \texttt{+++} section split}\\{\scriptsize SHA-256 / spans}};
-  \node[box] (norm) at (3.25, 0) {\textbf{2. Lex (Scan)}\\{\scriptsize 79 glyphs + NFKC}\\{\scriptsize pre-NFKC guards}};
+  \node[box] (norm) at (3.25, 0) {\textbf{2. Lex (Scan)}\\{\scriptsize glyphs + NFKC}\\{\scriptsize pre-NFKC guards}};
   \node[box] (side) at (6.65, 0) {\textbf{3. Side Table}\\{\scriptsize Identifier-only words}\\{\scriptsize canonical Latin key}};
   \node[box] (parse) at (10.1, 0) {\textbf{4. Parse}\\{\scriptsize Positional slots}\\{\scriptsize bounded lookahead}};
   \node[box] (ana) at (13.45, 0) {\textbf{5. Analysis}\\{\scriptsize Echoing, types}\\{\scriptsize shadowing checks}};
@@ -25,7 +25,7 @@ Figure~\ref{fig:frontend-pipeline} summarizes the five pipeline stages (\emph{Pr
   \draw[arr] (parse) -- (ana);
 \end{tikzpicture}%
 }
-\caption{Faber's five-stage front-end pipeline (\code{faber 1.33.0}). Multi-section \code{+++} peeling runs before tokenization; words scan uniformly as identifiers with a locale side table; positional parsing and semantic analysis enforce slots, echoing, and types.}
+\caption{Faber's five-stage front-end pipeline (\code{faber 1.45.0}). Multi-section \code{+++} peeling runs before tokenization; words scan uniformly as identifiers with a locale side table; positional parsing and semantic analysis enforce slots, echoing, and types.}
 \label{fig:frontend-pipeline}
 \end{figure}
 
@@ -33,16 +33,16 @@ Figure~\ref{fig:frontend-pipeline} summarizes the five pipeline stages (\emph{Pr
 
 Rather than overloading multi-character ASCII combinations in ad-hoc ways, the scanner partitions non-word characters into five concrete categories:
 \begin{itemize}[leftmargin=*,nosep]
-  \item \textbf{Single-scalar operator tokens (79):} Seventy-nine single Unicode scalars cover arithmetic, comparisons, arrows, reductions, ranges, set relations, radicals, rounding, channels, member dot (\code{.}), and retired sink recovery (\code{⇜}).
-  \item \textbf{Compound optional and required access joints (6):} Six adjacent two-character joints (\code{?.}, \code{?[}, \code{?(}, \code{!.}, \code{![}, \code{!(}) handle optional chaining and checked unwrapping at member, index, and call sites.
+  \item \textbf{Single-scalar operator tokens:} Arithmetic, comparisons, arrows, reductions, ranges, relations, and member access have dedicated signs.
+  \item \textbf{Optional and required access:} Adjacent forms include \code{x?field} and \code{x!field}, as well as index and call joints \code{?[}, \code{?(}, \code{![}, and \code{!(}.
   \item \textbf{Structural delimiters (10):} Parentheses \code{()}, braces \code{\{\}}, brackets \code{[]}, comma \code{,}, colon \code{:}, semicolon \code{;}, and annotation prefix \code{@}.
-  \item \textbf{Comment and literal delimiters (7):} Line comment \code{\#}, double-quoted string \code{"}, character literal \code{'}, raw string \code{`}, byte literal \code{|}, guillemet string \code{«...»}, and slash \code{/} (which dispatches between regex literals, flooring division, and retired \code{//} / \code{/*} comment errors; \code{|} also catches retired \code{||}).
+  \item \textbf{Comment and literal delimiters:} Line comment \code{\#}, double-quoted string \code{"}, ASCII literal \code{'}, backtick \code{forma} template \code{`}, byte literal \code{|}, guillemet string \code{«...»}, and slash \code{/} (which dispatches between regex literals, flooring division, and retired \code{//} / \code{/*} comment errors; \code{|} also catches retired \code{||}).
   \item \textbf{Pre-NFKC mathematical scalars and mid-identifier guards:} At token start, the scanner intercepts \code{⊺} (transpose), \code{ⅈ} (imaginary unit), and \code{π} (circle constant)---plus lookalikes \code{ᵗ}/\code{⊤} and retired superscript \code{ᵀ}---before identifier scanning. Inside an identifier body, however, only three Unicode \code{XID\_Continue} scalars (\code{ᵀ}, \code{ᵗ}, and \code{ⅈ}) terminate the identifier early before NFKC normalization so \code{xᵀ} and \code{xⅈ} split cleanly instead of folding into \code{xT} and \code{xi}; by contrast, \code{⊺} is not \code{XID\_Continue} (splitting naturally) while \code{π} \emph{is} \code{XID\_Continue} and is not split mid-identifier (\code{let f64 xπ ← 1.0} scans as one mixed-script identifier with \code{W0003}, whereas \code{2.0ⅈ} splits into \code{2.0} and \code{ⅈ}).
 \end{itemize}
 
 \subsection{Operator Families and First-Use Glossary}
 
-Table~\ref{tab:glyph-families} summarizes the core operator families spanning the scanner's 79 operator scalars and literal delimiters; the four live-verified listings in this paper exercise a representative cross-section covering bindings, conversions, comparisons, ranges, arithmetic, control, holes, and string templates. In all listings, \code{norma:console} imports from Faber's standard library (\code{norma}), \code{let} declares an immutable runtime binding, \code{mut} declares a mutable binding, and \code{\_} requests local type/shape/policy inference (\S\ref{sec:holes-echoing}).
+Table~\ref{tab:glyph-families} summarizes the core operator families spanning the scanner’s operator scalars and literal delimiters; the four live-verified listings in this paper exercise a representative cross-section covering bindings, conversions, comparisons, ranges, arithmetic, control, holes, and string templates. In all listings, \code{norma:console} imports from Faber's standard library (\code{norma}), \code{let} declares an immutable runtime binding, \code{mut} declares a mutable binding, and \code{\_} requests local type/shape/policy inference (\S\ref{sec:holes-echoing}).
 
 \begin{table}[htbp]
 \centering
@@ -53,20 +53,20 @@ Table~\ref{tab:glyph-families} summarizes the core operator families spanning th
 \toprule
 \textbf{Glyph(s)} & \textbf{Family} & \textbf{Primary Syntactic \& Semantic Role} \\
 \midrule
-\code{=} & Static / default & Compile-time constants (\code{const int LIMIT = 4}), \code{type} aliases, enum members, annotation fields, import selectors, and class field defaults (note: \code{mut T field = expr} evaluates \code{expr} at construction time; never a statement store). \\
-\code{←} & Runtime store & Runtime binding initialization (\code{let int x ← 1}), reassignment, and constructor field values; refuses implicit cross-family conversions. \\
-\code{↤} / \code{↦} & Value conversion & Conversion-directed store (\code{let list<int> xs ↤ 1 … 4}) and inline conversion expression (\code{s ↦ int ⊥ 0}). \\
+\code{=} & Static / default & Compile-time constants (\code{const signed LIMIT = 4}), \code{type} aliases, enum members, annotation fields, import selectors, and class field defaults (note: \code{mut T field = expr} evaluates \code{expr} at construction time; never a statement store). \\
+\code{←} & Runtime store & Runtime binding initialization (\code{let signed x ← 1}), reassignment, and constructor field values; refuses implicit cross-family conversions. \\
+\code{↤} / \code{↦} & Value conversion & Conversion-directed store (\code{let list<signed> xs ↤ 1 … 4}) and inline conversion expression (\code{s ↦ signed ⊥ 0}). \\
 \code{↞} / \code{↠} & Shaped cast & Elementwise conversion-assignment and inline shaped cast across fixed-rank vectors, matrices, and tensors. \\
 \code{⇇} & In-place / Sink & Writes into existing mutable tensor storage preserving buffer identity (\code{dst ⇇ src}), or pushes an item into a typed output \code{Sink} (\code{console.out ⇇ ...}) or priority-queue \code{heap}. \\
-\code{↢} / \code{→} / \code{⇥} & Control & Single-name await-binding initializer (\code{let int x ↢ fut}), return-type / closure arrow (\code{→ f64}), and typed error channel (\code{⇥ E}). \\
+\code{↢} / \code{→} / \code{⇥} & Control & Single-name await-binding initializer (\code{let signed x ↢ fut}), return-type / closure arrow (\code{→ f64}), and typed error channel (\code{⇥ E}). \\
 \code{≡} / \code{≢} & Exact equality & Structural value equality and inequality (replacing ASCII \code{==} and \code{!=}). \\
 \code{≺ ≼ ≻ ≽} & Ordering & Scalar and elementwise ordering, leaving \code{<} and \code{>} exclusively as generic angle brackets (\code{list<T>}). \\
 \code{≅ ≇ ≈ ≉} & Whole / fuzzy & Whole-value aggregate equality (\code{≅}/\code{≇}) and floating-point tolerance equality (\code{≈}/\code{≉}). \\
 \code{⊏ ⊑ ⊐ ⊒} & Lattice order & Whole-shape all-element comparisons on numeric shaped types, returning scalar \code{bool}. \\
 \code{∈ ∉ ⊂ ⊆ ⊃ ⊇} & Membership & Collection/range membership (\code{x ∈ r}), policy domain membership (\code{via P ∈ Mode}), and set/range inclusion. \\
 \code{‥} / \code{…} & Ranges & Half-open (\code{0 ‥ n}, excluding \code{n}) and closed inclusive (\code{0 … n}, including \code{n}) ranges (\code{U+2025}, \code{U+2026}). \\
-\code{÷} vs.\ \code{/} & Division & True floating-point division (\code{int ÷ int → f64}) vs.\ flooring integer division (\code{/}; also opens regexes after \code{regex}/\code{\_}). \\
-\code{∧ ∨ ⊻ ¬ ⇐ ⇒} & Bitwise & Bitwise AND, OR, XOR, NOT, and shifts, disjoint from logical keywords \code{and}, \code{or}, \code{not}. \\
+\code{÷} vs.\ \code{/} & Division & True floating-point division (\code{signed ÷ signed → f64}) vs.\ flooring integer division (\code{/}; also opens regexes after \code{regex}/\code{\_}). \\
+\code{∧ ∨ ⊻ ∼ ⇐ ⇒} & Bitwise & Bitwise AND, OR, XOR, NOT, and shifts, disjoint from logical \code{and}, \code{or}, and \code{not}/\code{¬}. \\
 \code{√ ∛ ∜ ⌊ ⌋ ⌈ ⌉} & Roots / round & Radicals and rounding delimiters (\code{⌊x⌋} floor, \code{⌈x⌉} ceiling, \code{⌊x⌉} nearest integer). \\
 \code{∑ ∏ ∀ ∃ ⋅ × ⊗ ⊙ ⊘ ⊔ ⊓} & Aggregate math & Reduction heads, rank-dispatched dot/matmul (\code{⋅}), cross (\code{×}), outer (\code{⊗}), Hadamard (\code{⊙}/\code{⊘}), and max/min (\code{⊔}/\code{⊓}). \\
 \code{∇ ∷ ↑ ↓ ∪ ∩ ∞ π} & Postfix / types & Gradient (\code{∇}), postfix type ascription (\code{∷}), postfix inc/dec statements (\code{x ↑}, \code{x ↓}), union/intersection types, \code{for ∞}, and \code{π}. \\
@@ -76,7 +76,7 @@ Table~\ref{tab:glyph-families} summarizes the core operator families spanning th
 \end{tabularx}
 \end{table}
 
-Separating these roles resolves four classical ASCII hazards directly in the lexer. First, ASCII \code{<} and \code{>} scan exclusively as generic angle-bracket delimiters, so \code{ratio<int>(xs, 3)} and \code{(1 ≺ 2) and (2 ≼ 2)} never share tokens. Second, integer literals only initiate a floating-point token when \code{.} is followed by an ASCII digit, while ranges use single scalars \code{‥} (\code{U+2025}) and \code{…} (\code{U+2026}); consequently, \code{1 … LIMIT} never collides with \code{1.method()}, and writing C-style \code{0..5} fails closed as two member-access dots (\code{E0141}). Third, \code{=} never starts an equality test or a statement-level runtime store, cleanly separating static definitions from \code{←} and \code{≡}. Fourth, guillemets \code{«"ok"»} and callable \code{"§"(...)} templates eliminate backslash-escape noise (\code{W0055} warns on \code{\textbackslash"} inside \code{"..."}). Note also that \code{tf32[2]} is Faber's compact shorthand for \code{tensor<f32, [2]>} (IEEE 32-bit float, distinct from NVIDIA's TF32 format).
+Separating these roles resolves four classical ASCII hazards directly in the lexer. First, ASCII \code{<} and \code{>} scan exclusively as generic angle-bracket delimiters, so \code{ratio<signed>(xs, 3)} and \code{(1 ≺ 2) and (2 ≼ 2)} never share tokens. Second, integer literals only initiate a floating-point token when \code{.} is followed by an ASCII digit, while ranges use single scalars \code{‥} (\code{U+2025}) and \code{…} (\code{U+2026}); consequently, \code{1 … LIMIT} never collides with \code{1.method()}, and writing C-style \code{0..5} is rejected (\code{E1919}). Third, \code{=} never starts an equality test or a statement-level runtime store, cleanly separating static definitions from \code{←} and \code{≡}. Fourth, guillemets \code{«"ok"»} and callable \code{"§"(...)} templates eliminate backslash-escape noise (\code{W0055} warns on \code{\textbackslash"} inside \code{"..."}). Note also that \code{tf32[2]} is Faber's compact shorthand for \code{tensor<f32, [2]>} (IEEE 32-bit float, distinct from NVIDIA's TF32 format).
 
 \paragraph{Verified Sign Partition in Practice}
 Listing~\ref{lst:sign-partition} exercises these partitioned glyphs together in a single self-contained program.
@@ -88,11 +88,11 @@ Listing~\ref{lst:sign-partition} exercises these partitioned glyphs together in 
 \label{lst:sign-partition}
 \end{listing}
 
-Compiled and run under \code{faber 1.33.0}, Listing~\ref{lst:sign-partition} emits the exact single line:
+Compiled and run under \code{faber 1.45.0}, Listing~\ref{lst:sign-partition} emits the exact single line:
 \begin{quote}\vspace{-4pt}\small
 \code{"ok" q=1.3333333333333333 h=1.5 ord=true in=true dst=[1.0, 2.0]}
 \vspace{-4pt}\end{quote}
-Adversarial boundary checks confirm the surrounding contracts: calling \code{ratio<int>(xs, 0)} short-circuits on \code{den ≡ 0} to \code{0.0}; passing an empty list triggers \code{xs.length() ≢ LIMIT} without out-of-bounds indexing; passing \code{[-4, -3, -2, -1]} with denominator \code{-2} yields exact \code{-2.0} via \code{÷}; and testing \code{1 ∈ (1 ‥ 1)} vs.\ \code{1 ∈ (1 … 1)} and \code{(-3 ≺ -2) and (-2 ≼ -2)} produces \code{false true true}.
+Adversarial boundary checks confirm the surrounding contracts: calling \code{ratio<signed>(xs, 0)} short-circuits on \code{den ≡ 0} to \code{0.0}; passing an empty list triggers \code{xs.length() ≢ LIMIT} without out-of-bounds indexing; passing \code{[-4, -3, -2, -1]} with denominator \code{-2} yields exact \code{-2.0} via \code{÷}; and testing \code{1 ∈ (1 ‥ 1)} vs.\ \code{1 ∈ (1 … 1)} and \code{(-3 ≺ -2) and (-2 ≼ -2)} produces \code{false true true}.
 
 \FloatBarrier
 \subsection{Retired Glyphs, Homoglyphs, and Scoped Multi-Role Symbols}
@@ -105,7 +105,7 @@ Critically, Faber does \emph{not} enforce absolute one-sign-one-role purity. Rat
   \item \textbf{Lexical and syntactic multi-role symbols:}
     \begin{itemize}[leftmargin=*,nosep]
       \item \textbf{Slash (\code{/}):} Serves as flooring integer division (\code{a / b}), opens a raw regex literal (\code{regex /pat/}, \code{\_ /pat/}), and diagnoses retired C-style comments (\code{//}, \code{/*}). To avoid JavaScript/Perl's feedback loop between parser and lexer, Faber resolves \code{/} with a one-token lexer rule: \code{/} opens a raw regex body \emph{only} when the immediately preceding emitted token (with no intervening dot, newline, or comment) is \code{\_} or the active locale's \code{regex} type word; every other lone \code{/} scans as division.
-      \item \textbf{Minus (\code{-}), question mark (\code{?}), and underscore (\code{\_}):} \code{-} covers unary negation, subtraction, and negative literals (\code{axis -1} vs.\ \code{axis - 1}); \code{?} covers the positional name hole (\S\ref{sec:holes-echoing}), optional access joints (\code{?.}, \code{?[}, \code{?(}), and C-style diagnostics (\code{T?}, \code{?:}); \code{\_} covers type/shape/policy/regex-type inference holes and the \code{case \_} catch-all pattern.
+      \item \textbf{Minus (\code{-}), question mark (\code{?}), and underscore (\code{\_}):} \code{-} covers unary negation, subtraction, and negative literals (\code{axis -1} vs.\ \code{axis - 1}); \code{?} covers the positional name hole (\S\ref{sec:holes-echoing}), optional access joints (\code{x?field}, \code{?[}, \code{?(}), and C-style diagnostics (\code{T?}, \code{?:}); \code{\_} covers type/shape/policy/regex-type inference holes and the \code{case \_} catch-all pattern.
       \item \textbf{Structural punctuation (\code{=}, \code{*}, \code{∴}, \code{→}, \code{←}, \code{:}, \code{∈}):} \code{=} serves compile-time facts and runtime-evaluated class field defaults; \code{*} serves multiplication, wildcard imports, and \code{record<*>}; \code{∴} serves compact returns, compact closures, and reduction/scan/sort bodies; \code{→} serves return types, function types, and closures; \code{←} serves bindings, stores, and constructor fields; \code{:} serves JSON pairs and \code{record<k: T>} labels; and \code{∈} serves runtime membership and compile-time policy-domain bounds.
     \end{itemize}
   \item \textbf{Type- and rank-dispatched semantic operators:}

@@ -141,7 +141,7 @@ printf 'cwd=%s\\nbibinputs=%s\\n' "$PWD" "${BIBINPUTS-<unset>}" >> "${BIBTEX_LOG
             self.bindir / "faber",
             """#!/bin/sh
 case "$1" in
-  --version) echo "${FABER_VERSION_STR:-faber 1.33.0}"; exit "${FABER_VERSION_RC:-0}" ;;
+  --version) echo "${FABER_VERSION_STR:-faber 1.45.0}"; exit "${FABER_VERSION_RC:-0}" ;;
   check) exit "${FABER_CHECK_RC:-0}" ;;
   run)
     for arg in "$@"; do last="$arg"; done
@@ -236,7 +236,7 @@ exit "${{HYGIENE_RC:-0}}"
     def test_verified_build_rejects_wrong_faber_version(self) -> None:
         result = self.run_build(FABER_VERSION_STR="faber 1.32.0")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("faber 1.33.0", result.stderr)
+        self.assertIn("faber 1.45.0", result.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
     def test_verified_build_refuses_without_faber(self) -> None:

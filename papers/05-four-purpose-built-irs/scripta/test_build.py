@@ -157,18 +157,22 @@ printf '\\\\begin{thebibliography}{1}\\n\\\\bibitem{lattner2021mlir} Chris Lattn
             self.bindir / "faber",
             """#!/bin/sh
 case "$1" in
-  --version) echo "${FABER_VERSION_STR:-faber 1.33.0}"; exit "${FABER_VERSION_RC:-0}" ;;
+  --version) echo "${FABER_VERSION_STR:-faber 1.45.0}"; exit "${FABER_VERSION_RC:-0}" ;;
   targets)
     if [ "${FABER_DEVICE_RUNTIME_AVAIL:-1}" = 1 ]; then
-      echo 'device-runtime available=yes check=no build=no run=no package=no'
+      echo 'metal available=yes check=yes build=yes run=yes package=yes'
     fi
     exit 0
     ;;
+  emit) echo 'console.print("output")'; exit 0 ;;
   check) exit "${FABER_CHECK_RC:-0}" ;;
   run)
     for arg in "$@"; do last="$arg"; done
     case "$*" in
+      *"--target ts"*) printf "error: invalid value 'ts'\\n" >&2; exit 64 ;;
+      *"--target go"*04_multi_target_oracle.fab*) printf 'Go build failed int64\\n' >&2; exit 70 ;;
       *"--device metal"*)
+        echo 'selected backend `metal`' >&2
         if [ "${FABER_METAL_RC:-0}" != 0 ]; then
           printf '%s\\n' "${FABER_METAL_ERR:-metal kernel failed}" >&2
           exit "${FABER_METAL_RC}"
@@ -177,7 +181,7 @@ case "$1" in
     esac
     case "$last" in
       *01_hir_mir_pipeline.fab) printf '0\\n0\\n40\\n255\\n0\\n' ;;
-      *02_air_autodiff.fab) printf 'val=0.5\\ndx[0]=-0.0 dw[0]=0.0\\ndx[1]=0.0 dw[1]=0.0\\ndx[2]=-2.0 dw[2]=3.0\\ndx[3]=1.0 dw[3]=8.0\\n' ;;
+      *02_air_autodiff.fab) printf 'val=0.5\\ndx[0]=0.0 dw[0]=0.0\\ndx[1]=0.0 dw[1]=0.0\\ndx[2]=-2.0 dw[2]=3.0\\ndx[3]=1.0 dw[3]=8.0\\n' ;;
       *03_kir_kernel_profiles.fab) printf '0.0\\n0.0\\n0.25\\n0.75\\n1.0\\n' ;;
       *04_multi_target_oracle.fab) printf '15\\n10\\n-10\\n0\\n' ;;
     esac
@@ -266,7 +270,7 @@ exit "${{HYGIENE_RC:-0}}"
     def test_verified_build_refuses_wrong_faber_version(self) -> None:
         result = self.run_build(FABER_VERSION_STR="faber 1.32.0")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("faber 1.33.0", result.stderr)
+        self.assertIn("faber 1.45.0", result.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
     def test_verified_build_fails_on_check_or_probe_failure(self) -> None:

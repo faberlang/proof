@@ -127,7 +127,7 @@ class Paper08BuildTest(unittest.TestCase):
         self.write_script(self.bindir / "faber", "#!/bin/sh\necho 'faber 1.32.0'\n")
         res = self.run_build()
         self.assertEqual(res.returncode, 69)
-        self.assertIn("faber 1.33.0", res.stderr)
+        self.assertIn("faber 1.45.0", res.stderr)
         self.assertEqual(self.published.read_text(encoding="utf-8"), OLD_PDF)
 
     def test_unverified_succeeds_without_faber_and_publishes_atomically(self) -> None:
